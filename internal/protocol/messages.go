@@ -1,0 +1,94 @@
+package protocol
+
+// AuthReqPayload is sent by an Agent as the first frame after connecting.
+type AuthReqPayload struct {
+	NodeID          string      `json:"node_id"`
+	NodeSecret      string      `json:"node_secret"`
+	AgentVersion    string      `json:"agent_version"`
+	OSInfo          string      `json:"os_info"`
+	Arch            string      `json:"arch"`
+	InternalIP      string      `json:"internal_ip"`
+	ConnectMode     ConnectMode `json:"connect_mode"`
+	ViaRelayNodeID  string      `json:"via_relay_node_id,omitempty"`
+	RelayListenAddr string      `json:"relay_listen_addr,omitempty"`
+}
+
+// AuthAckPayload is returned by the Server in response to AUTH_REQ.
+type AuthAckPayload struct {
+	OK                   bool      `json:"ok"`
+	ErrorCode            ErrorCode `json:"error_code,omitempty"`
+	Error                string    `json:"error,omitempty"`
+	HeartbeatIntervalSec int       `json:"heartbeat_interval_sec,omitempty"`
+	ServerTime           int64     `json:"server_time"`
+}
+
+// IsRevoked reports whether the server rejected authentication due to revoked credentials.
+func (p AuthAckPayload) IsRevoked() bool {
+	return p.ErrorCode == ErrCodeRevoked || p.Error == string(ErrCodeRevoked)
+}
+
+// HeartbeatPayload is sent periodically by an Agent to report node metrics and active tasks.
+type HeartbeatPayload struct {
+	CPUPct       float64  `json:"cpu_pct"`
+	MemPct       float64  `json:"mem_pct"`
+	DiskPct      float64  `json:"disk_pct"`
+	Load1m       float64  `json:"load_1m"`
+	UptimeSec    int64    `json:"uptime_sec"`
+	RunningTasks []string `json:"running_tasks"`
+}
+
+// HeartbeatAckPayload is sent by the Server in response to HEARTBEAT for half-open detection.
+type HeartbeatAckPayload struct {
+	ServerTime int64 `json:"server_time,omitempty"`
+}
+
+// ExecReqPayload is sent by the Server to start a non-interactive command on a node.
+type ExecReqPayload struct {
+	TaskID         string            `json:"task_id"`
+	Command        string            `json:"command"`
+	TimeoutSec     int               `json:"timeout_sec"`
+	MaxOutputBytes int               `json:"max_output_bytes"`
+	Env            map[string]string `json:"env,omitempty"`
+}
+
+// EffectiveTimeoutSec returns TimeoutSec clamped to the protocol default and ceiling.
+func (p ExecReqPayload) EffectiveTimeoutSec() int {
+	if p.TimeoutSec <= 0 {
+		return DefaultExecTimeoutSec
+	}
+	if p.TimeoutSec > MaxExecTimeoutSec {
+		return MaxExecTimeoutSec
+	}
+	return p.TimeoutSec
+}
+
+// EffectiveMaxOutputBytes returns MaxOutputBytes clamped to the 1 MiB protocol cap.
+func (p ExecReqPayload) EffectiveMaxOutputBytes() int {
+	if p.MaxOutputBytes <= 0 || p.MaxOutputBytes > DefaultMaxOutputBytes {
+		return DefaultMaxOutputBytes
+	}
+	return p.MaxOutputBytes
+}
+
+// ExecStreamPayload carries a UTF-8 safe chunk of stdout or stderr output from an Agent.
+type ExecStreamPayload struct {
+	TaskID string     `json:"task_id"`
+	Seq    int64      `json:"seq"`
+	Stream StreamType `json:"stream"`
+	Chunk  string     `json:"chunk"`
+}
+
+// ExecDonePayload reports the terminal state of an executed command.
+type ExecDonePayload struct {
+	TaskID     string     `json:"task_id"`
+	ExitCode   int        `json:"exit_code"`
+	Status     ExecStatus `json:"status"`
+	Truncated  bool       `json:"truncated"`
+	DurationMS int64      `json:"duration_ms"`
+	ErrorMsg   string     `json:"error_msg,omitempty"`
+}
+
+// ExecCancelPayload is sent by the Server to terminate an active command's process group.
+type ExecCancelPayload struct {
+	TaskID string `json:"task_id"`
+}
