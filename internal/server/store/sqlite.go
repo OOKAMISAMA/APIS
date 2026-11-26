@@ -1,0 +1,166 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+// SQLiteStore implements Store backed by SQLite in WAL mode via modernc.org/sqlite.
+type SQLiteStore struct {
+	db                *sql.DB
+	nodes             *sqliteNodeRepo
+	sessions          *sqliteSessionRepo
+	messages          *sqliteMessageRepo
+	commandExecutions *sqliteCommandExecutionRepo
+	llmProviders      *sqliteLLMProviderRepo
+	settings          *sqliteSettingRepo
+}
+
+var _ Store = (*SQLiteStore)(nil)
+
+// OpenSQLite opens (or creates) a SQLite database at path, enforces WAL mode,
+// foreign keys, and busy_timeout, and applies all pending schema migrations.
+func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("open sqlite: empty path: %w", ErrInvalidInput)
+	}
+
+	dsn := buildSQLiteDSN(path)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", path, err)
+	}
+
+	// SQLite allows one concurrent writer; keeping a single pooled connection
+	// guarantees consistent PRAGMA state (and keeps :memory: DBs intact) without SQLITE_BUSY.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite %q: %w", path, err)
+	}
+
+	pragmas := []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA foreign_keys=ON;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA synchronous=NORMAL;",
+	}
+	for _, pragma := range pragmas {
+		if _, err := db.ExecContext(ctx, pragma); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("apply %q: %w", pragma, err)
+		}
+	}
+
+	s := &SQLiteStore{db: db}
+	s.nodes = &sqliteNodeRepo{store: s}
+	s.sessions = &sqliteSessionRepo{store: s}
+	s.messages = &sqliteMessageRepo{store: s}
+	s.commandExecutions = &sqliteCommandExecutionRepo{store: s}
+	s.llmProviders = &sqliteLLMProviderRepo{store: s}
+	s.settings = &sqliteSettingRepo{store: s}
+
+	if err := s.Migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	return s, nil
+}
+
+func buildSQLiteDSN(path string) string {
+	base := path
+	if path == ":memory:" {
+		base = "file::memory:"
+	} else if !strings.HasPrefix(path, "file:") {
+		base = filepath.ToSlash(path)
+	}
+
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+	}
+	return base + sep + "_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+}
+
+// Close closes the underlying SQLite database handle.
+func (s *SQLiteStore) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	if err := s.db.Close(); err != nil {
+		return fmt.Errorf("close sqlite: %w", err)
+	}
+	return nil
+}
+
+// Nodes returns the NodeRepository.
+func (s *SQLiteStore) Nodes() NodeRepository { return s.nodes }
+
+// Sessions returns the SessionRepository.
+func (s *SQLiteStore) Sessions() SessionRepository { return s.sessions }
+
+// Messages returns the MessageRepository.
+func (s *SQLiteStore) Messages() MessageRepository { return s.messages }
+
+// CommandExecutions returns the CommandExecutionRepository.
+func (s *SQLiteStore) CommandExecutions() CommandExecutionRepository { return s.commandExecutions }
+
+// LLMProviders returns the LLMProviderRepository.
+func (s *SQLiteStore) LLMProviders() LLMProviderRepository { return s.llmProviders }
+
+// Settings returns the SettingRepository.
+func (s *SQLiteStore) Settings() SettingRepository { return s.settings }
+
+// WithTx executes fn inside an explicit database transaction, rolling back on
+// any error or panic before Commit succeeds.
+func (s *SQLiteStore) WithTx(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if err := fn(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tx: %w", err)
+	}
+	return nil
+}
+
+func mapSQLiteErr(action string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%s: %w", action, ErrNotFound)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "PRIMARY KEY constraint failed") {
+		return fmt.Errorf("%s: %w (%v)", action, ErrAlreadyExists, err)
+	}
+	return fmt.Errorf("%s: %w", action, err)
+}
+
+func ensureRowsAffected(res sql.Result, action string) error {
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("%s rows affected: %w", action, err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%s: %w", action, ErrNotFound)
+	}
+	return nil
+}

@@ -1,0 +1,78 @@
+package store
+
+import (
+	"context"
+	"time"
+)
+
+// Store aggregates all persistence repositories and lifecycle management.
+type Store interface {
+	Nodes() NodeRepository
+	Sessions() SessionRepository
+	Messages() MessageRepository
+	CommandExecutions() CommandExecutionRepository
+	LLMProviders() LLMProviderRepository
+	Settings() SettingRepository
+	Close() error
+}
+
+// NodeRepository manages managed server records and relay topology state.
+type NodeRepository interface {
+	Create(ctx context.Context, node *Node) error
+	GetByID(ctx context.Context, id string) (*Node, error)
+	List(ctx context.Context, filter NodeFilter) ([]*Node, error)
+	Update(ctx context.Context, node *Node) error
+	UpdateSecretHash(ctx context.Context, id, secretHash string) error
+	UpdateHeartbeat(ctx context.Context, id string, status NodeStatus, metricsJSON string, heartbeatAt time.Time) error
+	UpdateStatusByRelay(ctx context.Context, relayNodeID string, status NodeStatus) (int64, error)
+	Delete(ctx context.Context, id string) error
+}
+
+// SessionRepository manages troubleshooting sessions and their active node scopes.
+type SessionRepository interface {
+	Create(ctx context.Context, session *Session) error
+	GetByID(ctx context.Context, id string) (*Session, error)
+	List(ctx context.Context) ([]*Session, error)
+	Update(ctx context.Context, session *Session) error
+	Delete(ctx context.Context, id string) error
+	AddNode(ctx context.Context, sn *SessionNode) error
+	RemoveNode(ctx context.Context, sessionID, nodeID string) error
+	ListNodes(ctx context.Context, sessionID string) ([]*SessionNode, error)
+	ReplaceNodes(ctx context.Context, sessionID string, nodes []*SessionNode) error
+}
+
+// MessageRepository manages conversation messages within sessions.
+type MessageRepository interface {
+	Create(ctx context.Context, msg *Message) error
+	GetByID(ctx context.Context, id string) (*Message, error)
+	ListBySession(ctx context.Context, sessionID string) ([]*Message, error)
+	DeleteBySession(ctx context.Context, sessionID string) error
+}
+
+// CommandExecutionRepository manages command state transitions and audit queries.
+type CommandExecutionRepository interface {
+	Create(ctx context.Context, exec *CommandExecution) error
+	GetByID(ctx context.Context, id string) (*CommandExecution, error)
+	Update(ctx context.Context, exec *CommandExecution) error
+	ListBySession(ctx context.Context, sessionID string) ([]*CommandExecution, error)
+	ListAudit(ctx context.Context, filter AuditFilter) ([]*CommandExecution, error)
+}
+
+// LLMProviderRepository manages encrypted LLM provider configurations.
+type LLMProviderRepository interface {
+	Create(ctx context.Context, provider *LLMProvider) error
+	GetByID(ctx context.Context, id string) (*LLMProvider, error)
+	GetDefault(ctx context.Context) (*LLMProvider, error)
+	List(ctx context.Context) ([]*LLMProvider, error)
+	Update(ctx context.Context, provider *LLMProvider) error
+	SetDefault(ctx context.Context, id string) error
+	Delete(ctx context.Context, id string) error
+}
+
+// SettingRepository manages key-value JSON settings.
+type SettingRepository interface {
+	Get(ctx context.Context, key string) (*Setting, error)
+	Set(ctx context.Context, setting *Setting) error
+	List(ctx context.Context) ([]*Setting, error)
+	Delete(ctx context.Context, key string) error
+}
