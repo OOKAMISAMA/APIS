@@ -1,0 +1,903 @@
+package hub
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
+)
+
+type pollWakeup struct {
+	hasMessages bool
+	revoked     bool
+}
+
+type nodeSession struct {
+	nodeID          string
+	status          store.NodeStatus
+	transport       TransportKind
+	connectMode     protocol.ConnectMode
+	viaRelayNodeID  string
+	relayListenAddr string
+	lastHeartbeatAt time.Time
+	metrics         *protocol.HeartbeatPayload
+	revoked         bool
+
+	wsConn *wsSession
+
+	pollQueue   []*protocol.Envelope
+	pollWaiters map[uint64]chan pollWakeup
+}
+
+// Hub manages agent WebSocket and HTTPS long-polling sessions, heartbeat
+// liveness detection, relay topology status linkage, and concurrent command dispatch.
+type Hub struct {
+	store store.Store
+	cfg   Config
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu              sync.RWMutex
+	closed          bool
+	closedCh        chan struct{}
+	nextWaiterID    uint64
+	nodes           map[string]*nodeSession
+	relayDownstream map[string]map[string]struct{} // relayNodeID -> set of downstream nodeIDs
+	tasks           map[string]*activeTask         // taskID -> activeTask
+	nodeTasks       map[string]map[string]*activeTask
+
+	// statusPersistMu serializes SQLite status writes so that a lagging offline
+	// write for a downstream node can never clobber a newer relay_lost write.
+	// Never acquire h.mu before statusPersistMu; acquire statusPersistMu first,
+	// snapshot current status under h.mu, release h.mu, then write to SQLite.
+	statusPersistMu sync.Mutex
+}
+
+// New constructs and starts a new Agent Hub backed by st.
+func New(st store.Store, cfg Config) (*Hub, error) {
+	if st == nil {
+		return nil, fmt.Errorf("new hub: nil store: %w", ErrInvalidRequest)
+	}
+	cfg = cfg.withDefaults()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	h := &Hub{
+		store:           st,
+		cfg:             cfg,
+		ctx:             ctx,
+		cancel:          cancel,
+		closedCh:        make(chan struct{}),
+		nodes:           make(map[string]*nodeSession),
+		relayDownstream: make(map[string]map[string]struct{}),
+		tasks:           make(map[string]*activeTask),
+		nodeTasks:       make(map[string]map[string]*activeTask),
+	}
+
+	h.hydrateFromStore()
+
+	h.wg.Add(1)
+	go h.sweepLoop()
+
+	return h, nil
+}
+
+// hydrateFromStore seeds in-memory topology mappings from existing node records.
+func (h *Hub) hydrateFromStore() {
+	initCtx, cancel := context.WithTimeout(h.ctx, 5*time.Second)
+	defer cancel()
+
+	nodes, err := h.store.Nodes().List(initCtx, store.NodeFilter{})
+	if err != nil {
+		return
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, n := range nodes {
+		sess := h.ensureNodeSessionLocked(n.ID)
+		sess.status = n.Status
+		sess.connectMode = n.ConnectMode
+		sess.relayListenAddr = n.RelayListenAddr
+		sess.revoked = n.SecretHash == RevokedSecretHash
+		if n.LastHeartbeatAt != nil {
+			sess.lastHeartbeatAt = *n.LastHeartbeatAt
+		}
+		if n.ViaRelayNodeID != nil && *n.ViaRelayNodeID != "" {
+			h.setNodeRelayLocked(sess, *n.ViaRelayNodeID)
+		}
+	}
+}
+
+// RegisterRoutes registers the Hub's WSS and HTTPS long-polling routes on mux.
+func (h *Hub) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/agent/ws", h.handleWS)
+	mux.HandleFunc("GET /api/v1/agent/poll", h.handlePoll)
+	mux.HandleFunc("POST /api/v1/agent/report", h.handleReport)
+}
+
+// Close shuts down the Hub's background sweeper, active connections, long-poll
+// waiters, and pending execution grace timers.
+func (h *Hub) Close() error {
+	var wsConns []*wsSession
+	var timers []*time.Timer
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil
+	}
+	h.closed = true
+	close(h.closedCh)
+
+	for _, sess := range h.nodes {
+		if sess.wsConn != nil {
+			wsConns = append(wsConns, sess.wsConn)
+			sess.wsConn = nil
+		}
+		for id, ch := range sess.pollWaiters {
+			delete(sess.pollWaiters, id)
+			close(ch)
+		}
+	}
+	for _, task := range h.tasks {
+		if task.graceTimer != nil {
+			timers = append(timers, task.graceTimer)
+			task.graceTimer = nil
+		}
+	}
+	h.mu.Unlock()
+
+	for _, t := range timers {
+		t.Stop()
+	}
+	for _, conn := range wsConns {
+		conn.close(websocket.StatusGoingAway, "hub shutting down")
+	}
+
+	h.cancel()
+	h.wg.Wait()
+	return nil
+}
+
+// GetNodeState returns a snapshot of a node's live Hub state, if known.
+func (h *Hub) GetNodeState(nodeID string) (NodeState, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	sess, ok := h.nodes[nodeID]
+	if !ok {
+		return NodeState{}, false
+	}
+	return snapshotNodeSession(sess), true
+}
+
+// ListNodeStates returns snapshots of all nodes tracked in Hub memory.
+func (h *Hub) ListNodeStates() []NodeState {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	out := make([]NodeState, 0, len(h.nodes))
+	for _, sess := range h.nodes {
+		out = append(out, snapshotNodeSession(sess))
+	}
+	return out
+}
+
+// DownstreamNodes returns the list of downstream node IDs currently routed
+// through relayNodeID.
+func (h *Hub) DownstreamNodes(relayNodeID string) []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	set := h.relayDownstream[relayNodeID]
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	return out
+}
+
+func snapshotNodeSession(sess *nodeSession) NodeState {
+	var metricsCopy *protocol.HeartbeatPayload
+	if sess.metrics != nil {
+		cp := *sess.metrics
+		if len(sess.metrics.RunningTasks) > 0 {
+			cp.RunningTasks = append([]string(nil), sess.metrics.RunningTasks...)
+		}
+		metricsCopy = &cp
+	}
+	return NodeState{
+		NodeID:          sess.nodeID,
+		Status:          sess.status,
+		Transport:       sess.transport,
+		ConnectMode:     sess.connectMode,
+		ViaRelayNodeID:  sess.viaRelayNodeID,
+		RelayListenAddr: sess.relayListenAddr,
+		LastHeartbeatAt: sess.lastHeartbeatAt,
+		Metrics:         metricsCopy,
+		Connected:       sess.wsConn != nil || (sess.transport == TransportLongPoll && sess.status == store.NodeStatusOnline),
+		Revoked:         sess.revoked,
+	}
+}
+
+// RevokeNode updates the node's stored secret_hash to RevokedSecretHash and
+// immediately terminates any active WSS or long-polling sessions for nodeID.
+func (h *Hub) RevokeNode(ctx context.Context, nodeID string) error {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return fmt.Errorf("revoke node: empty node_id: %w", ErrInvalidRequest)
+	}
+
+	var (
+		oldConn        *wsSession
+		events         []NodeStatusEvent
+		affectedRelays []string
+	)
+	now := h.cfg.Now()
+
+	// Serialize secret_hash revocation + in-memory revoked flag with
+	// activateAuthenticatedNode under statusPersistMu (lock order: statusPersistMu -> h.mu).
+	// Never hold h.mu across SQLite or network I/O.
+	h.statusPersistMu.Lock()
+	if err := h.store.Nodes().UpdateSecretHash(ctx, nodeID, RevokedSecretHash); err != nil {
+		h.statusPersistMu.Unlock()
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("revoke node %q: %w", nodeID, ErrNodeNotFound)
+		}
+		return fmt.Errorf("revoke node %q update secret hash: %w", nodeID, err)
+	}
+
+	h.mu.Lock()
+	sess := h.ensureNodeSessionLocked(nodeID)
+	sess.revoked = true
+	oldConn = sess.wsConn
+	sess.wsConn = nil
+	sess.transport = TransportNone
+	sess.pollQueue = nil
+	for id, ch := range sess.pollWaiters {
+		delete(sess.pollWaiters, id)
+		select {
+		case ch <- pollWakeup{revoked: true}:
+		default:
+		}
+	}
+
+	targetStatus := h.offlineStatusForNodeLocked(sess)
+	if sess.status != targetStatus {
+		events = append(events, NodeStatusEvent{
+			NodeID:         nodeID,
+			OldStatus:      sess.status,
+			NewStatus:      targetStatus,
+			ViaRelayNodeID: sess.viaRelayNodeID,
+			Reason:         "revoked",
+			Timestamp:      now,
+		})
+		sess.status = targetStatus
+	}
+
+	h.startDisconnectGraceLocked(nodeID)
+
+	downstreamEvents, relays := h.markDownstreamRelayLostLocked(nodeID, "relay_revoked", now)
+	if len(h.relayDownstream[nodeID]) > 0 {
+		affectedRelays = append(affectedRelays, nodeID)
+	}
+	affectedRelays = append(affectedRelays, relays...)
+	events = append(events, downstreamEvents...)
+	h.mu.Unlock()
+
+	persistErr := h.persistNodeStatusLocked(ctx, nodeID)
+	var relayPersistErr error
+	if len(affectedRelays) > 0 {
+		relayPersistErr = h.persistDownstreamRelayLostLocked(ctx, affectedRelays)
+	}
+	h.statusPersistMu.Unlock()
+
+	if oldConn != nil {
+		oldConn.close(websocket.StatusPolicyViolation, string(protocol.ErrCodeRevoked))
+	}
+	h.emitStatusEvents(events)
+
+	if persistErr != nil && !errors.Is(persistErr, store.ErrNotFound) {
+		return fmt.Errorf("revoke node %q persist status: %w", nodeID, persistErr)
+	}
+	if relayPersistErr != nil {
+		return fmt.Errorf("revoke node %q persist relay_lost: %w", nodeID, relayPersistErr)
+	}
+	return nil
+}
+
+// authenticateNodeCredentials verifies nodeID and nodeSecret against SQLite.
+// Returns ErrNodeRevoked, ErrAuthFailed, or a wrapped store error.
+func (h *Hub) authenticateNodeCredentials(ctx context.Context, nodeID, nodeSecret string) (*store.Node, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" || nodeSecret == "" {
+		return nil, ErrAuthFailed
+	}
+
+	node, err := h.store.Nodes().GetByID(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrAuthFailed
+		}
+		return nil, fmt.Errorf("lookup node %q: %w", nodeID, err)
+	}
+
+	if node.SecretHash == RevokedSecretHash {
+		return nil, ErrNodeRevoked
+	}
+	if !store.VerifyNodeSecret(nodeSecret, node.SecretHash) {
+		return nil, ErrAuthFailed
+	}
+	return node, nil
+}
+
+// activateAuthenticatedNode updates node metadata in SQLite and registers the
+// active session (WSS or long-poll) in Hub memory.
+func (h *Hub) activateAuthenticatedNode(
+	ctx context.Context,
+	node *store.Node,
+	authReq protocol.AuthReqPayload,
+	transport TransportKind,
+	wsConn *wsSession,
+) error {
+	now := h.cfg.Now()
+
+	var (
+		superseded *wsSession
+		events     []NodeStatusEvent
+	)
+
+	// Serialize DB revocation recheck + metadata update + in-memory registration
+	// under statusPersistMu so RevokeNode cannot interleave and be resurrected.
+	// Lock order is strictly statusPersistMu -> h.mu; h.mu is never held across I/O.
+	h.statusPersistMu.Lock()
+	latest, err := h.store.Nodes().GetByID(ctx, node.ID)
+	if err != nil {
+		h.statusPersistMu.Unlock()
+		return fmt.Errorf("recheck node %q: %w", node.ID, err)
+	}
+	if latest.SecretHash == RevokedSecretHash {
+		h.statusPersistMu.Unlock()
+		return ErrNodeRevoked
+	}
+
+	// Derive updated metadata from latest DB record (never touches secret_hash).
+	updated := *latest
+	updated.Status = store.NodeStatusOnline
+	updated.LastHeartbeatAt = &now
+	if authReq.ConnectMode.Valid() {
+		updated.ConnectMode = authReq.ConnectMode
+	}
+	if authReq.OSInfo != "" {
+		updated.OSInfo = authReq.OSInfo
+	}
+	if authReq.InternalIP != "" {
+		updated.InternalIP = authReq.InternalIP
+	}
+	if authReq.RelayListenAddr != "" {
+		updated.RelayListenAddr = authReq.RelayListenAddr
+	}
+	if authReq.ViaRelayNodeID != "" {
+		via := authReq.ViaRelayNodeID
+		updated.ViaRelayNodeID = &via
+	} else if authReq.ConnectMode == protocol.ConnectModeDirect || authReq.ConnectMode == protocol.ConnectModeProxy {
+		updated.ViaRelayNodeID = nil
+	}
+
+	if err := h.store.Nodes().Update(ctx, &updated); err != nil {
+		h.statusPersistMu.Unlock()
+		return fmt.Errorf("update node %q on auth: %w", node.ID, err)
+	}
+
+	viaRelay := ""
+	if updated.ViaRelayNodeID != nil {
+		viaRelay = *updated.ViaRelayNodeID
+	}
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		h.statusPersistMu.Unlock()
+		return ErrHubClosed
+	}
+	sess := h.ensureNodeSessionLocked(node.ID)
+	sess.revoked = false
+	oldStatus := sess.status
+	sess.status = store.NodeStatusOnline
+	sess.transport = transport
+	sess.connectMode = updated.ConnectMode
+	sess.relayListenAddr = updated.RelayListenAddr
+	sess.lastHeartbeatAt = now
+	h.setNodeRelayLocked(sess, viaRelay)
+
+	if sess.wsConn != nil && sess.wsConn != wsConn {
+		superseded = sess.wsConn
+	}
+	if transport == TransportWSS {
+		sess.wsConn = wsConn
+		// Flush any queued long-poll envelopes directly into the new WSS session.
+		if wsConn != nil && len(sess.pollQueue) > 0 {
+			for _, env := range sess.pollQueue {
+				select {
+				case wsConn.sendCh <- env:
+				default:
+				}
+			}
+			sess.pollQueue = nil
+		}
+		// Wake any idle long-poll waiters so they exit cleanly.
+		for id, ch := range sess.pollWaiters {
+			delete(sess.pollWaiters, id)
+			select {
+			case ch <- pollWakeup{}:
+			default:
+			}
+		}
+	} else {
+		sess.wsConn = nil
+	}
+
+	if oldStatus != store.NodeStatusOnline {
+		events = append(events, NodeStatusEvent{
+			NodeID:         node.ID,
+			OldStatus:      oldStatus,
+			NewStatus:      store.NodeStatusOnline,
+			ViaRelayNodeID: viaRelay,
+			Reason:         "authenticated",
+			Timestamp:      now,
+		})
+	}
+	h.mu.Unlock()
+	h.statusPersistMu.Unlock()
+
+	if superseded != nil {
+		superseded.close(websocket.StatusNormalClosure, "superseded by new connection")
+	}
+	h.emitStatusEvents(events)
+	return nil
+}
+
+// handleHeartbeat updates a node's liveness timestamp, metrics, status, and
+// reconciles any active tasks waiting in disconnect grace period.
+func (h *Hub) handleHeartbeat(ctx context.Context, nodeID string, hb protocol.HeartbeatPayload, transport TransportKind) error {
+	now := h.cfg.Now()
+	metricsBytes, err := json.Marshal(hb)
+	if err != nil {
+		return fmt.Errorf("marshal heartbeat metrics: %w", err)
+	}
+	metricsJSON := string(metricsBytes)
+
+	var (
+		events       []NodeStatusEvent
+		lostTasks    []*activeTask
+		targetStatus store.NodeStatus
+	)
+
+	h.mu.Lock()
+	sess := h.ensureNodeSessionLocked(nodeID)
+	if sess.revoked {
+		h.mu.Unlock()
+		return ErrNodeRevoked
+	}
+
+	sess.lastHeartbeatAt = now
+	hbCopy := hb
+	if len(hb.RunningTasks) > 0 {
+		hbCopy.RunningTasks = append([]string(nil), hb.RunningTasks...)
+	}
+	sess.metrics = &hbCopy
+	if transport == TransportLongPoll && sess.wsConn == nil {
+		sess.transport = TransportLongPoll
+	}
+
+	// Preserve relay_lost if the upstream relay is still offline/relay_lost.
+	if sess.status == store.NodeStatusRelayLost && h.isUpstreamRelayUnavailableLocked(sess) {
+		targetStatus = store.NodeStatusRelayLost
+	} else {
+		targetStatus = store.NodeStatusOnline
+	}
+
+	if sess.status != targetStatus {
+		events = append(events, NodeStatusEvent{
+			NodeID:         nodeID,
+			OldStatus:      sess.status,
+			NewStatus:      targetStatus,
+			ViaRelayNodeID: sess.viaRelayNodeID,
+			Reason:         "heartbeat",
+			Timestamp:      now,
+		})
+		sess.status = targetStatus
+	}
+
+	lostTasks = h.reconcileRunningTasksLocked(nodeID, hb.RunningTasks)
+	h.mu.Unlock()
+
+	// Persist heartbeat metrics and current status outside h.mu.
+	h.statusPersistMu.Lock()
+	h.mu.RLock()
+	persistedStatus := targetStatus
+	if s, ok := h.nodes[nodeID]; ok {
+		persistedStatus = s.status
+	}
+	h.mu.RUnlock()
+	err = h.store.Nodes().UpdateHeartbeat(ctx, nodeID, persistedStatus, metricsJSON, now)
+	h.statusPersistMu.Unlock()
+
+	h.finalizeLostTasks(lostTasks, now)
+	h.emitStatusEvents(events)
+
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("update heartbeat for %q: %w", nodeID, err)
+	}
+	return nil
+}
+
+// handleWSDisconnect transitions a node offline (or preserves relay_lost) when
+// its active WebSocket connection closes.
+func (h *Hub) handleWSDisconnect(nodeID string, conn *wsSession) {
+	now := h.cfg.Now()
+	var (
+		events         []NodeStatusEvent
+		affectedRelays []string
+		changed        bool
+	)
+
+	h.mu.Lock()
+	sess, ok := h.nodes[nodeID]
+	if !ok || sess.wsConn != conn {
+		// Already superseded by a newer connection or removed.
+		h.mu.Unlock()
+		return
+	}
+	sess.wsConn = nil
+	sess.transport = TransportNone
+
+	targetStatus := h.offlineStatusForNodeLocked(sess)
+	if sess.status != targetStatus {
+		events = append(events, NodeStatusEvent{
+			NodeID:         nodeID,
+			OldStatus:      sess.status,
+			NewStatus:      targetStatus,
+			ViaRelayNodeID: sess.viaRelayNodeID,
+			Reason:         "disconnected",
+			Timestamp:      now,
+		})
+		sess.status = targetStatus
+		changed = true
+	}
+
+	h.startDisconnectGraceLocked(nodeID)
+
+	downstreamEvents, relays := h.markDownstreamRelayLostLocked(nodeID, "relay_disconnected", now)
+	if len(h.relayDownstream[nodeID]) > 0 {
+		affectedRelays = append(affectedRelays, nodeID)
+	}
+	affectedRelays = append(affectedRelays, relays...)
+	events = append(events, downstreamEvents...)
+	h.mu.Unlock()
+
+	dbCtx, cancel := context.WithTimeout(h.ctx, 5*time.Second)
+	defer cancel()
+
+	if changed {
+		_ = h.persistNodeStatus(dbCtx, nodeID)
+	}
+	if len(affectedRelays) > 0 {
+		_ = h.persistDownstreamRelayLost(dbCtx, affectedRelays)
+	}
+	h.emitStatusEvents(events)
+}
+
+func (h *Hub) sweepLoop() {
+	defer h.wg.Done()
+
+	ticker := time.NewTicker(h.cfg.SweepInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-h.ctx.Done():
+			return
+		case <-ticker.C:
+			h.sweepOnce()
+		}
+	}
+}
+
+func (h *Hub) sweepOnce() {
+	now := h.cfg.Now()
+	type expiredNode struct {
+		nodeID         string
+		wsConn         *wsSession
+		affectedRelays []string
+	}
+
+	var (
+		expired []expiredNode
+		events  []NodeStatusEvent
+	)
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+
+	// Pass 1: find all online nodes whose heartbeat has timed out.
+	var timedOutIDs []string
+	for id, sess := range h.nodes {
+		if sess.status != store.NodeStatusOnline {
+			continue
+		}
+		if sess.lastHeartbeatAt.IsZero() {
+			continue
+		}
+		if now.Sub(sess.lastHeartbeatAt) > h.cfg.OfflineTimeout {
+			timedOutIDs = append(timedOutIDs, id)
+		}
+	}
+
+	// Pass 2: mark timed-out relay nodes first so downstream nodes that timed out
+	// in the same sweep receive relay_lost rather than offline.
+	processTimeout := func(id string) {
+		sess := h.nodes[id]
+		if sess == nil || sess.status != store.NodeStatusOnline {
+			return
+		}
+		wsConn := sess.wsConn
+		sess.wsConn = nil
+		sess.transport = TransportNone
+
+		targetStatus := h.offlineStatusForNodeLocked(sess)
+		events = append(events, NodeStatusEvent{
+			NodeID:         id,
+			OldStatus:      sess.status,
+			NewStatus:      targetStatus,
+			ViaRelayNodeID: sess.viaRelayNodeID,
+			Reason:         "heartbeat_timeout",
+			Timestamp:      now,
+		})
+		sess.status = targetStatus
+
+		h.startDisconnectGraceLocked(id)
+
+		downstreamEvents, relays := h.markDownstreamRelayLostLocked(id, "relay_heartbeat_timeout", now)
+		var affectedRelays []string
+		if len(h.relayDownstream[id]) > 0 {
+			affectedRelays = append(affectedRelays, id)
+		}
+		affectedRelays = append(affectedRelays, relays...)
+		events = append(events, downstreamEvents...)
+
+		expired = append(expired, expiredNode{
+			nodeID:         id,
+			wsConn:         wsConn,
+			affectedRelays: affectedRelays,
+		})
+	}
+
+	// Process relays first, then remaining nodes.
+	for _, id := range timedOutIDs {
+		if len(h.relayDownstream[id]) > 0 {
+			processTimeout(id)
+		}
+	}
+	for _, id := range timedOutIDs {
+		processTimeout(id)
+	}
+	h.mu.Unlock()
+
+	if len(expired) == 0 && len(events) == 0 {
+		return
+	}
+
+	dbCtx, cancel := context.WithTimeout(h.ctx, 5*time.Second)
+	defer cancel()
+
+	for _, ex := range expired {
+		if ex.wsConn != nil {
+			ex.wsConn.close(websocket.StatusGoingAway, "heartbeat timeout")
+		}
+		_ = h.persistNodeStatus(dbCtx, ex.nodeID)
+		if len(ex.affectedRelays) > 0 {
+			_ = h.persistDownstreamRelayLost(dbCtx, ex.affectedRelays)
+		}
+	}
+
+	h.emitStatusEvents(events)
+}
+
+func (h *Hub) ensureNodeSessionLocked(nodeID string) *nodeSession {
+	sess, ok := h.nodes[nodeID]
+	if !ok {
+		sess = &nodeSession{
+			nodeID:      nodeID,
+			status:      store.NodeStatusOffline,
+			pollWaiters: make(map[uint64]chan pollWakeup),
+		}
+		h.nodes[nodeID] = sess
+	}
+	return sess
+}
+
+func (h *Hub) setNodeRelayLocked(sess *nodeSession, newRelayID string) {
+	if sess.viaRelayNodeID == newRelayID {
+		if newRelayID != "" {
+			if h.relayDownstream[newRelayID] == nil {
+				h.relayDownstream[newRelayID] = make(map[string]struct{})
+			}
+			h.relayDownstream[newRelayID][sess.nodeID] = struct{}{}
+		}
+		return
+	}
+	if sess.viaRelayNodeID != "" {
+		if set := h.relayDownstream[sess.viaRelayNodeID]; set != nil {
+			delete(set, sess.nodeID)
+			if len(set) == 0 {
+				delete(h.relayDownstream, sess.viaRelayNodeID)
+			}
+		}
+	}
+	sess.viaRelayNodeID = newRelayID
+	if newRelayID != "" {
+		if h.relayDownstream[newRelayID] == nil {
+			h.relayDownstream[newRelayID] = make(map[string]struct{})
+		}
+		h.relayDownstream[newRelayID][sess.nodeID] = struct{}{}
+	}
+}
+
+// isUpstreamRelayUnavailableLocked reports whether sess has an upstream relay
+// that is currently offline, relay_lost, or revoked.
+func (h *Hub) isUpstreamRelayUnavailableLocked(sess *nodeSession) bool {
+	if sess.viaRelayNodeID == "" {
+		return false
+	}
+	relay, ok := h.nodes[sess.viaRelayNodeID]
+	if !ok {
+		return false
+	}
+	return relay.revoked || relay.status == store.NodeStatusOffline || relay.status == store.NodeStatusRelayLost
+}
+
+// offlineStatusForNodeLocked computes the correct non-online status for sess,
+// guarding against overwriting relay_lost with offline when the upstream relay
+// is unavailable.
+func (h *Hub) offlineStatusForNodeLocked(sess *nodeSession) store.NodeStatus {
+	if sess.status == store.NodeStatusRelayLost && sess.viaRelayNodeID != "" {
+		if h.isUpstreamRelayUnavailableLocked(sess) {
+			return store.NodeStatusRelayLost
+		}
+	}
+	if h.isUpstreamRelayUnavailableLocked(sess) {
+		return store.NodeStatusRelayLost
+	}
+	return store.NodeStatusOffline
+}
+
+func (h *Hub) markDownstreamRelayLostLocked(relayID, reason string, now time.Time) ([]NodeStatusEvent, []string) {
+	downstream := h.relayDownstream[relayID]
+	if len(downstream) == 0 {
+		return nil, nil
+	}
+
+	var events []NodeStatusEvent
+	var subRelays []string
+	for downID := range downstream {
+		downSess, ok := h.nodes[downID]
+		if !ok {
+			continue
+		}
+		if downSess.status != store.NodeStatusRelayLost {
+			events = append(events, NodeStatusEvent{
+				NodeID:         downID,
+				OldStatus:      downSess.status,
+				NewStatus:      store.NodeStatusRelayLost,
+				ViaRelayNodeID: relayID,
+				Reason:         reason,
+				Timestamp:      now,
+			})
+			downSess.status = store.NodeStatusRelayLost
+		}
+		// Recurse in case of chained relays.
+		if len(h.relayDownstream[downID]) > 0 {
+			subRelays = append(subRelays, downID)
+			subEvents, nestedRelays := h.markDownstreamRelayLostLocked(downID, reason, now)
+			events = append(events, subEvents...)
+			subRelays = append(subRelays, nestedRelays...)
+		}
+	}
+	return events, subRelays
+}
+
+func (h *Hub) persistNodeStatus(ctx context.Context, nodeID string) error {
+	h.statusPersistMu.Lock()
+	defer h.statusPersistMu.Unlock()
+	return h.persistNodeStatusLocked(ctx, nodeID)
+}
+
+func (h *Hub) persistNodeStatusLocked(ctx context.Context, nodeID string) error {
+	h.mu.RLock()
+	sess, ok := h.nodes[nodeID]
+	if !ok {
+		h.mu.RUnlock()
+		return nil
+	}
+	status := sess.status
+	h.mu.RUnlock()
+
+	node, err := h.store.Nodes().GetByID(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	if node.Status == status {
+		return nil
+	}
+	node.Status = status
+	return h.store.Nodes().Update(ctx, node)
+}
+
+func (h *Hub) persistDownstreamRelayLost(ctx context.Context, relayIDs []string) error {
+	h.statusPersistMu.Lock()
+	defer h.statusPersistMu.Unlock()
+	return h.persistDownstreamRelayLostLocked(ctx, relayIDs)
+}
+
+func (h *Hub) persistDownstreamRelayLostLocked(ctx context.Context, relayIDs []string) error {
+	for _, relayID := range relayIDs {
+		if relayID == "" {
+			continue
+		}
+		// Re-check under h.mu.RLock() that the relay is still unavailable so a
+		// lagging write can never clobber a relay & downstream that reconnected.
+		h.mu.RLock()
+		relay, ok := h.nodes[relayID]
+		stillUnavailable := ok && (relay.revoked || relay.status == store.NodeStatusOffline || relay.status == store.NodeStatusRelayLost)
+		h.mu.RUnlock()
+		if !stillUnavailable {
+			continue
+		}
+		if _, err := h.store.Nodes().UpdateStatusByRelay(ctx, relayID, store.NodeStatusRelayLost); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *Hub) emitStatusEvents(events []NodeStatusEvent) {
+	if h.cfg.OnNodeStatus == nil || len(events) == 0 {
+		return
+	}
+	for _, ev := range events {
+		h.cfg.OnNodeStatus(ev)
+	}
+}
+
+func (h *Hub) heartbeatIntervalSec() int {
+	sec := int(h.cfg.HeartbeatInterval / time.Second)
+	return sec
+}
+
+func newMessageID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("msg_%d", time.Now().UnixNano())
+	}
+	return "msg_" + hex.EncodeToString(b[:])
+}

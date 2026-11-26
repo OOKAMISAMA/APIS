@@ -1,0 +1,401 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/api"
+	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
+)
+
+type fakeRevoker struct {
+	mu      sync.Mutex
+	revoked []string
+}
+
+func (f *fakeRevoker) RevokeNode(_ context.Context, nodeID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revoked = append(f.revoked, nodeID)
+	return nil
+}
+
+func (f *fakeRevoker) RevokedIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.revoked...)
+}
+
+func newTestStore(t *testing.T) *store.SQLiteStore {
+	t.Helper()
+	st, err := store.OpenSQLite(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestOnlineRegistration_SingleUse_Expired_Unknown_Missing(t *testing.T) {
+	st := newTestStore(t)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	svc, err := api.NewRegistrationService(st, nil, api.RegisterConfig{
+		TokenTTL: 15 * time.Minute,
+		Now:      clock,
+	})
+	if err != nil {
+		t.Fatalf("new registration service: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// 1. Issue a one-time register token via HTTP.
+	resp, err := http.Post(ts.URL+"/api/v1/register-tokens", "application/json", nil)
+	if err != nil {
+		t.Fatalf("post register-tokens: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", resp.StatusCode)
+	}
+	var tokResp api.RegisterTokenResponse
+	if err := json.NewDecoder(resp.Body).Decode(&tokResp); err != nil {
+		t.Fatalf("decode token response: %v", err)
+	}
+	if len(tokResp.RegisterToken) != 64 {
+		t.Fatalf("expected 64-char hex token (32 bytes), got len=%d", len(tokResp.RegisterToken))
+	}
+	if tokResp.TTLSeconds != 900 {
+		t.Fatalf("expected 900s ttl, got %d", tokResp.TTLSeconds)
+	}
+
+	// 2. Register online with valid token.
+	regBody, _ := json.Marshal(api.OnlineRegisterRequest{
+		RegisterToken: tokResp.RegisterToken,
+		Name:          "app-01",
+		OSInfo:        "Ubuntu 24.04",
+		Arch:          "amd64",
+		InternalIP:    "10.0.0.10",
+	})
+	regResp, err := http.Post(ts.URL+"/api/v1/agent/register", "application/json", bytes.NewReader(regBody))
+	if err != nil {
+		t.Fatalf("post register: %v", err)
+	}
+	defer regResp.Body.Close()
+	if regResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on register, got %d", regResp.StatusCode)
+	}
+	var out api.OnlineRegisterResponse
+	if err := json.NewDecoder(regResp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode register response: %v", err)
+	}
+	if out.NodeID == "" || out.NodeSecret == "" {
+		t.Fatalf("expected non-empty node_id and node_secret, got %+v", out)
+	}
+	if !strings.HasPrefix(out.NodeSecret, "sec_") || len(strings.TrimPrefix(out.NodeSecret, "sec_")) != 64 {
+		t.Fatalf("expected 32-byte random node_secret, got %q", out.NodeSecret)
+	}
+
+	// Verify DB stores ONLY SHA-256 hash, never plaintext secret.
+	node, err := st.Nodes().GetByID(context.Background(), out.NodeID)
+	if err != nil {
+		t.Fatalf("get node from db: %v", err)
+	}
+	if node.SecretHash == out.NodeSecret {
+		t.Fatalf("plaintext secret stored in database!")
+	}
+	if !store.VerifyNodeSecret(out.NodeSecret, node.SecretHash) {
+		t.Fatalf("stored secret_hash failed VerifyNodeSecret")
+	}
+	if node.Name != "app-01" || node.InternalIP != "10.0.0.10" {
+		t.Fatalf("unexpected node metadata: %+v", node)
+	}
+
+	// 3. Reusing the same token must fail with 401.
+	dupResp, err := http.Post(ts.URL+"/api/v1/agent/register", "application/json", bytes.NewReader(regBody))
+	if err != nil {
+		t.Fatalf("post duplicate register: %v", err)
+	}
+	dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on duplicate token, got %d", dupResp.StatusCode)
+	}
+
+	// 4. Unknown token must fail with 401.
+	unknownBody, _ := json.Marshal(api.OnlineRegisterRequest{
+		RegisterToken: "deadbeef",
+		Name:          "bad-node",
+	})
+	unkResp, err := http.Post(ts.URL+"/api/v1/agent/register", "application/json", bytes.NewReader(unknownBody))
+	if err != nil {
+		t.Fatalf("post unknown token: %v", err)
+	}
+	unkResp.Body.Close()
+	if unkResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unknown token, got %d", unkResp.StatusCode)
+	}
+
+	// 5. Missing token must fail with 400.
+	missingBody, _ := json.Marshal(api.OnlineRegisterRequest{Name: "no-token"})
+	missResp, err := http.Post(ts.URL+"/api/v1/agent/register", "application/json", bytes.NewReader(missingBody))
+	if err != nil {
+		t.Fatalf("post missing token: %v", err)
+	}
+	missResp.Body.Close()
+	if missResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on missing token, got %d", missResp.StatusCode)
+	}
+
+	// 6. Expired token must fail with 401.
+	tok2, err := svc.IssueRegisterToken(context.Background())
+	if err != nil {
+		t.Fatalf("issue second token: %v", err)
+	}
+	advance(15*time.Minute + time.Second)
+	expBody, _ := json.Marshal(api.OnlineRegisterRequest{
+		RegisterToken: tok2.RegisterToken,
+		Name:          "expired-node",
+	})
+	expResp, err := http.Post(ts.URL+"/api/v1/agent/register", "application/json", bytes.NewReader(expBody))
+	if err != nil {
+		t.Fatalf("post expired token: %v", err)
+	}
+	expResp.Body.Close()
+	if expResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on expired token, got %d", expResp.StatusCode)
+	}
+}
+
+func TestOnlineRegistration_ConcurrentTokenRace(t *testing.T) {
+	st := newTestStore(t)
+	svc, err := api.NewRegistrationService(st, nil, api.RegisterConfig{})
+	if err != nil {
+		t.Fatalf("new registration service: %v", err)
+	}
+
+	tok, err := svc.IssueRegisterToken(context.Background())
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+
+	const workers = 25
+	var (
+		wg        sync.WaitGroup
+		succeeded atomic.Int32
+		usedErrs  atomic.Int32
+		startCh   = make(chan struct{})
+	)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			_, regErr := svc.RegisterAgent(context.Background(), api.OnlineRegisterRequest{
+				RegisterToken: tok.RegisterToken,
+				Name:          "race-node",
+			})
+			if regErr == nil {
+				succeeded.Add(1)
+			} else if errors.Is(regErr, api.ErrRegisterTokenUsed) {
+				usedErrs.Add(1)
+			} else {
+				t.Errorf("unexpected error: %v", regErr)
+			}
+		}()
+	}
+
+	close(startCh)
+	wg.Wait()
+
+	if succeeded.Load() != 1 {
+		t.Fatalf("expected strictly 1 registration to succeed, got %d", succeeded.Load())
+	}
+	if usedErrs.Load() != workers-1 {
+		t.Fatalf("expected %d ErrRegisterTokenUsed errors, got %d", workers-1, usedErrs.Load())
+	}
+}
+
+func TestOfflineNodeCreation_ConfigYAMLAndRelaySecurity(t *testing.T) {
+	st := newTestStore(t)
+	svc, err := api.NewRegistrationService(st, nil, api.RegisterConfig{
+		DefaultServerAddr: "apis.yourdomain.com:443",
+		DefaultServerURL:  "wss://apis.yourdomain.com/api/v1/agent/ws",
+	})
+	if err != nil {
+		t.Fatalf("new registration service: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// 1. Reject wildcard relay listen_addr (0.0.0.0:9443).
+	badRelayBody, _ := json.Marshal(api.OfflineNodeRequest{
+		Name:            "bad-gw",
+		RelayEnabled:    true,
+		RelayListenAddr: "0.0.0.0:9443",
+	})
+	badResp, err := http.Post(ts.URL+"/api/v1/nodes/offline", "application/json", bytes.NewReader(badRelayBody))
+	if err != nil {
+		t.Fatalf("post bad relay: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wildcard relay listen_addr, got %d", badResp.StatusCode)
+	}
+
+	// 2. Create a valid relay gateway node (gw-01).
+	gwBody, _ := json.Marshal(api.OfflineNodeRequest{
+		Name:            "gw-01",
+		RelayEnabled:    true,
+		RelayListenAddr: "10.0.0.5:9443",
+		RelayMaxConns:   64,
+		ProxyURL:        "http://10.0.0.2:3128",
+	})
+	gwResp, err := http.Post(ts.URL+"/api/v1/nodes/offline", "application/json", bytes.NewReader(gwBody))
+	if err != nil {
+		t.Fatalf("post gw-01: %v", err)
+	}
+	defer gwResp.Body.Close()
+	if gwResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for gw-01, got %d", gwResp.StatusCode)
+	}
+	var gwOut api.OfflineNodeResponse
+	if err := json.NewDecoder(gwResp.Body).Decode(&gwOut); err != nil {
+		t.Fatalf("decode gw-01: %v", err)
+	}
+
+	for _, want := range []string{
+		`addr: "apis.yourdomain.com:443"`,
+		`url: "wss://apis.yourdomain.com/api/v1/agent/ws"`,
+		`node_id: "` + gwOut.NodeID + `"`,
+		`node_secret: "` + gwOut.NodeSecret + `"`,
+		`proxy_url: "http://10.0.0.2:3128"`,
+		`enabled: true`,
+		`listen_addr: "10.0.0.5:9443"`,
+		`max_connections: 64`,
+	} {
+		if !strings.Contains(gwOut.ConfigYAML, want) {
+			t.Errorf("gw-01 config.yaml missing %q:\n%s", want, gwOut.ConfigYAML)
+		}
+	}
+
+	// Verify DB stores hash only.
+	gwDB, err := st.Nodes().GetByID(context.Background(), gwOut.NodeID)
+	if err != nil {
+		t.Fatalf("get gw-01: %v", err)
+	}
+	if gwDB.SecretHash == gwOut.NodeSecret || !store.VerifyNodeSecret(gwOut.NodeSecret, gwDB.SecretHash) {
+		t.Fatalf("gw-01 secret hash invalid")
+	}
+
+	// 3. Create an isolated downstream node (db-01) referencing gw-01 (auto-fills relay_via.addr).
+	dbOut, err := svc.CreateOfflineNode(context.Background(), api.OfflineNodeRequest{
+		Name:           "db-01",
+		ViaRelayNodeID: gwOut.NodeID,
+	})
+	if err != nil {
+		t.Fatalf("create db-01: %v", err)
+	}
+	for _, want := range []string{
+		"relay_via:",
+		`node_id: "` + gwOut.NodeID + `"`,
+		`addr: "10.0.0.5:9443"`,
+	} {
+		if !strings.Contains(dbOut.ConfigYAML, want) {
+			t.Errorf("db-01 config.yaml missing %q:\n%s", want, dbOut.ConfigYAML)
+		}
+	}
+	dbNode, err := st.Nodes().GetByID(context.Background(), dbOut.NodeID)
+	if err != nil {
+		t.Fatalf("get db-01: %v", err)
+	}
+	if dbNode.ConnectMode != protocol.ConnectModeRelay || dbNode.ViaRelayNodeID == nil || *dbNode.ViaRelayNodeID != gwOut.NodeID {
+		t.Fatalf("unexpected db-01 relay metadata: %+v", dbNode)
+	}
+}
+
+func TestRevokeNode_HTTPAndHubKick(t *testing.T) {
+	st := newTestStore(t)
+	revoker := &fakeRevoker{}
+	svc, err := api.NewRegistrationService(st, revoker, api.RegisterConfig{
+		DefaultServerURL: "wss://apis.example.com/api/v1/agent/ws",
+	})
+	if err != nil {
+		t.Fatalf("new registration service: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	created, err := svc.CreateOfflineNode(context.Background(), api.OfflineNodeRequest{Name: "revoke-me"})
+	if err != nil {
+		t.Fatalf("create offline node: %v", err)
+	}
+
+	// Revoke via HTTP POST /api/v1/nodes/{id}/revoke.
+	resp, err := http.Post(ts.URL+"/api/v1/nodes/"+created.NodeID+"/revoke", "application/json", nil)
+	if err != nil {
+		t.Fatalf("post revoke: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on revoke, got %d", resp.StatusCode)
+	}
+
+	node, err := st.Nodes().GetByID(context.Background(), created.NodeID)
+	if err != nil {
+		t.Fatalf("get revoked node: %v", err)
+	}
+	if node.SecretHash != hub.RevokedSecretHash {
+		t.Fatalf("expected secret_hash=%q, got %q", hub.RevokedSecretHash, node.SecretHash)
+	}
+	if store.VerifyNodeSecret(created.NodeSecret, node.SecretHash) {
+		t.Fatalf("revoked secret must not verify")
+	}
+	revoked := revoker.RevokedIDs()
+	if len(revoked) != 1 || revoked[0] != created.NodeID {
+		t.Fatalf("expected hub revoker called with %q, got %v", created.NodeID, revoked)
+	}
+
+	// Revoking non-existent node returns 404.
+	notFoundResp, err := http.Post(ts.URL+"/api/v1/nodes/node_does_not_exist/revoke", "application/json", nil)
+	if err != nil {
+		t.Fatalf("post revoke missing: %v", err)
+	}
+	notFoundResp.Body.Close()
+	if notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown node revoke, got %d", notFoundResp.StatusCode)
+	}
+}
