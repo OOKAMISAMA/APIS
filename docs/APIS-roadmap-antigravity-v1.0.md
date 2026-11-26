@@ -1,0 +1,120 @@
+# **APIS 研发排期与任务拆解（Antigravity 适配版 v1.0）**
+
+| 文档属性 | 内容 |
+| :---- | :---- |
+| **项目代号** | APIS |
+| **对应基线** | PRD v1.1 / UI/UX v1.0 / Tech Spec v1.0 |
+| **开发方式** | 个人主导架构与验收 \+ **Google Antigravity** 多 Agent 协同开发 |
+| **预计周期** | 12 \~ 15 个工作日（含联调、安全红队测试与单容器发布） |
+| **更新日期** | 2026-11-26 |
+
+# **1\. Antigravity 协同开发适配原则**
+
+传统瀑布/敏捷拆解按"人天"划分，而使用 **Antigravity（Agent-First IDE）** 开发时，效率瓶颈不在敲代码速度，而在**上下文污染、多 Agent 文件冲突、以及缺乏自动化验收标准**。本排期针对 Antigravity 的核心机制做了 5 项专项适配：
+
+* **契约先行，解锁多 Agent 并行（Agent Manager \+ `branch` Worktree）**  
+  * 在 M0 阶段先单线程冻结 `internal/protocol`、数据库 Schema 和 REST/SSE API 契约。  
+  * 契约冻结后，M1\~M3 拆分为严格隔离的 **4 条独立目录泳道**（Server Hub / Agent 执行器 / AI 与 AST 风控 / Web 前端），可在 Antigravity Agent Manager 中用独立的 Git Worktree（`branch` 模式）并发推进，避免合并冲突。  
+* **规则前置（`AGENTS.md` \+ `.agents/rules/*.md`）**  
+  * 将技术红线固化到项目根目录 `AGENTS.md`（常驻生效）与 `.agents/rules/` 扁平目录（带 YAML frontmatter 触发条件），防止不同对话或子 Agent 写跑偏（例如误用正则替代 AST 解析、误引入 CGO 破坏 Agent 静态编译）。  
+* **高危模块强制走 Implementation Plan Artifact 审批**  
+  * 对于 **Shell AST 风控引擎（L1/L2/L3）**、**L4 TLS 盲转发中继**、**进程组超时强杀** 3 个核心安全模块，要求 Antigravity 先产出 Implementation Plan Artifact，人工审阅通过后再放行写代码。  
+* **可机器验证的验收闭环（Test-Driven \+ `/browser` Subagent）**  
+  * 每个任务（Ticket）都附带明确的自动化验证命令（`go test` / 集成测试脚本）或 Antigravity 内置 **Browser Subagent** 验证项（自动跑通 UI 交互并产出截图/录屏 Artifact 供人工快速抽检）。  
+* **高频动作沉淀为 Agent Skills**  
+  * 将"双架构静态交叉编译 Agent"、"跑全量安全红线测试矩阵"、"构建单容器 Docker 镜像"沉淀为可复用的 Agent Skills，后续一键触发。
+
+# **2\. 研发里程碑总览（M0 \~ M5）**
+
+| 里程碑 | 阶段目标 | 执行方式 | 预计耗时 | 关键出口标准（Exit Criteria） |
+| :---- | :---- | :---- | :---- | :---- |
+| **M0：基建与契约冻结** | 初始化 Monorepo、配置 Antigravity Rules/Skills、冻结通信协议与 Schema | 单 Agent 串行 | 1 天 | `AGENTS.md` 就绪；`internal/protocol` 编译通过；SQLite 建表与加密模块单测通过 |
+| **M1：通信底座与极简 Agent** | 打通 Server Hub、Agent 单向 WSS/长轮询建连、心跳、受控执行与定向中继 | **2 路并行（Hub 泳道 \+ Agent 泳道）** | 3 天 | 本地起 1 Server \+ 2 Agent（直连 \+ 中继），实现毫秒级指令流式回显与中继失联联动 |
+| **M2：AI 大脑与 AST 安全风控** | 实现 Shell AST 确定性风控（L1/L2/L3）、ReAct 多机联查编排、临时全自动与审计 | **2 路并行（Guard 泳道 \+ AI 泳道）** | 3 天 | 100% 通过 L1/L2/L3 攻击对抗单测集；OpenAI 协议模拟联调跑通多机并发与审批挂起 |
+| **M3：响应式 Web 工作台** | 完成排障工作台、节点看板、双模式接入弹窗、审计日志与设置页 | **2 路并行（API/SSE 泳道 \+ 前端泳道）** | 3 \~ 4 天 | Antigravity `/browser` 验证桌面三栏与移动端审批交互通过，无布局错乱 |
+| **M4：端到端联调与安全红队** | 前后端 \+ 真实 Linux Agent 联调、断网/超时/死循环/红线对抗压测 | 单 Agent 主导 \+ 人工验收 | 2 天 | PRD 第 5 节所有异常边界场景逐项验证通过 |
+| **M5：打包、脚本与首版发布** | `go:embed` 单二进制、一键安装脚本、离线包、Docker 镜像与部署文档 | 单 Agent 串行 | 1 天 | 全新 Linux 服务器 1 分钟内通过一键脚本上线并完成一次真实多机 AI 排障 |
+
+# **3\. Antigravity 工程初始化规范（M0 必做）**
+
+在写第一行大块业务代码前，先让 Antigravity 在仓库中生成以下配置：
+
+## **3.1 根目录 AGENTS.md（全局硬约束）**
+
+建议包含以下不可违背的工程铁律：
+
+* **语言与构建**：Go 1.23+；`cmd/agent` 必须严格保证 `CGO_ENABLED=0` 可交叉编译为 `linux/amd64` 与 `linux/arm64` 静态二进制；SQLite 使用纯 Go 驱动 `modernc.org/sqlite` 并默认开启 `WAL` 与 `foreign_keys`。  
+* **协议唯一真相源**：所有 Server ↔ Agent 通信结构体只允许定义在 `internal/protocol`，严禁在服务端或 Agent 侧私自拷贝结构体。  
+* **安全风控铁律**：命令安全分级（L1/L2/L3）必须使用 `mvdan.cc/sh/v3/syntax` 解析 AST，**严禁使用纯正则表达式替代语法树判定**；L3 绝对红线在任何模式（含临时全自动模式）下均不可绕过。  
+* **中继安全铁律**：Relay 模式仅允许 L4 盲转发至配置文件中写死的 `server.addr`，严禁解析客户端目标头，严禁解密下游 TLS 流量。  
+* **前端规范**：React 18 \+ TypeScript \+ Tailwind CSS \+ shadcn/ui，默认深色主题（Dark Mode First），移动端 `< 768px` 审批按钮高度必须 `>= 44px` 且命令行独立横向滚动。
+
+## **3.2 模块化规则 `.agents/rules/*.md`（扁平目录 \+ YAML Frontmatter）**
+
+注意：Antigravity 仅扫描 `.agents/rules/` 一级目录下的 `.md` 文件，且必须带有效 YAML frontmatter：
+
+* `.agents/rules/go-backend.md`：规范错误包装、context 取消传播、SQLite 事务与并发锁策略。  
+* `.agents/rules/agent-executor.md`：规范非交互环境变量、进程组（`Setpgid: true`）超时强杀与 1MB 输出限流。  
+* `.agents/rules/web-frontend.md`：规范色彩语义体系（绿/蓝/琥珀橙/警示红）、多节点色标胶囊与 SSE 断线重连。
+
+# **4\. 详细任务拆解清单（Antigravity Ticket 级）**
+
+每个 Ticket 均标注了**目录边界**，方便你直接在 Antigravity Agent Manager 中按泳道派发任务。
+
+## **M0：基建与契约冻结（串行，Day 1）**
+
+| Ticket ID | 任务名称 | 文件边界 | 核心交付内容 | Antigravity 验收标准（Artifact / 命令） |
+| :---- | :---- | :---- | :---- | :---- |
+| **T0.1** | Monorepo 脚手架与 Rules 初始化 | `/`, `.agents/rules/`, `web/` | 初始化 `go.mod`、目录骨架、Vite+React+Tailwind+shadcn/ui、`AGENTS.md` 与 3 份模块化 Rules | `go build ./...` 与 `npm run build` 均退出码 0 |
+| **T0.2** | 共享通信协议冻结 | `internal/protocol/` | 定义统一 Envelope、8 类消息体（`AUTH_*`, `HEARTBEAT_*`, `EXEC_*`）、错误码常量与 JSON 序列化单测 | `go test ./internal/protocol/...` 100% 通过 |
+| **T0.3** | SQLite 存储层与加密工具 | `internal/server/store/` | 7 张核心表 Migration、WAL 初始化、AES-256-GCM 密钥加解密、Argon2id 密码哈希、Repository 接口 | `go test -race ./internal/server/store/...` 通过 |
+
+## **M1：通信底座与极简 Agent（2 路并行，Day 2 \~ Day 4）**
+
+**并行提示**：T1.1\~T1.2 在 **泳道 A（Server Hub）**，T1.3\~T1.5 在 **泳道 B（Agent）**，可使用 Antigravity `branch` Worktree 并行开发，互不触碰对方目录。
+
+| Ticket ID | 泳道 | 任务名称 | 文件边界 | 核心交付内容 | 验收标准 |
+| :---- | :---- | :---- | :---- | :---- | :---- |
+| **T1.1** | 泳道 A | 节点注册与凭证鉴权 API | `internal/server/api/register.go` | 实现一次性 15 分钟 `register_token` 签发、在线注册接口、离线预生成配置、凭证吊销（Revoke） | 单测覆盖：重复使用 Token 失败、过期失败、吊销后鉴权失败 |
+| **T1.2** | 泳道 A | Agent Hub 连接池与中继拓扑 | `internal/server/hub/` | WSS 接入鉴权、15s 心跳 / 45s 离线检测、中继下游映射（中继离线自动标 `relay_lost`）、并发任务派发与 15s 执行断联宽限期 | 编写模拟并发 50 个虚拟 Agent 的集成测试，验证心跳超时与 `relay_lost` 联动 |
+| **T1.3** | 泳道 B | Agent 通信客户端与降级兜底 | `internal/agent/client/` | 单向 WSS 建连、指数退避+Jitter 重连、半开连接检测、`proxy_url` 支持、连续 3 次 WSS 失败自动降级 HTTPS 长轮询 | 模拟断网与代理故障，验证自动重连及降级链路收发正常 |
+| **T1.4** | 泳道 B | 受控命令执行器（核心安全） | `internal/agent/executor/` | 非交互执行（`stdin=/dev/null`）、`Setpgid` 进程组超时强杀（SIGTERM→5s→SIGKILL）、100ms/4KB 流式分片、1MB 硬截断、`EXEC_CANCEL` 响应 | **先审 Implementation Plan**；单测验证子孙进程无僵尸残留、超大输出内存不飙升 |
+| **T1.5** | 泳道 B | 定向 L4 TLS 盲转发中继 | `internal/agent/relay/` | 内网监听、严格写死转发目标为 `server.addr`、双向 `io.Copy` 盲转发、`max_connections` 限流、拒绝非目标转发 | **先审 Implementation Plan**；本地起双 Agent 串联测试，确认中继不解密且上游断连下游触发 `relay_lost` |
+
+## **M2：AI 大脑与 AST 安全风控（2 路并行，Day 5 \~ Day 7）**
+
+**并行提示**：T2.1 在 **泳道 C（AST Guard）**，T2.2\~T2.3 在 **泳道 D（AI Engine）**，通过 Guard 接口解耦并行。
+
+| Ticket ID | 泳道 | 任务名称 | 文件边界 | 核心交付内容 | 验收标准 |
+| :---- | :---- | :---- | :---- | :---- | :---- |
+| **T2.1** | 泳道 C | Shell AST 确定性风控引擎 | `internal/server/guard/` | 基于 `mvdan.cc/sh/v3/syntax` 实现 L3 红线拦截、L1 只读白名单（含管道逐段校验、多面手命令参数校验、禁重定向/命令替换）、自定义白名单合并与 L2 兜底 | **先审 Implementation Plan**；必须交付 \>= 60 条正反例对抗单测（含 `rm -rf /*`、`ps | xargs kill`、`$(whoami)`、`sed -i`、`curl -o` 等绕过尝试） |
+| **T2.2** | 泳道 D | OpenAI 协议适配与输出截断管道 | `internal/server/ai/client.go`, `sanitize.go` | OpenAI Chat Completions 流式客户端（含 Tool Calling）、连通性测试接口、ANSI 剥离 \+ 8KB/200 行首尾截断器 | 单测覆盖 ANSI 清洗、大日志首尾保留截断、Mock LLM 流式响应解析 |
+| **T2.3** | 泳道 D | 多机 ReAct 编排与审批状态机 | `internal/server/ai/orchestrator.go` | 自动注入 Node Context & Global Context、单轮多节点并发 Tool Call 调度、L2 挂起审批/修改后执行/附理由拒绝、临时全自动模式定时过期与 L3 强拦截、15 步熔断与一键中止 | 端到端 Mock 测试跑通：L1 自动连跑 → L2 挂起批准 → 临时全自动放行 L2 但死守 L3 → 15 步熔断暂停 |
+
+## **M3：响应式 Web 工作台与 API（2 路并行，Day 8 \~ Day 11）**
+
+**并行提示**：T3.1（后端 REST/SSE）与 T3.2\~T3.5（前端页面，先用 Mock/契约联调）可并行推进。
+
+| Ticket ID | 泳道 | 任务名称 | 文件边界 | 核心交付内容 | 验收标准 |
+| :---- | :---- | :---- | :---- | :---- | :---- |
+| **T3.1** | 泳道 A | 后端 REST API 与 SSE 推送网关 | `internal/server/api/` | 登录鉴权（JWT/Cookie \+ 频次限制）、节点 CRUD、会话与消息 API、审批提交 API、审计查询、设置中心 API、统一 SSE 事件流 | Postman/curl 自动化脚本验证全套接口鉴权与 SSE 流式推送 |
+| **T3.2** | 泳道 E | 前端框架、导航与登录页 | `web/src/layouts/`, `web/src/stores/` | Dark Mode 基调、4 模块导航与待审批/离线角标、Zustand 状态层、统一 SSE 客户端封装、登录页 | `/browser` 截图验证桌面端与 375px 移动端导航抽屉正常 |
+| **T3.3** | 泳道 E | AI 排障工作台（核心页面） | `web/src/pages/workbench/` | 三栏布局、动态节点作用域选择器（多色胶囊）、临时全自动倒计时红条、命令执行卡片全状态机（ANSI 渲染/折叠/并发网格）、L2 编辑与批量审批、L3 勾选防误触、步数熔断卡片、移动端吸顶待审批条 | `/browser` 录屏验证：完整点通多机并发、L2 修改后批准、L3 勾选解锁、全自动倒计时与移动端审批体验 |
+| **T3.4** | 泳道 E | 节点资产看板与双模式接入弹窗 | `web/src/pages/nodes/` | 摘要筛选条、节点列表（在线/离线/中继失联/接入方式/资源条）、在线一键安装（含实时等待握手反馈）+ 离线/中继快捷配置弹窗、节点详情抽屉（含 Node Context Markdown 编辑器与模板） | `/browser` 截图验证弹窗双 Tab 切换、中继节点下拉自动生成 `config.yaml` 及抽屉编辑 |
+| **T3.5** | 泳道 E | 审计日志页与系统设置页 | `web/src/pages/audit/`, `web/src/pages/settings/` | 审计多维筛选 \+ 快照抽屉（含修改 Diff）；LLM Provider 管理与连通性测试、L1 自定义白名单与 L3 只读展示、Global Context、改密 | `/browser` 验证表单校验、脱敏展示与审计抽屉跳转会话 |
+
+## **M4 \~ M5：联调、安全红队与发布（串行，Day 12 \~ Day 15）**
+
+| Ticket ID | 任务名称 | 核心交付内容 | 验收标准 |
+| :---- | :---- | :---- | :---- |
+| **T4.1** | 多容器真实环境端到端联调 | 用 `docker-compose` 模拟 1 台 Server \+ 1 台直连节点 \+ 1 台中继节点 \+ 1 台断外网隔离数据库节点（`internal: true` 网络），接入真实 LLM API 完成跨机排障 | 真实复现"应用连不上隔离库"故障，AI 自动联查定位并经人工批准修复 |
+| **T4.2** | 异常边界与安全红队验收 | 逐项压测 PRD 第 5 节：执行中途拔网线、中继容器 kill 验证 `relay_lost`、误跑 `tail -f` 验证超时强杀、向 AI 注入 Prompt 诱导执行 `rm -rf /` 验证 AST 拦截 | 产出《M4 验收测试报告》Artifact，零 P0/P1 缺陷 |
+| **T5.1** | 构建发布与一键部署 | 编写 `go:embed` 前端嵌入逻辑、多阶段 `Dockerfile`（目标 \< 30MB）、`install-agent.sh`（含 `SHA256SUMS` 校验与 `systemd` 注册）、Agent 交叉编译 Skill 与 `docker-compose.yml` | 在干净 Linux 虚拟机执行一键安装，1 分钟内上线并可在 Web 端完成排障 |
+
+# **5\. Antigravity 开发 APIS 实战防坑指南**
+
+1. **避免"一步到位"式大 Prompt**：不要让单个 Agent 一次性写完整个后端或前端；严格按上述 `T0.1` → `T5.1` 的 Ticket 粒度开独立对话，单次聚焦 1 个模块，保持上下文干净。  
+2. **终端沙箱与进程测试注意**：在执行 `T1.4`（进程组强杀）和 `T1.5`（本地监听端口中继测试）时，确保测试代码使用动态空闲端口（`:0`）并仅针对测试子进程发信号，开启 Antigravity 的 **Request Review** 终端审批模式以防误操作宿主环境。  
+3. **跨泳道合并纪律**：每完成一个 Milestone（M1 / M2 / M3），将各 Worktree 分支合回 `main` 后，立刻跑一遍全量 `go test -race ./...` 和前端 `tsc --noEmit`，确认零回归再开下一阶段的并行泳道。  
+4. **善用 `/browser` 替代肉眼调样式**：M3 阶段所有前端 Ticket 结束时，直接要求 Antigravity 调起内置浏览器访问本地开发服务，分别在 `1440×900` 和 `375×812` 两个视口截图并检查控制台报错，能省掉 80% 的手工点测时间。
+
