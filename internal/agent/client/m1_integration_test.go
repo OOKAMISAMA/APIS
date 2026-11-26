@@ -407,7 +407,11 @@ func TestM1_50ConcurrentVirtualAgents_DirectAndRelay_ExecAndHeartbeat(t *testing
 			ConnectMode:               sp.mode,
 			ViaRelayNodeID:            sp.viaRelay,
 			RelayListenAddr:           sp.relayAddr,
-			HeartbeatIntervalOverride: 80 * time.Millisecond,
+			// Align with hub.Config.HeartbeatInterval (1s) so 50 concurrent agents
+			// under -race do not saturate SQLite's single writer connection with 600+
+			// heartbeats/sec and trip client half-open detection mid-command.
+			// Client still sends an initial heartbeat immediately upon AUTH_ACK.
+			HeartbeatIntervalOverride: 1 * time.Second,
 			BackoffBase:               20 * time.Millisecond,
 			BackoffMax:                100 * time.Millisecond,
 			MetricsProvider: func(ctx context.Context) client.Metrics {

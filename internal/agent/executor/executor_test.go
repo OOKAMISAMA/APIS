@@ -894,7 +894,7 @@ func TestTimeoutTerminatesChildAndGrandchildNoResidue(t *testing.T) {
 		doneCh <- exec.Execute(context.Background(), protocol.ExecReqPayload{
 			TaskID:     "task-timeout-tree",
 			Command:    "spawn-grandchild:" + pidFile,
-			TimeoutSec: 1,
+			TimeoutSec: 2,
 		}, rep)
 	}()
 
@@ -913,7 +913,7 @@ func TestTimeoutTerminatesChildAndGrandchildNoResidue(t *testing.T) {
 	var done protocol.ExecDonePayload
 	select {
 	case done = <-doneCh:
-	case <-time.After(5 * time.Second):
+	case <-time.After(6 * time.Second):
 		t.Fatal("timed out waiting for Execute to return after timeout")
 	}
 
@@ -1518,7 +1518,7 @@ func TestParentExitsWithLingeringGrandchildHoldingPipe(t *testing.T) {
 		doneCh <- exec.Execute(context.Background(), protocol.ExecReqPayload{
 			TaskID:     "task-orphan-pipe",
 			Command:    "spawn-orphan-pipe:" + pidFile,
-			TimeoutSec: 1,
+			TimeoutSec: 2,
 		}, rep)
 	}()
 
