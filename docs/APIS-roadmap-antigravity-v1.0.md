@@ -26,14 +26,14 @@
 
 # **2\. 研发里程碑总览（M0 \~ M5）**
 
-| 里程碑 | 阶段目标 | 执行方式 | 预计耗时 | 关键出口标准（Exit Criteria） |
-| :---- | :---- | :---- | :---- | :---- |
-| **M0：基建与契约冻结** | 初始化 Monorepo、配置 Antigravity Rules/Skills、冻结通信协议与 Schema | 单 Agent 串行 | 1 天 | `AGENTS.md` 就绪；`internal/protocol` 编译通过；SQLite 建表与加密模块单测通过 |
-| **M1：通信底座与极简 Agent** | 打通 Server Hub、Agent 单向 WSS/长轮询建连、心跳、受控执行与定向中继 | **2 路并行（Hub 泳道 \+ Agent 泳道）** | 3 天 | 本地起 1 Server \+ 2 Agent（直连 \+ 中继），实现毫秒级指令流式回显与中继失联联动 |
-| **M2：AI 大脑与 AST 安全风控** | 实现 Shell AST 确定性风控（L1/L2/L3）、ReAct 多机联查编排、临时全自动与审计 | **2 路并行（Guard 泳道 \+ AI 泳道）** | 3 天 | 100% 通过 L1/L2/L3 攻击对抗单测集；OpenAI 协议模拟联调跑通多机并发与审批挂起 |
-| **M3：响应式 Web 工作台** | 完成排障工作台、节点看板、双模式接入弹窗、审计日志与设置页 | **2 路并行（API/SSE 泳道 \+ 前端泳道）** | 3 \~ 4 天 | Antigravity `/browser` 验证桌面三栏与移动端审批交互通过，无布局错乱 |
-| **M4：端到端联调与安全红队** | 前后端 \+ 真实 Linux Agent 联调、断网/超时/死循环/红线对抗压测 | 单 Agent 主导 \+ 人工验收 | 2 天 | PRD 第 5 节所有异常边界场景逐项验证通过 |
-| **M5：打包、脚本与首版发布** | `go:embed` 单二进制、一键安装脚本、离线包、Docker 镜像与部署文档 | 单 Agent 串行 | 1 天 | 全新 Linux 服务器 1 分钟内通过一键脚本上线并完成一次真实多机 AI 排障 |
+| 里程碑 | 状态 | 阶段目标 | 执行方式 | 预计耗时 | 关键出口标准（Exit Criteria） |
+| :---- | :---- | :---- | :---- | :---- | :---- |
+| **M0：基建与契约冻结** | ✅ 已完成 | 初始化 Monorepo、配置 Antigravity Rules/Skills、冻结通信协议与 Schema | 单 Agent 串行 | 1 天 | `AGENTS.md` 就绪；`internal/protocol` 编译通过；SQLite 建表与加密模块单测通过 |
+| **M1：通信底座与极简 Agent** | 🔄 进行中 (4/5) | 打通 Server Hub、Agent 单向 WSS/长轮询建连、心跳、受控执行与定向中继 | **2 路并行（Hub 泳道 \+ Agent 泳道）** | 3 天 | 本地起 1 Server \+ 2 Agent（直连 \+ 中继），实现毫秒级指令流式回显与中继失联联动 |
+| **M2：AI 大脑与 AST 安全风控** | ⏳ 待开始 | 实现 Shell AST 确定性风控（L1/L2/L3）、ReAct 多机联查编排、临时全自动与审计 | **2 路并行（Guard 泳道 \+ AI 泳道）** | 3 天 | 100% 通过 L1/L2/L3 攻击对抗单测集；OpenAI 协议模拟联调跑通多机并发与审批挂起 |
+| **M3：响应式 Web 工作台** | ⏳ 待开始 | 完成排障工作台、节点看板、双模式接入弹窗、审计日志与设置页 | **2 路并行（API/SSE 泳道 \+ 前端泳道）** | 3 \~ 4 天 | Antigravity `/browser` 验证桌面三栏与移动端审批交互通过，无布局错乱 |
+| **M4：端到端联调与安全红队** | ⏳ 待开始 | 前后端 \+ 真实 Linux Agent 联调、断网/超时/死循环/红线对抗压测 | 单 Agent 主导 \+ 人工验收 | 2 天 | PRD 第 5 节所有异常边界场景逐项验证通过 |
+| **M5：打包、脚本与首版发布** | ⏳ 待开始 | `go:embed` 单二进制、一键安装脚本、离线包、Docker 镜像与部署文档 | 单 Agent 串行 | 1 天 | 全新 Linux 服务器 1 分钟内通过一键脚本上线并完成一次真实多机 AI 排障 |
 
 # **3\. Antigravity 工程初始化规范（M0 必做）**
 
@@ -63,23 +63,23 @@
 
 ## **M0：基建与契约冻结（串行，Day 1）**
 
-| Ticket ID | 任务名称 | 文件边界 | 核心交付内容 | Antigravity 验收标准（Artifact / 命令） |
-| :---- | :---- | :---- | :---- | :---- |
-| **T0.1** | Monorepo 脚手架与 Rules 初始化 | `/`, `.agents/rules/`, `web/` | 初始化 `go.mod`、目录骨架、Vite+React+Tailwind+shadcn/ui、`AGENTS.md` 与 3 份模块化 Rules | `go build ./...` 与 `npm run build` 均退出码 0 |
-| **T0.2** | 共享通信协议冻结 | `internal/protocol/` | 定义统一 Envelope、8 类消息体（`AUTH_*`, `HEARTBEAT_*`, `EXEC_*`）、错误码常量与 JSON 序列化单测 | `go test ./internal/protocol/...` 100% 通过 |
-| **T0.3** | SQLite 存储层与加密工具 | `internal/server/store/` | 7 张核心表 Migration、WAL 初始化、AES-256-GCM 密钥加解密、Argon2id 密码哈希、Repository 接口 | `go test -race ./internal/server/store/...` 通过 |
+| Ticket ID | 状态 | 任务名称 | 文件边界 | 核心交付内容 | Antigravity 验收标准（Artifact / 命令） |
+| :---- | :---- | :---- | :---- | :---- | :---- |
+| **T0.1** | ✅ | Monorepo 脚手架与 Rules 初始化 | `/`, `.agents/rules/`, `web/` | 初始化 `go.mod`、目录骨架、Vite+React+Tailwind+shadcn/ui、`AGENTS.md` 与 3 份模块化 Rules | `go build ./...` 与 `npm run build` 均退出码 0 |
+| **T0.2** | ✅ | 共享通信协议冻结 | `internal/protocol/` | 定义统一 Envelope、8 类消息体（`AUTH_*`, `HEARTBEAT_*`, `EXEC_*`）、错误码常量与 JSON 序列化单测 | `go test ./internal/protocol/...` 100% 通过 |
+| **T0.3** | ✅ | SQLite 存储层与加密工具 | `internal/server/store/` | 7 张核心表 Migration、WAL 初始化、AES-256-GCM 密钥加解密、Argon2id 密码哈希、Repository 接口 | `go test -race ./internal/server/store/...` 通过 |
 
 ## **M1：通信底座与极简 Agent（2 路并行，Day 2 \~ Day 4）**
 
 **并行提示**：T1.1\~T1.2 在 **泳道 A（Server Hub）**，T1.3\~T1.5 在 **泳道 B（Agent）**，可使用 Antigravity `branch` Worktree 并行开发，互不触碰对方目录。
 
-| Ticket ID | 泳道 | 任务名称 | 文件边界 | 核心交付内容 | 验收标准 |
-| :---- | :---- | :---- | :---- | :---- | :---- |
-| **T1.1** | 泳道 A | 节点注册与凭证鉴权 API | `internal/server/api/register.go` | 实现一次性 15 分钟 `register_token` 签发、在线注册接口、离线预生成配置、凭证吊销（Revoke） | 单测覆盖：重复使用 Token 失败、过期失败、吊销后鉴权失败 |
-| **T1.2** | 泳道 A | Agent Hub 连接池与中继拓扑 | `internal/server/hub/` | WSS 接入鉴权、15s 心跳 / 45s 离线检测、中继下游映射（中继离线自动标 `relay_lost`）、并发任务派发与 15s 执行断联宽限期 | 编写模拟并发 50 个虚拟 Agent 的集成测试，验证心跳超时与 `relay_lost` 联动 |
-| **T1.3** | 泳道 B | Agent 通信客户端与降级兜底 | `internal/agent/client/` | 单向 WSS 建连、指数退避+Jitter 重连、半开连接检测、`proxy_url` 支持、连续 3 次 WSS 失败自动降级 HTTPS 长轮询 | 模拟断网与代理故障，验证自动重连及降级链路收发正常 |
-| **T1.4** | 泳道 B | 受控命令执行器（核心安全） | `internal/agent/executor/` | 非交互执行（`stdin=/dev/null`）、`Setpgid` 进程组超时强杀（SIGTERM→5s→SIGKILL）、100ms/4KB 流式分片、1MB 硬截断、`EXEC_CANCEL` 响应 | **先审 Implementation Plan**；单测验证子孙进程无僵尸残留、超大输出内存不飙升 |
-| **T1.5** | 泳道 B | 定向 L4 TLS 盲转发中继 | `internal/agent/relay/` | 内网监听、严格写死转发目标为 `server.addr`、双向 `io.Copy` 盲转发、`max_connections` 限流、拒绝非目标转发 | **先审 Implementation Plan**；本地起双 Agent 串联测试，确认中继不解密且上游断连下游触发 `relay_lost` |
+| Ticket ID | 状态 | 泳道 | 任务名称 | 文件边界 | 核心交付内容 | 验收标准 |
+| :---- | :---- | :---- | :---- | :---- | :---- | :---- |
+| **T1.1** | ✅ | 泳道 A | 节点注册与凭证鉴权 API | `internal/server/api/register.go` | 实现一次性 15 分钟 `register_token` 签发、在线注册接口、离线预生成配置、凭证吊销（Revoke） | 单测覆盖：重复使用 Token 失败、过期失败、吊销后鉴权失败 |
+| **T1.2** | ✅ | 泳道 A | Agent Hub 连接池与中继拓扑 | `internal/server/hub/` | WSS 接入鉴权、15s 心跳 / 45s 离线检测、中继下游映射（中继离线自动标 `relay_lost`）、并发任务派发与 15s 执行断联宽限期 | 编写模拟并发 50 个虚拟 Agent 的集成测试，验证心跳超时与 `relay_lost` 联动 |
+| **T1.3** | ✅ | 泳道 B | Agent 通信客户端与降级兜底 | `internal/agent/client/` | 单向 WSS 建连、指数退避+Jitter 重连、半开连接检测、`proxy_url` 支持、连续 3 次 WSS 失败自动降级 HTTPS 长轮询 | 模拟断网与代理故障，验证自动重连及降级链路收发正常 |
+| **T1.4** | ✅ | 泳道 B | 受控命令执行器（核心安全） | `internal/agent/executor/` | 非交互执行（`stdin=/dev/null`）、`Setpgid` 进程组超时强杀（SIGTERM→5s→SIGKILL + Linux `waitid(WNOWAIT)` 防 PGID 复用）、100ms/4KB 流式分片、1MB 硬截断、`EXEC_CANCEL` 响应与 15s 断联 `EXEC_DONE` 重试 | **先审 Implementation Plan**；Windows + WSL2 ArchLinux 6.18 真实内核 `go test -race` 全部通过，`CGO_ENABLED=0` `linux/amd64` & `arm64` 编译通过 |
+| **T1.5** | ⏳ | 泳道 B | 定向 L4 TLS 盲转发中继 | `internal/agent/relay/` | 内网监听、严格写死转发目标为 `server.addr`、双向 `io.Copy` 盲转发、`max_connections` 限流、拒绝非目标转发 | **先审 Implementation Plan**；本地起双 Agent 串联测试，确认中继不解密且上游断连下游触发 `relay_lost` |
 
 ## **M2：AI 大脑与 AST 安全风控（2 路并行，Day 5 \~ Day 7）**
 
