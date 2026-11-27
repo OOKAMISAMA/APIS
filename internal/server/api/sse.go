@@ -1,0 +1,292 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai"
+	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
+)
+
+const (
+	defaultSSEPingInterval    = 25 * time.Second
+	defaultSSESubscriberBuf   = 128
+	sseEventConnected         = "connected"
+	sseEventPing              = "ping"
+	sseEventNodeStatus        = "node_status"
+	sseEventNodeHeartbeat     = "node_heartbeat"
+)
+
+// ConnectedEvent is pushed immediately when a client establishes GET /api/v1/events.
+type ConnectedEvent struct {
+	PendingApprovalsCount int       `json:"pending_approvals_count"`
+	OfflineNodesCount     int       `json:"offline_nodes_count"`
+	RelayLostNodesCount   int       `json:"relay_lost_nodes_count"`
+	HasLLMProvider        bool      `json:"has_llm_provider"`
+	ServerTime            time.Time `json:"server_time"`
+}
+
+// NodeHeartbeatEvent is pushed over SSE as `event: node_heartbeat`.
+type NodeHeartbeatEvent struct {
+	NodeID          string                     `json:"node_id"`
+	Status          store.NodeStatus           `json:"status"`
+	Metrics         *protocol.HeartbeatPayload `json:"metrics,omitempty"`
+	LastHeartbeatAt time.Time                  `json:"last_heartbeat_at"`
+}
+
+type sseMessage struct {
+	id        uint64
+	event     string
+	sessionID string
+	data      []byte
+}
+
+type sseSubscriber struct {
+	id        uint64
+	sessionID string
+	ch        chan sseMessage
+}
+
+// SSEBroker fans out real-time AI, node status, and heartbeat events to active
+// HTTP SSE clients using non-blocking sends so slow consumers never stall senders.
+type SSEBroker struct {
+	mu       sync.RWMutex
+	subs     map[uint64]*sseSubscriber
+	closed   bool
+	closedCh chan struct{}
+
+	nextSubID atomic.Uint64
+	nextMsgID atomic.Uint64
+}
+
+// NewSSEBroker creates a new SSEBroker ready for publishing and subscriptions.
+func NewSSEBroker() *SSEBroker {
+	return &SSEBroker{
+		subs:     make(map[uint64]*sseSubscriber),
+		closedCh: make(chan struct{}),
+	}
+}
+
+// Close closes the broker and signals all active SSE streams to terminate cleanly.
+func (b *SSEBroker) Close() {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.closed = true
+	close(b.closedCh)
+	for id := range b.subs {
+		delete(b.subs, id)
+	}
+	b.mu.Unlock()
+}
+
+// SubscriberCount returns the number of currently active SSE subscribers.
+func (b *SSEBroker) SubscriberCount() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.subs)
+}
+
+func (b *SSEBroker) subscribe(sessionID string) (*sseSubscriber, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, false
+	}
+	sub := &sseSubscriber{
+		id:        b.nextSubID.Add(1),
+		sessionID: strings.TrimSpace(sessionID),
+		ch:        make(chan sseMessage, defaultSSESubscriberBuf),
+	}
+	b.subs[sub.id] = sub
+	return sub, true
+}
+
+func (b *SSEBroker) unsubscribe(sub *sseSubscriber) {
+	if sub == nil {
+		return
+	}
+	b.mu.Lock()
+	delete(b.subs, sub.id)
+	b.mu.Unlock()
+}
+
+// Publish marshals payload to JSON and broadcasts it to all matching subscribers
+// without blocking. If sessionID is non-empty, subscribers filtered to a different
+// session_id will skip the event; global events pass sessionID="".
+func (b *SSEBroker) Publish(eventName, sessionID string, payload any) {
+	if b == nil || strings.TrimSpace(eventName) == "" {
+		return
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	msg := sseMessage{
+		id:        b.nextMsgID.Add(1),
+		event:     eventName,
+		sessionID: strings.TrimSpace(sessionID),
+		data:      raw,
+	}
+
+	b.mu.RLock()
+	if b.closed {
+		b.mu.RUnlock()
+		return
+	}
+	for _, sub := range b.subs {
+		if msg.sessionID != "" && sub.sessionID != "" && sub.sessionID != msg.sessionID {
+			continue
+		}
+		select {
+		case sub.ch <- msg:
+		default:
+			// Slow consumer: drop newest event instead of blocking publishers.
+		}
+	}
+	b.mu.RUnlock()
+}
+
+// PublishAIEvent publishes an ai.Event using its EventType as the SSE event name.
+func (b *SSEBroker) PublishAIEvent(ev ai.Event) {
+	if b == nil || ev.Type == "" {
+		return
+	}
+	b.Publish(string(ev.Type), ev.SessionID, ev)
+}
+
+// PublishNodeStatus publishes a hub.NodeStatusEvent as `event: node_status`.
+func (b *SSEBroker) PublishNodeStatus(ev hub.NodeStatusEvent) {
+	if b == nil {
+		return
+	}
+	b.Publish(sseEventNodeStatus, "", ev)
+}
+
+// PublishNodeHeartbeat publishes a NodeHeartbeatEvent as `event: node_heartbeat`.
+func (b *SSEBroker) PublishNodeHeartbeat(ev NodeHeartbeatEvent) {
+	if b == nil {
+		return
+	}
+	b.Publish(sseEventNodeHeartbeat, "", ev)
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeAPIError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	sub, ok := s.sse.subscribe(sessionID)
+	if !ok {
+		writeAPIError(w, http.StatusServiceUnavailable, "event stream unavailable")
+		return
+	}
+	defer s.sse.unsubscribe(sub)
+
+	connectedPayload := s.buildConnectedEvent(r.Context())
+	connectedData, err := json.Marshal(connectedPayload)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to encode initial event")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	if err := writeSSEFrame(w, s.sse.nextMsgID.Add(1), sseEventConnected, connectedData); err != nil {
+		return
+	}
+	flusher.Flush()
+
+	pingInterval := s.cfg.SSEPingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultSSEPingInterval
+	}
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.sse.closedCh:
+			return
+		case msg := <-sub.ch:
+			if err := writeSSEFrame(w, msg.id, msg.event, msg.data); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-ticker.C:
+			pingData, err := json.Marshal(map[string]any{
+				"server_time": s.now(),
+			})
+			if err != nil {
+				continue
+			}
+			if err := writeSSEFrame(w, 0, sseEventPing, pingData); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func writeSSEFrame(w http.ResponseWriter, id uint64, event string, data []byte) error {
+	var b strings.Builder
+	if id > 0 {
+		b.WriteString("id: ")
+		b.WriteString(strconv.FormatUint(id, 10))
+		b.WriteByte('\n')
+	}
+	if event != "" {
+		b.WriteString("event: ")
+		b.WriteString(event)
+		b.WriteByte('\n')
+	}
+	b.WriteString("data: ")
+	b.Write(data)
+	b.WriteString("\n\n")
+	_, err := fmt.Fprint(w, b.String())
+	return err
+}
+
+func (s *Server) buildConnectedEvent(ctx context.Context) ConnectedEvent {
+	ev := ConnectedEvent{
+		ServerTime: s.now(),
+	}
+	if s.orchestrator != nil {
+		ev.PendingApprovalsCount = len(s.orchestrator.ListPendingApprovals(""))
+	}
+	if nodes, err := s.listMergedNodes(ctx); err == nil {
+		for _, n := range nodes {
+			switch n.Status {
+			case store.NodeStatusOffline:
+				ev.OfflineNodesCount++
+			case store.NodeStatusRelayLost:
+				ev.RelayLostNodesCount++
+			}
+		}
+	}
+	if providers, err := s.store.LLMProviders().List(ctx); err == nil {
+		ev.HasLLMProvider = len(providers) > 0
+	}
+	return ev
+}

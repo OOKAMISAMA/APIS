@@ -1,0 +1,342 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/OOKAMISAMA/APIS/internal/server/ai"
+	"github.com/OOKAMISAMA/APIS/internal/server/guard"
+	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
+)
+
+// ServerConfig configures the APIS HTTP REST API and unified SSE gateway.
+type ServerConfig struct {
+	Store        store.Store
+	Hub          *hub.Hub
+	Guard        *guard.Engine
+	Orchestrator *ai.Orchestrator
+	SSEBroker    *SSEBroker
+
+	// RegistrationService may be injected; if nil, NewServer initializes one using Store, Hub, and RegisterConfig.
+	RegistrationService *RegistrationService
+	RegisterConfig      RegisterConfig
+
+	// MasterKey is the 32-byte key used for AES-256-GCM encryption of LLM API keys.
+	// If Encryptor is provided directly, Encryptor takes precedence.
+	MasterKey []byte
+	Encryptor *store.Encryptor
+
+	// Auth and rate-limiting settings.
+	JWTSecret            []byte
+	JWTTTL               time.Duration
+	InitialAdminPassword string
+	CookieSecure         bool
+	TrustProxyHeaders    bool
+	LoginRateLimitMax    int
+	LoginRateLimitWindow time.Duration
+
+	// SSE settings.
+	SSEPingInterval       time.Duration
+	HeartbeatPollInterval time.Duration
+
+	// Optional HTTP client used for LLM provider connectivity testing.
+	LLMTestHTTPClient *http.Client
+	// Optional override for LLM provider connectivity testing in tests.
+	LLMTestFunc func(ctx context.Context, cfg ai.ClientConfig) (*ai.ConnectionTestResult, error)
+
+	// Optional clock override for deterministic tests.
+	Now func() time.Time
+}
+
+// Server serves all APIS REST APIs, admin JWT auth, node registration/management,
+// AI session orchestration, audit queries, settings, and the unified SSE stream.
+type Server struct {
+	cfg          ServerConfig
+	store        store.Store
+	hub          *hub.Hub
+	guard        *guard.Engine
+	orchestrator *ai.Orchestrator
+	registration *RegistrationService
+	encryptor    *store.Encryptor
+	auth         *authManager
+	sse          *SSEBroker
+	ownsSSE      bool
+	nowFn        func() time.Time
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+
+	runsMu      sync.Mutex
+	closing     bool
+	sessionRuns map[string]struct{}
+	bgWG        sync.WaitGroup
+
+	// lastHeartbeats tracks last published heartbeat timestamp per node for Hub polling.
+	hbMu           sync.Mutex
+	lastHeartbeats map[string]time.Time
+}
+
+// NewServer constructs a fully wired APIS HTTP API & SSE server.
+func NewServer(cfg ServerConfig) (*Server, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("new api server: nil store: %w", ErrInvalidRequest)
+	}
+
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	guardEngine := cfg.Guard
+	if guardEngine == nil {
+		guardEngine = guard.NewDefault()
+	}
+
+	enc := cfg.Encryptor
+	if enc == nil && len(cfg.MasterKey) > 0 {
+		var err error
+		enc, err = store.NewEncryptor(cfg.MasterKey)
+		if err != nil {
+			return nil, fmt.Errorf("new api server init encryptor: %w", err)
+		}
+	}
+
+	regSvc := cfg.RegistrationService
+	if regSvc == nil {
+		var revoker NodeRevoker
+		if cfg.Hub != nil {
+			revoker = cfg.Hub
+		}
+		regCfg := cfg.RegisterConfig
+		if regCfg.Now == nil {
+			regCfg.Now = nowFn
+		}
+		var err error
+		regSvc, err = NewRegistrationService(cfg.Store, revoker, regCfg)
+		if err != nil {
+			return nil, fmt.Errorf("new api server init registration service: %w", err)
+		}
+	}
+
+	authMgr, err := newAuthManager(cfg.Store, cfg, nowFn)
+	if err != nil {
+		return nil, fmt.Errorf("new api server init auth: %w", err)
+	}
+
+	broker := cfg.SSEBroker
+	ownsSSE := false
+	if broker == nil {
+		broker = NewSSEBroker()
+		ownsSSE = true
+	}
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+
+	s := &Server{
+		cfg:            cfg,
+		store:          cfg.Store,
+		hub:            cfg.Hub,
+		guard:          guardEngine,
+		orchestrator:   cfg.Orchestrator,
+		registration:   regSvc,
+		encryptor:      enc,
+		auth:           authMgr,
+		sse:            broker,
+		ownsSSE:        ownsSSE,
+		nowFn:          nowFn,
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+		sessionRuns:    make(map[string]struct{}),
+		lastHeartbeats: make(map[string]time.Time),
+	}
+
+	// Hydrate persisted L1 guard policy if present in settings.
+	hydrateCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+	defer cancel()
+	if err := s.hydrateGuardPolicy(hydrateCtx); err != nil {
+		baseCancel()
+		if ownsSSE {
+			broker.Close()
+		}
+		return nil, fmt.Errorf("new api server hydrate guard policy: %w", err)
+	}
+
+	if s.hub != nil && cfg.HeartbeatPollInterval > 0 {
+		s.bgWG.Add(1)
+		go s.pollHubHeartbeats(cfg.HeartbeatPollInterval)
+	}
+
+	return s, nil
+}
+
+func (s *Server) hydrateGuardPolicy(ctx context.Context) error {
+	setting, err := s.store.Settings().Get(ctx, store.SettingKeyL1CustomWhitelist)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	var guardCfg guard.Config
+	if err := json.Unmarshal([]byte(setting.ValueJSON), &guardCfg); err != nil {
+		return nil
+	}
+	return s.guard.UpdatePolicy(guardCfg)
+}
+
+func (s *Server) pollHubHeartbeats(interval time.Duration) {
+	defer s.bgWG.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.baseCtx.Done():
+			return
+		case <-ticker.C:
+			states := s.hub.ListNodeStates()
+			for _, st := range states {
+				if st.LastHeartbeatAt.IsZero() {
+					continue
+				}
+				s.hbMu.Lock()
+				prev := s.lastHeartbeats[st.NodeID]
+				changed := st.LastHeartbeatAt.After(prev)
+				if changed {
+					s.lastHeartbeats[st.NodeID] = st.LastHeartbeatAt
+				}
+				s.hbMu.Unlock()
+				if changed {
+					s.sse.PublishNodeHeartbeat(NodeHeartbeatEvent{
+						NodeID:          st.NodeID,
+						Status:          st.Status,
+						Metrics:         st.Metrics,
+						LastHeartbeatAt: st.LastHeartbeatAt,
+					})
+				}
+			}
+		}
+	}
+}
+
+// SSEBroker returns the unified SSEBroker managed by this Server.
+func (s *Server) SSEBroker() *SSEBroker {
+	return s.sse
+}
+
+// RegisterRoutes registers all REST API, Agent Hub (if configured), and SSE
+// endpoints on mux. Note: callers using RegisterRoutes directly should apply
+// Server.AuthMiddleware(mux) or prefer Server.Handler().
+func (s *Server) RegisterRoutes(mux *http.ServeMux) {
+	// 1. Health
+	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+
+	// 2. Auth
+	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("POST /api/v1/auth/setup", s.handleAuthSetup)
+	mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
+	mux.HandleFunc("POST /api/v1/auth/password", s.handleAuthChangePassword)
+
+	// 3. Nodes & Agent registration / transport
+	s.registration.RegisterRoutes(mux)
+	if s.hub != nil {
+		s.hub.RegisterRoutes(mux)
+	}
+	mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
+	mux.HandleFunc("GET /api/v1/nodes/{id}", s.handleGetNode)
+	mux.HandleFunc("PATCH /api/v1/nodes/{id}", s.handleUpdateNode)
+	mux.HandleFunc("PUT /api/v1/nodes/{id}", s.handleUpdateNode)
+	mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.handleDeleteNode)
+
+	// 4. Sessions, scope, messages & AI orchestration
+	mux.HandleFunc("GET /api/v1/sessions", s.handleListSessions)
+	mux.HandleFunc("POST /api/v1/sessions", s.handleCreateSession)
+	mux.HandleFunc("GET /api/v1/sessions/{id}", s.handleGetSession)
+	mux.HandleFunc("PATCH /api/v1/sessions/{id}", s.handleUpdateSession)
+	mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.handleDeleteSession)
+	mux.HandleFunc("PUT /api/v1/sessions/{id}/nodes", s.handleReplaceSessionNodes)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/nodes", s.handleAddSessionNodes)
+	mux.HandleFunc("DELETE /api/v1/sessions/{id}/nodes/{nodeId}", s.handleRemoveSessionNode)
+	mux.HandleFunc("GET /api/v1/sessions/{id}/messages", s.handleListSessionMessages)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/messages", s.handlePostSessionMessage)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/continue", s.handleContinueSession)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/summarize", s.handleSummarizeSession)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/abort", s.handleAbortSession)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/tasks/{taskId}/cancel", s.handleCancelSessionTask)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/auto-mode", s.handleSessionAutoMode)
+
+	// 5. Approvals
+	mux.HandleFunc("GET /api/v1/approvals", s.handleListApprovals)
+	mux.HandleFunc("POST /api/v1/approvals/batch", s.handleBatchApproval)
+	mux.HandleFunc("POST /api/v1/approvals/{taskId}", s.handleSubmitApproval)
+
+	// 6. Audit logs
+	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
+	mux.HandleFunc("GET /api/v1/audit/{id}", s.handleGetAudit)
+
+	// 7. System settings & LLM providers
+	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
+	mux.HandleFunc("PUT /api/v1/settings/global-context", s.handlePutGlobalContext)
+	mux.HandleFunc("PUT /api/v1/settings/security", s.handlePutSecurityPolicy)
+	mux.HandleFunc("GET /api/v1/settings/llm-providers", s.handleListLLMProviders)
+	mux.HandleFunc("POST /api/v1/settings/llm-providers", s.handleCreateLLMProvider)
+	mux.HandleFunc("POST /api/v1/settings/llm-providers/test", s.handleTestRawLLMProvider)
+	mux.HandleFunc("PUT /api/v1/settings/llm-providers/{id}", s.handleUpdateLLMProvider)
+	mux.HandleFunc("POST /api/v1/settings/llm-providers/{id}/default", s.handleSetDefaultLLMProvider)
+	mux.HandleFunc("DELETE /api/v1/settings/llm-providers/{id}", s.handleDeleteLLMProvider)
+	mux.HandleFunc("POST /api/v1/settings/llm-providers/{id}/test", s.handleTestSavedLLMProvider)
+
+	// 8. Unified SSE event stream
+	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
+}
+
+// AuthMiddleware wraps h with the APIS admin JWT/Cookie authentication guard.
+func (s *Server) AuthMiddleware(h http.Handler) http.Handler {
+	return s.auth.middleware(h)
+}
+
+// Handler builds and returns the complete http.Handler with routes and auth middleware.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	s.RegisterRoutes(mux)
+	return s.AuthMiddleware(mux)
+}
+
+// Close cancels background goroutines, shuts down owned SSE subscriptions, and
+// waits for in-flight async orchestration tasks to wind down cleanly.
+func (s *Server) Close() error {
+	s.runsMu.Lock()
+	if s.closing {
+		s.runsMu.Unlock()
+		return nil
+	}
+	s.closing = true
+	s.runsMu.Unlock()
+
+	s.baseCancel()
+	if s.ownsSSE {
+		s.sse.Close()
+	}
+	s.bgWG.Wait()
+	return nil
+}
+
+func (s *Server) now() time.Time {
+	return s.nowFn().UTC()
+}
+
+func generateResourceID(prefix string) (string, error) {
+	suffix, err := randomHex(10)
+	if err != nil {
+		return "", err
+	}
+	return prefix + "_" + suffix, nil
+}
