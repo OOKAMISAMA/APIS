@@ -1,0 +1,636 @@
+import { useEffect } from "react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import {
+  LogOut,
+  Menu,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  RefreshCw,
+  ShieldCheck,
+  Sun,
+  X,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { SSE_STATUS_META } from "@/lib/semantics";
+import { cn } from "@/lib/utils";
+import { useAuthStore, useSSEStore, useUIStore } from "@/stores";
+import {
+  getNavModuleByPath,
+  NAV_MODULES,
+  type ModuleKey,
+  type NavModuleItem,
+} from "@/layouts/navConfig";
+
+interface BadgeSummary {
+  pendingApprovalsCount: number;
+  offlineNodesCount: number;
+  relayLostNodesCount: number;
+  hasLLMProvider: boolean;
+}
+
+function NavBadge({
+  moduleKey,
+  badges,
+  compact = false,
+}: {
+  moduleKey: ModuleKey;
+  badges: BadgeSummary;
+  compact?: boolean;
+}) {
+  if (moduleKey === "workbench") {
+    if (badges.pendingApprovalsCount <= 0) return null;
+    const countText =
+      badges.pendingApprovalsCount > 99
+        ? "99+"
+        : String(badges.pendingApprovalsCount);
+    const title = `存在 ${badges.pendingApprovalsCount} 条待审批命令`;
+
+    return (
+      <span
+        title={title}
+        aria-label={title}
+        data-testid="badge-workbench-approvals"
+        className={cn(
+          "inline-flex items-center justify-center rounded-full bg-amber-500 font-mono font-semibold text-slate-950 shadow-sm",
+          compact
+            ? "absolute -right-1 -top-1 min-w-[18px] px-1 text-[10px] leading-4"
+            : "ml-auto min-w-[22px] px-1.5 py-0.5 text-[11px] leading-none"
+        )}
+      >
+        {countText}
+      </span>
+    );
+  }
+
+  if (moduleKey === "nodes") {
+    const hasOffline = badges.offlineNodesCount > 0;
+    const hasRelayLost = badges.relayLostNodesCount > 0;
+    if (!hasOffline && !hasRelayLost) return null;
+
+    const parts: string[] = [];
+    if (hasOffline) parts.push(`${badges.offlineNodesCount} 台节点离线`);
+    if (hasRelayLost)
+      parts.push(`${badges.relayLostNodesCount} 台节点中继失联`);
+    const title = parts.join("，");
+
+    return (
+      <span
+        title={title}
+        aria-label={title}
+        data-testid="badge-nodes-status"
+        className={cn(
+          "inline-flex items-center gap-1",
+          compact ? "absolute right-1 top-1" : "ml-auto"
+        )}
+      >
+        {hasOffline && (
+          <span
+            data-testid="badge-nodes-offline"
+            title={`存在 ${badges.offlineNodesCount} 台离线节点`}
+            aria-label={`存在 ${badges.offlineNodesCount} 台离线节点`}
+            className="h-2.5 w-2.5 rounded-full bg-rose-500 ring-2 ring-card"
+          />
+        )}
+        {hasRelayLost && (
+          <span
+            data-testid="badge-nodes-relay-lost"
+            title={`存在 ${badges.relayLostNodesCount} 台节点中继失联`}
+            aria-label={`存在 ${badges.relayLostNodesCount} 台节点中继失联`}
+            className="h-2.5 w-2.5 rounded-full bg-amber-500 ring-2 ring-card"
+          />
+        )}
+      </span>
+    );
+  }
+
+  if (moduleKey === "settings") {
+    if (badges.hasLLMProvider) return null;
+    const title = "尚未配置 LLM 模型，点击前往系统设置";
+
+    return (
+      <span
+        title={title}
+        aria-label={title}
+        data-testid="badge-settings-llm"
+        className={cn(
+          "inline-flex items-center",
+          compact ? "absolute right-1 top-1" : "ml-auto"
+        )}
+      >
+        <span className="relative flex h-2.5 w-2.5">
+          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-blue-400 opacity-75" />
+          <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-blue-500 ring-2 ring-card" />
+        </span>
+      </span>
+    );
+  }
+
+  return null;
+}
+
+function SSEStatusPill({
+  collapsed = false,
+  onReconnect,
+}: {
+  collapsed?: boolean;
+  onReconnect: () => void;
+}) {
+  const status = useSSEStore((s) => s.status);
+  const retryCount = useSSEStore((s) => s.retryCount);
+  const meta = SSE_STATUS_META[status];
+
+  const statusText =
+    status === "reconnecting" && retryCount > 0
+      ? `重连中 (#${retryCount})`
+      : meta.label;
+
+  return (
+    <div
+      data-testid="sse-status-indicator"
+      data-sse-status={status}
+      title={statusText}
+      aria-label={statusText}
+      className={cn(
+        "flex items-center rounded-md border px-2.5 py-2 text-xs transition-colors",
+        meta.style.bg,
+        meta.style.border,
+        collapsed ? "justify-center px-0 py-2" : "justify-between gap-2"
+      )}
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <span className="relative flex h-2.5 w-2.5 shrink-0">
+          {meta.pulse && (
+            <span
+              className={cn(
+                "absolute inline-flex h-full w-full animate-ping rounded-full opacity-75",
+                meta.style.dot
+              )}
+            />
+          )}
+          <span
+            className={cn(
+              "relative inline-flex h-2.5 w-2.5 rounded-full",
+              meta.style.dot
+            )}
+          />
+        </span>
+        {!collapsed && (
+          <span className={cn("truncate font-medium", meta.style.text)}>
+            {statusText}
+          </span>
+        )}
+      </div>
+      {!collapsed && status === "disconnected" && (
+        <button
+          type="button"
+          onClick={onReconnect}
+          title="重新连接 SSE 通道"
+          aria-label="重新连接 SSE 通道"
+          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded hover:bg-background/60"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function SidebarNavItem({
+  item,
+  badges,
+  collapsed,
+  mobile = false,
+  onSelect,
+}: {
+  item: NavModuleItem;
+  badges: BadgeSummary;
+  collapsed: boolean;
+  mobile?: boolean;
+  onSelect?: () => void;
+}) {
+  const Icon = item.icon;
+
+  return (
+    <NavLink
+      to={item.path}
+      onClick={onSelect}
+      title={collapsed && !mobile ? item.label : undefined}
+      data-testid={`nav-item-${item.key}`}
+      className={({ isActive }) =>
+        cn(
+          "group relative flex items-center rounded-lg text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          mobile ? "min-h-[44px] gap-3 px-3 py-2.5" : "h-10 gap-3 px-2.5",
+          collapsed && !mobile && "justify-center px-0",
+          isActive
+            ? "bg-primary/15 text-primary dark:bg-primary/20 dark:text-blue-300"
+            : "text-muted-foreground hover:bg-accent hover:text-foreground"
+        )
+      }
+    >
+      <Icon className="h-5 w-5 shrink-0" aria-hidden="true" />
+      {(!collapsed || mobile) && (
+        <span className="truncate">{item.label}</span>
+      )}
+      <NavBadge
+        moduleKey={item.key}
+        badges={badges}
+        compact={collapsed && !mobile}
+      />
+    </NavLink>
+  );
+}
+
+export function AppShell() {
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const theme = useUIStore((s) => s.theme);
+  const toggleTheme = useUIStore((s) => s.toggleTheme);
+  const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed);
+  const toggleSidebar = useUIStore((s) => s.toggleSidebar);
+  const mobileDrawerOpen = useUIStore((s) => s.mobileDrawerOpen);
+  const setMobileDrawerOpen = useUIStore((s) => s.setMobileDrawerOpen);
+  const closeMobileDrawer = useUIStore((s) => s.closeMobileDrawer);
+
+  const username = useAuthStore((s) => s.username);
+  const logout = useAuthStore((s) => s.logout);
+
+  const sseStatus = useSSEStore((s) => s.status);
+  const sseConnect = useSSEStore((s) => s.connect);
+  const pendingApprovalsCount = useSSEStore((s) => s.pendingApprovalsCount);
+  const offlineNodesCount = useSSEStore((s) => s.offlineNodesCount);
+  const relayLostNodesCount = useSSEStore((s) => s.relayLostNodesCount);
+  const hasLLMProvider = useSSEStore((s) => s.hasLLMProvider);
+
+  const badges: BadgeSummary = {
+    pendingApprovalsCount,
+    offlineNodesCount,
+    relayLostNodesCount,
+    hasLLMProvider,
+  };
+
+  const currentModule = getNavModuleByPath(location.pathname);
+  const sseMeta = SSE_STATUS_META[sseStatus];
+  const hasAnyAlert =
+    pendingApprovalsCount > 0 ||
+    offlineNodesCount > 0 ||
+    relayLostNodesCount > 0 ||
+    !hasLLMProvider;
+
+  // Automatically close mobile drawer whenever route changes.
+  useEffect(() => {
+    closeMobileDrawer();
+  }, [location.pathname, closeMobileDrawer]);
+
+  // Close mobile drawer on Escape key press and lock background scroll while open.
+  useEffect(() => {
+    if (!mobileDrawerOpen) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeMobileDrawer();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [mobileDrawerOpen, closeMobileDrawer]);
+
+  const handleLogout = async () => {
+    closeMobileDrawer();
+    await logout();
+    navigate("/login", { replace: true });
+  };
+
+  const handleReconnect = () => {
+    sseConnect();
+  };
+
+  return (
+    <div className="flex min-h-screen w-full max-w-full overflow-x-hidden bg-background text-foreground">
+      {/* Desktop / Tablet Sidebar (>= 768px) */}
+      <aside
+        aria-label="主导航栏"
+        data-testid="desktop-sidebar"
+        data-collapsed={sidebarCollapsed ? "true" : "false"}
+        className={cn(
+          "hidden shrink-0 flex-col border-r border-border bg-card/80 backdrop-blur-sm transition-[width] duration-200 md:flex",
+          sidebarCollapsed ? "w-[68px]" : "w-60"
+        )}
+      >
+        {/* Brand Header */}
+        <div
+          className={cn(
+            "flex h-14 items-center border-b border-border px-3",
+            sidebarCollapsed ? "justify-center" : "justify-between"
+          )}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary ring-1 ring-primary/30">
+              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+            </div>
+            {!sidebarCollapsed && (
+              <div className="min-w-0">
+                <div className="font-mono text-sm font-bold tracking-wider text-foreground">
+                  APIS
+                </div>
+                <div className="truncate text-[11px] text-muted-foreground">
+                  AI Ops Console
+                </div>
+              </div>
+            )}
+          </div>
+          {!sidebarCollapsed && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={toggleSidebar}
+              data-testid="sidebar-toggle"
+              title="收起侧边栏"
+              aria-label="收起侧边栏"
+              className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+            >
+              <PanelLeftClose className="h-4 w-4" />
+            </Button>
+          )}
+        </div>
+
+        {/* Expand Toggle when Collapsed */}
+        {sidebarCollapsed && (
+          <div className="flex justify-center border-b border-border/60 py-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={toggleSidebar}
+              data-testid="sidebar-toggle"
+              title="展开侧边栏"
+              aria-label="展开侧边栏"
+              className="h-8 w-8 text-muted-foreground hover:text-foreground"
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+            </Button>
+          </div>
+        )}
+
+        {/* Primary 4-Module Navigation */}
+        <nav className="flex-1 space-y-1 p-2.5" aria-label="一级模块导航">
+          {NAV_MODULES.map((item) => (
+            <SidebarNavItem
+              key={item.key}
+              item={item}
+              badges={badges}
+              collapsed={sidebarCollapsed}
+            />
+          ))}
+        </nav>
+
+        {/* Bottom Status & Controls */}
+        <div className="space-y-2 border-t border-border p-2.5">
+          <SSEStatusPill
+            collapsed={sidebarCollapsed}
+            onReconnect={handleReconnect}
+          />
+
+          <div
+            className={cn(
+              "flex items-center gap-1.5",
+              sidebarCollapsed ? "flex-col" : "justify-between"
+            )}
+          >
+            <Button
+              type="button"
+              variant="ghost"
+              size={sidebarCollapsed ? "icon" : "sm"}
+              onClick={toggleTheme}
+              data-testid="theme-toggle"
+              title={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
+              aria-label={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
+              className={cn(
+                "text-muted-foreground hover:text-foreground",
+                !sidebarCollapsed && "flex-1 justify-start gap-2 px-2.5"
+              )}
+            >
+              {theme === "dark" ? (
+                <Sun className="h-4 w-4 shrink-0" />
+              ) : (
+                <Moon className="h-4 w-4 shrink-0" />
+              )}
+              {!sidebarCollapsed && (
+                <span className="truncate text-xs">
+                  {theme === "dark" ? "浅色模式" : "深色模式"}
+                </span>
+              )}
+            </Button>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={() => void handleLogout()}
+              data-testid="logout-button"
+              title={`退出登录 (${username ?? "admin"})`}
+              aria-label="退出登录"
+              className="text-muted-foreground hover:text-rose-500"
+            >
+              <LogOut className="h-4 w-4" />
+            </Button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Column */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Mobile Top Bar (< 768px) */}
+        <header
+          data-testid="mobile-topbar"
+          className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-border bg-card/95 px-2 backdrop-blur md:hidden"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen(true)}
+              data-testid="mobile-menu-button"
+              aria-label="打开导航菜单"
+              aria-expanded={mobileDrawerOpen}
+              aria-controls="apis-mobile-drawer"
+              className="relative inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <Menu className="h-5 w-5" aria-hidden="true" />
+              {hasAnyAlert && (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "absolute right-2 top-2 h-2 w-2 rounded-full ring-2 ring-card",
+                    offlineNodesCount > 0
+                      ? "bg-rose-500"
+                      : pendingApprovalsCount > 0 || relayLostNodesCount > 0
+                        ? "bg-amber-500"
+                        : "bg-blue-500"
+                  )}
+                />
+              )}
+            </button>
+
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="font-mono text-xs font-bold tracking-wider text-primary">
+                APIS
+              </span>
+              <span className="text-muted-foreground">/</span>
+              <span className="truncate text-sm font-semibold text-foreground">
+                {currentModule.label}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <span
+              data-testid="mobile-sse-dot"
+              title={sseMeta.label}
+              aria-label={sseMeta.label}
+              className="inline-flex min-h-[44px] min-w-[32px] items-center justify-center"
+            >
+              <span className="relative flex h-2.5 w-2.5">
+                {sseMeta.pulse && (
+                  <span
+                    className={cn(
+                      "absolute inline-flex h-full w-full animate-ping rounded-full opacity-75",
+                      sseMeta.style.dot
+                    )}
+                  />
+                )}
+                <span
+                  className={cn(
+                    "relative inline-flex h-2.5 w-2.5 rounded-full",
+                    sseMeta.style.dot
+                  )}
+                />
+              </span>
+            </span>
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              data-testid="mobile-theme-toggle"
+              aria-label={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {theme === "dark" ? (
+                <Sun className="h-4 w-4" />
+              ) : (
+                <Moon className="h-4 w-4" />
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Mobile Slide-Out Drawer (< 768px) */}
+        {mobileDrawerOpen && (
+          <div
+            className="fixed inset-0 z-50 flex md:hidden"
+            role="dialog"
+            aria-modal="true"
+            aria-label="移动端导航抽屉"
+            id="apis-mobile-drawer"
+            data-testid="mobile-drawer"
+          >
+            {/* Backdrop */}
+            <div
+              data-testid="mobile-drawer-backdrop"
+              onClick={closeMobileDrawer}
+              className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm transition-opacity"
+            />
+
+            {/* Drawer Panel */}
+            <div className="relative z-10 flex h-full w-[280px] max-w-[85vw] flex-col border-r border-border bg-card shadow-2xl">
+              <div className="flex h-14 items-center justify-between border-b border-border px-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary/15 text-primary ring-1 ring-primary/30">
+                    <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                  </div>
+                  <div>
+                    <div className="font-mono text-sm font-bold tracking-wider text-foreground">
+                      APIS
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      {username ?? "admin"}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={closeMobileDrawer}
+                  data-testid="mobile-drawer-close"
+                  aria-label="关闭导航菜单"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <nav
+                className="flex-1 space-y-1.5 overflow-y-auto p-3"
+                aria-label="移动端模块导航"
+              >
+                {NAV_MODULES.map((item) => (
+                  <SidebarNavItem
+                    key={item.key}
+                    item={item}
+                    badges={badges}
+                    collapsed={false}
+                    mobile
+                    onSelect={closeMobileDrawer}
+                  />
+                ))}
+              </nav>
+
+              <div className="space-y-2.5 border-t border-border p-3">
+                <SSEStatusPill onReconnect={handleReconnect} />
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={toggleTheme}
+                    data-testid="mobile-drawer-theme-toggle"
+                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                  >
+                    {theme === "dark" ? (
+                      <Sun className="h-4 w-4 shrink-0" />
+                    ) : (
+                      <Moon className="h-4 w-4 shrink-0" />
+                    )}
+                    <span>{theme === "dark" ? "浅色" : "深色"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    data-testid="mobile-drawer-logout"
+                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
+                  >
+                    <LogOut className="h-4 w-4 shrink-0" />
+                    <span>退出</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Active Module Content */}
+        <main className="min-w-0 flex-1 overflow-x-hidden">
+          <Outlet />
+        </main>
+      </div>
+    </div>
+  );
+}

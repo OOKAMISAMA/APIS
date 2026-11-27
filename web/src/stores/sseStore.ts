@@ -1,0 +1,505 @@
+import { create } from "zustand";
+import {
+  api,
+  type NodeMetrics,
+  type NodeStatus,
+  type PendingApprovalDTO,
+} from "@/lib/api";
+import type { SSEConnectionStatus } from "@/lib/semantics";
+import {
+  APISSEClient,
+  type APISSEEventEnvelope,
+  type SSEAIEventPayload,
+  type SSEConnectedPayload,
+  type SSENodeHeartbeatPayload,
+  type SSENodeStatusPayload,
+} from "@/lib/sse";
+
+export interface RealtimeNodeState {
+  nodeId: string;
+  name?: string;
+  status: NodeStatus;
+  viaRelayNodeId?: string | null;
+  reason?: string;
+  metrics?: NodeMetrics | null;
+  lastHeartbeatAt?: string | null;
+  updatedAt: string;
+}
+
+export interface SSEEventRecord {
+  id: string;
+  type: APISSEEventEnvelope["type"];
+  sessionId?: string;
+  nodeId?: string;
+  taskId?: string;
+  summary: string;
+  payload: unknown;
+  receivedAt: number;
+}
+
+export type AIEventListener = (event: SSEAIEventPayload) => void;
+
+const MAX_RECENT_EVENTS = 100;
+
+let sseClientSingleton: APISSEClient | null = null;
+let eventSequence = 0;
+const aiEventListeners = new Set<AIEventListener>();
+
+function nextEventId(): string {
+  eventSequence += 1;
+  return `evt-${Date.now()}-${eventSequence}`;
+}
+
+function summarizeEvent(envelope: APISSEEventEnvelope): {
+  sessionId?: string;
+  nodeId?: string;
+  taskId?: string;
+  summary: string;
+} {
+  const raw = (envelope.payload ?? {}) as Record<string, unknown>;
+  const sessionId =
+    typeof raw.session_id === "string" ? raw.session_id : undefined;
+  const nodeId = typeof raw.node_id === "string" ? raw.node_id : undefined;
+  const taskId = typeof raw.task_id === "string" ? raw.task_id : undefined;
+
+  switch (envelope.type) {
+    case "connected":
+      return { summary: "SSE 实时事件通道握手成功" };
+    case "node_status": {
+      const status = typeof raw.new_status === "string" ? raw.new_status : "";
+      const relay =
+        typeof raw.via_relay_node_id === "string" && raw.via_relay_node_id
+          ? ` (via ${raw.via_relay_node_id})`
+          : "";
+      return {
+        nodeId,
+        summary: `节点 ${nodeId ?? "unknown"} 状态变更 -> ${status}${relay}`,
+      };
+    }
+    case "node_heartbeat":
+      return {
+        nodeId,
+        summary: `收到节点 ${nodeId ?? "unknown"} 心跳指标`,
+      };
+    case "approval_required":
+      return {
+        sessionId,
+        nodeId,
+        taskId,
+        summary: `待审批命令 (${String(raw.risk_level ?? "L2")})`,
+      };
+    case "approval_resolved":
+      return {
+        sessionId,
+        nodeId,
+        taskId,
+        summary: `审批已处理: ${String(raw.action ?? "resolved")}`,
+      };
+    case "command_start":
+      return {
+        sessionId,
+        nodeId,
+        taskId,
+        summary: `开始执行命令: ${String(raw.command ?? "")}`,
+      };
+    case "command_stream":
+      return {
+        sessionId,
+        nodeId,
+        taskId,
+        summary: `命令流式输出 (${String(raw.stream ?? "stdout")})`,
+      };
+    case "command_done":
+      return {
+        sessionId,
+        nodeId,
+        taskId,
+        summary: `命令完成 (exit=${String(raw.exit_code ?? "?")})`,
+      };
+    default:
+      return {
+        sessionId,
+        nodeId,
+        taskId,
+        summary: `事件: ${envelope.type}`,
+      };
+  }
+}
+
+function getOrCreateClient(): APISSEClient {
+  if (!sseClientSingleton) {
+    sseClientSingleton = new APISSEClient({
+      endpoint: "/api/v1/events",
+      onStatusChange: (status, retryCount) => {
+        useSSEStore.setState({ status, retryCount });
+      },
+      onEvent: (envelope) => {
+        useSSEStore.getState().handleEvent(envelope);
+      },
+    });
+  }
+  return sseClientSingleton;
+}
+
+export interface SSEState {
+  status: SSEConnectionStatus;
+  retryCount: number;
+  activeSessionId: string | null;
+  lastConnectedAt: string | null;
+  badgesHydrated: boolean;
+
+  // Global navigation badge state
+  pendingApprovalsCount: number;
+  offlineNodesCount: number;
+  relayLostNodesCount: number;
+  hasLLMProvider: boolean;
+
+  // Real-time node map (keyed by node_id)
+  nodesById: Record<string, RealtimeNodeState>;
+  // Tracked pending approvals (keyed by task_id)
+  pendingApprovalsById: Record<string, PendingApprovalDTO>;
+  // Ring buffer of recent events for debugging & workbench consumption
+  recentEvents: SSEEventRecord[];
+
+  connect: (sessionId?: string | null) => void;
+  switchSession: (sessionId: string | null) => void;
+  disconnect: () => void;
+  hydrateSummary: () => Promise<void>;
+  handleEvent: (envelope: APISSEEventEnvelope) => void;
+  subscribeAIEvent: (listener: AIEventListener) => () => void;
+  setNavigationBadges: (patch: {
+    pendingApprovalsCount?: number;
+    offlineNodesCount?: number;
+    relayLostNodesCount?: number;
+    hasLLMProvider?: boolean;
+  }) => void;
+}
+
+export const useSSEStore = create<SSEState>((set, get) => ({
+  status: "disconnected",
+  retryCount: 0,
+  activeSessionId: null,
+  lastConnectedAt: null,
+  badgesHydrated: false,
+
+  pendingApprovalsCount: 0,
+  offlineNodesCount: 0,
+  relayLostNodesCount: 0,
+  hasLLMProvider: true,
+
+  nodesById: {},
+  pendingApprovalsById: {},
+  recentEvents: [],
+
+  connect: (sessionId) => {
+    const client = getOrCreateClient();
+    const nextSession =
+      sessionId !== undefined ? sessionId : get().activeSessionId;
+    set({ activeSessionId: nextSession ?? null });
+    client.connect(nextSession ?? null);
+  },
+
+  switchSession: (sessionId) => {
+    const client = getOrCreateClient();
+    set({ activeSessionId: sessionId });
+    client.switchSession(sessionId);
+  },
+
+  disconnect: () => {
+    if (sseClientSingleton) {
+      sseClientSingleton.close();
+    }
+    set({
+      status: "disconnected",
+      retryCount: 0,
+      activeSessionId: null,
+      badgesHydrated: false,
+      pendingApprovalsCount: 0,
+      offlineNodesCount: 0,
+      relayLostNodesCount: 0,
+      hasLLMProvider: true,
+      nodesById: {},
+      pendingApprovalsById: {},
+      recentEvents: [],
+    });
+  },
+
+  hydrateSummary: async () => {
+    const [nodesRes, approvalsRes, settingsRes] = await Promise.allSettled([
+      api.nodes.list(),
+      api.approvals.list(),
+      api.settings.get(),
+    ]);
+
+    set((state) => {
+      const next: Partial<SSEState> = { badgesHydrated: true };
+
+      if (nodesRes.status === "fulfilled" && nodesRes.value) {
+        const { nodes = [], summary } = nodesRes.value;
+        const nextNodesById: Record<string, RealtimeNodeState> = {
+          ...state.nodesById,
+        };
+        for (const node of nodes) {
+          nextNodesById[node.id] = {
+            nodeId: node.id,
+            name: node.name,
+            status: node.status,
+            viaRelayNodeId: node.via_relay_node_id ?? null,
+            metrics: node.metrics ?? null,
+            lastHeartbeatAt: node.last_heartbeat_at ?? null,
+            updatedAt: new Date().toISOString(),
+          };
+        }
+        next.nodesById = nextNodesById;
+        if (summary) {
+          next.offlineNodesCount = summary.offline ?? 0;
+          next.relayLostNodesCount = summary.relay_lost ?? 0;
+        }
+      }
+
+      if (approvalsRes.status === "fulfilled" && approvalsRes.value) {
+        const approvals = approvalsRes.value.approvals ?? [];
+        const byId: Record<string, PendingApprovalDTO> = {};
+        for (const item of approvals) {
+          byId[item.task_id] = item;
+        }
+        next.pendingApprovalsById = byId;
+        next.pendingApprovalsCount = approvals.length;
+      }
+
+      if (settingsRes.status === "fulfilled" && settingsRes.value) {
+        next.hasLLMProvider = Boolean(settingsRes.value.has_llm_provider);
+      }
+
+      return next;
+    });
+  },
+
+  handleEvent: (envelope) => {
+    const meta = summarizeEvent(envelope);
+    const record: SSEEventRecord = {
+      id: nextEventId(),
+      type: envelope.type,
+      sessionId: meta.sessionId,
+      nodeId: meta.nodeId,
+      taskId: meta.taskId,
+      summary: meta.summary,
+      payload: envelope.payload,
+      receivedAt: envelope.receivedAt,
+    };
+
+    if (envelope.type === "connected") {
+      const payload = (envelope.payload ?? {}) as Partial<SSEConnectedPayload>;
+      set((state) => ({
+        status: "connected",
+        retryCount: 0,
+        lastConnectedAt: payload.server_time ?? new Date().toISOString(),
+        badgesHydrated: true,
+        pendingApprovalsCount:
+          typeof payload.pending_approvals_count === "number"
+            ? payload.pending_approvals_count
+            : state.pendingApprovalsCount,
+        offlineNodesCount:
+          typeof payload.offline_nodes_count === "number"
+            ? payload.offline_nodes_count
+            : state.offlineNodesCount,
+        relayLostNodesCount:
+          typeof payload.relay_lost_nodes_count === "number"
+            ? payload.relay_lost_nodes_count
+            : state.relayLostNodesCount,
+        hasLLMProvider:
+          typeof payload.has_llm_provider === "boolean"
+            ? payload.has_llm_provider
+            : state.hasLLMProvider,
+        recentEvents: [record, ...state.recentEvents].slice(
+          0,
+          MAX_RECENT_EVENTS
+        ),
+      }));
+      return;
+    }
+
+    if (envelope.type === "node_status") {
+      const payload = (envelope.payload ?? {}) as Partial<SSENodeStatusPayload>;
+      const nodeId = payload.node_id;
+      const newStatus = payload.new_status;
+      if (!nodeId || !newStatus) return;
+
+      set((state) => {
+        const existing = state.nodesById[nodeId];
+        const prevStatus = (existing?.status ?? payload.old_status) as
+          | NodeStatus
+          | undefined;
+
+        let offlineCount = state.offlineNodesCount;
+        let relayLostCount = state.relayLostNodesCount;
+
+        if (prevStatus !== newStatus) {
+          if (prevStatus === "offline") {
+            offlineCount = Math.max(0, offlineCount - 1);
+          } else if (prevStatus === "relay_lost") {
+            relayLostCount = Math.max(0, relayLostCount - 1);
+          }
+
+          if (newStatus === "offline") {
+            offlineCount += 1;
+          } else if (newStatus === "relay_lost") {
+            relayLostCount += 1;
+          }
+        }
+
+        return {
+          offlineNodesCount: offlineCount,
+          relayLostNodesCount: relayLostCount,
+          nodesById: {
+            ...state.nodesById,
+            [nodeId]: {
+              nodeId,
+              name: existing?.name,
+              status: newStatus,
+              viaRelayNodeId:
+                payload.via_relay_node_id !== undefined
+                  ? payload.via_relay_node_id
+                  : existing?.viaRelayNodeId ?? null,
+              reason: payload.reason ?? existing?.reason,
+              metrics: existing?.metrics ?? null,
+              lastHeartbeatAt: existing?.lastHeartbeatAt ?? null,
+              updatedAt: payload.timestamp ?? new Date().toISOString(),
+            },
+          },
+          recentEvents: [record, ...state.recentEvents].slice(
+            0,
+            MAX_RECENT_EVENTS
+          ),
+        };
+      });
+      return;
+    }
+
+    if (envelope.type === "node_heartbeat") {
+      const payload = (envelope.payload ??
+        {}) as Partial<SSENodeHeartbeatPayload>;
+      const nodeId = payload.node_id;
+      if (!nodeId) return;
+
+      set((state) => {
+        const existing = state.nodesById[nodeId];
+        const nextStatus: NodeStatus =
+          payload.status ?? existing?.status ?? "online";
+
+        let offlineCount = state.offlineNodesCount;
+        let relayLostCount = state.relayLostNodesCount;
+
+        if (existing && existing.status !== nextStatus) {
+          if (existing.status === "offline") {
+            offlineCount = Math.max(0, offlineCount - 1);
+          } else if (existing.status === "relay_lost") {
+            relayLostCount = Math.max(0, relayLostCount - 1);
+          }
+          if (nextStatus === "offline") {
+            offlineCount += 1;
+          } else if (nextStatus === "relay_lost") {
+            relayLostCount += 1;
+          }
+        }
+
+        return {
+          offlineNodesCount: offlineCount,
+          relayLostNodesCount: relayLostCount,
+          nodesById: {
+            ...state.nodesById,
+            [nodeId]: {
+              nodeId,
+              name: existing?.name,
+              status: nextStatus,
+              viaRelayNodeId: existing?.viaRelayNodeId ?? null,
+              reason: existing?.reason,
+              metrics: payload.metrics ?? existing?.metrics ?? null,
+              lastHeartbeatAt:
+                payload.last_heartbeat_at ??
+                existing?.lastHeartbeatAt ??
+                new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+          },
+          recentEvents: [record, ...state.recentEvents].slice(
+            0,
+            MAX_RECENT_EVENTS
+          ),
+        };
+      });
+      return;
+    }
+
+    // AI / Command orchestration events
+    const aiPayload = {
+      ...((envelope.payload ?? {}) as Partial<SSEAIEventPayload>),
+      type: envelope.type,
+    } as SSEAIEventPayload;
+
+    set((state) => {
+      let pendingApprovalsById = state.pendingApprovalsById;
+      let pendingApprovalsCount = state.pendingApprovalsCount;
+
+      if (envelope.type === "approval_required") {
+        const approval = aiPayload.approval;
+        const taskId = approval?.task_id ?? aiPayload.task_id;
+        if (taskId) {
+          const alreadyTracked = Boolean(pendingApprovalsById[taskId]);
+          if (approval) {
+            pendingApprovalsById = {
+              ...pendingApprovalsById,
+              [taskId]: approval,
+            };
+          }
+          if (!alreadyTracked) {
+            pendingApprovalsCount += 1;
+          }
+        }
+      } else if (envelope.type === "approval_resolved") {
+        const taskId = aiPayload.task_id ?? aiPayload.approval?.task_id;
+        if (taskId && pendingApprovalsById[taskId]) {
+          const nextMap = { ...pendingApprovalsById };
+          delete nextMap[taskId];
+          pendingApprovalsById = nextMap;
+        }
+        pendingApprovalsCount = Math.max(0, pendingApprovalsCount - 1);
+      }
+
+      return {
+        pendingApprovalsById,
+        pendingApprovalsCount,
+        recentEvents: [record, ...state.recentEvents].slice(
+          0,
+          MAX_RECENT_EVENTS
+        ),
+      };
+    });
+
+    for (const listener of aiEventListeners) {
+      try {
+        listener(aiPayload);
+      } catch {
+        // Isolate subscriber exceptions so SSE stream stays healthy.
+      }
+    }
+  },
+
+  subscribeAIEvent: (listener) => {
+    aiEventListeners.add(listener);
+    return () => {
+      aiEventListeners.delete(listener);
+    };
+  },
+
+  setNavigationBadges: (patch) => {
+    set((state) => ({
+      pendingApprovalsCount:
+        patch.pendingApprovalsCount ?? state.pendingApprovalsCount,
+      offlineNodesCount: patch.offlineNodesCount ?? state.offlineNodesCount,
+      relayLostNodesCount:
+        patch.relayLostNodesCount ?? state.relayLostNodesCount,
+      hasLLMProvider: patch.hasLLMProvider ?? state.hasLLMProvider,
+    }));
+  },
+}));

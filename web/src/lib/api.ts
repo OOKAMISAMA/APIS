@@ -1,0 +1,769 @@
+import type { NodeColorToken, RiskLevel } from "@/lib/semantics";
+
+// ============================================================================
+// Common Error & Auth Token Handling
+// ============================================================================
+
+export class APIError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly retryAfterSeconds?: number;
+  readonly details?: unknown;
+
+  constructor(
+    message: string,
+    status: number,
+    options?: {
+      code?: string;
+      retryAfterSeconds?: number;
+      details?: unknown;
+    }
+  ) {
+    super(message);
+    this.name = "APIError";
+    this.status = status;
+    this.code = options?.code;
+    this.retryAfterSeconds = options?.retryAfterSeconds;
+    this.details = options?.details;
+  }
+}
+
+let inMemoryAuthToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setAuthToken(token: string | null): void {
+  inMemoryAuthToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getAuthToken(): string | null {
+  return inMemoryAuthToken;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+function parseRetryAfter(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  const asSeconds = Number(trimmed);
+  if (Number.isFinite(asSeconds) && asSeconds > 0) {
+    return Math.ceil(asSeconds);
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    const diffSec = Math.ceil((parsedDate - Date.now()) / 1000);
+    if (diffSec > 0) return diffSec;
+  }
+  return undefined;
+}
+
+interface RequestOptions {
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  body?: unknown;
+  query?: Record<string, string | number | boolean | undefined | null>;
+  signal?: AbortSignal;
+  /** Suppress automatic 401 unauthorized callback (e.g. login / auth status) */
+  skipAuthRedirect?: boolean;
+  headers?: Record<string, string>;
+}
+
+const API_BASE = "";
+
+function buildURL(
+  path: string,
+  query?: Record<string, string | number | boolean | undefined | null>
+): string {
+  const url = `${API_BASE}${path}`;
+  if (!query) return url;
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined && value !== null && value !== "") {
+      params.set(key, String(value));
+    }
+  }
+  const qs = params.toString();
+  return qs ? `${url}?${qs}` : url;
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const {
+    method = "GET",
+    body,
+    query,
+    signal,
+    skipAuthRedirect = false,
+    headers: customHeaders,
+  } = options;
+
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...customHeaders,
+  };
+
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  if (inMemoryAuthToken) {
+    headers["Authorization"] = `Bearer ${inMemoryAuthToken}`;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(buildURL(path, query), {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      credentials: "include",
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw err;
+    }
+    throw new APIError("无法连接到 APIS 服务端，请检查服务是否已启动", 0, {
+      code: "network_error",
+      details: err,
+    });
+  }
+
+  const contentType = response.headers.get("content-type") || "";
+  let parsedBody: unknown = undefined;
+  if (response.status !== 204) {
+    if (contentType.includes("application/json")) {
+      try {
+        parsedBody = await response.json();
+      } catch {
+        parsedBody = undefined;
+      }
+    } else {
+      try {
+        const text = await response.text();
+        parsedBody = text || undefined;
+      } catch {
+        parsedBody = undefined;
+      }
+    }
+  }
+
+  if (!response.ok) {
+    const bodyObj =
+      parsedBody && typeof parsedBody === "object"
+        ? (parsedBody as Record<string, unknown>)
+        : null;
+
+    const message =
+      (typeof bodyObj?.message === "string" && bodyObj.message) ||
+      (typeof bodyObj?.error === "string" && bodyObj.error) ||
+      (typeof parsedBody === "string" && parsedBody.trim()) ||
+      `请求失败 (${response.status})`;
+
+    const code =
+      typeof bodyObj?.code === "string"
+        ? bodyObj.code
+        : typeof bodyObj?.error === "string"
+          ? bodyObj.error
+          : undefined;
+
+    const retryFromHeader = parseRetryAfter(
+      response.headers.get("Retry-After")
+    );
+    const retryFromBody =
+      typeof bodyObj?.retry_after === "number"
+        ? bodyObj.retry_after
+        : typeof bodyObj?.retry_after_seconds === "number"
+          ? bodyObj.retry_after_seconds
+          : undefined;
+
+    if (response.status === 401 && !skipAuthRedirect) {
+      setAuthToken(null);
+      unauthorizedHandler?.();
+    }
+
+    throw new APIError(message, response.status, {
+      code,
+      retryAfterSeconds: retryFromHeader ?? retryFromBody,
+      details: parsedBody,
+    });
+  }
+
+  return parsedBody as T;
+}
+
+// ============================================================================
+// Domain DTOs (Aligned with internal/server/api & internal/server/store)
+// ============================================================================
+
+export interface HealthResponse {
+  status: string;
+}
+
+export interface AuthStatusResponse {
+  initialized: boolean;
+  authenticated: boolean;
+  username?: string;
+}
+
+export interface AuthUser {
+  username: string;
+}
+
+export interface AuthTokenResponse {
+  token: string;
+  expires_at: string;
+  user: AuthUser;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  username: string;
+  expires_at?: string;
+}
+
+export interface LogoutResponse {
+  ok: boolean;
+}
+
+export interface ChangePasswordRequest {
+  current_password: string;
+  new_password: string;
+}
+
+export interface ChangePasswordResponse {
+  ok?: boolean;
+  token?: string;
+  expires_at?: string;
+}
+
+export type NodeStatus = "online" | "offline" | "relay_lost";
+export type ConnectMode = "direct" | "proxy" | "relay";
+
+export interface NodeMetrics {
+  cpu_percent?: number;
+  mem_percent?: number;
+  disk_percent?: number;
+  load_avg?: number[];
+  uptime_sec?: number;
+  [key: string]: unknown;
+}
+
+export interface NodeDTO {
+  id: string;
+  name: string;
+  status: NodeStatus;
+  connect_mode: ConnectMode | string;
+  via_relay_node_id?: string | null;
+  relay_listen_addr?: string;
+  internal_ip?: string;
+  public_ip?: string;
+  os_info?: string;
+  tags: string[];
+  node_context?: string;
+  metrics?: NodeMetrics | null;
+  connected?: boolean;
+  downstream_count?: number;
+  last_heartbeat_at?: string | null;
+  created_at?: string;
+}
+
+export interface NodeSummary {
+  total: number;
+  online: number;
+  offline: number;
+  relay_lost: number;
+}
+
+export interface ListNodesResponse {
+  nodes: NodeDTO[];
+  summary: NodeSummary;
+}
+
+export interface NodeDetailResponse {
+  node: NodeDTO;
+  downstream_nodes?: NodeDTO[];
+}
+
+export interface ListNodesQuery {
+  status?: NodeStatus | "";
+  search?: string;
+  tag?: string;
+  via_relay_node_id?: string;
+  connect_mode?: string;
+}
+
+export interface UpdateNodeRequest {
+  name?: string;
+  tags?: string[];
+  node_context?: string;
+}
+
+export interface SessionNodeBinding {
+  session_id?: string;
+  node_id: string;
+  color_token: NodeColorToken | string;
+  added_at?: string;
+  node?: NodeDTO;
+}
+
+export interface SessionDTO {
+  id: string;
+  title: string;
+  llm_provider_id?: string | null;
+  auto_mode_until?: string | null;
+  created_at: string;
+  updated_at: string;
+  nodes?: SessionNodeBinding[];
+  pending_approvals_count?: number;
+}
+
+export interface ListSessionsResponse {
+  sessions: SessionDTO[];
+}
+
+export interface CreateSessionRequest {
+  title?: string;
+  llm_provider_id?: string;
+  node_ids?: string[];
+}
+
+export interface MessageDTO {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant" | "tool" | "system";
+  content: string;
+  tool_calls_json?: string;
+  created_at: string;
+}
+
+export type TriggerType =
+  | "l1_auto"
+  | "approved"
+  | "modified"
+  | "auto_mode"
+  | "rejected";
+
+export interface CommandExecutionDTO {
+  id: string;
+  session_id: string;
+  message_id?: string | null;
+  node_id: string;
+  original_command: string;
+  final_command: string;
+  risk_level: RiskLevel;
+  trigger_type: TriggerType;
+  reject_reason?: string;
+  status: string;
+  exit_code?: number | null;
+  output_text?: string;
+  truncated: boolean;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface PendingApprovalDTO {
+  task_id: string;
+  session_id: string;
+  message_id: string;
+  tool_call_id: string;
+  node_id: string;
+  command: string;
+  reason: string;
+  timeout_sec: number;
+  risk_level: RiskLevel;
+  rule_id: string;
+  risk_reason: string;
+  created_at: string;
+}
+
+export interface SessionDetailResponse {
+  session: SessionDTO;
+  nodes: SessionNodeBinding[];
+  messages: MessageDTO[];
+  executions: CommandExecutionDTO[];
+  pending_approvals: PendingApprovalDTO[];
+}
+
+export interface ApprovalDecisionRequest {
+  action: "approve" | "modify" | "reject";
+  modified_command?: string;
+  reject_reason?: string;
+  confirm_high_risk?: boolean;
+}
+
+export interface BatchApprovalDecisionItem extends ApprovalDecisionRequest {
+  task_id: string;
+}
+
+export interface ListApprovalsResponse {
+  approvals: PendingApprovalDTO[];
+}
+
+export interface AuditQuery {
+  session_id?: string;
+  node_id?: string;
+  risk_level?: RiskLevel | "";
+  trigger_type?: TriggerType | "";
+  status?: string;
+  q?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListAuditResponse {
+  items: CommandExecutionDTO[];
+  limit: number;
+  offset: number;
+}
+
+export interface LLMProviderDTO {
+  id: string;
+  name: string;
+  base_url: string;
+  model_id: string;
+  temperature: number;
+  max_tool_steps: number;
+  is_default: boolean;
+  api_key_set?: boolean;
+  api_key_masked?: string;
+}
+
+export interface UpsertLLMProviderRequest {
+  name: string;
+  base_url: string;
+  api_key?: string;
+  model_id: string;
+  temperature?: number;
+  max_tool_steps?: number;
+  is_default?: boolean;
+}
+
+export interface LLMConnectionTestResult {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  tool_calling_supported: boolean;
+  message: string;
+}
+
+export interface SettingsResponse {
+  global_context: string;
+  l1_custom_whitelist: string[];
+  disabled_builtins: string[];
+  builtin_l1_rules: unknown[];
+  builtin_l3_rules: unknown[];
+  llm_providers_count: number;
+  has_llm_provider: boolean;
+}
+
+// ============================================================================
+// Unified API Client
+// ============================================================================
+
+export const api = {
+  health: {
+    check: (signal?: AbortSignal) =>
+      request<HealthResponse>("/api/v1/health", {
+        signal,
+        skipAuthRedirect: true,
+      }),
+  },
+
+  auth: {
+    status: (signal?: AbortSignal) =>
+      request<AuthStatusResponse>("/api/v1/auth/status", {
+        signal,
+        skipAuthRedirect: true,
+      }),
+
+    setup: (payload: { password: string; username?: string }) =>
+      request<AuthTokenResponse>("/api/v1/auth/setup", {
+        method: "POST",
+        body: payload,
+        skipAuthRedirect: true,
+      }),
+
+    login: (payload: { password: string; username?: string }) =>
+      request<AuthTokenResponse>("/api/v1/auth/login", {
+        method: "POST",
+        body: payload,
+        skipAuthRedirect: true,
+      }),
+
+    logout: () =>
+      request<LogoutResponse>("/api/v1/auth/logout", {
+        method: "POST",
+        skipAuthRedirect: true,
+      }),
+
+    me: (signal?: AbortSignal) =>
+      request<AuthMeResponse>("/api/v1/auth/me", { signal }),
+
+    changePassword: (payload: ChangePasswordRequest) =>
+      request<ChangePasswordResponse>("/api/v1/auth/password", {
+        method: "POST",
+        body: payload,
+      }),
+  },
+
+  nodes: {
+    list: (query?: ListNodesQuery, signal?: AbortSignal) =>
+      request<ListNodesResponse>("/api/v1/nodes", {
+        query: query as Record<string, string | undefined>,
+        signal,
+      }),
+
+    get: (id: string, signal?: AbortSignal) =>
+      request<NodeDetailResponse>(`/api/v1/nodes/${encodeURIComponent(id)}`, {
+        signal,
+      }),
+
+    update: (id: string, payload: UpdateNodeRequest) =>
+      request<NodeDTO>(`/api/v1/nodes/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: payload,
+      }),
+
+    delete: (id: string) =>
+      request<{ ok?: boolean }>(`/api/v1/nodes/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+
+    revoke: (id: string) =>
+      request<{ ok?: boolean }>(
+        `/api/v1/nodes/${encodeURIComponent(id)}/revoke`,
+        {
+          method: "POST",
+        }
+      ),
+  },
+
+  sessions: {
+    list: (signal?: AbortSignal) =>
+      request<ListSessionsResponse>("/api/v1/sessions", { signal }),
+
+    create: (payload: CreateSessionRequest) =>
+      request<SessionDTO>("/api/v1/sessions", {
+        method: "POST",
+        body: payload,
+      }),
+
+    get: (id: string, signal?: AbortSignal) =>
+      request<SessionDetailResponse>(
+        `/api/v1/sessions/${encodeURIComponent(id)}`,
+        { signal }
+      ),
+
+    update: (
+      id: string,
+      payload: { title?: string; llm_provider_id?: string | null }
+    ) =>
+      request<SessionDTO>(`/api/v1/sessions/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: payload,
+      }),
+
+    delete: (id: string) =>
+      request<{ ok?: boolean }>(`/api/v1/sessions/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+
+    setNodes: (id: string, node_ids: string[]) =>
+      request<{ nodes: SessionNodeBinding[] }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/nodes`,
+        {
+          method: "PUT",
+          body: { node_ids },
+        }
+      ),
+
+    addNode: (id: string, node_id: string) =>
+      request<{ nodes: SessionNodeBinding[] }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/nodes`,
+        {
+          method: "POST",
+          body: { node_id },
+        }
+      ),
+
+    removeNode: (id: string, nodeId: string) =>
+      request<{ ok?: boolean }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/nodes/${encodeURIComponent(nodeId)}`,
+        {
+          method: "DELETE",
+        }
+      ),
+
+    getMessages: (id: string, signal?: AbortSignal) =>
+      request<{ messages: MessageDTO[]; executions: CommandExecutionDTO[] }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/messages`,
+        { signal }
+      ),
+
+    sendMessage: (
+      id: string,
+      payload: { content: string; max_steps?: number }
+    ) =>
+      request<{ status?: string; message_id?: string }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/messages`,
+        {
+          method: "POST",
+          body: payload,
+        }
+      ),
+
+    continueRun: (id: string, extra_steps?: number) =>
+      request<{ status?: string }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/continue`,
+        {
+          method: "POST",
+          body: extra_steps ? { extra_steps } : {},
+        }
+      ),
+
+    summarize: (id: string) =>
+      request<{ status?: string }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/summarize`,
+        {
+          method: "POST",
+        }
+      ),
+
+    abort: (id: string) =>
+      request<{ ok?: boolean }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/abort`,
+        {
+          method: "POST",
+        }
+      ),
+
+    cancelTask: (id: string, taskId: string) =>
+      request<{ ok?: boolean }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/cancel`,
+        {
+          method: "POST",
+        }
+      ),
+
+    setAutoMode: (
+      id: string,
+      payload: { enabled: boolean; duration_minutes?: number }
+    ) =>
+      request<{ auto_mode_until?: string | null }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/auto-mode`,
+        {
+          method: "POST",
+          body: payload,
+        }
+      ),
+  },
+
+  approvals: {
+    list: (sessionId?: string, signal?: AbortSignal) =>
+      request<ListApprovalsResponse>("/api/v1/approvals", {
+        query: sessionId ? { session_id: sessionId } : undefined,
+        signal,
+      }),
+
+    submit: (taskId: string, payload: ApprovalDecisionRequest) =>
+      request<{ ok?: boolean }>(
+        `/api/v1/approvals/${encodeURIComponent(taskId)}`,
+        {
+          method: "POST",
+          body: payload,
+        }
+      ),
+
+    submitBatch: (decisions: BatchApprovalDecisionItem[]) =>
+      request<{ ok?: boolean }>("/api/v1/approvals/batch", {
+        method: "POST",
+        body: { decisions },
+      }),
+  },
+
+  audit: {
+    list: (query?: AuditQuery, signal?: AbortSignal) =>
+      request<ListAuditResponse>("/api/v1/audit", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    get: (id: string, signal?: AbortSignal) =>
+      request<CommandExecutionDTO>(`/api/v1/audit/${encodeURIComponent(id)}`, {
+        signal,
+      }),
+  },
+
+  settings: {
+    get: (signal?: AbortSignal) =>
+      request<SettingsResponse>("/api/v1/settings", { signal }),
+
+    updateGlobalContext: (global_context: string) =>
+      request<{ ok?: boolean }>("/api/v1/settings/global-context", {
+        method: "PUT",
+        body: { global_context },
+      }),
+
+    updateSecurity: (payload: {
+      custom_commands: string[];
+      disabled_builtins?: string[];
+    }) =>
+      request<{ ok?: boolean }>("/api/v1/settings/security", {
+        method: "PUT",
+        body: payload,
+      }),
+
+    listLLMProviders: (signal?: AbortSignal) =>
+      request<{ providers: LLMProviderDTO[] }>(
+        "/api/v1/settings/llm-providers",
+        { signal }
+      ),
+
+    createLLMProvider: (payload: UpsertLLMProviderRequest) =>
+      request<LLMProviderDTO>("/api/v1/settings/llm-providers", {
+        method: "POST",
+        body: payload,
+      }),
+
+    updateLLMProvider: (id: string, payload: UpsertLLMProviderRequest) =>
+      request<LLMProviderDTO>(
+        `/api/v1/settings/llm-providers/${encodeURIComponent(id)}`,
+        {
+          method: "PUT",
+          body: payload,
+        }
+      ),
+
+    setDefaultLLMProvider: (id: string) =>
+      request<{ ok?: boolean }>(
+        `/api/v1/settings/llm-providers/${encodeURIComponent(id)}/default`,
+        {
+          method: "POST",
+        }
+      ),
+
+    deleteLLMProvider: (id: string) =>
+      request<{ ok?: boolean }>(
+        `/api/v1/settings/llm-providers/${encodeURIComponent(id)}`,
+        {
+          method: "DELETE",
+        }
+      ),
+
+    testLLMProviderById: (id: string) =>
+      request<LLMConnectionTestResult>(
+        `/api/v1/settings/llm-providers/${encodeURIComponent(id)}/test`,
+        {
+          method: "POST",
+        }
+      ),
+
+    testLLMProvider: (payload: UpsertLLMProviderRequest) =>
+      request<LLMConnectionTestResult>("/api/v1/settings/llm-providers/test", {
+        method: "POST",
+        body: payload,
+      }),
+  },
+};

@@ -1,18 +1,111 @@
-import { Button } from "@/components/ui/button";
+import { useEffect } from "react";
+import {
+  BrowserRouter,
+  Navigate,
+  Route,
+  Routes,
+} from "react-router-dom";
+import { Loader2, ShieldCheck } from "lucide-react";
+import { AppShell } from "@/layouts/AppShell";
+import { ModulePlaceholder } from "@/layouts/ModulePlaceholder";
+import { initTheme } from "@/lib/theme";
+import { LoginPage } from "@/pages/login/LoginPage";
+import { useAuthStore, useSSEStore } from "@/stores";
+
+// Synchronously enforce Dark Mode First (or persisted preference) before first paint.
+initTheme();
+
+function BootScreen() {
+  return (
+    <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-background px-4 text-foreground">
+      <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-primary/35 bg-primary/15 text-primary">
+        <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+      </div>
+      <div className="flex items-center gap-2 font-mono text-sm text-muted-foreground">
+        <Loader2 className="h-4 w-4 animate-spin text-primary" />
+        <span>正在初始化 APIS 会话...</span>
+      </div>
+    </div>
+  );
+}
+
+function ProtectedLayout() {
+  const status = useAuthStore((s) => s.status);
+
+  if (status === "unknown") {
+    return <BootScreen />;
+  }
+
+  if (status !== "authenticated") {
+    return <Navigate to="/login" replace />;
+  }
+
+  return <AppShell />;
+}
+
+function LoginRoute() {
+  const status = useAuthStore((s) => s.status);
+
+  if (status === "unknown") {
+    return <BootScreen />;
+  }
+
+  if (status === "authenticated") {
+    return <Navigate to="/workbench" replace />;
+  }
+
+  return <LoginPage />;
+}
 
 export function App() {
+  const status = useAuthStore((s) => s.status);
+  const checkAuth = useAuthStore((s) => s.checkAuth);
+
+  useEffect(() => {
+    void checkAuth();
+  }, [checkAuth]);
+
+  useEffect(() => {
+    if (status !== "authenticated") {
+      return undefined;
+    }
+    const sse = useSSEStore.getState();
+    sse.connect();
+    void sse.hydrateSummary();
+
+    return () => {
+      useSSEStore.getState().disconnect();
+    };
+  }, [status]);
+
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center bg-background px-4 text-foreground">
-      <div className="max-w-md space-y-4 rounded-lg border bg-card p-6 text-center shadow-sm">
-        <h1 className="font-mono text-2xl font-semibold tracking-tight">APIS</h1>
-        <p className="text-sm text-muted-foreground">
-          面向个人开发者的轻量化 AI 交互式运维排障平台（M0 脚手架占位）
-        </p>
-        <Button size="sm" variant="secondary" type="button">
-          Web Workspace Ready
-        </Button>
-      </div>
-    </main>
+    <BrowserRouter>
+      <Routes>
+        <Route path="/login" element={<LoginRoute />} />
+
+        <Route element={<ProtectedLayout />}>
+          <Route index element={<Navigate to="/workbench" replace />} />
+          <Route
+            path="/workbench"
+            element={<ModulePlaceholder module="workbench" />}
+          />
+          <Route
+            path="/nodes"
+            element={<ModulePlaceholder module="nodes" />}
+          />
+          <Route
+            path="/audit"
+            element={<ModulePlaceholder module="audit" />}
+          />
+          <Route
+            path="/settings"
+            element={<ModulePlaceholder module="settings" />}
+          />
+        </Route>
+
+        <Route path="*" element={<Navigate to="/workbench" replace />} />
+      </Routes>
+    </BrowserRouter>
   );
 }
 
