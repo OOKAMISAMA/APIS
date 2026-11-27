@@ -1,0 +1,281 @@
+import React, { useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  Layers,
+  XCircle,
+} from "lucide-react";
+import type { ApprovalDecisionRequest } from "@/lib/api";
+import { getNodeColorCapsule } from "@/lib/semantics";
+import { cn } from "@/lib/utils";
+import { ToolCallCard } from "@/pages/workbench/components/ToolCallCard";
+import type { ToolCardItem, WorkbenchNode } from "@/pages/workbench/types";
+
+interface ToolCallGroupProps {
+  groupId: string;
+  cards: ToolCardItem[];
+  nodeById: Record<string, WorkbenchNode>;
+  highlightedTaskId?: string | null;
+  onSubmitApproval: (
+    taskId: string,
+    decision: ApprovalDecisionRequest
+  ) => Promise<void>;
+  onSubmitBatchL2: (
+    action: "approve" | "reject",
+    taskIds: string[],
+    rejectReason?: string
+  ) => Promise<void>;
+  onCancelTask: (taskId: string) => Promise<void>;
+}
+
+/**
+ * Multi-node concurrent display & batch L2 approval container:
+ * - 1 card: full-width
+ * - 2~3 cards: 2-column grid on desktop (`lg:grid-cols-2`), vertical stack on mobile
+ * - >= 4 cards: compact collapsible list on desktop (pending cards stay expanded), vertical stack on mobile
+ * - Batch bar appears when >= 2 L2 pending approvals exist; L3 red-line cards are strictly excluded.
+ */
+export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
+  groupId,
+  cards,
+  nodeById,
+  highlightedTaskId,
+  onSubmitApproval,
+  onSubmitBatchL2,
+  onCancelTask,
+}) => {
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [expandedRowIds, setExpandedRowIds] = useState<Record<string, boolean>>(
+    () => {
+      const init: Record<string, boolean> = {};
+      for (const c of cards) {
+        if (c.status === "pending" || c.status === "failed") {
+          init[c.taskId] = true;
+        }
+      }
+      return init;
+    }
+  );
+
+  const pendingL2Cards = useMemo(
+    () => cards.filter((c) => c.status === "pending" && c.riskLevel === "L2"),
+    [cards]
+  );
+  const pendingL3Cards = useMemo(
+    () => cards.filter((c) => c.status === "pending" && c.riskLevel === "L3"),
+    [cards]
+  );
+
+  const isTwoColGrid = cards.length >= 2 && cards.length <= 3;
+  const isCompactList = cards.length >= 4;
+
+  const handleBatch = async (action: "approve" | "reject") => {
+    if (pendingL2Cards.length === 0) return;
+    setBatchBusy(true);
+    try {
+      await onSubmitBatchL2(
+        action,
+        pendingL2Cards.map((c) => c.taskId)
+      );
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  return (
+    <div
+      data-testid={`tool-group-${groupId}`}
+      data-layout-mode={
+        isTwoColGrid ? "grid-2col" : isCompactList ? "compact-list" : "single"
+      }
+      className="min-w-0 space-y-2.5"
+    >
+      {/* Concurrent Group Summary Header (for 2+ cards) */}
+      {cards.length >= 2 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px] text-muted-foreground">
+          <div className="flex items-center gap-1.5">
+            <Layers className="h-3.5 w-3.5 text-blue-400" />
+            <span className="font-medium text-foreground">
+              并发执行组 · {cards.length} 条命令
+            </span>
+          </div>
+          {isCompactList && (
+            <span className="hidden text-[11px] text-muted-foreground lg:inline">
+              &gt;= 4 条指令默认紧凑折叠，点击单行展开详情
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Batch L2 Approval Shortcut Bar (strictly excludes L3!) */}
+      {pendingL2Cards.length >= 2 && (
+        <div
+          data-testid={`batch-approval-bar-${groupId}`}
+          className="flex flex-col gap-2.5 rounded-xl border border-amber-500/50 bg-amber-500/10 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex min-w-0 items-start gap-2 text-xs">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+            <div className="min-w-0">
+              <span className="font-semibold text-amber-700 dark:text-amber-200">
+                当前有 {pendingL2Cards.length} 条 L2 命令待审批
+              </span>
+              {pendingL3Cards.length > 0 && (
+                <span className="ml-1.5 text-[11px] text-rose-500 dark:text-rose-300">
+                  （{pendingL3Cards.length} 条 L3 红线禁用批量批准，须单独勾选确认）
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2.5">
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => void handleBatch("reject")}
+              data-testid={`batch-reject-l2-btn-${groupId}`}
+              className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-semibold text-foreground hover:border-rose-500/50 hover:text-rose-400 disabled:opacity-50 sm:flex-initial md:min-h-[34px]"
+            >
+              <XCircle className="h-3.5 w-3.5" />
+              <span>全部拒绝</span>
+            </button>
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => void handleBatch("approve")}
+              data-testid={`batch-approve-l2-btn-${groupId}`}
+              className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 sm:flex-initial md:min-h-[34px]"
+            >
+              <CheckCheck className="h-3.5 w-3.5" />
+              <span>全部批准 ({pendingL2Cards.length} 条 L2)</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Layout A & B: Single card OR 2~3 concurrent cards in 2-column grid */}
+      {!isCompactList && (
+        <div
+          className={cn(
+            "grid min-w-0 gap-3",
+            isTwoColGrid ? "grid-cols-1 lg:grid-cols-2" : "grid-cols-1"
+          )}
+        >
+          {cards.map((card) => (
+            <div key={card.taskId} className="min-w-0">
+              <ToolCallCard
+                card={card}
+                node={nodeById[card.nodeId]}
+                highlighted={highlightedTaskId === card.taskId}
+                onSubmitApproval={onSubmitApproval}
+                onCancelTask={onCancelTask}
+              />
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Layout C: >= 4 cards compact collapsible list (pending/failed stay open) */}
+      {isCompactList && (
+        <div className="min-w-0 space-y-2">
+          {cards.map((card) => {
+            const forceOpen = card.status === "pending";
+            const isOpen = forceOpen || Boolean(expandedRowIds[card.taskId]);
+            const node = nodeById[card.nodeId];
+            const capsule = getNodeColorCapsule(
+              node?.colorToken,
+              card.nodeId,
+              node?.status
+            );
+
+            if (isOpen) {
+              return (
+                <div key={card.taskId} className="min-w-0">
+                  {!forceOpen && (
+                    <div className="mb-1 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedRowIds((prev) => ({
+                            ...prev,
+                            [card.taskId]: false,
+                          }))
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                      >
+                        <ChevronDown className="h-3.5 w-3.5" />
+                        <span>折叠该卡片</span>
+                      </button>
+                    </div>
+                  )}
+                  <ToolCallCard
+                    card={card}
+                    node={node}
+                    highlighted={highlightedTaskId === card.taskId}
+                    onSubmitApproval={onSubmitApproval}
+                    onCancelTask={onCancelTask}
+                  />
+                </div>
+              );
+            }
+
+            return (
+              <button
+                key={card.taskId}
+                type="button"
+                onClick={() =>
+                  setExpandedRowIds((prev) => ({
+                    ...prev,
+                    [card.taskId]: true,
+                  }))
+                }
+                data-testid={`compact-tool-row-${card.taskId}`}
+                className={cn(
+                  "flex w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-border border-l-4 bg-card px-3 py-2 text-left transition-colors hover:bg-accent/60",
+                  capsule.border
+                )}
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <span
+                    className={cn(
+                      "shrink-0 rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold",
+                      capsule.pill
+                    )}
+                  >
+                    {node?.name || card.nodeId}
+                  </span>
+                  <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+                    $ {card.finalCommand}
+                  </code>
+                </div>
+
+                <span
+                  className={cn(
+                    "shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold",
+                    card.status === "success"
+                      ? "bg-emerald-500/15 text-emerald-400"
+                      : card.status === "timeout"
+                        ? "bg-amber-500/15 text-amber-400"
+                        : card.status === "disconnected"
+                          ? "bg-rose-500/15 text-rose-400"
+                          : "bg-slate-500/15 text-slate-400"
+                  )}
+                >
+                  {card.status === "success"
+                    ? "Exit 0"
+                    : card.status === "timeout"
+                      ? "超时"
+                      : card.status === "disconnected"
+                        ? "连接中断"
+                        : card.status}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};

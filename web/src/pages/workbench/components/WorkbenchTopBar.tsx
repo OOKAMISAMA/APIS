@@ -1,0 +1,750 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  Cpu,
+  History,
+  PanelRightClose,
+  PanelRightOpen,
+  Plus,
+  Search,
+  Server,
+  ShieldAlert,
+  Tag,
+  WifiOff,
+  X,
+  Zap,
+} from "lucide-react";
+import type { LLMProviderDTO, NodeDTO } from "@/lib/api";
+import {
+  getNodeColorCapsule,
+  getNodeStatusMeta,
+} from "@/lib/semantics";
+import { cn } from "@/lib/utils";
+import type { WorkbenchNode } from "@/pages/workbench/types";
+
+const MAX_SESSION_NODES = 10;
+const AUTO_MODE_DURATIONS: Array<15 | 30 | 60> = [15, 30, 60];
+
+function formatCountdown(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+interface WorkbenchTopBarProps {
+  sessionTitle: string;
+  onRenameSession: (title: string) => void;
+  allNodes: NodeDTO[];
+  boundNodes: WorkbenchNode[];
+  onSetSessionNodeIds: (nodeIds: string[]) => void;
+  onRemoveNode: (nodeId: string) => void;
+  providers: LLMProviderDTO[];
+  selectedProviderId: string | null;
+  onSelectProvider: (providerId: string) => void;
+  isAutoModeActive: boolean;
+  autoModeRemainingSec: number;
+  onEnableAutoMode: (minutes: 15 | 30 | 60) => void;
+  onDisableAutoMode: () => void;
+  rightPanelOpen: boolean;
+  onToggleRightPanel: () => void;
+  onOpenMobileSessions: () => void;
+  onOpenMobileNodes: () => void;
+}
+
+export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
+  sessionTitle,
+  onRenameSession,
+  allNodes,
+  boundNodes,
+  onSetSessionNodeIds,
+  onRemoveNode,
+  providers,
+  selectedProviderId,
+  onSelectProvider,
+  isAutoModeActive,
+  autoModeRemainingSec,
+  onEnableAutoMode,
+  onDisableAutoMode,
+  rightPanelOpen,
+  onToggleRightPanel,
+  onOpenMobileSessions,
+  onOpenMobileNodes,
+}) => {
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(sessionTitle);
+
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const [nodeSearch, setNodeSearch] = useState("");
+  const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null);
+  const [draftNodeIds, setDraftNodeIds] = useState<string[]>([]);
+
+  const [autoPopoverOpen, setAutoPopoverOpen] = useState(false);
+  const [selectedDuration, setSelectedDuration] = useState<15 | 30 | 60>(15);
+
+  const [modelOpen, setModelOpen] = useState(false);
+
+  const scopeRef = useRef<HTMLDivElement | null>(null);
+  const autoRef = useRef<HTMLDivElement | null>(null);
+  const modelRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setTitleDraft(sessionTitle);
+  }, [sessionTitle]);
+
+  // Close popovers on outside click or Escape
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (scopeOpen && scopeRef.current && !scopeRef.current.contains(target)) {
+        setScopeOpen(false);
+      }
+      if (
+        autoPopoverOpen &&
+        autoRef.current &&
+        !autoRef.current.contains(target)
+      ) {
+        setAutoPopoverOpen(false);
+      }
+      if (modelOpen && modelRef.current && !modelRef.current.contains(target)) {
+        setModelOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setScopeOpen(false);
+        setAutoPopoverOpen(false);
+        setModelOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [scopeOpen, autoPopoverOpen, modelOpen]);
+
+  const openScopePicker = () => {
+    setDraftNodeIds(boundNodes.map((n) => n.nodeId));
+    setNodeSearch("");
+    setActiveTagFilter(null);
+    setScopeOpen((prev) => !prev);
+    setAutoPopoverOpen(false);
+    setModelOpen(false);
+  };
+
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const n of allNodes) {
+      for (const t of n.tags ?? []) {
+        if (t.trim()) set.add(t.trim());
+      }
+    }
+    return Array.from(set).sort();
+  }, [allNodes]);
+
+  const filteredNodes = useMemo(() => {
+    const q = nodeSearch.trim().toLowerCase();
+    return allNodes.filter((n) => {
+      if (activeTagFilter && !(n.tags ?? []).includes(activeTagFilter)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        n.name.toLowerCase().includes(q) ||
+        (n.internal_ip ?? "").toLowerCase().includes(q) ||
+        (n.tags ?? []).some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  }, [allNodes, nodeSearch, activeTagFilter]);
+
+  const toggleDraftNode = (nodeId: string) => {
+    setDraftNodeIds((prev) => {
+      if (prev.includes(nodeId)) {
+        return prev.filter((id) => id !== nodeId);
+      }
+      if (prev.length >= MAX_SESSION_NODES) {
+        return prev;
+      }
+      return [...prev, nodeId];
+    });
+  };
+
+  const toggleNodesByTag = (tag: string) => {
+    const matching = allNodes
+      .filter((n) => (n.tags ?? []).includes(tag))
+      .map((n) => n.id);
+    if (matching.length === 0) return;
+
+    setDraftNodeIds((prev) => {
+      const allSelected = matching.every((id) => prev.includes(id));
+      if (allSelected) {
+        return prev.filter((id) => !matching.includes(id));
+      }
+      const next = [...prev];
+      for (const id of matching) {
+        if (!next.includes(id) && next.length < MAX_SESSION_NODES) {
+          next.push(id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const applyScopeSelection = () => {
+    onSetSessionNodeIds(draftNodeIds);
+    setScopeOpen(false);
+  };
+
+  const activeProvider = useMemo(() => {
+    return (
+      providers.find((p) => p.id === selectedProviderId) ??
+      providers.find((p) => p.is_default) ??
+      providers[0] ??
+      null
+    );
+  }, [providers, selectedProviderId]);
+
+  const commitTitle = () => {
+    setEditingTitle(false);
+    const trimmed = titleDraft.trim();
+    if (trimmed && trimmed !== sessionTitle) {
+      onRenameSession(trimmed);
+    } else {
+      setTitleDraft(sessionTitle);
+    }
+  };
+
+  return (
+    <header
+      data-testid="workbench-topbar"
+      className="relative z-20 flex flex-col gap-2 border-b border-border bg-card/90 px-3 py-2 backdrop-blur lg:flex-row lg:items-center lg:justify-between"
+    >
+      {/* Row 1 (Mobile) / Left+Title+Capsules (Desktop) */}
+      <div className="flex min-w-0 flex-1 flex-col gap-2 lg:flex-row lg:flex-wrap lg:items-center">
+        {/* Title Row: Mobile includes History trigger & right-aligned Nodes button */}
+        <div className="flex min-w-0 items-center justify-between gap-2 lg:justify-start">
+          <div className="flex min-w-0 flex-1 items-center gap-2 lg:flex-initial">
+            <button
+              type="button"
+              onClick={onOpenMobileSessions}
+              data-testid="mobile-sessions-trigger"
+              aria-label="打开历史会话列表"
+              className="inline-flex min-h-[38px] min-w-[38px] shrink-0 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground lg:hidden"
+            >
+              <History className="h-4 w-4" />
+            </button>
+
+            {/* Editable Session Title */}
+            <div className="min-w-0 flex-1 lg:max-w-[240px] lg:flex-initial">
+              {editingTitle ? (
+                <input
+                  type="text"
+                  value={titleDraft}
+                  autoFocus
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={commitTitle}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commitTitle();
+                    if (e.key === "Escape") {
+                      setTitleDraft(sessionTitle);
+                      setEditingTitle(false);
+                    }
+                  }}
+                  className="w-full rounded border border-primary bg-background px-2 py-1 text-sm font-semibold text-foreground focus:outline-none"
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setEditingTitle(true)}
+                  title="点击修改会话标题"
+                  data-testid="workbench-session-title"
+                  className="block w-full truncate rounded px-1.5 py-0.5 text-left text-sm font-semibold text-foreground hover:bg-accent"
+                >
+                  {sessionTitle}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Mobile Quick Nodes Sheet Trigger (stays neatly on Row 1) */}
+          <button
+            type="button"
+            onClick={onOpenMobileNodes}
+            data-testid="mobile-nodes-sheet-trigger"
+            aria-label="查看当前会话节点状态与备忘"
+            className="inline-flex min-h-[38px] shrink-0 items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground hover:bg-accent lg:hidden"
+          >
+            <Server className="h-3.5 w-3.5 text-emerald-400" />
+            <span className="font-mono">{boundNodes.length}</span>
+          </button>
+        </div>
+
+        {/* Bound Node Capsules + Scope Picker (horizontally scrollable single-line on mobile, wraps cleanly on desktop) */}
+        <div
+          data-testid="workbench-node-capsules"
+          className="flex min-w-0 items-center gap-1.5 overflow-x-auto pb-0.5 lg:flex-wrap lg:overflow-visible lg:pb-0"
+        >
+          {boundNodes.map((node) => {
+            const capsule = getNodeColorCapsule(
+              node.colorToken,
+              node.nodeId,
+              node.status
+            );
+            const isOffline = node.rawStatus === "offline";
+            const isRelayLost = node.rawStatus === "relay_lost";
+            const tooltip = isRelayLost
+              ? `中继节点 ${node.viaRelayNodeName || "上游"} 失联`
+              : isOffline
+                ? "节点离线"
+                : `${node.name} (${node.internalIp || "在线"})`;
+
+            return (
+              <span
+                key={node.nodeId}
+                title={tooltip}
+                data-testid={`node-capsule-${node.nodeId}`}
+                data-node-status={node.rawStatus}
+                className={cn(
+                  "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 font-mono text-xs font-medium transition-colors",
+                  capsule.pill
+                )}
+              >
+                {isOffline ? (
+                  <WifiOff className="h-3 w-3 shrink-0" aria-hidden="true" />
+                ) : isRelayLost ? (
+                  <AlertTriangle
+                    className="h-3 w-3 shrink-0"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <span
+                    className={cn(
+                      "h-2 w-2 shrink-0 rounded-full",
+                      capsule.dot,
+                      node.status === "running" && "animate-pulse"
+                    )}
+                  />
+                )}
+                <span className="max-w-[110px] truncate">{node.name}</span>
+                <button
+                  type="button"
+                  onClick={() => onRemoveNode(node.nodeId)}
+                  aria-label={`从当前会话移除节点 ${node.name}`}
+                  data-testid={`remove-node-${node.nodeId}`}
+                  className="ml-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full opacity-70 hover:bg-background/40 hover:opacity-100"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            );
+          })}
+
+          {/* + Add Node Scope Picker Trigger */}
+          <div className="relative shrink-0" ref={scopeRef}>
+            <button
+              type="button"
+              onClick={openScopePicker}
+              data-testid="add-node-scope-btn"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-dashed border-border bg-background/70 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/60 hover:text-foreground"
+            >
+              <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>添加节点</span>
+            </button>
+
+            {scopeOpen && (
+              <div
+                data-testid="node-scope-popover"
+                role="dialog"
+                aria-label="选择会话节点"
+                className="fixed left-3 right-3 top-28 z-50 rounded-xl border border-border bg-popover p-3 shadow-2xl sm:absolute sm:left-0 sm:right-auto sm:top-full sm:mt-2 sm:w-[360px]"
+              >
+                <div className="flex items-center justify-between gap-2 pb-2">
+                  <div className="text-xs font-semibold text-foreground">
+                    节点作用域选择
+                  </div>
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    已选 {draftNodeIds.length}/{MAX_SESSION_NODES}
+                  </span>
+                </div>
+
+                {/* Search Input */}
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <input
+                    type="text"
+                    value={nodeSearch}
+                    onChange={(e) => setNodeSearch(e.target.value)}
+                    placeholder="搜索节点名称、IP 或标签..."
+                    data-testid="node-scope-search"
+                    className="w-full rounded-lg border border-input bg-background py-1.5 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                  />
+                </div>
+
+                {/* Quick Tag Selector */}
+                {allTags.length > 0 && (
+                  <div className="mt-2.5">
+                    <div className="mb-1 flex items-center gap-1 text-[11px] text-muted-foreground">
+                      <Tag className="h-3 w-3" />
+                      <span>按标签一键勾选 / 筛选：</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {allTags.map((tag) => {
+                        const taggedNodes = allNodes.filter((n) =>
+                          (n.tags ?? []).includes(tag)
+                        );
+                        const allChecked =
+                          taggedNodes.length > 0 &&
+                          taggedNodes.every((n) => draftNodeIds.includes(n.id));
+                        return (
+                          <button
+                            key={tag}
+                            type="button"
+                            onClick={() => toggleNodesByTag(tag)}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setActiveTagFilter((prev) =>
+                                prev === tag ? null : tag
+                              );
+                            }}
+                            title="点击一键勾选/取消该标签下的节点"
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors",
+                              allChecked
+                                ? "border-primary/60 bg-primary/15 text-primary dark:text-blue-300"
+                                : "border-border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                            )}
+                          >
+                            <span>#{tag}</span>
+                            <span className="opacity-70">
+                              ({taggedNodes.length})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Node List */}
+                <div className="mt-2.5 max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                  {filteredNodes.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-muted-foreground">
+                      没有匹配的节点
+                    </div>
+                  ) : (
+                    filteredNodes.map((node) => {
+                      const checked = draftNodeIds.includes(node.id);
+                      const disabled =
+                        !checked && draftNodeIds.length >= MAX_SESSION_NODES;
+                      const statusMeta = getNodeStatusMeta(node.status);
+                      return (
+                        <button
+                          key={node.id}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => toggleDraftNode(node.id)}
+                          data-testid={`scope-option-${node.id}`}
+                          className={cn(
+                            "flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors",
+                            checked
+                              ? "border-primary/50 bg-primary/10"
+                              : "border-transparent bg-background/60 hover:bg-accent",
+                            disabled && "cursor-not-allowed opacity-45"
+                          )}
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={cn(
+                                "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
+                                checked
+                                  ? "border-primary bg-primary text-primary-foreground"
+                                  : "border-muted-foreground/40 bg-background"
+                              )}
+                            >
+                              {checked && <Check className="h-3 w-3" />}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate font-mono text-xs font-semibold text-foreground">
+                                  {node.name}
+                                </span>
+                                {node.connect_mode === "relay" && (
+                                  <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] text-blue-400">
+                                    中继
+                                  </span>
+                                )}
+                              </div>
+                              <div className="truncate font-mono text-[11px] text-muted-foreground">
+                                {node.internal_ip || node.id}
+                              </div>
+                            </div>
+                          </div>
+
+                          <span
+                            className={cn(
+                              "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium",
+                              statusMeta.style.badge
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                "h-1.5 w-1.5 rounded-full",
+                                statusMeta.style.dot
+                              )}
+                            />
+                            {statusMeta.label}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Footer */}
+                <div className="mt-3 flex items-center justify-between gap-2 border-t border-border pt-2.5">
+                  <span className="text-[11px] text-muted-foreground">
+                    变更将在对话流写入系统分割线
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setScopeOpen(false)}
+                      className="rounded-md border border-border px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      onClick={applyScopeSelection}
+                      data-testid="node-scope-apply-btn"
+                      className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+                    >
+                      确认应用
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Right Controls: Model Switcher + Auto Mode Toggle + Right Panel Toggle */}
+      <div className="flex shrink-0 items-center justify-between gap-2 lg:justify-end">
+        {/* Model Switcher */}
+        <div className="relative" ref={modelRef}>
+          <button
+            type="button"
+            onClick={() => {
+              setModelOpen((prev) => !prev);
+              setScopeOpen(false);
+              setAutoPopoverOpen(false);
+            }}
+            data-testid="model-switcher-btn"
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            <Cpu className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+            <span className="hidden text-muted-foreground sm:inline">
+              模型:
+            </span>
+            <span className="max-w-[110px] truncate font-mono">
+              {activeProvider?.name || "未配置模型"}
+            </span>
+            <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+          </button>
+
+          {modelOpen && (
+            <div
+              data-testid="model-switcher-menu"
+              className="absolute right-0 top-full z-50 mt-1.5 w-56 rounded-xl border border-border bg-popover p-1.5 shadow-xl"
+            >
+              {providers.length === 0 ? (
+                <div className="px-2.5 py-3 text-xs text-muted-foreground">
+                  暂无可用模型，请前往系统设置配置 LLM Provider。
+                </div>
+              ) : (
+                providers.map((provider) => {
+                  const isSelected = activeProvider?.id === provider.id;
+                  return (
+                    <button
+                      key={provider.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectProvider(provider.id);
+                        setModelOpen(false);
+                      }}
+                      data-testid={`model-option-${provider.id}`}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+                        isSelected
+                          ? "bg-primary/15 text-primary dark:text-blue-300"
+                          : "text-foreground hover:bg-accent"
+                      )}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-medium">
+                          {provider.name}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-muted-foreground">
+                          {provider.model_id}
+                        </div>
+                      </div>
+                      {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Temporary Auto-Mode Button + Secondary Confirmation Popover */}
+        <div className="relative" ref={autoRef}>
+          <button
+            type="button"
+            onClick={() => {
+              if (isAutoModeActive) {
+                onDisableAutoMode();
+                return;
+              }
+              setAutoPopoverOpen((prev) => !prev);
+              setScopeOpen(false);
+              setModelOpen(false);
+            }}
+            data-testid="auto-mode-toggle-btn"
+            data-auto-active={isAutoModeActive ? "true" : "false"}
+            className={cn(
+              "inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors",
+              isAutoModeActive
+                ? "border-rose-500/70 bg-rose-500/20 text-rose-300 hover:bg-rose-500/30"
+                : "border-border bg-background text-muted-foreground hover:border-amber-500/50 hover:text-foreground"
+            )}
+          >
+            <Zap
+              className={cn(
+                "h-3.5 w-3.5",
+                isAutoModeActive ? "text-amber-300" : "text-muted-foreground"
+              )}
+              aria-hidden="true"
+            />
+            <span className="whitespace-nowrap">
+              {isAutoModeActive
+                ? `全自动: 开 ${formatCountdown(autoModeRemainingSec)}`
+                : "全自动: 关"}
+            </span>
+          </button>
+
+          {autoPopoverOpen && !isAutoModeActive && (
+            <div
+              data-testid="auto-mode-confirm-popover"
+              role="dialog"
+              aria-label="开启临时全自动模式二次确认"
+              className="fixed left-3 right-3 top-28 z-50 rounded-xl border border-amber-500/50 bg-popover p-4 shadow-2xl sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-[340px]"
+            >
+              <div className="flex items-start gap-2.5">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-500/15 text-rose-400">
+                  <ShieldAlert className="h-4 w-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-foreground">
+                    开启临时全自动模式？
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-amber-600 dark:text-amber-300">
+                    仅对当前会话生效，L2 普通变更命令将自动放行，
+                    <strong className="text-rose-500 dark:text-rose-400">
+                      L3 毁灭性红线依然拦截
+                    </strong>
+                    。
+                  </p>
+                </div>
+              </div>
+
+              {/* Duration Options: 15 / 30 / 60 min */}
+              <div className="mt-3.5">
+                <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">
+                  选择自动放行时长：
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {AUTO_MODE_DURATIONS.map((mins) => {
+                    const active = selectedDuration === mins;
+                    return (
+                      <button
+                        key={mins}
+                        type="button"
+                        onClick={() => setSelectedDuration(mins)}
+                        data-testid={`auto-duration-${mins}`}
+                        aria-pressed={active}
+                        className={cn(
+                          "min-h-[40px] rounded-lg border font-mono text-xs font-semibold transition-colors",
+                          active
+                            ? "border-rose-500 bg-rose-500/20 text-rose-600 dark:text-rose-300"
+                            : "border-border bg-background text-muted-foreground hover:border-amber-500/50 hover:text-foreground"
+                        )}
+                      >
+                        {mins} 分钟
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="mt-4 flex items-center justify-end gap-2 border-t border-border pt-3">
+                <button
+                  type="button"
+                  onClick={() => setAutoPopoverOpen(false)}
+                  data-testid="auto-mode-cancel-btn"
+                  className="min-h-[40px] rounded-lg border border-border px-3 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onEnableAutoMode(selectedDuration);
+                    setAutoPopoverOpen(false);
+                  }}
+                  data-testid="auto-mode-confirm-btn"
+                  className="min-h-[40px] rounded-lg bg-rose-600 px-3.5 text-xs font-semibold text-white shadow-sm hover:bg-rose-500"
+                >
+                  确认开启 ({selectedDuration} 分钟)
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Desktop Right Context Panel Collapse Toggle */}
+        <button
+          type="button"
+          onClick={onToggleRightPanel}
+          data-testid="toggle-node-context-panel"
+          title={rightPanelOpen ? "折叠节点上下文面板" : "展开节点上下文面板"}
+          aria-label={
+            rightPanelOpen ? "折叠节点上下文面板" : "展开节点上下文面板"
+          }
+          className="hidden min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:bg-accent hover:text-foreground xl:inline-flex"
+        >
+          {rightPanelOpen ? (
+            <PanelRightClose className="h-4 w-4" />
+          ) : (
+            <PanelRightOpen className="h-4 w-4" />
+          )}
+        </button>
+
+        {/* Tablet Node Context Bottom Sheet Trigger (lg to xl) */}
+        <button
+          type="button"
+          onClick={onOpenMobileNodes}
+          aria-label="查看当前会话节点状态与备忘"
+          className="hidden min-h-[36px] items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground hover:bg-accent lg:inline-flex xl:hidden"
+        >
+          <Server className="h-3.5 w-3.5 text-emerald-400" />
+          <span className="font-mono">{boundNodes.length}</span>
+        </button>
+      </div>
+    </header>
+  );
+};

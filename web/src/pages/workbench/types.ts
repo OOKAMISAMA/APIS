@@ -1,0 +1,238 @@
+import type {
+  CommandExecutionDTO,
+  LLMProviderDTO,
+  MessageDTO,
+  NodeDTO,
+  NodeMetrics,
+  NodeStatus,
+  PendingApprovalDTO,
+  SessionDTO,
+  SessionNodeBinding,
+  TriggerType,
+} from "@/lib/api";
+import type { NodeAvailability, NodeColorToken, RiskLevel } from "@/lib/semantics";
+
+/**
+ * Normalized node representation bound to the active troubleshooting session.
+ * Smoothly merges both backend flat SessionNodeItem fields and full NodeDTO metadata.
+ */
+export interface WorkbenchNode {
+  nodeId: string;
+  name: string;
+  status: NodeAvailability;
+  rawStatus: NodeStatus;
+  connectMode: string;
+  viaRelayNodeId?: string | null;
+  viaRelayNodeName?: string;
+  relayListenAddr?: string;
+  internalIp?: string;
+  publicIp?: string;
+  osInfo?: string;
+  tags: string[];
+  nodeContext: string;
+  metrics: {
+    cpuPct?: number;
+    memPct?: number;
+    diskPct?: number;
+    load1m?: number;
+  };
+  colorToken: NodeColorToken | string;
+  addedAt?: string;
+}
+
+export type ToolCardStatus =
+  | "pending"
+  | "running"
+  | "success"
+  | "failed"
+  | "rejected"
+  | "timeout"
+  | "disconnected";
+
+/**
+ * Unified runtime model for a command execution / approval card in the timeline.
+ */
+export interface ToolCardItem {
+  id: string;
+  taskId: string;
+  toolCallId?: string;
+  sessionId: string;
+  messageId?: string | null;
+  groupKey: string;
+  nodeId: string;
+  originalCommand: string;
+  finalCommand: string;
+  reason?: string;
+  riskLevel: RiskLevel;
+  ruleId?: string;
+  riskReason?: string;
+  triggerType: TriggerType | "pending";
+  rejectReason?: string;
+  status: ToolCardStatus;
+  exitCode?: number | null;
+  outputText: string;
+  stderrText?: string;
+  truncated: boolean;
+  durationMs: number;
+  startedAtMs?: number;
+  createdAt: string;
+  timeoutSec?: number;
+  /** Whether this card originated from a pending approval waiting on the user. */
+  isPendingApproval: boolean;
+}
+
+export interface TimelineMessageItem {
+  kind: "message";
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  reasoningContent?: string;
+  createdAt: string;
+  isStreaming?: boolean;
+}
+
+export interface TimelineToolGroupItem {
+  kind: "tool_group";
+  id: string;
+  groupKey: string;
+  createdAt: string;
+  cards: ToolCardItem[];
+}
+
+export type TimelineItem = TimelineMessageItem | TimelineToolGroupItem;
+
+export interface StepLimitState {
+  reached: boolean;
+  stepsUsed: number;
+  maxSteps: number;
+}
+
+export interface WorkbenchSessionItem {
+  id: string;
+  title: string;
+  llmProviderId: string | null;
+  autoModeUntil: string | null;
+  createdAt: string;
+  updatedAt: string;
+  pendingApprovalsCount: number;
+  nodeCount: number;
+}
+
+/**
+ * Raw SessionNodeBinding may carry flat backend fields (name, status, connect_mode, via_relay_node_id)
+ * in addition to the optional nested `node?: NodeDTO`.
+ */
+export interface BackendSessionNodeBinding extends SessionNodeBinding {
+  name?: string;
+  status?: NodeStatus;
+  connect_mode?: string;
+  via_relay_node_id?: string | null;
+}
+
+export function extractMetrics(metrics?: NodeMetrics | null): WorkbenchNode["metrics"] {
+  if (!metrics || typeof metrics !== "object") {
+    return {};
+  }
+  const raw = metrics as Record<string, unknown>;
+  const toNum = (v: unknown): number | undefined =>
+    typeof v === "number" && Number.isFinite(v) ? v : undefined;
+
+  return {
+    cpuPct: toNum(raw.cpu_pct) ?? toNum(raw.cpu_percent),
+    memPct: toNum(raw.mem_pct) ?? toNum(raw.mem_percent),
+    diskPct: toNum(raw.disk_pct) ?? toNum(raw.disk_percent),
+    load1m:
+      toNum(raw.load_1m) ??
+      (Array.isArray(raw.load_avg) ? toNum(raw.load_avg[0]) : undefined),
+  };
+}
+
+export function mapExecutionStatus(exec: CommandExecutionDTO): ToolCardStatus {
+  const s = (exec.status || "").toLowerCase();
+  if (s === "pending" || s === "awaiting_approval" || s === "waiting_approval") {
+    return "pending";
+  }
+  if (s === "running" || s === "dispatched" || s === "executing") {
+    return "running";
+  }
+  if (s === "rejected" || exec.trigger_type === "rejected") {
+    return "rejected";
+  }
+  if (s === "timeout" || s === "timed_out") {
+    return "timeout";
+  }
+  if (
+    s === "disconnected" ||
+    s === "agent_disconnected" ||
+    s === "connection_lost" ||
+    s === "unknown" ||
+    s === "aborted" ||
+    s === "cancelled" ||
+    s === "canceled"
+  ) {
+    return "disconnected";
+  }
+  if (s === "failed" || s === "error") {
+    return "failed";
+  }
+  if (typeof exec.exit_code === "number") {
+    return exec.exit_code === 0 ? "success" : "failed";
+  }
+  return "success";
+}
+
+export function executionToToolCard(exec: CommandExecutionDTO): ToolCardItem {
+  const status = mapExecutionStatus(exec);
+  return {
+    id: exec.id,
+    taskId: exec.id,
+    sessionId: exec.session_id,
+    messageId: exec.message_id ?? null,
+    groupKey: exec.message_id || `exec-${exec.id}`,
+    nodeId: exec.node_id,
+    originalCommand: exec.original_command,
+    finalCommand: exec.final_command || exec.original_command,
+    riskLevel: exec.risk_level,
+    triggerType: exec.trigger_type,
+    rejectReason: exec.reject_reason,
+    status,
+    exitCode: exec.exit_code ?? null,
+    outputText: exec.output_text || "",
+    truncated: Boolean(exec.truncated),
+    durationMs: exec.duration_ms || 0,
+    createdAt: exec.created_at,
+    isPendingApproval: status === "pending",
+  };
+}
+
+export function approvalToToolCard(approval: PendingApprovalDTO): ToolCardItem {
+  return {
+    id: `approval-${approval.task_id}`,
+    taskId: approval.task_id,
+    toolCallId: approval.tool_call_id,
+    sessionId: approval.session_id,
+    messageId: approval.message_id || null,
+    groupKey: approval.message_id || `pending-${approval.created_at.slice(0, 19)}`,
+    nodeId: approval.node_id,
+    originalCommand: approval.command,
+    finalCommand: approval.command,
+    reason: approval.reason,
+    riskLevel: approval.risk_level,
+    ruleId: approval.rule_id,
+    riskReason: approval.risk_reason,
+    triggerType: "pending",
+    status: "pending",
+    exitCode: null,
+    outputText: "",
+    truncated: false,
+    durationMs: 0,
+    createdAt: approval.created_at,
+    timeoutSec: approval.timeout_sec,
+    isPendingApproval: true,
+  };
+}
+
+export type SessionSummaryDTO = SessionDTO;
+export type ProviderOptionDTO = LLMProviderDTO;
+export type RawMessageDTO = MessageDTO;
+export type RawNodeDTO = NodeDTO;

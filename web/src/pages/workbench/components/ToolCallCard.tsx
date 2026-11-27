@@ -1,0 +1,648 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Ban,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Edit3,
+  ShieldAlert,
+  Square,
+  Terminal,
+  WifiOff,
+  X,
+  XCircle,
+  Zap,
+} from "lucide-react";
+import type { ApprovalDecisionRequest } from "@/lib/api";
+import { getNodeColorCapsule } from "@/lib/semantics";
+import { cn } from "@/lib/utils";
+import { AnsiOutput, splitOutputLines } from "@/pages/workbench/ansi";
+import type { ToolCardItem, WorkbenchNode } from "@/pages/workbench/types";
+
+interface ToolCallCardProps {
+  card: ToolCardItem;
+  node?: WorkbenchNode;
+  highlighted?: boolean;
+  onSubmitApproval: (
+    taskId: string,
+    decision: ApprovalDecisionRequest
+  ) => Promise<void>;
+  onCancelTask: (taskId: string) => Promise<void>;
+}
+
+function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0.0s";
+  if (ms < 1000) return `${(ms / 1000).toFixed(1)}s`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+  const m = Math.floor(ms / 60000);
+  const s = Math.floor((ms % 60000) / 1000);
+  return `${m}m${s}s`;
+}
+
+export const ToolCallCard: React.FC<ToolCallCardProps> = ({
+  card,
+  node,
+  highlighted = false,
+  onSubmitApproval,
+  onCancelTask,
+}) => {
+  const [editingCmd, setEditingCmd] = useState(false);
+  const [cmdDraft, setCmdDraft] = useState(card.finalCommand);
+
+  const [rejectFormOpen, setRejectFormOpen] = useState(false);
+  const [rejectReason, setRejectReason] = useState("");
+
+  const [l3Confirmed, setL3Confirmed] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Output collapse state: Exit 0 > 10 lines defaults collapsed; Exit Non-0 defaults expanded
+  const outputLines = useMemo(
+    () => splitOutputLines(card.outputText),
+    [card.outputText]
+  );
+  const exceedsCollapseThreshold = outputLines.length > 10;
+  const [outputExpanded, setOutputExpanded] = useState(
+    card.status !== "success" || !exceedsCollapseThreshold
+  );
+
+  // Keep failed cards expanded when transitioning to failed; collapse long Exit 0 cards
+  const prevStatusRef = useRef(card.status);
+  useEffect(() => {
+    if (prevStatusRef.current !== card.status) {
+      if (card.status === "failed" || card.status === "running") {
+        setOutputExpanded(true);
+      } else if (card.status === "success" && outputLines.length > 10) {
+        setOutputExpanded(false);
+      }
+      prevStatusRef.current = card.status;
+    }
+  }, [card.status, outputLines.length]);
+
+  // Live timer while running
+  const [elapsedMs, setElapsedMs] = useState(card.durationMs || 0);
+  useEffect(() => {
+    if (card.status !== "running") {
+      setElapsedMs(card.durationMs || 0);
+      return undefined;
+    }
+    const baseStart = card.startedAtMs ?? Date.now() - (card.durationMs || 0);
+    setElapsedMs(Math.max(0, Date.now() - baseStart));
+    const timer = setInterval(() => {
+      setElapsedMs(Math.max(0, Date.now() - baseStart));
+    }, 100);
+    return () => clearInterval(timer);
+  }, [card.status, card.startedAtMs, card.durationMs]);
+
+  // Auto-scroll live output to bottom while running
+  const liveOutputRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (card.status === "running" && liveOutputRef.current) {
+      liveOutputRef.current.scrollTop = liveOutputRef.current.scrollHeight;
+    }
+  }, [card.status, card.outputText]);
+
+  const nodeName = node?.name || card.nodeId || "unknown";
+  const capsule = getNodeColorCapsule(
+    node?.colorToken,
+    card.nodeId,
+    node?.status
+  );
+
+  const isL3 = card.riskLevel === "L3";
+  const isPending = card.status === "pending";
+  const isRunning = card.status === "running";
+  const isSuccess = card.status === "success";
+  const isFailed = card.status === "failed";
+  const isRejected = card.status === "rejected";
+  const isTimeout = card.status === "timeout";
+  const isDisconnected = card.status === "disconnected";
+  const isAutoApproved = card.triggerType === "auto_mode";
+  const isModified =
+    card.triggerType === "modified" ||
+    (card.originalCommand &&
+      card.finalCommand &&
+      card.originalCommand !== card.finalCommand);
+
+  const commandWasEdited =
+    editingCmd && cmdDraft.trim() !== "" && cmdDraft.trim() !== card.finalCommand;
+
+  const handleApproveOrModify = async () => {
+    if (isL3 && !l3Confirmed) return;
+    setSubmitting(true);
+    try {
+      if (editingCmd && cmdDraft.trim() !== card.finalCommand) {
+        await onSubmitApproval(card.taskId, {
+          action: "modify",
+          modified_command: cmdDraft.trim(),
+          confirm_high_risk: isL3 ? true : undefined,
+        });
+      } else {
+        await onSubmitApproval(card.taskId, {
+          action: "approve",
+          confirm_high_risk: isL3 ? true : undefined,
+        });
+      }
+      setEditingCmd(false);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleConfirmReject = async () => {
+    setSubmitting(true);
+    try {
+      await onSubmitApproval(card.taskId, {
+        action: "reject",
+        reject_reason: rejectReason.trim() || undefined,
+      });
+      setRejectFormOpen(false);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Determine container visual styling by state machine
+  const cardBorderClass = isPending
+    ? isL3
+      ? "border-rose-500/85 bg-rose-500/[0.08] dark:bg-rose-950/35 ring-1 ring-rose-500/45"
+      : "border-amber-500/70 bg-amber-500/[0.05] dark:bg-amber-950/20"
+    : isRunning
+      ? "border-blue-500/60 bg-card"
+      : isFailed
+        ? "border-rose-500/60 bg-card"
+        : isTimeout || isDisconnected
+          ? "border-amber-500/60 bg-card"
+          : isRejected
+            ? "border-border bg-card/60 opacity-85"
+            : "border-border bg-card";
+
+  // Output rendering lines
+  const runningTailLines = isRunning ? outputLines.slice(-10) : [];
+  const collapsedHeadLines =
+    isSuccess && exceedsCollapseThreshold && !outputExpanded
+      ? outputLines.slice(0, 3)
+      : [];
+  const collapsedTailLines =
+    isSuccess && exceedsCollapseThreshold && !outputExpanded
+      ? outputLines.slice(-3)
+      : [];
+  const omittedCount = Math.max(0, outputLines.length - 6);
+
+  return (
+    <article
+      id={`approval-card-${card.taskId}`}
+      data-testid={`tool-card-${card.taskId}`}
+      data-card-status={card.status}
+      data-risk-level={card.riskLevel}
+      data-pending-approval-card={isPending ? "true" : undefined}
+      className={cn(
+        "min-w-0 max-w-full overflow-hidden rounded-xl border border-l-4 transition-all",
+        capsule.border,
+        cardBorderClass,
+        highlighted && "ring-2 ring-amber-400 ring-offset-2 ring-offset-background"
+      )}
+    >
+      {/* Card Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-3 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {/* Inherited Multi-Node Color Capsule */}
+          <span
+            data-testid={`tool-card-node-${card.taskId}`}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold",
+              capsule.pill
+            )}
+          >
+            <span className={cn("h-1.5 w-1.5 rounded-full", capsule.dot)} />
+            <span className="max-w-[120px] truncate">{nodeName}</span>
+          </span>
+
+          {/* State Badge */}
+          {isPending && !isL3 && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+              <AlertTriangle className="h-3 w-3" />
+              <span>等待审批 (L2 变更操作)</span>
+            </span>
+          )}
+
+          {isPending && isL3 && (
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/60 bg-rose-500/20 px-2 py-0.5 text-[11px] font-bold text-rose-700 dark:text-rose-200">
+              <span className="relative flex h-2 w-2">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-rose-400 opacity-85" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-rose-500" />
+              </span>
+              <span>L3 绝对毁灭性红线拦截</span>
+            </span>
+          )}
+
+          {isRunning && (
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-500/15 px-2 py-0.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300">
+              <span className="relative flex h-2 w-2">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-blue-400 opacity-75" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-blue-500" />
+              </span>
+              <span>执行中</span>
+              <span className="font-mono">{formatDuration(elapsedMs)}</span>
+            </span>
+          )}
+
+          {isSuccess && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="h-3 w-3" />
+              <span>Exit 0</span>
+              <span className="opacity-80">
+                ({formatDuration(card.durationMs)})
+              </span>
+            </span>
+          )}
+
+          {isFailed && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+              <XCircle className="h-3 w-3" />
+              <span>Exit {card.exitCode ?? 1}</span>
+              <span className="opacity-80">
+                ({formatDuration(card.durationMs)})
+              </span>
+            </span>
+          )}
+
+          {isRejected && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-slate-500/35 bg-slate-500/15 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+              <Ban className="h-3 w-3" />
+              <span>已拒绝</span>
+            </span>
+          )}
+
+          {isTimeout && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+              <Clock className="h-3 w-3" />
+              <span>执行超时</span>
+              <span className="font-mono opacity-80">
+                ({formatDuration(card.durationMs)})
+              </span>
+            </span>
+          )}
+
+          {isDisconnected && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+              <WifiOff className="h-3 w-3" />
+              <span>连接中断</span>
+            </span>
+          )}
+
+          {/* Auto-Approved Tag */}
+          {isAutoApproved && (
+            <span
+              data-testid={`auto-approved-badge-${card.taskId}`}
+              className="inline-flex items-center gap-1 rounded-full border border-amber-500/50 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300"
+            >
+              <Zap className="h-3 w-3" />
+              <span>全自动放行</span>
+            </span>
+          )}
+
+          {/* Modified Tag */}
+          {isModified && !isPending && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-blue-500/35 bg-blue-500/15 px-2 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-300">
+              已人工修改
+            </span>
+          )}
+
+          {/* Truncated Output Warning */}
+          {card.truncated && (
+            <span
+              data-testid={`truncated-badge-${card.taskId}`}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              已截断（前端保留 1MB / LLM 仅见首尾）
+            </span>
+          )}
+        </div>
+
+        {/* Single-card Abort Button while Running */}
+        {isRunning && (
+          <button
+            type="button"
+            onClick={() => void onCancelTask(card.taskId)}
+            data-testid={`cancel-task-btn-${card.taskId}`}
+            className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-rose-500/50 bg-rose-500/15 px-2.5 text-xs font-semibold text-rose-500 hover:bg-rose-500/25 dark:text-rose-300"
+          >
+            <Square className="h-3 w-3 fill-current" />
+            <span>中止</span>
+          </button>
+        )}
+      </div>
+
+      {/* Card Body */}
+      <div className="min-w-0 space-y-2.5 p-3">
+        {/* L3 Matched Red-Line Rule Callout */}
+        {isPending && isL3 && (
+          <div
+            data-testid={`l3-redline-reason-${card.taskId}`}
+            className="flex items-start gap-2 rounded-lg border border-rose-500/55 bg-rose-500/15 px-3 py-2 text-xs text-rose-700 dark:text-rose-200"
+          >
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-500 dark:text-rose-300" />
+            <div className="min-w-0">
+              <span className="font-bold">命中红线：</span>
+              <span>
+                {card.riskReason ||
+                  card.ruleId ||
+                  "递归删除根目录 / 磁盘格式化 / 关机重启"}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* AI Reasoning Explanation */}
+        {card.reason && (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            <span className="font-medium text-foreground">理由：</span>
+            {card.reason}
+          </p>
+        )}
+
+        {/* Command Block (Horizontally scrollable — never overflows mobile viewport) */}
+        <div className="min-w-0">
+          {isPending && editingCmd ? (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-medium text-amber-500 dark:text-amber-300">
+                  正在行内编辑命令（提交后将自动告知 LLM 已人工修改）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCmdDraft(card.finalCommand);
+                    setEditingCmd(false);
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  <X className="h-3 w-3" />
+                  <span>取消编辑</span>
+                </button>
+              </div>
+              <textarea
+                value={cmdDraft}
+                onChange={(e) => setCmdDraft(e.target.value)}
+                rows={2}
+                data-testid={`edit-cmd-input-${card.taskId}`}
+                className="w-full rounded-lg border border-amber-500/60 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 focus:border-primary focus:outline-none"
+              />
+            </div>
+          ) : (
+            <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border/80 bg-slate-950 px-2.5 py-2 text-slate-100">
+              <Terminal
+                className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                aria-hidden="true"
+              />
+              <div
+                data-testid={`command-scroll-container-${card.taskId}`}
+                className="apis-terminal-scroll min-w-0 flex-1"
+              >
+                <code className="whitespace-nowrap font-mono text-xs text-slate-100">
+                  <span className="select-none text-emerald-400">$ </span>
+                  {card.finalCommand}
+                </code>
+              </div>
+
+              {isPending && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCmdDraft(card.finalCommand);
+                    setEditingCmd(true);
+                  }}
+                  data-testid={`edit-cmd-btn-${card.taskId}`}
+                  title="编辑命令后执行"
+                  className="inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-amber-400/60 hover:text-amber-300"
+                >
+                  <Edit3 className="h-3 w-3" />
+                  <span>编辑</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Pending Approval Interactive Controls */}
+        {isPending && (
+          <div className="space-y-3 pt-1">
+            {/* L3 Mandatory Risk Confirmation Checkbox */}
+            {isL3 && (
+              <label
+                data-testid={`l3-confirm-label-${card.taskId}`}
+                className="flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-lg border border-rose-500/45 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-200"
+              >
+                <input
+                  type="checkbox"
+                  checked={l3Confirmed}
+                  onChange={(e) => setL3Confirmed(e.target.checked)}
+                  data-testid={`l3-confirm-checkbox-${card.taskId}`}
+                  className="h-4 w-4 shrink-0 rounded border-rose-400 accent-rose-600"
+                />
+                <span>
+                  我已确认风险，允许在{" "}
+                  <strong className="font-mono">[{nodeName}]</strong>{" "}
+                  执行此高危操作
+                </span>
+              </label>
+            )}
+
+            {/* Optional Reject Reason Inline Form */}
+            {rejectFormOpen && (
+              <div
+                data-testid={`reject-reason-box-${card.taskId}`}
+                className="space-y-2 rounded-lg border border-border bg-background/90 p-2.5"
+              >
+                <input
+                  type="text"
+                  value={rejectReason}
+                  onChange={(e) => setRejectReason(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleConfirmReject();
+                    }
+                  }}
+                  placeholder="可选填拒绝理由，例如：先别重启，看下日志"
+                  data-testid={`reject-reason-input-${card.taskId}`}
+                  autoFocus
+                  className="w-full rounded-md border border-input bg-card px-2.5 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRejectFormOpen(false)}
+                    className="min-h-[44px] rounded-lg border border-border px-3 text-xs text-muted-foreground hover:bg-accent md:min-h-[34px]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void handleConfirmReject()}
+                    data-testid={`confirm-reject-btn-${card.taskId}`}
+                    className="min-h-[44px] rounded-lg bg-rose-600 px-3.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50 md:min-h-[34px]"
+                  >
+                    确认拒绝
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Primary Approval Buttons: >= 44px height on mobile, generous spacing */}
+            <div className="flex items-center justify-between gap-3 sm:justify-end">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setRejectFormOpen((prev) => !prev)}
+                data-testid={`reject-btn-${card.taskId}`}
+                className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-4 text-xs font-semibold text-foreground transition-colors hover:border-rose-500/50 hover:bg-rose-500/10 hover:text-rose-400 disabled:opacity-50 sm:flex-initial md:min-h-[36px]"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>拒绝执行</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={submitting || (isL3 && !l3Confirmed)}
+                onClick={() => void handleApproveOrModify()}
+                data-testid={`approve-btn-${card.taskId}`}
+                className={cn(
+                  "inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg px-4 text-xs font-semibold text-white shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40 sm:flex-initial md:min-h-[36px]",
+                  isL3
+                    ? "bg-rose-600 hover:bg-rose-500"
+                    : commandWasEdited
+                      ? "bg-blue-600 hover:bg-blue-500"
+                      : "bg-emerald-600 hover:bg-emerald-500"
+                )}
+              >
+                <Check className="h-3.5 w-3.5" />
+                <span>
+                  {commandWasEdited ? "保存修改并执行" : "批准并执行"}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Rejected Reason Display */}
+        {isRejected && card.rejectReason && (
+          <div className="rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">拒绝理由：</span>
+            {card.rejectReason}
+          </div>
+        )}
+
+        {/* Timeout / Agent Disconnected Warning Callouts */}
+        {isTimeout && (
+          <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-600 dark:text-amber-300">
+            <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>命令执行超过超时阈值，已被执行器按进程组强杀终止。</span>
+          </div>
+        )}
+
+        {isDisconnected && (
+          <div
+            data-testid={`disconnected-warning-${card.taskId}`}
+            className="flex items-start gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-xs text-rose-600 dark:text-rose-300"
+          >
+            <WifiOff className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>Agent 连接中断，执行结果未知，请谨慎重试。</span>
+          </div>
+        )}
+
+        {/* Terminal Output Area */}
+        {!isPending && outputLines.length > 0 && (
+          <div className="min-w-0">
+            {/* Running: Live latest 10 lines with ANSI rendering */}
+            {isRunning && (
+              <div
+                ref={liveOutputRef}
+                data-testid={`live-output-${card.taskId}`}
+                className="apis-terminal-scroll max-h-56 overflow-y-auto rounded-lg border border-blue-500/35 bg-slate-950 p-2.5 font-mono text-[11px] leading-5 text-slate-200"
+              >
+                {runningTailLines.map((line, i) => (
+                  <div key={i} className="whitespace-pre">
+                    <AnsiOutput text={line} />
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Exit 0 Collapsed Summary (> 10 lines -> first 3 + last 3 + expand button) */}
+            {isSuccess && exceedsCollapseThreshold && !outputExpanded && (
+              <div className="overflow-hidden rounded-lg border border-border/80 bg-slate-950">
+                <div className="apis-terminal-scroll p-2.5 font-mono text-[11px] leading-5 text-slate-200">
+                  {collapsedHeadLines.map((line, i) => (
+                    <div key={`h-${i}`} className="whitespace-pre">
+                      <AnsiOutput text={line} />
+                    </div>
+                  ))}
+                  <div className="my-1 select-none font-mono text-[10px] text-slate-500">
+                    ··· 已折叠中间 {omittedCount} 行输出 ···
+                  </div>
+                  {collapsedTailLines.map((line, i) => (
+                    <div key={`t-${i}`} className="whitespace-pre">
+                      <AnsiOutput text={line} />
+                    </div>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setOutputExpanded(true)}
+                  data-testid={`expand-output-btn-${card.taskId}`}
+                  className="flex w-full items-center justify-center gap-1 border-t border-slate-800 bg-slate-900/90 py-1.5 text-[11px] font-medium text-blue-400 transition-colors hover:bg-slate-800"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  <span>展开全部 {outputLines.length} 行</span>
+                </button>
+              </div>
+            )}
+
+            {/* Expanded Output (Exit 0 expanded, Exit Non-0 default expanded, Timeout/Disconnected with logs) */}
+            {!isRunning &&
+              !(isSuccess && exceedsCollapseThreshold && !outputExpanded) && (
+                <div
+                  className={cn(
+                    "overflow-hidden rounded-lg border",
+                    isFailed
+                      ? "border-rose-500/45 bg-rose-950/30 dark:bg-slate-950"
+                      : "border-border/80 bg-slate-950"
+                  )}
+                >
+                  <div
+                    data-testid={`full-output-${card.taskId}`}
+                    className={cn(
+                      "apis-terminal-scroll max-h-80 overflow-y-auto p-2.5 font-mono text-[11px] leading-5",
+                      isFailed ? "text-rose-200" : "text-slate-200"
+                    )}
+                  >
+                    {outputLines.map((line, i) => (
+                      <div key={i} className="whitespace-pre">
+                        <AnsiOutput text={line} />
+                      </div>
+                    ))}
+                  </div>
+                  {isSuccess && exceedsCollapseThreshold && (
+                    <button
+                      type="button"
+                      onClick={() => setOutputExpanded(false)}
+                      data-testid={`collapse-output-btn-${card.taskId}`}
+                      className="flex w-full items-center justify-center gap-1 border-t border-slate-800 bg-slate-900/90 py-1.5 text-[11px] font-medium text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-200"
+                    >
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>收起输出（共 {outputLines.length} 行）</span>
+                    </button>
+                  )}
+                </div>
+              )}
+          </div>
+        )}
+      </div>
+    </article>
+  );
+};

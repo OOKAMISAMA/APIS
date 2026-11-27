@@ -10,6 +10,7 @@ import { AppShell } from "@/layouts/AppShell";
 import { ModulePlaceholder } from "@/layouts/ModulePlaceholder";
 import { initTheme } from "@/lib/theme";
 import { LoginPage } from "@/pages/login/LoginPage";
+import { WorkbenchPage } from "@/pages/workbench/WorkbenchPage";
 import { useAuthStore, useSSEStore } from "@/stores";
 
 // Synchronously enforce Dark Mode First (or persisted preference) before first paint.
@@ -85,10 +86,7 @@ export function App() {
 
         <Route element={<ProtectedLayout />}>
           <Route index element={<Navigate to="/workbench" replace />} />
-          <Route
-            path="/workbench"
-            element={<ModulePlaceholder module="workbench" />}
-          />
+          <Route path="/workbench" element={<WorkbenchPage />} />
           <Route
             path="/nodes"
             element={<ModulePlaceholder module="nodes" />}
