@@ -1,0 +1,319 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/guard"
+	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
+)
+
+const (
+	// ExecuteCommandToolName is the sole converged tool registered to the LLM
+	// (Tech Spec Section 6.1).
+	ExecuteCommandToolName = "execute_command"
+
+	// DefaultMaxToolSteps bounds consecutive automatic ReAct tool-calling turns
+	// before pausing for user confirmation (PRD Section 3.4 / Section 5).
+	DefaultMaxToolSteps = 15
+
+	// DefaultContinueSteps is the default number of additional steps granted when
+	// resuming a step-limit-paused session.
+	DefaultContinueSteps = 10
+
+	// DefaultAutoModeDuration is the default temporary session auto-mode window
+	// (PRD Section 3.3.3).
+	DefaultAutoModeDuration = 15 * time.Minute
+
+	// MaxNodeContextRunes caps injected per-node Markdown context (PRD Section 3.1.3).
+	MaxNodeContextRunes = 4000
+
+	// Default output truncation thresholds (Tech Spec Section 6.3).
+	DefaultLLMMaxBytes  = 8 * 1024
+	DefaultLLMMaxLines  = 200
+	DefaultLLMHeadLines = 80
+	DefaultLLMTailLines = 80
+	DefaultLLMHardBytes = 32 * 1024
+)
+
+// Sentinel errors returned by the AI client and orchestration engine.
+var (
+	ErrInvalidConfig          = errors.New("ai: invalid configuration")
+	ErrSessionNotFound        = errors.New("ai: session not found")
+	ErrSessionBusy            = errors.New("ai: session already has an active run")
+	ErrNoActiveRun            = errors.New("ai: session has no active run")
+	ErrApprovalNotFound       = errors.New("ai: pending approval not found")
+	ErrInvalidApproval        = errors.New("ai: invalid approval decision")
+	ErrL3ConfirmationRequired = errors.New("ai: L3 red-line command requires explicit high-risk confirmation")
+	ErrNoLLMClient            = errors.New("ai: no LLM client or provider configured")
+	ErrAborted                = errors.New("ai: orchestration run aborted")
+)
+
+// ChatMessage represents a message in the OpenAI Chat Completions protocol.
+type ChatMessage struct {
+	Role       string     `json:"role"`
+	Content    string     `json:"content,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Name       string     `json:"name,omitempty"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+}
+
+// ToolCall represents a single function call emitted by the LLM.
+type ToolCall struct {
+	ID       string       `json:"id"`
+	Type     string       `json:"type"`
+	Function FunctionCall `json:"function"`
+}
+
+// FunctionCall carries the function name and JSON-encoded argument string.
+type FunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// ToolDefinition describes an OpenAI-compatible function tool schema.
+type ToolDefinition struct {
+	Type     string             `json:"type"`
+	Function FunctionDefinition `json:"function"`
+}
+
+// FunctionDefinition defines a callable function's name, description, and JSON Schema.
+type FunctionDefinition struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Parameters  any    `json:"parameters"`
+}
+
+// ToolCallDelta represents an incremental tool call fragment received over SSE.
+type ToolCallDelta struct {
+	Index     int    `json:"index"`
+	ID        string `json:"id,omitempty"`
+	Type      string `json:"type,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
+// StreamDelta represents one incremental chunk yielded during StreamChat.
+type StreamDelta struct {
+	Content          string          `json:"content,omitempty"`
+	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	ToolCallDeltas   []ToolCallDelta `json:"tool_call_deltas,omitempty"`
+	FinishReason     string          `json:"finish_reason,omitempty"`
+}
+
+// TokenUsage reports token consumption returned by an OpenAI-compatible provider.
+type TokenUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+// ChatRequest configures a Chat Completions request.
+type ChatRequest struct {
+	Model       string           `json:"model,omitempty"`
+	Messages    []ChatMessage    `json:"messages"`
+	Tools       []ToolDefinition `json:"tools,omitempty"`
+	ToolChoice  any              `json:"tool_choice,omitempty"`
+	Temperature *float64         `json:"temperature,omitempty"`
+	MaxTokens   int              `json:"max_tokens,omitempty"`
+}
+
+// ChatResponse holds the fully assembled response from StreamChat.
+type ChatResponse struct {
+	ID               string      `json:"id,omitempty"`
+	Model            string      `json:"model,omitempty"`
+	Content          string      `json:"content"`
+	ReasoningContent string      `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall  `json:"tool_calls,omitempty"`
+	FinishReason     string      `json:"finish_reason,omitempty"`
+	Usage            *TokenUsage `json:"usage,omitempty"`
+}
+
+// ConnectionTestResult reports provider reachability and Tool Calling support.
+type ConnectionTestResult struct {
+	OK                   bool   `json:"ok"`
+	LatencyMS            int64  `json:"latency_ms"`
+	Model                string `json:"model"`
+	ToolCallingSupported bool   `json:"tool_calling_supported"`
+	Message              string `json:"message"`
+}
+
+// LLMClient abstracts an OpenAI-compatible Chat Completions client.
+type LLMClient interface {
+	StreamChat(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (*ChatResponse, error)
+	TestConnection(ctx context.Context) (*ConnectionTestResult, error)
+}
+
+// LLMClientFactory constructs an LLMClient from a persisted store.LLMProvider.
+type LLMClientFactory func(ctx context.Context, provider *store.LLMProvider) (LLMClient, error)
+
+// DispatchedTask abstracts *hub.TaskHandle so the orchestrator can be tested
+// with a lightweight mock dispatcher without touching internal/server/hub.
+type DispatchedTask interface {
+	Done() <-chan hub.TaskResult
+	Wait(ctx context.Context) (hub.TaskResult, error)
+}
+
+// CommandDispatcher abstracts the subset of *hub.Hub needed by the AI orchestrator.
+type CommandDispatcher interface {
+	DispatchCommand(ctx context.Context, nodeID string, req protocol.ExecReqPayload, handler hub.TaskHandler) (DispatchedTask, error)
+	CancelCommand(ctx context.Context, nodeID, taskID string) error
+	GetNodeState(nodeID string) (hub.NodeState, bool)
+}
+
+type hubDispatcher struct {
+	hub *hub.Hub
+}
+
+// NewHubDispatcher adapts *hub.Hub to CommandDispatcher.
+func NewHubDispatcher(h *hub.Hub) CommandDispatcher {
+	return &hubDispatcher{hub: h}
+}
+
+func (d *hubDispatcher) DispatchCommand(
+	ctx context.Context,
+	nodeID string,
+	req protocol.ExecReqPayload,
+	handler hub.TaskHandler,
+) (DispatchedTask, error) {
+	handle, err := d.hub.DispatchCommand(ctx, nodeID, req, handler)
+	if err != nil {
+		return nil, err
+	}
+	return handle, nil
+}
+
+func (d *hubDispatcher) CancelCommand(ctx context.Context, nodeID, taskID string) error {
+	return d.hub.CancelCommand(ctx, nodeID, taskID)
+}
+
+func (d *hubDispatcher) GetNodeState(nodeID string) (hub.NodeState, bool) {
+	return d.hub.GetNodeState(nodeID)
+}
+
+// ApprovalAction identifies a human reviewer's decision on a gated command.
+type ApprovalAction string
+
+const (
+	ApprovalActionApprove ApprovalAction = "approve"
+	ApprovalActionModify  ApprovalAction = "modify"
+	ApprovalActionReject  ApprovalAction = "reject"
+)
+
+// ApprovalDecision represents a user's resolution for a pending L2/L3 command.
+type ApprovalDecision struct {
+	TaskID          string         `json:"task_id"`
+	Action          ApprovalAction `json:"action"`
+	ModifiedCommand string         `json:"modified_command,omitempty"`
+	RejectReason    string         `json:"reject_reason,omitempty"`
+	ConfirmHighRisk bool           `json:"confirm_high_risk,omitempty"`
+}
+
+// PendingApproval describes a command execution suspended awaiting human review.
+type PendingApproval struct {
+	TaskID     string          `json:"task_id"`
+	SessionID  string          `json:"session_id"`
+	MessageID  string          `json:"message_id"`
+	ToolCallID string          `json:"tool_call_id"`
+	NodeID     string          `json:"node_id"`
+	Command    string          `json:"command"`
+	Reason     string          `json:"reason"`
+	TimeoutSec int             `json:"timeout_sec"`
+	RiskLevel  guard.RiskLevel `json:"risk_level"`
+	RuleID     guard.RuleID    `json:"rule_id"`
+	RiskReason string          `json:"risk_reason"`
+	CreatedAt  time.Time       `json:"created_at"`
+}
+
+// RunStatus identifies the terminal state of a RunTurn/ContinueTurn/SummarizeTurn call.
+type RunStatus string
+
+const (
+	RunStatusCompleted       RunStatus = "completed"
+	RunStatusPausedStepLimit RunStatus = "paused_step_limit"
+	RunStatusAborted         RunStatus = "aborted"
+	RunStatusError           RunStatus = "error"
+)
+
+// RunResult summarizes the outcome of an orchestration run.
+type RunResult struct {
+	SessionID        string            `json:"session_id"`
+	Status           RunStatus         `json:"status"`
+	StepsUsed        int               `json:"steps_used"`
+	FinalContent     string            `json:"final_content,omitempty"`
+	PendingApprovals []PendingApproval `json:"pending_approvals,omitempty"`
+}
+
+// RunOptions overrides per-turn execution settings.
+type RunOptions struct {
+	MaxSteps  int
+	EventSink func(Event)
+	LLMClient LLMClient
+}
+
+// EventType identifies real-time orchestration events suitable for SSE streaming.
+type EventType string
+
+const (
+	EventRunStarted       EventType = "run_started"
+	EventAssistantDelta   EventType = "assistant_delta"
+	EventAssistantMessage EventType = "assistant_message"
+	EventApprovalRequired EventType = "approval_required"
+	EventApprovalResolved EventType = "approval_resolved"
+	EventCommandStart     EventType = "command_start"
+	EventCommandStream    EventType = "command_stream"
+	EventCommandDone      EventType = "command_done"
+	EventAutoModeChanged  EventType = "auto_mode_changed"
+	EventAutoModeExpired  EventType = "auto_mode_expired"
+	EventStepLimitReached EventType = "step_limit_reached"
+	EventRunCompleted     EventType = "run_completed"
+	EventRunAborted       EventType = "run_aborted"
+	EventRunError         EventType = "run_error"
+)
+
+// Event represents a structured real-time update emitted by the Orchestrator.
+type Event struct {
+	Type       EventType       `json:"type"`
+	SessionID  string          `json:"session_id"`
+	MessageID  string          `json:"message_id,omitempty"`
+	TaskID     string          `json:"task_id,omitempty"`
+	NodeID     string          `json:"node_id,omitempty"`
+	Timestamp  time.Time       `json:"timestamp"`
+	Delta      *StreamDelta    `json:"delta,omitempty"`
+	Approval   *PendingApproval `json:"approval,omitempty"`
+	Action     ApprovalAction  `json:"action,omitempty"`
+	Command    string          `json:"command,omitempty"`
+	RiskLevel  guard.RiskLevel `json:"risk_level,omitempty"`
+	Trigger    store.TriggerType `json:"trigger_type,omitempty"`
+	Stream     protocol.StreamType `json:"stream,omitempty"`
+	Chunk      string          `json:"chunk,omitempty"`
+	ExitCode   *int            `json:"exit_code,omitempty"`
+	Status     string          `json:"status,omitempty"`
+	Truncated  bool            `json:"truncated,omitempty"`
+	DurationMS int64           `json:"duration_ms,omitempty"`
+	StepsUsed  int             `json:"steps_used,omitempty"`
+	MaxSteps   int             `json:"max_steps,omitempty"`
+	AutoUntil  *time.Time      `json:"auto_mode_until,omitempty"`
+	Content    string          `json:"content,omitempty"`
+	Error      string          `json:"error,omitempty"`
+}
+
+type toolMessageMeta struct {
+	ToolCallID string `json:"tool_call_id"`
+	Name       string `json:"name,omitempty"`
+}
+
+func marshalToolMessageMeta(toolCallID, name string) string {
+	raw, err := json.Marshal(toolMessageMeta{
+		ToolCallID: toolCallID,
+		Name:       name,
+	})
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}

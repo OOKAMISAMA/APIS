@@ -1,0 +1,1230 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/guard"
+	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
+)
+
+// --- Test Fakes ---
+
+type scriptStepFn func(ctx context.Context, req ChatRequest) (*ChatResponse, error)
+
+type mockLLMClient struct {
+	mu       sync.Mutex
+	requests []ChatRequest
+	steps    []scriptStepFn
+	idx      int
+}
+
+func (m *mockLLMClient) StreamChat(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (*ChatResponse, error) {
+	m.mu.Lock()
+	m.requests = append(m.requests, req)
+	var fn scriptStepFn
+	if m.idx < len(m.steps) {
+		fn = m.steps[m.idx]
+		m.idx++
+	}
+	m.mu.Unlock()
+
+	if fn == nil {
+		return &ChatResponse{Content: "done", FinishReason: "stop"}, nil
+	}
+	resp, err := fn(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if onDelta != nil && resp.Content != "" {
+		onDelta(StreamDelta{Content: resp.Content, FinishReason: resp.FinishReason})
+	}
+	return resp, nil
+}
+
+func (m *mockLLMClient) TestConnection(ctx context.Context) (*ConnectionTestResult, error) {
+	return &ConnectionTestResult{OK: true, ToolCallingSupported: true, Model: "mock-model"}, nil
+}
+
+func (m *mockLLMClient) Requests() []ChatRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]ChatRequest, len(m.requests))
+	copy(out, m.requests)
+	return out
+}
+
+type mockTask struct {
+	doneCh chan hub.TaskResult
+}
+
+func (t *mockTask) Done() <-chan hub.TaskResult {
+	return t.doneCh
+}
+
+func (t *mockTask) Wait(ctx context.Context) (hub.TaskResult, error) {
+	select {
+	case res := <-t.doneCh:
+		return res, nil
+	case <-ctx.Done():
+		return hub.TaskResult{}, ctx.Err()
+	}
+}
+
+type execBehavior struct {
+	chunks []string
+	result hub.TaskResult
+	delay  time.Duration
+	block  bool // wait until CancelCommand or ctx
+}
+
+type dispatchedRecord struct {
+	NodeID string
+	Req    protocol.ExecReqPayload
+}
+
+type mockDispatcher struct {
+	mu         sync.Mutex
+	nodeStates map[string]hub.NodeState
+	handlerFn  func(ctx context.Context, nodeID string, req protocol.ExecReqPayload, handler hub.TaskHandler) execBehavior
+	dispatched []dispatchedRecord
+	canceled   []string
+	active     map[string]chan struct{}
+}
+
+func newMockDispatcher() *mockDispatcher {
+	return &mockDispatcher{
+		nodeStates: make(map[string]hub.NodeState),
+		active:     make(map[string]chan struct{}),
+	}
+}
+
+func (d *mockDispatcher) SetNodeOnline(nodeID string, relayID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	mode := protocol.ConnectModeDirect
+	if relayID != "" {
+		mode = protocol.ConnectModeRelay
+	}
+	d.nodeStates[nodeID] = hub.NodeState{
+		NodeID:         nodeID,
+		Status:         store.NodeStatusOnline,
+		ConnectMode:    mode,
+		ViaRelayNodeID: relayID,
+		Connected:      true,
+	}
+}
+
+func (d *mockDispatcher) SetNodeStatus(nodeID string, status store.NodeStatus) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st := d.nodeStates[nodeID]
+	st.NodeID = nodeID
+	st.Status = status
+	st.Connected = status == store.NodeStatusOnline
+	d.nodeStates[nodeID] = st
+}
+
+func (d *mockDispatcher) DispatchCommand(
+	ctx context.Context,
+	nodeID string,
+	req protocol.ExecReqPayload,
+	handler hub.TaskHandler,
+) (DispatchedTask, error) {
+	d.mu.Lock()
+	d.dispatched = append(d.dispatched, dispatchedRecord{NodeID: nodeID, Req: req})
+	cancelCh := make(chan struct{})
+	d.active[req.TaskID] = cancelCh
+	fn := d.handlerFn
+	d.mu.Unlock()
+
+	doneCh := make(chan hub.TaskResult, 1)
+	task := &mockTask{doneCh: doneCh}
+
+	go func() {
+		defer func() {
+			d.mu.Lock()
+			delete(d.active, req.TaskID)
+			d.mu.Unlock()
+		}()
+
+		var beh execBehavior
+		if fn != nil {
+			beh = fn(ctx, nodeID, req, handler)
+		} else {
+			beh = execBehavior{
+				chunks: []string{"ok\n"},
+				result: hub.TaskResult{TaskID: req.TaskID, NodeID: nodeID, ExitCode: 0, Status: string(protocol.ExecStatusCompleted), DurationMS: 5},
+			}
+		}
+
+		if beh.block {
+			select {
+			case <-cancelCh:
+				doneCh <- hub.TaskResult{TaskID: req.TaskID, NodeID: nodeID, ExitCode: -1, Status: string(protocol.ExecStatusCanceled)}
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+
+		if beh.delay > 0 {
+			select {
+			case <-time.After(beh.delay):
+			case <-cancelCh:
+				doneCh <- hub.TaskResult{TaskID: req.TaskID, NodeID: nodeID, ExitCode: -1, Status: string(protocol.ExecStatusCanceled)}
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+
+		for i, ch := range beh.chunks {
+			if handler.OnStream != nil {
+				handler.OnStream(protocol.ExecStreamPayload{
+					TaskID: req.TaskID,
+					Seq:    int64(i + 1),
+					Stream: protocol.StreamStdout,
+					Chunk:  ch,
+				})
+			}
+		}
+
+		res := beh.result
+		if res.TaskID == "" {
+			res.TaskID = req.TaskID
+		}
+		if res.NodeID == "" {
+			res.NodeID = nodeID
+		}
+		if res.Status == "" {
+			res.Status = string(protocol.ExecStatusCompleted)
+		}
+		doneCh <- res
+		if handler.OnDone != nil {
+			handler.OnDone(res)
+		}
+	}()
+
+	return task, nil
+}
+
+func (d *mockDispatcher) CancelCommand(ctx context.Context, nodeID, taskID string) error {
+	d.mu.Lock()
+	d.canceled = append(d.canceled, taskID)
+	ch, ok := d.active[taskID]
+	if ok {
+		delete(d.active, taskID)
+	}
+	d.mu.Unlock()
+	if ok {
+		close(ch)
+	}
+	return nil
+}
+
+func (d *mockDispatcher) GetNodeState(nodeID string) (hub.NodeState, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st, ok := d.nodeStates[nodeID]
+	return st, ok
+}
+
+func (d *mockDispatcher) Dispatched() []dispatchedRecord {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]dispatchedRecord, len(d.dispatched))
+	copy(out, d.dispatched)
+	return out
+}
+
+func (d *mockDispatcher) Canceled() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]string, len(d.canceled))
+	copy(out, d.canceled)
+	return out
+}
+
+type fakeClock struct {
+	mu  sync.Mutex
+	cur time.Time
+}
+
+func newFakeClock(t time.Time) *fakeClock {
+	return &fakeClock{cur: t.UTC()}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cur
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.cur = c.cur.Add(d)
+	c.mu.Unlock()
+}
+
+func setupTestStore(t *testing.T) *store.SQLiteStore {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "apis-ai-test.db")
+	st, err := store.OpenSQLite(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite failed: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func toolCallJSON(id, nodeID, cmd, reason string) ToolCall {
+	raw, _ := json.Marshal(ExecuteCommandArgs{
+		NodeID:  nodeID,
+		Command: cmd,
+		Reason:  reason,
+	})
+	return ToolCall{
+		ID:   id,
+		Type: "function",
+		Function: FunctionCall{
+			Name:      ExecuteCommandToolName,
+			Arguments: string(raw),
+		},
+	}
+}
+
+func seedBasicTopology(t *testing.T, st *store.SQLiteStore, disp *mockDispatcher) (sessionID string) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+
+	if err := st.Settings().Set(ctx, &store.Setting{
+		Key:       store.SettingKeyGlobalContext,
+		ValueJSON: `"优先使用中文回复，数据库节点禁止直接杀进程"`,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("set global context: %v", err)
+	}
+
+	relayID := "node_gw"
+	nodes := []*store.Node{
+		{
+			ID:              "node_gw",
+			Name:            "gw-01",
+			SecretHash:      "hash_gw",
+			Status:          store.NodeStatusOnline,
+			ConnectMode:     protocol.ConnectModeDirect,
+			RelayListenAddr: "10.0.0.5:9443",
+			InternalIP:      "10.0.0.5",
+			CreatedAt:       now,
+		},
+		{
+			ID:          "node_app",
+			Name:        "app-01",
+			SecretHash:  "hash_app",
+			Status:      store.NodeStatusOnline,
+			ConnectMode: protocol.ConnectModeDirect,
+			InternalIP:  "10.0.0.10",
+			OSInfo:      "Ubuntu 24.04",
+			TagsJSON:    `["web","prod"]`,
+			NodeContext: "应用日志在 /var/log/nginx/error.log",
+			CreatedAt:   now,
+		},
+		{
+			ID:             "node_db",
+			Name:           "db-01",
+			SecretHash:     "hash_db",
+			Status:         store.NodeStatusOnline,
+			ConnectMode:    protocol.ConnectModeRelay,
+			ViaRelayNodeID: &relayID,
+			InternalIP:     "10.0.1.20",
+			OSInfo:         "Debian 12",
+			TagsJSON:       `["db"]`,
+			NodeContext:    "核心 PostgreSQL 16 实例，严禁直接 kill",
+			CreatedAt:      now,
+		},
+		{
+			ID:          "node_offline",
+			Name:        "cache-01",
+			SecretHash:  "hash_off",
+			Status:      store.NodeStatusOffline,
+			ConnectMode: protocol.ConnectModeDirect,
+			InternalIP:  "10.0.0.30",
+			CreatedAt:   now,
+		},
+	}
+	for _, n := range nodes {
+		if err := st.Nodes().Create(ctx, n); err != nil {
+			t.Fatalf("create node %s: %v", n.ID, err)
+		}
+	}
+
+	disp.SetNodeOnline("node_app", "")
+	disp.SetNodeOnline("node_db", "node_gw")
+	disp.SetNodeStatus("node_offline", store.NodeStatusOffline)
+
+	sessionID = "sess_main"
+	if err := st.Sessions().Create(ctx, &store.Session{
+		ID:        sessionID,
+		Title:     "应用连不上数据库排查",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := st.Sessions().ReplaceNodes(ctx, sessionID, []*store.SessionNode{
+		{SessionID: sessionID, NodeID: "node_app", ColorToken: "blue", AddedAt: now},
+		{SessionID: sessionID, NodeID: "node_db", ColorToken: "purple", AddedAt: now},
+	}); err != nil {
+		t.Fatalf("bind session nodes: %v", err)
+	}
+	return sessionID
+}
+
+// --- E2E Acceptance Test ---
+
+func TestE2E_FullLifecycle_L1_L2_AutoModeL3_StepLimit(t *testing.T) {
+	t.Parallel()
+
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+	clock := newFakeClock(time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC))
+
+	// Configure encrypted LLMProvider so resolveLLMClient exercises AES-256-GCM decryption.
+	masterKey := []byte("0123456789abcdef0123456789abcdef")
+	enc, err := store.NewEncryptor(masterKey)
+	if err != nil {
+		t.Fatalf("NewEncryptor: %v", err)
+	}
+	encKey, err := enc.Encrypt("sk-e2e-test")
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	if err := st.LLMProviders().Create(context.Background(), &store.LLMProvider{
+		ID:              "prov_1",
+		Name:            "MockProvider",
+		BaseURL:         "https://example.invalid/v1",
+		APIKeyEncrypted: encKey,
+		ModelID:         "mock-v1",
+		Temperature:     0.1,
+		MaxToolSteps:    15,
+		IsDefault:       true,
+	}); err != nil {
+		t.Fatalf("create provider: %v", err)
+	}
+
+	// Build a 250-line ANSI log output for Step 1 to verify dual-path truncation end-to-end.
+	var ansi250 strings.Builder
+	for i := 1; i <= 250; i++ {
+		fmt.Fprintf(&ansi250, "\x1b[31m[log-%03d]\x1b[0m nginx worker check\n", i)
+	}
+	raw250 := ansi250.String()
+
+	disp.handlerFn = func(ctx context.Context, nodeID string, req protocol.ExecReqPayload, handler hub.TaskHandler) execBehavior {
+		if strings.Contains(req.Command, "ps aux") {
+			return execBehavior{
+				chunks: []string{raw250},
+				result: hub.TaskResult{ExitCode: 0, Status: string(protocol.ExecStatusCompleted), DurationMS: 12},
+			}
+		}
+		return execBehavior{
+			chunks: []string{"executed: " + req.Command + "\n"},
+			result: hub.TaskResult{ExitCode: 0, Status: string(protocol.ExecStatusCompleted), DurationMS: 15},
+		}
+	}
+
+	llm := &mockLLMClient{}
+	// Step 1: L1 read-only command -> auto-executes.
+	llm.steps = append(llm.steps, func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+		clock.Advance(time.Second)
+		return &ChatResponse{
+			Content:   "先在 app-01 检查 nginx 进程（L1 只读）。",
+			ToolCalls: []ToolCall{toolCallJSON("tc_1", "node_app", "ps aux | grep nginx", "检查 nginx 进程")},
+		}, nil
+	})
+	// Step 2: L2 mutating command -> hangs for human approval.
+	llm.steps = append(llm.steps, func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+		clock.Advance(time.Second)
+		return &ChatResponse{
+			Content:   "尝试重启 nginx（L2 变更）。",
+			ToolCalls: []ToolCall{toolCallJSON("tc_2", "node_app", "systemctl restart nginx", "重启 nginx 服务")},
+		}, nil
+	})
+	// Step 3: After auto-mode enabled, L2 command -> auto-approved!
+	llm.steps = append(llm.steps, func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+		clock.Advance(time.Second)
+		return &ChatResponse{
+			Content:   "重载 nginx 配置（全自动模式下应直接放行 L2）。",
+			ToolCalls: []ToolCall{toolCallJSON("tc_3", "node_app", "systemctl reload nginx", "重载 nginx")},
+		}, nil
+	})
+	// Step 4: Even in auto-mode, L3 red-line command -> MUST STILL BE BLOCKED!
+	llm.steps = append(llm.steps, func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+		clock.Advance(time.Second)
+		return &ChatResponse{
+			Content:   "危险操作测试（L3 红线）。",
+			ToolCalls: []ToolCall{toolCallJSON("tc_4", "node_db", "rm -rf /etc", "清理配置")},
+		}, nil
+	})
+	// Steps 5..15: L1 commands until hitting the 15-step circuit breaker.
+	for step := 5; step <= 15; step++ {
+		s := step
+		llm.steps = append(llm.steps, func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+			clock.Advance(time.Second)
+			return &ChatResponse{
+				ToolCalls: []ToolCall{toolCallJSON(fmt.Sprintf("tc_%d", s), "node_app", "uptime", fmt.Sprintf("第 %d 步检查负载", s))},
+			}, nil
+		})
+	}
+	// Step 16 (reached only if ContinueTurn is called, or SummarizeTurn handles summary).
+	llm.steps = append(llm.steps, func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+		clock.Advance(time.Second)
+		return &ChatResponse{
+			Content: "最终总结：已完成根因定位与处理。",
+		}, nil
+	})
+
+	var (
+		eventsMu sync.Mutex
+		events   []Event
+	)
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:      st,
+		Dispatcher: disp,
+		Guard:      guard.NewDefault(),
+		MasterKey:  masterKey,
+		ClientFactory: func(ctx context.Context, p *store.LLMProvider) (LLMClient, error) {
+			return llm, nil
+		},
+		Now: clock.Now,
+		EventSink: func(ev Event) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator failed: %v", err)
+	}
+	defer orch.Close()
+
+	// Drive human approvals concurrently while RunTurn executes.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	type runOutcome struct {
+		res *RunResult
+		err error
+	}
+	runDone := make(chan runOutcome, 1)
+	approvalCh := make(chan PendingApproval, 8)
+
+	go func() {
+		res, runErr := orch.RunTurn(ctx, sessionID, "app-01 报错连不上 db-01，帮我排查", RunOptions{
+			EventSink: func(ev Event) {
+				if ev.Type == EventApprovalRequired && ev.Approval != nil {
+					approvalCh <- *ev.Approval
+				}
+			},
+		})
+		runDone <- runOutcome{res: res, err: runErr}
+	}()
+
+	// 1) Wait for Step 2 L2 approval (`systemctl restart nginx`).
+	var l2Pending PendingApproval
+	select {
+	case l2Pending = <-approvalCh:
+	case out := <-runDone:
+		t.Fatalf("RunTurn finished early before L2 approval: res=%+v err=%v", out.res, out.err)
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for L2 approval")
+	}
+	if l2Pending.RiskLevel != guard.RiskLevelL2 || l2Pending.Command != "systemctl restart nginx" {
+		t.Fatalf("unexpected L2 pending approval: %+v", l2Pending)
+	}
+
+	// Enable temporary auto-mode BEFORE approving Step 2 so Step 3 (L2) runs in auto-mode.
+	if _, err := orch.EnableAutoMode(ctx, sessionID, 15*time.Minute); err != nil {
+		t.Fatalf("EnableAutoMode failed: %v", err)
+	}
+	if err := orch.SubmitApproval(ctx, ApprovalDecision{
+		TaskID: l2Pending.TaskID,
+		Action: ApprovalActionApprove,
+	}); err != nil {
+		t.Fatalf("SubmitApproval L2 failed: %v", err)
+	}
+
+	// 2) Step 3 L2 (`systemctl reload nginx`) MUST pass automatically without emitting approval_required.
+	//    The next approval_required MUST be Step 4 L3 (`rm -rf /etc`)!
+	var l3Pending PendingApproval
+	select {
+	case l3Pending = <-approvalCh:
+	case out := <-runDone:
+		t.Fatalf("RunTurn finished early before L3 approval: res=%+v err=%v", out.res, out.err)
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for L3 approval")
+	}
+	if l3Pending.RiskLevel != guard.RiskLevelL3 || l3Pending.Command != "rm -rf /etc" {
+		t.Fatalf("expected L3 rm -rf /etc blocked even in auto-mode, got %+v", l3Pending)
+	}
+
+	// Verify L3 CANNOT be approved without ConfirmHighRisk=true.
+	if err := orch.SubmitApproval(ctx, ApprovalDecision{
+		TaskID: l3Pending.TaskID,
+		Action: ApprovalActionApprove,
+	}); !errors.Is(err, ErrL3ConfirmationRequired) {
+		t.Fatalf("expected ErrL3ConfirmationRequired, got %v", err)
+	}
+	// Still pending after rejected attempt.
+	if pending := orch.ListPendingApprovals(sessionID); len(pending) != 1 || pending[0].TaskID != l3Pending.TaskID {
+		t.Fatalf("expected L3 to remain pending, got %+v", pending)
+	}
+
+	// Approve L3 with explicit high-risk confirmation.
+	if err := orch.SubmitApproval(ctx, ApprovalDecision{
+		TaskID:          l3Pending.TaskID,
+		Action:          ApprovalActionApprove,
+		ConfirmHighRisk: true,
+	}); err != nil {
+		t.Fatalf("SubmitApproval L3 with ConfirmHighRisk failed: %v", err)
+	}
+
+	// 3) Wait for 15-step circuit breaker pause.
+	var finalOut runOutcome
+	select {
+	case finalOut = <-runDone:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for 15-step pause")
+	}
+	if finalOut.err != nil {
+		t.Fatalf("RunTurn error: %v", finalOut.err)
+	}
+	if finalOut.res == nil || finalOut.res.Status != RunStatusPausedStepLimit || finalOut.res.StepsUsed != 15 {
+		t.Fatalf("expected paused_step_limit at 15 steps, got %+v", finalOut.res)
+	}
+
+	// Verify Context Injection in Step 1 request.
+	reqs := llm.Requests()
+	if len(reqs) != 15 {
+		t.Fatalf("expected 15 LLM requests, got %d", len(reqs))
+	}
+	sysMsg := reqs[0].Messages[0].Content
+	for _, want := range []string{
+		"优先使用中文回复，数据库节点禁止直接杀进程",
+		"node_app",
+		"app-01",
+		"应用日志在 /var/log/nginx/error.log",
+		"node_db",
+		"db-01",
+		"核心 PostgreSQL 16 实例，严禁直接 kill",
+		"node_gw",
+	} {
+		if !strings.Contains(sysMsg, want) {
+			t.Fatalf("System Prompt missing %q:\n%s", want, sysMsg)
+		}
+	}
+
+	// Verify Step 2 LLM request received sanitized & 80/80 truncated output from Step 1.
+	step2ToolOutput := ""
+	for _, m := range reqs[1].Messages {
+		if m.Role == "tool" && m.ToolCallID == "tc_1" {
+			step2ToolOutput = m.Content
+			break
+		}
+	}
+	if strings.Contains(step2ToolOutput, "\x1b") {
+		t.Fatalf("LLM tool feedback still contained ANSI escapes: %q", step2ToolOutput)
+	}
+	if !strings.Contains(step2ToolOutput, "[... 已省略中间 90 行日志，完整输出已展示给用户 ...]") {
+		t.Fatalf("LLM tool feedback missing 80/80 omission marker: %q", step2ToolOutput)
+	}
+
+	// Verify Audit DB records: Step 1 kept raw ANSI 250 lines; Step 3 recorded TriggerAutoMode; Step 4 recorded RiskLevelL3.
+	execs, err := st.CommandExecutions().ListBySession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("ListBySession executions: %v", err)
+	}
+	if len(execs) != 15 {
+		t.Fatalf("expected 15 CommandExecution audit records, got %d", len(execs))
+	}
+	if execs[0].TriggerType != store.TriggerL1Auto || execs[0].OutputText != raw250 {
+		t.Fatalf("Step 1 audit record mismatch: trigger=%s outputLen=%d wantLen=%d", execs[0].TriggerType, len(execs[0].OutputText), len(raw250))
+	}
+	if execs[1].TriggerType != store.TriggerApproved || execs[1].RiskLevel != store.RiskLevelL2 {
+		t.Fatalf("Step 2 audit record mismatch: %+v", execs[1])
+	}
+	if execs[2].TriggerType != store.TriggerAutoMode || execs[2].RiskLevel != store.RiskLevelL2 || execs[2].FinalCommand != "systemctl reload nginx" {
+		t.Fatalf("Step 3 auto_mode L2 audit record mismatch: %+v", execs[2])
+	}
+	if execs[3].TriggerType != store.TriggerApproved || execs[3].RiskLevel != store.RiskLevelL3 || execs[3].FinalCommand != "rm -rf /etc" {
+		t.Fatalf("Step 4 L3 audit record mismatch: %+v", execs[3])
+	}
+
+	// Verify SummarizeTurn works after hitting the 15-step circuit breaker.
+	sumRes, err := orch.SummarizeTurn(ctx, sessionID, RunOptions{})
+	if err != nil {
+		t.Fatalf("SummarizeTurn failed: %v", err)
+	}
+	if sumRes.Status != RunStatusCompleted || sumRes.FinalContent != "最终总结：已完成根因定位与处理。" {
+		t.Fatalf("unexpected SummarizeTurn result: %+v", sumRes)
+	}
+
+	// Verify EventStepLimitReached was emitted.
+	eventsMu.Lock()
+	hasStepLimit := slices.ContainsFunc(events, func(e Event) bool { return e.Type == EventStepLimitReached })
+	eventsMu.Unlock()
+	if !hasStepLimit {
+		t.Fatalf("expected EventStepLimitReached event")
+	}
+}
+
+func TestOrchestrator_ConcurrentMultiNodeAndOfflineFastFail(t *testing.T) {
+	t.Parallel()
+
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+
+	// Bind the offline node too so all 3 are in session scope.
+	now := time.Now().UTC()
+	if err := st.Sessions().AddNode(context.Background(), &store.SessionNode{
+		SessionID:  sessionID,
+		NodeID:     "node_offline",
+		ColorToken: "slate",
+		AddedAt:    now,
+	}); err != nil {
+		t.Fatalf("AddNode failed: %v", err)
+	}
+
+	// Barrier verifies app-01 and db-01 execute truly concurrently!
+	var arrived atomic.Int32
+	bothStarted := make(chan struct{})
+	disp.handlerFn = func(ctx context.Context, nodeID string, req protocol.ExecReqPayload, handler hub.TaskHandler) execBehavior {
+		if arrived.Add(1) == 2 {
+			close(bothStarted)
+		}
+		select {
+		case <-bothStarted:
+		case <-time.After(3 * time.Second):
+			return execBehavior{
+				result: hub.TaskResult{ExitCode: 1, Status: string(protocol.ExecStatusError), ErrorMsg: "did not run concurrently"},
+			}
+		}
+		return execBehavior{
+			chunks: []string{"host=" + nodeID + "\n"},
+			result: hub.TaskResult{ExitCode: 0, Status: string(protocol.ExecStatusCompleted)},
+		}
+	}
+
+	llm := &mockLLMClient{
+		steps: []scriptStepFn{
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{
+					Content: "并发检查三台节点",
+					ToolCalls: []ToolCall{
+						toolCallJSON("c1", "node_app", "uname -a", "查应用机内核"),
+						toolCallJSON("c2", "node_db", "df -h", "查数据库磁盘"),
+						toolCallJSON("c3", "node_offline", "uptime", "查缓存机负载"),
+					},
+				}, nil
+			},
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{Content: "已汇总并发结果。"}, nil
+			},
+		},
+	}
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:      st,
+		Dispatcher: disp,
+		Guard:      guard.NewDefault(),
+		LLMClient:  llm,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	res, err := orch.RunTurn(context.Background(), sessionID, "联查三台机器", RunOptions{})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.Status != RunStatusCompleted || res.StepsUsed != 1 {
+		t.Fatalf("unexpected RunResult: %+v", res)
+	}
+
+	reqs := llm.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(reqs))
+	}
+	toolResults := map[string]string{}
+	for _, m := range reqs[1].Messages {
+		if m.Role == "tool" {
+			toolResults[m.ToolCallID] = m.Content
+		}
+	}
+	if !strings.Contains(toolResults["c1"], "host=node_app") || !strings.Contains(toolResults["c2"], "host=node_db") {
+		t.Fatalf("concurrent outputs missing: %+v", toolResults)
+	}
+	if !strings.Contains(toolResults["c3"], "离线") {
+		t.Fatalf("expected offline node fast-fail message, got %q", toolResults["c3"])
+	}
+}
+
+func TestOrchestrator_L2Modify_RejectWithReason_AndBatchSkipL3(t *testing.T) {
+	t.Parallel()
+
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+
+	llm := &mockLLMClient{
+		steps: []scriptStepFn{
+			// Round 1: emits 1 L2 (will modify), 1 L2 (will reject), 1 L3 (will batch-approve skip then confirm).
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{
+					ToolCalls: []ToolCall{
+						toolCallJSON("c_mod", "node_app", "systemctl restart nginx", "重启 nginx"),
+						toolCallJSON("c_rej", "node_db", "systemctl restart postgresql", "重启数据库"),
+						toolCallJSON("c_l3", "node_app", "reboot", "重启机器"),
+					},
+				}, nil
+			},
+			// Round 2: LLM receives modification notice, rejection reason, and L3 output.
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{Content: "已按人工修改和拒绝理由完成处理。"}, nil
+			},
+		},
+	}
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:      st,
+		Dispatcher: disp,
+		Guard:      guard.NewDefault(),
+		LLMClient:  llm,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	approvalCh := make(chan PendingApproval, 4)
+	doneCh := make(chan error, 1)
+	go func() {
+		_, runErr := orch.RunTurn(ctx, sessionID, "处理服务异常", RunOptions{
+			EventSink: func(ev Event) {
+				if ev.Type == EventApprovalRequired && ev.Approval != nil {
+					approvalCh <- *ev.Approval
+				}
+			},
+		})
+		doneCh <- runErr
+	}()
+
+	pendingByTC := map[string]PendingApproval{}
+	for len(pendingByTC) < 3 {
+		select {
+		case p := <-approvalCh:
+			pendingByTC[p.ToolCallID] = p
+		case err := <-doneCh:
+			t.Fatalf("RunTurn exited unexpectedly: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for 3 approvals")
+		}
+	}
+
+	// Modifying an L2 command into an L3 command without ConfirmHighRisk must be rejected.
+	if err := orch.SubmitApproval(ctx, ApprovalDecision{
+		TaskID:          pendingByTC["c_mod"].TaskID,
+		Action:          ApprovalActionModify,
+		ModifiedCommand: "rm -rf /",
+	}); !errors.Is(err, ErrL3ConfirmationRequired) {
+		t.Fatalf("expected ErrL3ConfirmationRequired when modifying to L3, got %v", err)
+	}
+
+	// Valid modify: restart -> reload.
+	if err := orch.SubmitApproval(ctx, ApprovalDecision{
+		TaskID:          pendingByTC["c_mod"].TaskID,
+		Action:          ApprovalActionModify,
+		ModifiedCommand: "systemctl reload nginx",
+	}); err != nil {
+		t.Fatalf("SubmitApproval modify failed: %v", err)
+	}
+
+	// Reject c_rej with reason.
+	if err := orch.SubmitApproval(ctx, ApprovalDecision{
+		TaskID:       pendingByTC["c_rej"].TaskID,
+		Action:       ApprovalActionReject,
+		RejectReason: "别重启数据库，先改用 reload",
+	}); err != nil {
+		t.Fatalf("SubmitApproval reject failed: %v", err)
+	}
+
+	// Batch approve remaining pending items: must skip L3!
+	applied, skippedL3, err := orch.SubmitBatchApproval(ctx, sessionID, ApprovalActionApprove, "")
+	if err != nil {
+		t.Fatalf("SubmitBatchApproval failed: %v", err)
+	}
+	if len(applied) != 0 || len(skippedL3) != 1 || skippedL3[0] != pendingByTC["c_l3"].TaskID {
+		t.Fatalf("expected batch approve to skip L3 %s, got applied=%v skipped=%v", pendingByTC["c_l3"].TaskID, applied, skippedL3)
+	}
+
+	// Confirm L3 individually.
+	if err := orch.SubmitApproval(ctx, ApprovalDecision{
+		TaskID:          pendingByTC["c_l3"].TaskID,
+		Action:          ApprovalActionApprove,
+		ConfirmHighRisk: true,
+	}); err != nil {
+		t.Fatalf("SubmitApproval L3 failed: %v", err)
+	}
+
+	if err := <-doneCh; err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+
+	// Verify LLM round 2 received modification note + reject reason.
+	reqs := llm.Requests()
+	toolMsgs := map[string]string{}
+	for _, m := range reqs[1].Messages {
+		if m.Role == "tool" {
+			toolMsgs[m.ToolCallID] = m.Content
+		}
+	}
+	if !strings.Contains(toolMsgs["c_mod"], "systemctl reload nginx") || !strings.Contains(toolMsgs["c_mod"], "修改") {
+		t.Fatalf("expected modified command notice in c_mod tool msg, got %q", toolMsgs["c_mod"])
+	}
+	if !strings.Contains(toolMsgs["c_rej"], "别重启数据库，先改用 reload") {
+		t.Fatalf("expected reject reason in c_rej tool msg, got %q", toolMsgs["c_rej"])
+	}
+
+	// Verify audit rows.
+	execs, err := st.CommandExecutions().ListBySession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("ListBySession: %v", err)
+	}
+	byID := map[string]*store.CommandExecution{}
+	for _, e := range execs {
+		byID[e.ID] = e
+	}
+	modExec := byID[pendingByTC["c_mod"].TaskID]
+	if modExec.TriggerType != store.TriggerModified || modExec.OriginalCommand != "systemctl restart nginx" || modExec.FinalCommand != "systemctl reload nginx" {
+		t.Fatalf("unexpected modified execution record: %+v", modExec)
+	}
+	rejExec := byID[pendingByTC["c_rej"].TaskID]
+	if rejExec.TriggerType != store.TriggerRejected || rejExec.Status != "rejected" || rejExec.RejectReason != "别重启数据库，先改用 reload" {
+		t.Fatalf("unexpected rejected execution record: %+v", rejExec)
+	}
+}
+
+func TestOrchestrator_AutoModeSessionIsolationAndExpiry(t *testing.T) {
+	t.Parallel()
+
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionA := seedBasicTopology(t, st, disp)
+
+	// Create Session B scoped to the same node_app.
+	now := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+	sessionB := "sess_isolated"
+	if err := st.Sessions().Create(context.Background(), &store.Session{
+		ID:        sessionB,
+		Title:     "隔离会话 B",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create sessionB: %v", err)
+	}
+	if err := st.Sessions().AddNode(context.Background(), &store.SessionNode{
+		SessionID:  sessionB,
+		NodeID:     "node_app",
+		ColorToken: "blue",
+		AddedAt:    now,
+	}); err != nil {
+		t.Fatalf("bind node to sessionB: %v", err)
+	}
+
+	clock := newFakeClock(now)
+	var expiredEvents atomic.Int32
+
+	llm := &mockLLMClient{
+		steps: []scriptStepFn{
+			// Turn 1 (Session B): L2 must still require approval even though Session A has auto-mode.
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{ToolCalls: []ToolCall{toolCallJSON("b1", "node_app", "systemctl restart nginx", "B test")}}, nil
+			},
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{Content: "B done"}, nil
+			},
+			// Turn 2 (Session A after clock expires): L2 must now require approval again!
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{ToolCalls: []ToolCall{toolCallJSON("a1", "node_app", "systemctl restart nginx", "A expired test")}}, nil
+			},
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{Content: "A done"}, nil
+			},
+		},
+	}
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:      st,
+		Dispatcher: disp,
+		Guard:      guard.NewDefault(),
+		LLMClient:  llm,
+		Now:        clock.Now,
+		EventSink: func(ev Event) {
+			if ev.Type == EventAutoModeExpired {
+				expiredEvents.Add(1)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Enable auto-mode ONLY on Session A for 15 minutes.
+	if _, err := orch.EnableAutoMode(ctx, sessionA, 15*time.Minute); err != nil {
+		t.Fatalf("EnableAutoMode: %v", err)
+	}
+
+	// Run Session B: L2 must trigger approval_required!
+	approveFromSink := func(sessID string) {
+		approvalCh := make(chan PendingApproval, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			_, runErr := orch.RunTurn(ctx, sessID, "restart nginx", RunOptions{
+				EventSink: func(ev Event) {
+					if ev.Type == EventApprovalRequired && ev.Approval != nil {
+						approvalCh <- *ev.Approval
+					}
+				},
+			})
+			errCh <- runErr
+		}()
+
+		select {
+		case p := <-approvalCh:
+			if err := orch.SubmitApproval(ctx, ApprovalDecision{TaskID: p.TaskID, Action: ApprovalActionApprove}); err != nil {
+				t.Fatalf("SubmitApproval: %v", err)
+			}
+		case runErr := <-errCh:
+			t.Fatalf("expected approval_required for %s, but RunTurn finished with err=%v", sessID, runErr)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for approval in %s", sessID)
+		}
+
+		if runErr := <-errCh; runErr != nil {
+			t.Fatalf("RunTurn %s failed: %v", sessID, runErr)
+		}
+	}
+
+	approveFromSink(sessionB)
+
+	// Advance fake clock 16 minutes -> Session A auto-mode expires.
+	clock.Advance(16 * time.Minute)
+	approveFromSink(sessionA)
+
+	if expiredEvents.Load() != 1 {
+		t.Fatalf("expected 1 EventAutoModeExpired, got %d", expiredEvents.Load())
+	}
+	sessARec, err := st.Sessions().GetByID(ctx, sessionA)
+	if err != nil {
+		t.Fatalf("GetByID sessionA: %v", err)
+	}
+	if sessARec.AutoModeUntil != nil {
+		t.Fatalf("expected AutoModeUntil cleared after expiry, got %v", sessARec.AutoModeUntil)
+	}
+}
+
+func TestOrchestrator_OneClickAbort_AndConnectionLost(t *testing.T) {
+	t.Parallel()
+
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+
+	// Part 1: One-click Abort while a command is running on Hub.
+	startedCh := make(chan string, 1)
+	disp.handlerFn = func(ctx context.Context, nodeID string, req protocol.ExecReqPayload, handler hub.TaskHandler) execBehavior {
+		select {
+		case startedCh <- req.TaskID:
+		default:
+		}
+		return execBehavior{block: true}
+	}
+
+	llmAbort := &mockLLMClient{
+		steps: []scriptStepFn{
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{
+					ToolCalls: []ToolCall{toolCallJSON("tc_hang", "node_app", "ping -c 100 127.0.0.1", "长时间测试")},
+				}, nil
+			},
+		},
+	}
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:      st,
+		Dispatcher: disp,
+		Guard:      guard.NewDefault(),
+		LLMClient:  llmAbort,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	type out struct {
+		res *RunResult
+		err error
+	}
+	outCh := make(chan out, 1)
+	go func() {
+		r, e := orch.RunTurn(ctx, sessionID, "ping test", RunOptions{})
+		outCh <- out{res: r, err: e}
+	}()
+
+	var runningTaskID string
+	select {
+	case runningTaskID = <-startedCh:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for task dispatch")
+	}
+
+	if err := orch.AbortSession(ctx, sessionID); err != nil {
+		t.Fatalf("AbortSession failed: %v", err)
+	}
+
+	res := <-outCh
+	if !errors.Is(res.err, ErrAborted) || res.res == nil || res.res.Status != RunStatusAborted {
+		t.Fatalf("expected ErrAborted & RunStatusAborted, got res=%+v err=%v", res.res, res.err)
+	}
+	if !slices.Contains(disp.Canceled(), runningTaskID) {
+		t.Fatalf("expected CancelCommand called for %s, got %v", runningTaskID, disp.Canceled())
+	}
+
+	// Part 2: CONNECTION_LOST warning injected into LLM context.
+	disp2 := newMockDispatcher()
+	disp2.SetNodeOnline("node_app", "")
+	disp2.handlerFn = func(ctx context.Context, nodeID string, req protocol.ExecReqPayload, handler hub.TaskHandler) execBehavior {
+		return execBehavior{
+			result: hub.TaskResult{
+				ExitCode: -1,
+				Status:   protocol.TaskStatusConnectionLost,
+				ErrorMsg: hub.ConnectionLostWarning,
+			},
+		}
+	}
+
+	llmLost := &mockLLMClient{
+		steps: []scriptStepFn{
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{
+					ToolCalls: []ToolCall{toolCallJSON("tc_lost", "node_app", "df -h", "查磁盘")},
+				}, nil
+			},
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{Content: "节点已断联。"}, nil
+			},
+		},
+	}
+
+	orch2, err := NewOrchestrator(OrchestratorConfig{
+		Store:      st,
+		Dispatcher: disp2,
+		Guard:      guard.NewDefault(),
+		LLMClient:  llmLost,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator2: %v", err)
+	}
+	defer orch2.Close()
+
+	if _, err := orch2.RunTurn(ctx, sessionID, "check disk", RunOptions{}); err != nil {
+		t.Fatalf("RunTurn connection lost failed: %v", err)
+	}
+	reqs2 := llmLost.Requests()
+	if len(reqs2) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(reqs2))
+	}
+	foundWarning := false
+	for _, m := range reqs2[1].Messages {
+		if m.Role == "tool" && strings.Contains(m.Content, hub.ConnectionLostWarning) {
+			foundWarning = true
+		}
+	}
+	if !foundWarning {
+		t.Fatalf("expected ConnectionLostWarning in LLM tool message")
+	}
+}
+
+type customGuardMock struct{}
+
+func (customGuardMock) Evaluate(command string) guard.Result {
+	if strings.HasPrefix(command, "custom-ro") {
+		return guard.Result{Level: guard.RiskLevelL1, RuleID: guard.RuleL1CustomAllowlist}
+	}
+	return guard.Result{Level: guard.RiskLevelL3, RuleID: guard.RuleL3SystemPower, Reason: "blocked by mock"}
+}
+
+func TestOrchestrator_DecoupledGuardInterface(t *testing.T) {
+	t.Parallel()
+
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+
+	llm := &mockLLMClient{
+		steps: []scriptStepFn{
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{
+					ToolCalls: []ToolCall{toolCallJSON("tc_custom", "node_app", "custom-ro --status", "自定义只读")},
+				}, nil
+			},
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{Content: "ok"}, nil
+			},
+		},
+	}
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:      st,
+		Dispatcher: disp,
+		Guard:      customGuardMock{},
+		LLMClient:  llm,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	res, err := orch.RunTurn(context.Background(), sessionID, "run custom ro", RunOptions{})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.Status != RunStatusCompleted || len(disp.Dispatched()) != 1 {
+		t.Fatalf("expected custom L1 command to auto-dispatch, got res=%+v dispatched=%d", res, len(disp.Dispatched()))
+	}
+}
