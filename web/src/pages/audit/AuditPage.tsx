@@ -1,0 +1,818 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  FileSearch,
+  Filter,
+  GitCompareArrows,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Server,
+  ShieldAlert,
+  Timer,
+  XCircle,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  api,
+  APIError,
+  type AuditQuery,
+  type CommandExecutionDTO,
+  type NodeDTO,
+  type TriggerType,
+} from "@/lib/api";
+import {
+  getNodeColorCapsule,
+  getRiskMeta,
+  type RiskLevel,
+} from "@/lib/semantics";
+import { cn } from "@/lib/utils";
+import { ExecutionSnapshotDrawer } from "./ExecutionSnapshotDrawer";
+import {
+  EXIT_STATUS_OPTIONS,
+  formatAuditShortTime,
+  formatAuditTimestamp,
+  formatDurationMs,
+  getExecutionOutcomeMeta,
+  getTriggerMeta,
+  isCommandModified,
+  matchesExitStatusFilter,
+  resolveTimeRangeBounds,
+  TIME_RANGE_OPTIONS,
+  TRIGGER_TYPE_OPTIONS,
+  type ExitStatusFilter,
+  type TimeRangePreset,
+} from "./auditUtils";
+
+const PAGE_SIZE = 20;
+const CLIENT_FILTER_FETCH_LIMIT = 200;
+
+export function AuditPage() {
+  // Filter state
+  const [timePreset, setTimePreset] = useState<TimeRangePreset>("all");
+  const [customFrom, setCustomFrom] = useState("");
+  const [customTo, setCustomTo] = useState("");
+  const [nodeId, setNodeId] = useState("");
+  const [triggerType, setTriggerType] = useState<TriggerType | "">("");
+  const [exitStatus, setExitStatus] = useState<ExitStatusFilter>("");
+  const [riskLevel, setRiskLevel] = useState<RiskLevel | "">("");
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [page, setPage] = useState(0);
+
+  // Data state
+  const [nodes, setNodes] = useState<NodeDTO[]>([]);
+  const [items, setItems] = useState<CommandExecutionDTO[]>([]);
+  const [hasNextPage, setHasNextPage] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  // Snapshot drawer state
+  const [selectedItem, setSelectedItem] = useState<CommandExecutionDTO | null>(
+    null
+  );
+
+  // Debounce keyword search
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchInput.trim());
+      setPage(0);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  // Load nodes for target node selector & capsule resolution
+  useEffect(() => {
+    const controller = new AbortController();
+    api.nodes
+      .list(undefined, controller.signal)
+      .then((res) => {
+        setNodes(res.nodes ?? []);
+      })
+      .catch(() => {
+        // Non-blocking: audit log table can still render raw node_id if nodes API fails.
+      });
+    return () => controller.abort();
+  }, []);
+
+  const nodesMap = useMemo(() => {
+    const map: Record<string, NodeDTO> = {};
+    for (const node of nodes) {
+      map[node.id] = node;
+    }
+    return map;
+  }, [nodes]);
+
+  const hasActiveFilters = Boolean(
+    timePreset !== "all" ||
+      nodeId ||
+      triggerType ||
+      exitStatus ||
+      riskLevel ||
+      debouncedQuery
+  );
+
+  const needsClientExitFilter =
+    exitStatus === "success" || exitStatus === "failed";
+
+  // Fetch audit list whenever filters / pagination change
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+
+    const bounds = resolveTimeRangeBounds(timePreset, customFrom, customTo);
+
+    const query: AuditQuery = {
+      node_id: nodeId || undefined,
+      trigger_type: triggerType || undefined,
+      risk_level: riskLevel || undefined,
+      q: debouncedQuery || undefined,
+      from: bounds.from,
+      to: bounds.to,
+    };
+
+    if (exitStatus === "rejected") {
+      query.status = "rejected";
+    } else if (exitStatus === "running") {
+      query.status = "running";
+    }
+
+    if (needsClientExitFilter) {
+      query.limit = CLIENT_FILTER_FETCH_LIMIT;
+      query.offset = 0;
+    } else {
+      // Request one extra row to deterministically know whether a next page exists.
+      query.limit = PAGE_SIZE + 1;
+      query.offset = page * PAGE_SIZE;
+    }
+
+    api.audit
+      .list(query, controller.signal)
+      .then((res) => {
+        const raw = res.items ?? [];
+        if (needsClientExitFilter) {
+          const filtered = raw.filter((item) =>
+            matchesExitStatusFilter(item, exitStatus)
+          );
+          const start = page * PAGE_SIZE;
+          const sliced = filtered.slice(start, start + PAGE_SIZE);
+          setItems(sliced);
+          setHasNextPage(filtered.length > start + PAGE_SIZE);
+        } else {
+          setHasNextPage(raw.length > PAGE_SIZE);
+          setItems(raw.slice(0, PAGE_SIZE));
+        }
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        setError(
+          err instanceof APIError
+            ? err.message
+            : "加载审计日志失败，请检查网络连接"
+        );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [
+    timePreset,
+    customFrom,
+    customTo,
+    nodeId,
+    triggerType,
+    exitStatus,
+    riskLevel,
+    debouncedQuery,
+    page,
+    needsClientExitFilter,
+    refreshTick,
+  ]);
+
+  const handleResetFilters = useCallback(() => {
+    setTimePreset("all");
+    setCustomFrom("");
+    setCustomTo("");
+    setNodeId("");
+    setTriggerType("");
+    setExitStatus("");
+    setRiskLevel("");
+    setSearchInput("");
+    setDebouncedQuery("");
+    setPage(0);
+  }, []);
+
+  const handleSearchSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    setDebouncedQuery(searchInput.trim());
+    setPage(0);
+  };
+
+  const rangeStart = items.length === 0 ? 0 : page * PAGE_SIZE + 1;
+  const rangeEnd = page * PAGE_SIZE + items.length;
+
+  return (
+    <div
+      data-testid="audit-page"
+      className="mx-auto flex w-full max-w-[1440px] flex-col gap-5 px-4 py-5 sm:px-6 lg:px-8"
+    >
+      {/* Page Header */}
+      <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight text-foreground sm:text-2xl">
+            审计日志
+          </h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            全量追踪节点命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {hasActiveFilters && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleResetFilters}
+              data-testid="audit-reset-filters"
+              className="min-h-[44px] gap-1.5 md:min-h-[36px]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>重置筛选</span>
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setRefreshTick((t) => t + 1)}
+            disabled={loading}
+            data-testid="audit-refresh"
+            className="min-h-[44px] gap-1.5 md:min-h-[36px]"
+          >
+            <RefreshCw
+              className={cn("h-3.5 w-3.5", loading && "animate-spin")}
+            />
+            <span>刷新</span>
+          </Button>
+        </div>
+      </header>
+
+      {/* Multi-Dimensional Filter Bar */}
+      <section
+        aria-label="审计日志筛选栏"
+        className="space-y-3 rounded-xl border border-border bg-card p-3.5 shadow-sm sm:p-4"
+      >
+        {/* Row 1: Time Preset Pills + Keyword Search */}
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
+              <Clock className="h-3.5 w-3.5" />
+              时间范围
+            </span>
+            {TIME_RANGE_OPTIONS.map((opt) => {
+              const active = timePreset === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => {
+                    setTimePreset(opt.value);
+                    setPage(0);
+                  }}
+                  data-testid={`audit-time-${opt.value}`}
+                  className={cn(
+                    "min-h-[44px] rounded-md border px-2.5 text-xs font-medium transition-colors md:min-h-[32px]",
+                    active
+                      ? "border-primary/50 bg-primary/15 text-primary dark:text-blue-300"
+                      : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                  )}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <form
+            onSubmit={handleSearchSubmit}
+            className="relative flex w-full items-center lg:w-80"
+          >
+            <Search
+              className="pointer-events-none absolute left-3 h-4 w-4 text-muted-foreground"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="全文检索命令关键词..."
+              aria-label="全文检索命令关键词"
+              data-testid="audit-search-input"
+              className="h-11 w-full rounded-lg border border-input bg-background pl-9 pr-3 font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+            />
+          </form>
+        </div>
+
+        {/* Custom Time Range Inputs */}
+        {timePreset === "custom" && (
+          <div className="grid grid-cols-1 gap-3 rounded-lg border border-border/70 bg-background/60 p-3 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+              <span>开始时间</span>
+              <input
+                type="datetime-local"
+                value={customFrom}
+                onChange={(e) => {
+                  setCustomFrom(e.target.value);
+                  setPage(0);
+                }}
+                data-testid="audit-custom-from"
+                className="h-11 rounded-md border border-input bg-background px-3 font-mono text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+              <span>结束时间</span>
+              <input
+                type="datetime-local"
+                value={customTo}
+                onChange={(e) => {
+                  setCustomTo(e.target.value);
+                  setPage(0);
+                }}
+                data-testid="audit-custom-to"
+                className="h-11 rounded-md border border-input bg-background px-3 font-mono text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+              />
+            </label>
+          </div>
+        )}
+
+        {/* Row 2: Target Node, Trigger Type, Exit Status, Risk Level */}
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          <label className="flex flex-col gap-1">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+              <Server className="h-3 w-3" />
+              目标节点
+            </span>
+            <select
+              value={nodeId}
+              onChange={(e) => {
+                setNodeId(e.target.value);
+                setPage(0);
+              }}
+              aria-label="筛选目标节点"
+              data-testid="audit-filter-node"
+              className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+            >
+              <option value="">全部节点</option>
+              {nodes.map((n) => (
+                <option key={n.id} value={n.id}>
+                  {n.name} ({n.id})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+              <Filter className="h-3 w-3" />
+              触发方式
+            </span>
+            <select
+              value={triggerType}
+              onChange={(e) => {
+                setTriggerType(e.target.value as TriggerType | "");
+                setPage(0);
+              }}
+              aria-label="筛选触发方式"
+              data-testid="audit-filter-trigger"
+              className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+            >
+              {TRIGGER_TYPE_OPTIONS.map((opt) => (
+                <option key={opt.value || "all"} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+              <Timer className="h-3 w-3" />
+              退出状态
+            </span>
+            <select
+              value={exitStatus}
+              onChange={(e) => {
+                setExitStatus(e.target.value as ExitStatusFilter);
+                setPage(0);
+              }}
+              aria-label="筛选退出状态"
+              data-testid="audit-filter-status"
+              className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+            >
+              {EXIT_STATUS_OPTIONS.map((opt) => (
+                <option key={opt.value || "all"} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+              <ShieldAlert className="h-3 w-3" />
+              风险等级
+            </span>
+            <select
+              value={riskLevel}
+              onChange={(e) => {
+                setRiskLevel(e.target.value as RiskLevel | "");
+                setPage(0);
+              }}
+              aria-label="筛选风险等级"
+              data-testid="audit-filter-risk"
+              className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+            >
+              <option value="">全部风险等级</option>
+              <option value="L1">L1 只读</option>
+              <option value="L2">L2 变更</option>
+              <option value="L3">L3 红线</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      {/* Error State */}
+      {error && (
+        <div
+          role="alert"
+          className="flex flex-col items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-300 sm:flex-row sm:items-center"
+        >
+          <div className="flex items-center gap-2.5">
+            <XCircle className="h-5 w-5 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setRefreshTick((t) => t + 1)}
+            className="min-h-[44px] border-rose-500/40 md:min-h-[34px]"
+          >
+            重试加载
+          </Button>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <section className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+        {loading && items.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-3 py-16 text-sm text-muted-foreground">
+            <Loader2 className="h-6 w-6 animate-spin text-primary" />
+            <span>正在加载审计记录...</span>
+          </div>
+        ) : items.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-3 px-4 py-16 text-center">
+            <div className="flex h-12 w-12 items-center justify-center rounded-full border border-border bg-muted/40 text-muted-foreground">
+              <FileSearch className="h-6 w-6" />
+            </div>
+            <div>
+              <p className="text-sm font-medium text-foreground">
+                暂无匹配的命令审计记录
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {hasActiveFilters
+                  ? "请尝试放宽时间范围、节点或关键词筛选条件"
+                  : "当你在 AI 排障工作台执行或审批命令后，系统将自动记录完整快照"}
+              </p>
+            </div>
+            {hasActiveFilters && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleResetFilters}
+                className="mt-1 min-h-[44px] md:min-h-[36px]"
+              >
+                清空所有筛选条件
+              </Button>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* Desktop Table (>= 768px) */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-border bg-muted/35 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    <th className="whitespace-nowrap px-4 py-3">时间</th>
+                    <th className="whitespace-nowrap px-4 py-3">目标节点</th>
+                    <th className="px-4 py-3">命令摘要</th>
+                    <th className="whitespace-nowrap px-4 py-3">风险</th>
+                    <th className="whitespace-nowrap px-4 py-3">触发方式</th>
+                    <th className="whitespace-nowrap px-4 py-3 text-right">
+                      耗时
+                    </th>
+                    <th className="whitespace-nowrap px-4 py-3 text-right">
+                      结果 / Exit Code
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/70">
+                  {items.map((item) => {
+                    const nodeInfo = nodesMap[item.node_id];
+                    const nodeName = nodeInfo?.name || item.node_id;
+                    const capsule = getNodeColorCapsule(
+                      undefined,
+                      item.node_id,
+                      nodeInfo?.status
+                    );
+                    const riskMeta = getRiskMeta(item.risk_level);
+                    const triggerMeta = getTriggerMeta(item.trigger_type);
+                    const outcomeMeta = getExecutionOutcomeMeta(item);
+                    const cmdSummary =
+                      item.final_command || item.original_command || "";
+                    const modified = isCommandModified(item);
+
+                    return (
+                      <tr
+                        key={item.id}
+                        tabIndex={0}
+                        onClick={() => setSelectedItem(item)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setSelectedItem(item);
+                          }
+                        }}
+                        data-testid={`audit-row-${item.id}`}
+                        className="cursor-pointer transition-colors hover:bg-accent/50 focus-visible:bg-accent/60 focus-visible:outline-none"
+                      >
+                        <td
+                          className="whitespace-nowrap px-4 py-3 font-mono text-muted-foreground"
+                          title={formatAuditTimestamp(item.created_at)}
+                        >
+                          {formatAuditShortTime(item.created_at)}
+                        </td>
+
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
+                              capsule.pill
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                "h-1.5 w-1.5 rounded-full",
+                                capsule.dot
+                              )}
+                            />
+                            <span className="max-w-[140px] truncate">
+                              {nodeName}
+                            </span>
+                          </span>
+                        </td>
+
+                        <td className="max-w-[360px] px-4 py-3">
+                          <div className="flex items-center gap-2">
+                            <code
+                              title={cmdSummary}
+                              className="block truncate rounded bg-slate-950/60 px-2 py-1 font-mono text-[12px] text-foreground dark:bg-slate-950/90 dark:text-slate-100"
+                            >
+                              {cmdSummary || "(空命令)"}
+                            </code>
+                            {modified && (
+                              <span
+                                title="已修改原建议命令，点击查看 Diff"
+                                className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400"
+                              >
+                                <GitCompareArrows className="h-3 w-3" />
+                                Diff
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <span
+                            className={cn(
+                              "inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold",
+                              riskMeta.style.badge
+                            )}
+                          >
+                            {riskMeta.level}
+                          </span>
+                        </td>
+
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <span
+                            className={cn(
+                              "inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium",
+                              triggerMeta.style.badge
+                            )}
+                          >
+                            {triggerMeta.badgeLabel}
+                          </span>
+                        </td>
+
+                        <td className="whitespace-nowrap px-4 py-3 text-right font-mono text-muted-foreground">
+                          {formatDurationMs(item.duration_ms)}
+                        </td>
+
+                        <td className="whitespace-nowrap px-4 py-3 text-right">
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold",
+                              outcomeMeta.style.badge
+                            )}
+                          >
+                            {outcomeMeta.isRunning && (
+                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-400" />
+                            )}
+                            {outcomeMeta.label}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Card List (< 768px) */}
+            <div className="divide-y divide-border md:hidden">
+              {items.map((item) => {
+                const nodeInfo = nodesMap[item.node_id];
+                const nodeName = nodeInfo?.name || item.node_id;
+                const capsule = getNodeColorCapsule(
+                  undefined,
+                  item.node_id,
+                  nodeInfo?.status
+                );
+                const riskMeta = getRiskMeta(item.risk_level);
+                const triggerMeta = getTriggerMeta(item.trigger_type);
+                const outcomeMeta = getExecutionOutcomeMeta(item);
+                const cmdSummary =
+                  item.final_command || item.original_command || "";
+                const modified = isCommandModified(item);
+
+                return (
+                  <div
+                    key={item.id}
+                    data-testid={`audit-card-${item.id}`}
+                    className="space-y-2.5 p-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium",
+                          capsule.pill
+                        )}
+                      >
+                        <span
+                          className={cn("h-2 w-2 rounded-full", capsule.dot)}
+                        />
+                        <span className="max-w-[160px] truncate">
+                          {nodeName}
+                        </span>
+                      </span>
+
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-xs font-semibold",
+                          outcomeMeta.style.badge
+                        )}
+                      >
+                        {outcomeMeta.label}
+                      </span>
+                    </div>
+
+                    {/* Independently horizontally scrollable command block on mobile */}
+                    <div className="apis-terminal-scroll overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100">
+                      <pre className="whitespace-pre">
+                        {cmdSummary || "(空命令)"}
+                      </pre>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={cn(
+                          "inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold",
+                          riskMeta.style.badge
+                        )}
+                      >
+                        {riskMeta.shortLabel}
+                      </span>
+                      <span
+                        className={cn(
+                          "inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium",
+                          triggerMeta.style.badge
+                        )}
+                      >
+                        {triggerMeta.badgeLabel}
+                      </span>
+                      {modified && (
+                        <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-400">
+                          <GitCompareArrows className="h-3 w-3" />
+                          含 Diff
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
+                      <div className="flex items-center gap-3 font-mono">
+                        <span>{formatAuditShortTime(item.created_at)}</span>
+                        <span>{formatDurationMs(item.duration_ms)}</span>
+                      </div>
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setSelectedItem(item)}
+                        className="min-h-[44px] px-3.5 text-xs"
+                      >
+                        查看快照
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        {/* Pagination Footer */}
+        <div className="flex flex-col items-center justify-between gap-3 border-t border-border bg-muted/20 px-4 py-3 sm:flex-row">
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <span>
+              第 <strong className="font-mono text-foreground">{page + 1}</strong>{" "}
+              页
+              {items.length > 0 && (
+                <>
+                  {" "}
+                  · 显示{" "}
+                  <span className="font-mono text-foreground">
+                    {rangeStart}–{rangeEnd}
+                  </span>{" "}
+                  条
+                </>
+              )}
+            </span>
+            {loading && items.length > 0 && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+            )}
+          </div>
+
+          <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={page === 0 || loading}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              data-testid="audit-prev-page"
+              className="min-h-[44px] flex-1 gap-1 sm:flex-initial md:min-h-[34px]"
+            >
+              <ChevronLeft className="h-4 w-4" />
+              <span>上一页</span>
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!hasNextPage || loading}
+              onClick={() => setPage((p) => p + 1)}
+              data-testid="audit-next-page"
+              className="min-h-[44px] flex-1 gap-1 sm:flex-initial md:min-h-[34px]"
+            >
+              <span>下一页</span>
+              <ChevronRight className="h-4 w-4" />
+            </Button>
+          </div>
+        </div>
+      </section>
+
+      {/* Execution Snapshot Slide-Over Drawer */}
+      <ExecutionSnapshotDrawer
+        executionId={selectedItem?.id ?? null}
+        initialItem={selectedItem}
+        nodesMap={nodesMap}
+        onClose={() => setSelectedItem(null)}
+      />
+    </div>
+  );
+}
+
+export default AuditPage;

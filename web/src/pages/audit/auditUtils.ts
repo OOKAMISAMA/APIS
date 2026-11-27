@@ -1,0 +1,558 @@
+import {
+  SEMANTIC_STYLES,
+  type SemanticTone,
+  type SemanticToneStyle,
+} from "@/lib/semantics";
+import type { CommandExecutionDTO, TriggerType } from "@/lib/api";
+
+// ============================================================================
+// Time Range Presets & Formatting
+// ============================================================================
+
+export type TimeRangePreset = "all" | "1h" | "24h" | "7d" | "30d" | "custom";
+
+export interface TimeRangeOption {
+  value: TimeRangePreset;
+  label: string;
+}
+
+export const TIME_RANGE_OPTIONS: TimeRangeOption[] = [
+  { value: "all", label: "全部时间" },
+  { value: "1h", label: "近 1 小时" },
+  { value: "24h", label: "近 24 小时" },
+  { value: "7d", label: "近 7 天" },
+  { value: "30d", label: "近 30 天" },
+  { value: "custom", label: "自定义" },
+];
+
+export function resolveTimeRangeBounds(
+  preset: TimeRangePreset,
+  customFrom: string,
+  customTo: string
+): { from?: string; to?: string } {
+  if (preset === "all") {
+    return {};
+  }
+  if (preset === "custom") {
+    const out: { from?: string; to?: string } = {};
+    if (customFrom) {
+      const parsed = new Date(customFrom);
+      if (!Number.isNaN(parsed.getTime())) {
+        out.from = parsed.toISOString();
+      }
+    }
+    if (customTo) {
+      const parsed = new Date(customTo);
+      if (!Number.isNaN(parsed.getTime())) {
+        out.to = parsed.toISOString();
+      }
+    }
+    return out;
+  }
+
+  const now = Date.now();
+  const msMap: Record<Exclude<TimeRangePreset, "all" | "custom">, number> = {
+    "1h": 60 * 60 * 1000,
+    "24h": 24 * 60 * 60 * 1000,
+    "7d": 7 * 24 * 60 * 60 * 1000,
+    "30d": 30 * 24 * 60 * 60 * 1000,
+  };
+  return {
+    from: new Date(now - msMap[preset]).toISOString(),
+  };
+}
+
+export function formatAuditTimestamp(iso?: string | null): string {
+  if (!iso) return "--";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function formatAuditShortTime(iso?: string | null): string {
+  if (!iso) return "--";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function formatDurationMs(ms?: number | null): string {
+  if (ms === undefined || ms === null || ms < 0) return "--";
+  if (ms === 0) return "0 ms";
+  if (ms < 1000) return `${ms} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+  const mins = Math.floor(ms / 60_000);
+  const secs = Math.round((ms % 60_000) / 1000);
+  return `${mins}m ${secs}s`;
+}
+
+// ============================================================================
+// Trigger Type & Exit Status Metadata
+// ============================================================================
+
+export interface TriggerTypeMeta {
+  type: TriggerType;
+  label: string;
+  badgeLabel: string;
+  tone: SemanticTone;
+  style: SemanticToneStyle;
+}
+
+export const TRIGGER_TYPE_META: Record<TriggerType, TriggerTypeMeta> = {
+  l1_auto: {
+    type: "l1_auto",
+    label: "L1 自动",
+    badgeLabel: "L1 自动",
+    tone: "emerald",
+    style: SEMANTIC_STYLES.emerald,
+  },
+  approved: {
+    type: "approved",
+    label: "人工批准",
+    badgeLabel: "人工批准",
+    tone: "blue",
+    style: SEMANTIC_STYLES.blue,
+  },
+  modified: {
+    type: "modified",
+    label: "修改后批准",
+    badgeLabel: "修改后批准",
+    tone: "amber",
+    style: SEMANTIC_STYLES.amber,
+  },
+  auto_mode: {
+    type: "auto_mode",
+    label: "全自动放行",
+    badgeLabel: "⚡ 全自动放行",
+    tone: "amber",
+    style: SEMANTIC_STYLES.amber,
+  },
+  rejected: {
+    type: "rejected",
+    label: "已拒绝",
+    badgeLabel: "已拒绝",
+    tone: "slate",
+    style: SEMANTIC_STYLES.slate,
+  },
+};
+
+export const TRIGGER_TYPE_OPTIONS: { value: TriggerType | ""; label: string }[] =
+  [
+    { value: "", label: "全部触发方式" },
+    { value: "l1_auto", label: "L1 自动" },
+    { value: "approved", label: "人工批准" },
+    { value: "modified", label: "修改后批准" },
+    { value: "auto_mode", label: "全自动放行" },
+    { value: "rejected", label: "已拒绝" },
+  ];
+
+export function getTriggerMeta(triggerType?: string): TriggerTypeMeta {
+  if (
+    triggerType === "l1_auto" ||
+    triggerType === "approved" ||
+    triggerType === "modified" ||
+    triggerType === "auto_mode" ||
+    triggerType === "rejected"
+  ) {
+    return TRIGGER_TYPE_META[triggerType];
+  }
+  return {
+    type: "approved",
+    label: triggerType || "未知",
+    badgeLabel: triggerType || "未知",
+    tone: "slate",
+    style: SEMANTIC_STYLES.slate,
+  };
+}
+
+export type ExitStatusFilter =
+  | ""
+  | "success"
+  | "failed"
+  | "rejected"
+  | "running";
+
+export const EXIT_STATUS_OPTIONS: {
+  value: ExitStatusFilter;
+  label: string;
+}[] = [
+  { value: "", label: "全部状态" },
+  { value: "success", label: "成功 (Exit 0)" },
+  { value: "failed", label: "失败 (Non-0)" },
+  { value: "rejected", label: "已拒绝" },
+  { value: "running", label: "执行中" },
+];
+
+export interface ExecutionOutcomeMeta {
+  label: string;
+  tone: SemanticTone;
+  style: SemanticToneStyle;
+  isRunning?: boolean;
+}
+
+export function getExecutionOutcomeMeta(
+  item: Pick<CommandExecutionDTO, "status" | "exit_code" | "trigger_type">
+): ExecutionOutcomeMeta {
+  const status = (item.status || "").toLowerCase();
+
+  if (status === "rejected" || item.trigger_type === "rejected") {
+    return {
+      label: "已拒绝",
+      tone: "slate",
+      style: SEMANTIC_STYLES.slate,
+    };
+  }
+  if (status === "running" || status === "pending") {
+    return {
+      label: "执行中",
+      tone: "blue",
+      style: SEMANTIC_STYLES.blue,
+      isRunning: true,
+    };
+  }
+  if (status === "timeout") {
+    return {
+      label:
+        item.exit_code !== null && item.exit_code !== undefined
+          ? `超时 (${item.exit_code})`
+          : "超时",
+      tone: "rose",
+      style: SEMANTIC_STYLES.rose,
+    };
+  }
+  if (status === "canceled" || status === "cancelled") {
+    return {
+      label: "已中止",
+      tone: "slate",
+      style: SEMANTIC_STYLES.slate,
+    };
+  }
+  if (status === "connection_lost") {
+    return {
+      label: "连接断开",
+      tone: "rose",
+      style: SEMANTIC_STYLES.rose,
+    };
+  }
+  if (status === "error" || status === "failed") {
+    return {
+      label:
+        item.exit_code !== null && item.exit_code !== undefined
+          ? `Exit ${item.exit_code}`
+          : "执行失败",
+      tone: "rose",
+      style: SEMANTIC_STYLES.rose,
+    };
+  }
+  if (item.exit_code !== null && item.exit_code !== undefined) {
+    if (item.exit_code === 0) {
+      return {
+        label: "Exit 0",
+        tone: "emerald",
+        style: SEMANTIC_STYLES.emerald,
+      };
+    }
+    return {
+      label: `Exit ${item.exit_code}`,
+      tone: "rose",
+      style: SEMANTIC_STYLES.rose,
+    };
+  }
+  if (status === "completed" || status === "success") {
+    return {
+      label: "Exit 0",
+      tone: "emerald",
+      style: SEMANTIC_STYLES.emerald,
+    };
+  }
+  return {
+    label: item.status || "--",
+    tone: "slate",
+    style: SEMANTIC_STYLES.slate,
+  };
+}
+
+export function matchesExitStatusFilter(
+  item: CommandExecutionDTO,
+  filter: ExitStatusFilter
+): boolean {
+  if (!filter) return true;
+  const status = (item.status || "").toLowerCase();
+
+  if (filter === "rejected") {
+    return status === "rejected" || item.trigger_type === "rejected";
+  }
+  if (filter === "running") {
+    return status === "running" || status === "pending";
+  }
+  if (filter === "success") {
+    if (
+      status === "rejected" ||
+      item.trigger_type === "rejected" ||
+      status === "running" ||
+      status === "error" ||
+      status === "failed" ||
+      status === "timeout" ||
+      status === "canceled" ||
+      status === "connection_lost"
+    ) {
+      return false;
+    }
+    if (item.exit_code !== null && item.exit_code !== undefined) {
+      return item.exit_code === 0;
+    }
+    return status === "completed" || status === "success";
+  }
+  if (filter === "failed") {
+    if (status === "rejected" || item.trigger_type === "rejected") {
+      return false;
+    }
+    if (status === "running" || status === "pending") {
+      return false;
+    }
+    if (
+      status === "error" ||
+      status === "failed" ||
+      status === "timeout" ||
+      status === "canceled" ||
+      status === "connection_lost"
+    ) {
+      return true;
+    }
+    return (
+      item.exit_code !== null &&
+      item.exit_code !== undefined &&
+      item.exit_code !== 0
+    );
+  }
+  return true;
+}
+
+export function isCommandModified(item: CommandExecutionDTO): boolean {
+  if (item.trigger_type === "modified") {
+    return true;
+  }
+  const orig = item.original_command ?? "";
+  const fin = item.final_command ?? "";
+  return Boolean(orig && fin && orig !== fin);
+}
+
+// ============================================================================
+// Token-Level Command Diff (LCS)
+// ============================================================================
+
+export interface DiffPart {
+  type: "same" | "removed" | "added";
+  text: string;
+}
+
+function tokenizeCommand(cmd: string): string[] {
+  if (!cmd) return [];
+  // Split preserving whitespace and shell operators as individual tokens for crisp diffs.
+  const matches = cmd.match(/\s+|[|&;<>()]+|[^\s|&;<>()]+/g);
+  return matches ?? [cmd];
+}
+
+export function computeCommandDiff(
+  original: string,
+  modified: string
+): { beforeParts: DiffPart[]; afterParts: DiffPart[] } {
+  const a = tokenizeCommand(original);
+  const b = tokenizeCommand(modified);
+
+  // Guard against extreme token lengths by falling back to whole-string diff.
+  if (a.length * b.length > 40_000) {
+    return {
+      beforeParts: original ? [{ type: "removed", text: original }] : [],
+      afterParts: modified ? [{ type: "added", text: modified }] : [],
+    };
+  }
+
+  const m = a.length;
+  const n = b.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () =>
+    new Array<number>(n + 1).fill(0)
+  );
+
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (a[i] === b[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+  }
+
+  const beforeParts: DiffPart[] = [];
+  const afterParts: DiffPart[] = [];
+
+  const pushPart = (arr: DiffPart[], part: DiffPart) => {
+    const prev = arr[arr.length - 1];
+    if (prev && prev.type === part.type) {
+      prev.text += part.text;
+    } else {
+      arr.push({ ...part });
+    }
+  };
+
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      pushPart(beforeParts, { type: "same", text: a[i] });
+      pushPart(afterParts, { type: "same", text: b[j] });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      pushPart(beforeParts, { type: "removed", text: a[i] });
+      i += 1;
+    } else {
+      pushPart(afterParts, { type: "added", text: b[j] });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    pushPart(beforeParts, { type: "removed", text: a[i] });
+    i += 1;
+  }
+  while (j < n) {
+    pushPart(afterParts, { type: "added", text: b[j] });
+    j += 1;
+  }
+
+  return { beforeParts, afterParts };
+}
+
+// ============================================================================
+// Safe ANSI Terminal Output Renderer (No dangerouslySetInnerHTML)
+// ============================================================================
+
+const ANSI_FG: Record<number, string> = {
+  30: "text-slate-500",
+  31: "text-rose-400",
+  32: "text-emerald-400",
+  33: "text-amber-300",
+  34: "text-blue-400",
+  35: "text-purple-400",
+  36: "text-cyan-400",
+  37: "text-slate-100",
+  90: "text-slate-400",
+  91: "text-rose-300",
+  92: "text-emerald-300",
+  93: "text-amber-200",
+  94: "text-blue-300",
+  95: "text-purple-300",
+  96: "text-cyan-300",
+  97: "text-white",
+};
+
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+export interface AnsiSegment {
+  text: string;
+  className?: string;
+}
+
+export function parseAnsiSegments(text: string): AnsiSegment[] {
+  if (!text) return [];
+  const segments: AnsiSegment[] = [];
+  let fg: string | undefined;
+  let bold = false;
+  let dim = false;
+  let lastIndex = 0;
+
+  ANSI_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ANSI_RE.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      const chunk = text.slice(lastIndex, match.index);
+      const cls = [fg, bold ? "font-semibold" : "", dim ? "opacity-70" : ""]
+        .filter(Boolean)
+        .join(" ");
+      segments.push({
+        text: chunk,
+        className: cls || undefined,
+      });
+    }
+    if (match[1] !== undefined) {
+      const codes = match[1]
+        .split(";")
+        .map((c) => (c === "" ? 0 : Number(c)))
+        .filter((n) => Number.isFinite(n));
+      if (codes.length === 0) {
+        fg = undefined;
+        bold = false;
+        dim = false;
+      } else {
+        for (const code of codes) {
+          if (code === 0) {
+            fg = undefined;
+            bold = false;
+            dim = false;
+          } else if (code === 1) {
+            bold = true;
+          } else if (code === 2) {
+            dim = true;
+          } else if (code === 22) {
+            bold = false;
+            dim = false;
+          } else if (code === 39) {
+            fg = undefined;
+          } else if (ANSI_FG[code]) {
+            fg = ANSI_FG[code];
+          }
+        }
+      }
+    }
+    lastIndex = ANSI_RE.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    const chunk = text.slice(lastIndex);
+    const cls = [fg, bold ? "font-semibold" : "", dim ? "opacity-70" : ""]
+      .filter(Boolean)
+      .join(" ");
+    segments.push({
+      text: chunk,
+      className: cls || undefined,
+    });
+  }
+  return segments;
+}
+
+// ============================================================================
+// Clipboard Helper
+// ============================================================================
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall back to execCommand below.
+    }
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}

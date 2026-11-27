@@ -7,9 +7,11 @@ import {
 } from "react-router-dom";
 import { Loader2, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/layouts/AppShell";
-import { ModulePlaceholder } from "@/layouts/ModulePlaceholder";
 import { initTheme } from "@/lib/theme";
+import { AuditPage } from "@/pages/audit/AuditPage";
 import { LoginPage } from "@/pages/login/LoginPage";
+import { NodesPage } from "@/pages/nodes/NodesPage";
+import { SettingsPage } from "@/pages/settings/SettingsPage";
 import { WorkbenchPage } from "@/pages/workbench/WorkbenchPage";
 import { useAuthStore, useSSEStore } from "@/stores";
 
@@ -87,18 +89,9 @@ export function App() {
         <Route element={<ProtectedLayout />}>
           <Route index element={<Navigate to="/workbench" replace />} />
           <Route path="/workbench" element={<WorkbenchPage />} />
-          <Route
-            path="/nodes"
-            element={<ModulePlaceholder module="nodes" />}
-          />
-          <Route
-            path="/audit"
-            element={<ModulePlaceholder module="audit" />}
-          />
-          <Route
-            path="/settings"
-            element={<ModulePlaceholder module="settings" />}
-          />
+          <Route path="/nodes" element={<NodesPage />} />
+          <Route path="/audit" element={<AuditPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
         </Route>
 
         <Route path="*" element={<Navigate to="/workbench" replace />} />
