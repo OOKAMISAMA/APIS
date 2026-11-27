@@ -30,7 +30,7 @@
 | :---- | :---- | :---- | :---- | :---- | :---- |
 | **M0：基建与契约冻结** | ✅ 已完成 | 初始化 Monorepo、配置 Antigravity Rules/Skills、冻结通信协议与 Schema | 单 Agent 串行 | 1 天 | `AGENTS.md` 就绪；`internal/protocol` 编译通过；SQLite 建表与加密模块单测通过 |
 | **M1：通信底座与极简 Agent** | ✅ 已完成 | 打通 Server Hub、Agent 单向 WSS/长轮询建连、心跳、受控执行与定向中继 | **2 路并行（Hub 泳道 \+ Agent 泳道）** | 3 天 | 本地起 1 Server \+ 2 Agent（直连 \+ 中继），实现毫秒级指令流式回显与中继失联联动 |
-| **M2：AI 大脑与 AST 安全风控** | 🔄 进行中 (1/3) | 实现 Shell AST 确定性风控（L1/L2/L3）、ReAct 多机联查编排、临时全自动与审计 | **2 路并行（Guard 泳道 \+ AI 泳道）** | 3 天 | 100% 通过 L1/L2/L3 攻击对抗单测集；OpenAI 协议模拟联调跑通多机并发与审批挂起 |
+| **M2：AI 大脑与 AST 安全风控** | ✅ 已完成 | 实现 Shell AST 确定性风控（L1/L2/L3）、ReAct 多机联查编排、临时全自动与审计 | **2 路并行（Guard 泳道 \+ AI 泳道）** | 3 天 | 100% 通过 L1/L2/L3 攻击对抗单测集；OpenAI 协议模拟联调跑通多机并发与审批挂起 |
 | **M3：响应式 Web 工作台** | ⏳ 待开始 | 完成排障工作台、节点看板、双模式接入弹窗、审计日志与设置页 | **2 路并行（API/SSE 泳道 \+ 前端泳道）** | 3 \~ 4 天 | Antigravity `/browser` 验证桌面三栏与移动端审批交互通过，无布局错乱 |
 | **M4：端到端联调与安全红队** | ⏳ 待开始 | 前后端 \+ 真实 Linux Agent 联调、断网/超时/死循环/红线对抗压测 | 单 Agent 主导 \+ 人工验收 | 2 天 | PRD 第 5 节所有异常边界场景逐项验证通过 |
 | **M5：打包、脚本与首版发布** | ⏳ 待开始 | `go:embed` 单二进制、一键安装脚本、离线包、Docker 镜像与部署文档 | 单 Agent 串行 | 1 天 | 全新 Linux 服务器 1 分钟内通过一键脚本上线并完成一次真实多机 AI 排障 |
@@ -88,8 +88,8 @@
 | Ticket ID | 状态 | 泳道 | 任务名称 | 文件边界 | 核心交付内容 | 验收标准 |
 | :---- | :---- | :---- | :---- | :---- | :---- | :---- |
 | **T2.1** | ✅ | 泳道 C | Shell AST 确定性风控引擎 | `internal/server/guard/` | 基于 `mvdan.cc/sh/v3/syntax`（零正则）实现 L3 六大绝对红线（含 `cd`/`pushd` 路径跟踪、包装器解包、花括号展开、嵌套脚本与 AST 结构化 Fork 炸弹检测，全自动模式不可豁免）、L1 Allowlist-only 结构门禁与逐段/多面手参数白名单（`systemctl`/`docker`/`curl`/`ip`/`top`/`ping` 等，禁全部重定向/命令替换/子 Shell）、自定义白名单安全合并与 L2 兜底 | **先审 Implementation Plan**；交付 327 项纯静态对抗单测（含 `rm -rf /*`、`ps \| xargs kill`、`$(whoami)`、`` `id` ``、`sed -i`、`curl -o`、`dd of=/dev/sda`、非法混淆语法等，零真实执行/落盘）与 289k 次 Fuzz 抗崩溃测试，`go test -v -race ./internal/server/guard/...` 与 `CGO_ENABLED=0` 双架构 Agent 编译 100% 通过 |
-| **T2.2** | ⏳ | 泳道 D | OpenAI 协议适配与输出截断管道 | `internal/server/ai/client.go`, `sanitize.go` | OpenAI Chat Completions 流式客户端（含 Tool Calling）、连通性测试接口、ANSI 剥离 \+ 8KB/200 行首尾截断器 | 单测覆盖 ANSI 清洗、大日志首尾保留截断、Mock LLM 流式响应解析 |
-| **T2.3** | ⏳ | 泳道 D | 多机 ReAct 编排与审批状态机 | `internal/server/ai/orchestrator.go` | 自动注入 Node Context & Global Context、单轮多节点并发 Tool Call 调度、L2 挂起审批/修改后执行/附理由拒绝、临时全自动模式定时过期与 L3 强拦截、15 步熔断与一键中止 | 端到端 Mock 测试跑通：L1 自动连跑 → L2 挂起批准 → 临时全自动放行 L2 但死守 L3 → 15 步熔断暂停 |
+| **T2.2** | ✅ | 泳道 D | OpenAI 协议适配与输出截断管道 | `internal/server/ai/client.go`, `sanitize.go` | OpenAI Chat Completions 流式客户端（含 Tool Calling）、连通性测试接口、ANSI 剥离 \+ 8KB/200 行首尾截断器 | 单测覆盖 ANSI 清洗、大日志首尾保留截断、Mock LLM 流式响应解析 |
+| **T2.3** | ✅ | 泳道 D | 多机 ReAct 编排与审批状态机 | `internal/server/ai/orchestrator.go` | 自动注入 Node Context & Global Context、单轮多节点并发 Tool Call 调度、L2 挂起审批/修改后执行/附理由拒绝、临时全自动模式定时过期与 L3 强拦截、15 步熔断与一键中止 | 端到端 Mock 测试跑通：L1 自动连跑 → L2 挂起批准 → 临时全自动放行 L2 但死守 L3 → 15 步熔断暂停 |
 
 ## **M3：响应式 Web 工作台与 API（2 路并行，Day 8 \~ Day 11）**
 
