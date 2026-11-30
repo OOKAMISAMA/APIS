@@ -316,12 +316,12 @@ export const NodeContextPanel: React.FC<NodeContextPanelProps> = ({
 }) => {
   return (
     <>
-      {/* Desktop Right Collapsible Column (300px on xl+) */}
+      {/* Desktop Right Collapsible Column (280px on xl, 300px on 2xl+) */}
       {desktopOpen && (
         <aside
           aria-label="节点上下文面板"
           data-testid="workbench-node-context-panel"
-          className="hidden w-[300px] shrink-0 flex-col border-l border-border bg-card/60 xl:flex"
+          className="hidden w-[280px] shrink-0 flex-col border-l border-border bg-card/60 xl:flex 2xl:w-[300px]"
         >
           <div className="flex h-11 items-center justify-between border-b border-border px-3">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">

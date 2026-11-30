@@ -45,7 +45,7 @@ function renderInlineMarkdown(text: string): React.ReactNode {
       return (
         <code
           key={i}
-          className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-blue-500 dark:text-blue-300"
+          className="break-all rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-blue-500 dark:text-blue-300"
         >
           {part.slice(1, -1)}
         </code>
@@ -147,10 +147,10 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
               return (
                 <div
                   key={item.id}
-                  className="flex items-start justify-end gap-2.5"
+                  className="flex min-w-0 items-start justify-end gap-2.5"
                 >
-                  <div className="max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
-                    <div className="whitespace-pre-wrap break-words">
+                  <div className="min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
+                    <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                       {item.content}
                     </div>
                   </div>
@@ -163,17 +163,17 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
 
             // Assistant Bubble
             return (
-              <div key={item.id} className="flex items-start gap-2.5">
+              <div key={item.id} className="flex min-w-0 items-start gap-2.5">
                 <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-blue-500/35 bg-blue-500/15 text-blue-400">
                   <Bot className="h-3.5 w-3.5" />
                 </div>
                 <div className="min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border border-border bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
                   {item.reasoningContent && (
-                    <div className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground whitespace-pre-wrap">
+                    <div className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                       {item.reasoningContent}
                     </div>
                   )}
-                  <div className="whitespace-pre-wrap break-words text-[13px] leading-6">
+                  <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[13px] leading-6">
                     {renderInlineMarkdown(item.content)}
                     {item.isStreaming && (
                       <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse bg-blue-400 align-middle" />

@@ -189,11 +189,11 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
 }) => {
   return (
     <>
-      {/* Desktop Left Column (240px on >= 1024px) */}
+      {/* Desktop Left Column (220px on lg..xl, 240px on 2xl+) */}
       <aside
         aria-label="历史排障会话"
         data-testid="workbench-session-sidebar"
-        className="hidden w-[240px] shrink-0 flex-col border-r border-border bg-card/60 lg:flex"
+        className="hidden w-[220px] shrink-0 flex-col border-r border-border bg-card/60 lg:flex 2xl:w-[240px]"
       >
         <SidebarContent
           sessions={sessions}

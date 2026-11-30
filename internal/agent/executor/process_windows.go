@@ -76,6 +76,8 @@ type platformProcessState struct {
 	reapErr  error
 }
 
+func (s *platformProcessState) setReaperRegistration(int, uint64) {}
+
 func defaultShell() (string, []string) {
 	return "cmd.exe", []string{"/C"}
 }

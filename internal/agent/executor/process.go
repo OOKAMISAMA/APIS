@@ -49,11 +49,13 @@ func startOSProcess(shell string, shellArgs []string, command string, env []stri
 
 	configureProcessGroup(cmd)
 
-	if err := cmd.Start(); err != nil {
+	regPID, regToken, err := startManagedCmd(cmd)
+	if err != nil {
 		return nil, err
 	}
 
 	state := attachProcessGroup(cmd)
+	state.setReaperRegistration(regPID, regToken)
 	return &osProcess{
 		cmd:      cmd,
 		platform: state,

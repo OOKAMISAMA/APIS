@@ -1,0 +1,12 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache ca-certificates curl tzdata
+
+WORKDIR /app
+COPY runtime/bin/apis-server /usr/local/bin/apis-server
+COPY runtime/web-dist /app/web/dist
+
+RUN chmod +x /usr/local/bin/apis-server && mkdir -p /data
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/apis-server"]

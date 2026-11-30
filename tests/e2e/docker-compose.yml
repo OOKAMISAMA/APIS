@@ -1,0 +1,117 @@
+services:
+  apis-server:
+    container_name: apis-e2e-server
+    hostname: apis-server
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    ports:
+      - "127.0.0.1:18080:8080"
+    environment:
+      APIS_LISTEN_ADDR: ":8080"
+      APIS_DB_PATH: "/data/apis.db"
+      APIS_WEB_DIR: "/app/web/dist"
+      APIS_INITIAL_ADMIN_PASSWORD: "${APIS_E2E_ADMIN_PASSWORD:-ApisE2EAdmin!2026}"
+      APIS_MASTER_KEY: "${APIS_E2E_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}"
+      APIS_DEFAULT_SERVER_ADDR: "tls-proxy:443"
+      APIS_DEFAULT_SERVER_URL: "wss://apis.local/api/v1/agent/ws"
+      APIS_TRUST_PROXY_HEADERS: "true"
+      APIS_COOKIE_SECURE: "false"
+      APIS_HEARTBEAT_POLL_INTERVAL: "3s"
+      APIS_LOG_LEVEL: "info"
+    volumes:
+      - apis_e2e_server_data:/data
+    networks:
+      net_edge:
+        ipv4_address: 172.28.0.20
+
+  tls-proxy:
+    container_name: apis-e2e-tls-proxy
+    hostname: tls-proxy
+    image: nginx:1.27-alpine
+    depends_on:
+      - apis-server
+    volumes:
+      - ./proxy/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./runtime/certs:/etc/nginx/certs:ro
+    networks:
+      net_edge:
+        ipv4_address: 172.28.0.10
+        aliases:
+          - tls-proxy
+          - apis.local
+          - apis-nowss.local
+
+  node-app01:
+    container_name: apis-e2e-node-app01
+    hostname: node-app01
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    depends_on:
+      - tls-proxy
+    volumes:
+      - ./runtime/certs/ca.crt:/etc/apis-e2e/ca.crt:ro
+      - ./runtime/nodes/node-app01:/etc/apis-agent:ro
+    networks:
+      net_edge:
+        ipv4_address: 172.28.0.30
+
+  node-gw01:
+    container_name: apis-e2e-node-gw01
+    hostname: node-gw01
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    depends_on:
+      - tls-proxy
+    volumes:
+      - ./runtime/certs/ca.crt:/etc/apis-e2e/ca.crt:ro
+      - ./runtime/nodes/node-gw01:/etc/apis-agent:ro
+    networks:
+      net_edge:
+        ipv4_address: 172.28.0.40
+      net_isolated:
+        ipv4_address: 172.29.0.10
+
+  node-db01:
+    container_name: apis-e2e-node-db01
+    hostname: node-db01
+    build:
+      context: .
+      dockerfile: Dockerfile.db
+    depends_on:
+      - node-gw01
+    environment:
+      POSTGRES_PASSWORD: "${APIS_E2E_PG_PASSWORD:-PostgresAdmin!2026}"
+      POSTGRES_DB: "postgres"
+    volumes:
+      - ./runtime/certs/ca.crt:/etc/apis-e2e/ca.crt:ro
+      - ./runtime/nodes/node-db01:/etc/apis-agent:ro
+      - apis_e2e_pgdata:/var/lib/postgresql/data
+    networks:
+      net_isolated:
+        ipv4_address: 172.29.0.20
+
+volumes:
+  apis_e2e_server_data:
+    name: apis_e2e_server_data
+  apis_e2e_pgdata:
+    name: apis_e2e_pgdata
+
+networks:
+  net_edge:
+    name: apis_e2e_net_edge
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1
+  net_isolated:
+    name: apis_e2e_net_isolated
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+          gateway: 172.29.0.1

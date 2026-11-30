@@ -1,0 +1,23 @@
+FROM postgres:16-alpine
+
+RUN apk add --no-cache \
+    bash \
+    ca-certificates \
+    curl \
+    iproute2 \
+    iputils \
+    netcat-openbsd \
+    openssl \
+    procps \
+    tzdata
+
+COPY runtime/bin/apis-agent /usr/local/bin/apis-agent
+COPY db/init.sql /docker-entrypoint-initdb.d/01-init.sql
+COPY db/pg_hba.conf /etc/apis-e2e/pg_hba.conf
+COPY scripts/entrypoint-db.sh /usr/local/bin/entrypoint-db.sh
+
+RUN chmod +x /usr/local/bin/apis-agent /usr/local/bin/entrypoint-db.sh \
+    && mkdir -p /etc/apis-agent /etc/apis-e2e /etc/postgresql
+
+EXPOSE 5432
+ENTRYPOINT ["/usr/local/bin/entrypoint-db.sh"]

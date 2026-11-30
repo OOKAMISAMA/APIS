@@ -1,0 +1,22 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache \
+    bash \
+    bind-tools \
+    ca-certificates \
+    curl \
+    iproute2 \
+    iputils \
+    netcat-openbsd \
+    openssl \
+    postgresql16-client \
+    procps \
+    tzdata
+
+COPY runtime/bin/apis-agent /usr/local/bin/apis-agent
+COPY scripts/entrypoint-agent.sh /usr/local/bin/entrypoint-agent.sh
+
+RUN chmod +x /usr/local/bin/apis-agent /usr/local/bin/entrypoint-agent.sh \
+    && mkdir -p /etc/apis-agent /etc/apis-e2e
+
+ENTRYPOINT ["/usr/local/bin/entrypoint-agent.sh"]

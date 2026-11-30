@@ -220,7 +220,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   return (
     <header
       data-testid="workbench-topbar"
-      className="relative z-20 flex flex-col gap-2 border-b border-border bg-card/90 px-3 py-2 backdrop-blur lg:flex-row lg:items-center lg:justify-between"
+      className="relative z-20 flex min-w-0 max-w-full flex-col gap-2 border-b border-border bg-card/90 px-3 py-2 backdrop-blur lg:flex-row lg:items-center lg:justify-between"
     >
       {/* Row 1 (Mobile) / Left+Title+Capsules (Desktop) */}
       <div className="flex min-w-0 flex-1 flex-col gap-2 lg:flex-row lg:flex-wrap lg:items-center">

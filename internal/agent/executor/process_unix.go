@@ -12,11 +12,21 @@ import (
 
 type platformProcessState struct {
 	pgid         int
+	managedPID   int
+	reaperToken  uint64
 	leaderExited atomic.Bool
 	lastLivePID  atomic.Int32
 	reapOnce     sync.Once
 	reapErr      error
 	reaped       atomic.Bool
+}
+
+func (s *platformProcessState) setReaperRegistration(pid int, token uint64) {
+	if s == nil {
+		return
+	}
+	s.managedPID = pid
+	s.reaperToken = token
 }
 
 func defaultShell() (string, []string) {
@@ -74,6 +84,13 @@ func (s *platformProcessState) reap(cmd *exec.Cmd) error {
 			s.reapErr = cmd.Wait()
 		}
 		s.reaped.Store(true)
+		pid := s.managedPID
+		if pid <= 0 && cmd != nil && cmd.Process != nil {
+			pid = cmd.Process.Pid
+		}
+		if pid > 0 && s.reaperToken != 0 {
+			finishManagedPID(pid, s.reaperToken)
+		}
 	})
 	return s.reapErr
 }

@@ -448,7 +448,7 @@ export function AppShell() {
       </aside>
 
       {/* Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col overflow-x-hidden">
         {/* Mobile Top Bar (< 768px) */}
         <header
           data-testid="mobile-topbar"

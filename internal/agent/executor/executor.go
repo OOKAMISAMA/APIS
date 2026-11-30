@@ -77,6 +77,7 @@ type Executor struct {
 
 // New constructs an Executor with validated defaults and safety limits.
 func New(cfg Config) *Executor {
+	ensurePID1ReaperStarted()
 	resolved := cfg.withDefaults()
 	return &Executor{
 		cfg:             resolved,
