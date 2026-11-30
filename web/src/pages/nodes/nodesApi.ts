@@ -381,7 +381,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/apis-agent -config /etc/apis/config.yaml
+ExecStart=/usr/local/bin/apis-agent -config /etc/apis-agent/config.yaml
 Restart=always
 RestartSec=5
 LimitNOFILE=65536

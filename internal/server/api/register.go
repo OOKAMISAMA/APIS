@@ -126,6 +126,7 @@ type OnlineRegisterRequest struct {
 	ConnectMode     protocol.ConnectMode `json:"connect_mode,omitempty"`
 	ViaRelayNodeID  string               `json:"via_relay_node_id,omitempty"`
 	RelayListenAddr string               `json:"relay_listen_addr,omitempty"`
+	Tags            []string             `json:"tags,omitempty"`
 }
 
 // OnlineRegisterResponse returns the newly minted node credentials once.
@@ -274,6 +275,30 @@ func (s *RegistrationService) RegisterAgent(ctx context.Context, req OnlineRegis
 		osInfo = arch
 	}
 
+	tagsJSON := "[]"
+	if len(req.Tags) > 0 {
+		cleaned := make([]string, 0, len(req.Tags))
+		seen := make(map[string]struct{}, len(req.Tags))
+		for _, raw := range req.Tags {
+			tag := strings.TrimSpace(raw)
+			if tag == "" {
+				continue
+			}
+			if _, ok := seen[tag]; ok {
+				continue
+			}
+			seen[tag] = struct{}{}
+			cleaned = append(cleaned, tag)
+		}
+		if len(cleaned) > 0 {
+			encoded, err := json.Marshal(cleaned)
+			if err != nil {
+				return nil, fmt.Errorf("register agent marshal tags: %w", err)
+			}
+			tagsJSON = string(encoded)
+		}
+	}
+
 	node := &store.Node{
 		ID:              nodeID,
 		Name:            name,
@@ -285,7 +310,7 @@ func (s *RegistrationService) RegisterAgent(ctx context.Context, req OnlineRegis
 		InternalIP:      strings.TrimSpace(req.InternalIP),
 		PublicIP:        strings.TrimSpace(req.PublicIP),
 		OSInfo:          osInfo,
-		TagsJSON:        "[]",
+		TagsJSON:        tagsJSON,
 		MetricsJSON:     "{}",
 		CreatedAt:       s.cfg.Now(),
 	}

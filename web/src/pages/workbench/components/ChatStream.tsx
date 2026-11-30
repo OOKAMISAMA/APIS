@@ -1,5 +1,6 @@
 import React from "react";
 import { Bot, Loader2, Sparkles, User } from "lucide-react";
+import { SafeMarkdown } from "@/components/SafeMarkdown";
 import type { ApprovalDecisionRequest } from "@/lib/api";
 import { StepLimitCard } from "@/pages/workbench/components/StepLimitCard";
 import { ToolCallGroup } from "@/pages/workbench/components/ToolCallGroup";
@@ -36,31 +37,6 @@ const QUICK_PROMPTS = [
   "排查 Nginx 502 错误日志与上游端口监听连通性",
   "查看最近 50 行系统服务报错日志并给出修复建议",
 ];
-
-function renderInlineMarkdown(text: string): React.ReactNode {
-  // Lightweight safe formatting for `code` and **bold** spans without HTML injection
-  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
-  return parts.map((part, i) => {
-    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-      return (
-        <code
-          key={i}
-          className="break-all rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-blue-500 dark:text-blue-300"
-        >
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-      return (
-        <strong key={i} className="font-semibold text-foreground">
-          {part.slice(2, -2)}
-        </strong>
-      );
-    }
-    return <React.Fragment key={i}>{part}</React.Fragment>;
-  });
-}
 
 export const ChatStream: React.FC<ChatStreamProps> = ({
   scrollContainerRef,
@@ -173,12 +149,12 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                       {item.reasoningContent}
                     </div>
                   )}
-                  <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[13px] leading-6">
-                    {renderInlineMarkdown(item.content)}
-                    {item.isStreaming && (
-                      <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse bg-blue-400 align-middle" />
-                    )}
-                  </div>
+                  <SafeMarkdown
+                    content={item.content}
+                    size="sm"
+                    highlightWarnings={false}
+                    streaming={item.isStreaming}
+                  />
                 </div>
               </div>
             );

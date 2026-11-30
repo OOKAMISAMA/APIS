@@ -283,6 +283,10 @@ func TestBlindForwarding_DoesNotParseProxyHeaders(t *testing.T) {
 				}
 				receivedCh <- buf
 				_, _ = c.Write([]byte(upstreamReply))
+				if !closeWrite(c) {
+					return
+				}
+				_, _ = io.Copy(io.Discard, c)
 			}()
 
 			r, err := New(Config{

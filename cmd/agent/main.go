@@ -24,7 +24,9 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 )
 
-const defaultAgentVersion = "0.4.0-e2e"
+// defaultAgentVersion can be overridden at build time via:
+// -ldflags="-X main.defaultAgentVersion=v1.0.0"
+var defaultAgentVersion = "1.0.0"
 
 func main() {
 	defaultCfg := "/etc/apis-agent/config.yaml"

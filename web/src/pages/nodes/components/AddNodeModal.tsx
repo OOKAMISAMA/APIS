@@ -426,7 +426,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   };
 
   const binaryFilename = `apis-agent-linux-${offlineArch}`;
-  const binaryInstallCmd = `sudo install -m 0755 ./${binaryFilename} /usr/local/bin/apis-agent\nsudo mkdir -p /etc/apis\nsudo chmod 700 /etc/apis`;
+  const binaryInstallCmd = `sha256sum -c --ignore-missing SHA256SUMS\nsudo install -m 0755 ./${binaryFilename} /usr/local/bin/apis-agent\nsudo mkdir -p /etc/apis-agent\nsudo chmod 700 /etc/apis-agent`;
   const systemdCmd = offlineResult
     ? buildSystemdSetupCommand(offlineResult.name)
     : "";
@@ -820,7 +820,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                     </span>
                     <span>下载离线静态二进制包并安装</span>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <a
                       href={`/downloads/${binaryFilename}`}
                       download={binaryFilename}
@@ -828,6 +828,14 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                     >
                       <Download className="h-3.5 w-3.5" />
                       <span className="font-mono">{binaryFilename}</span>
+                    </a>
+                    <a
+                      href="/downloads/SHA256SUMS"
+                      download="SHA256SUMS"
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md border border-input bg-background px-2.5 text-xs font-medium text-muted-foreground shadow-sm hover:bg-accent hover:text-foreground sm:min-h-[32px]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span className="font-mono">SHA256SUMS</span>
                     </a>
                     <Button
                       type="button"
@@ -861,7 +869,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                     <span className="flex h-5 w-5 items-center justify-center rounded-full bg-primary/15 font-mono text-[11px] text-primary">
                       2
                     </span>
-                    <span>部署配置文件 /etc/apis/config.yaml</span>
+                    <span>部署配置文件 /etc/apis-agent/config.yaml</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <Button
@@ -914,7 +922,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                   <span>
                     安全提醒：上传至目标节点后请立即收紧文件权限：
                     <code className="ml-1 rounded bg-background/60 px-1 py-0.5 font-mono">
-                      sudo chmod 600 /etc/apis/config.yaml
+                      sudo chmod 600 /etc/apis-agent/config.yaml
                     </code>
                   </span>
                 </div>

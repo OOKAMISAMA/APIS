@@ -33,7 +33,7 @@
 | **M2：AI 大脑与 AST 安全风控** | ✅ 已完成 | 实现 Shell AST 确定性风控（L1/L2/L3）、ReAct 多机联查编排、临时全自动与审计 | **2 路并行（Guard 泳道 \+ AI 泳道）** | 3 天 | 100% 通过 L1/L2/L3 攻击对抗单测集；OpenAI 协议模拟联调跑通多机并发与审批挂起 |
 | **M3：响应式 Web 工作台** | ✅ 已完成 | 完成排障工作台、节点看板、双模式接入弹窗、审计日志与设置页 | **2 路并行（API/SSE 泳道 \+ 前端泳道）** | 3 \~ 4 天 | Antigravity `/browser` 验证桌面三栏与移动端审批交互通过，无布局错乱 |
 | **M4：端到端联调与安全红队** | ✅ 已完成 | 前后端 \+ 真实 Linux Agent 联调、断网/超时/死循环/红线对抗压测 | 单 Agent 主导 \+ 人工验收 | 2 天 | PRD 第 5 节所有异常边界场景逐项验证通过，产出正式《M4 验收测试报告》，剩余 P0/P1/P2 均为 0 |
-| **M5：打包、脚本与首版发布** | ⏳ 待开始 | `go:embed` 单二进制、一键安装脚本、离线包、Docker 镜像与部署文档 | 单 Agent 串行 | 1 天 | 全新 Linux 服务器 1 分钟内通过一键脚本上线并完成一次真实多机 AI 排障 |
+| **M5：打包、脚本与首版发布** | ✅ 已完成 | `go:embed` 单二进制、一键安装脚本、离线包、Docker 镜像与部署文档 | 单 Agent 串行 | 1 天 | 全新 Linux 服务器 1 分钟内通过一键脚本上线并完成一次真实多机 AI 排障 |
 
 # **3\. Antigravity 工程初始化规范（M0 必做）**
 
@@ -109,7 +109,7 @@
 | :---- | :---- | :---- | :---- | :---- |
 | **T4.1** | ✅ | 多容器真实环境端到端联调 | 装配 `cmd/server` 与 `cmd/agent` 真实二进制及可复用 `tests/e2e/` 5 容器双网段隔离拓扑（1 Server \+ TLS Proxy \+ 直连 `node-app01` \+ 双网卡中继 `node-gw01` \+ `internal: true` 隔离库 `node-db01`），接入真实 LLM API 完成跨机排障与 Web 拒绝重拟/修改后批准 Diff 审计闭环 | 12/12 项隔离与拓扑检查通过；真实复现 `pg_hba.conf` 拒连故障，AI 跨机联查定位并经人工批准备份/重载/复测恢复；`/browser` 双视口（`1440×900` / `375×812`）零溢出、零控制台报错 |
 | **T4.2** | ✅ | 异常边界与安全红队验收 | 逐项自动化压测 E1\~E7（断网 `CONNECTION_LOST`、中继击杀 `relay_lost` 联动自愈、进程组超时强杀与 PID 1 孤儿僵尸回收器 `reaper_linux.go` 修复、>5MB/ANSI 双层截断、WSS 降级长轮询、步数熔断、资源/延迟基线）与 S1\~S5 红队对抗（AST 逃逸、间接 Prompt 注入与 L3 红线、全自动隔离、中继 SSRF/`max_connections`/TLS 密文抓包、Token 防重放/实时吊销/登录 429） | 产出正式 [《M4 验收测试报告》](APIS-M4-验收测试报告.md)（剩余 P0=0/P1=0/P2=0）；Windows 与 WSL2 Linux 全量 `go test -race`、`CGO_ENABLED=0` 双架构 Agent 编译及 `tsc --noEmit` 100% 通过 |
-| **T5.1** | ⏳ | 构建发布与一键部署 | 编写 `go:embed` 前端嵌入逻辑、多阶段 `Dockerfile`（目标 \< 30MB）、`install-agent.sh`（含 `SHA256SUMS` 校验与 `systemd` 注册）、Agent 交叉编译 Skill 与 `docker-compose.yml` | 在干净 Linux 虚拟机执行一键安装，1 分钟内上线并可在 Web 端完成排障 |
+| **T5.1** | ✅ | 构建发布与一键部署 | 编写 `go:embed`（`embed_web`）前端嵌入逻辑、`/install.sh` 与 `/downloads/*` 发行资产托管、多阶段 `Dockerfile`（Slim 实测 21.1MB `< 30MB` + 可选 `INCLUDE_AGENTS=true` 40.3MB 离线档）、`scripts/install-agent.sh`（含 `SHA256SUMS` 校验、`0600` 配置与 `systemd`/`--uninstall`）、3 项 `.agents/skills/`、`docker-compose.yml` 及 `README.md`/`DEPLOY.md`（含 Caddy/Nginx HTTPS+WSS+SSE 模板），并收口 M4 观察项 | Windows & WSL2 无 `-p` 全量 `go test -race` 11/11 通过；`tsc --noEmit && vite build` 0 错；双架构静态 Agent 7.15MB/6.63MB；真实 Linux 容器通过 `install.sh` 一键下载校验注册并上线（`0600` 配置 + 篡改拦截 + `--uninstall`）全部通过 |
 
 # **5\. Antigravity 开发 APIS 实战防坑指南**
 

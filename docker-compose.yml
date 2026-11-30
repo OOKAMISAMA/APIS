@@ -1,0 +1,40 @@
+services:
+  apis-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${APIS_VERSION:-1.0.0}
+        INCLUDE_AGENTS: ${INCLUDE_AGENTS:-false}
+    image: apis-server:${APIS_VERSION:-latest}
+    container_name: apis-server
+    restart: unless-stopped
+    ports:
+      # Bind to loopback by default behind Caddy/Nginx TLS reverse proxy.
+      # Set APIS_BIND_ADDR=0.0.0.0:8080 in .env only for direct LAN testing.
+      - "${APIS_BIND_ADDR:-127.0.0.1:8080}:8080"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      APIS_LISTEN_ADDR: ":8080"
+      APIS_DB_PATH: "/data/apis.db"
+      APIS_DOWNLOADS_DIR: "/data/downloads"
+      # 64-character hex (32 bytes) AES-256-GCM master key for LLM API keys.
+      # Generate with: openssl rand -hex 32
+      # If left empty, apis-server auto-generates and persists /data/.master.key (0600).
+      APIS_MASTER_KEY: ${APIS_MASTER_KEY:-}
+      APIS_JWT_SECRET: ${APIS_JWT_SECRET:-}
+      APIS_INITIAL_ADMIN_PASSWORD: ${APIS_INITIAL_ADMIN_PASSWORD:-}
+      # Keep true behind HTTPS reverse proxy; set false for plain HTTP local testing.
+      APIS_COOKIE_SECURE: ${APIS_COOKIE_SECURE:-true}
+      APIS_TRUST_PROXY_HEADERS: ${APIS_TRUST_PROXY_HEADERS:-true}
+      # Optional 302 fallback base URL when Agent binaries are not placed in ./data/downloads.
+      APIS_AGENT_RELEASE_BASE_URL: ${APIS_AGENT_RELEASE_BASE_URL:-}
+      APIS_LOG_LEVEL: ${APIS_LOG_LEVEL:-info}
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/apis-server", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

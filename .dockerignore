@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+data/
+dist/
+downloads/
+docs/
+tests/
+*.exe
+*.test
+*.out
+*.db
+*.db-wal
+*.db-shm
+web/node_modules
+web/dist
+web/.vite

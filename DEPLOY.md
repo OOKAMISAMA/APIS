@@ -1,0 +1,264 @@
+# APIS 个人生产部署指南（DEPLOY.md）
+
+本文档面向个人开发者与小团队的自托管 Linux 生产环境，涵盖单容器中心端部署、Agent 发行包托管策略、**Caddy / Nginx 生产级反代配置（HTTPS + WSS + SSE 禁用缓冲）**、被管节点在线/离线/中继接入以及数据备份恢复。
+
+---
+
+## 1. 环境准备与主密钥生成
+
+推荐配置：1 vCPU / 512 MB RAM 以上的 Linux 云服务器（已安装 Docker Engine 与 Docker Compose v2）及一个已解析的域名（如 `apis.yourdomain.com`）。
+
+```bash
+git clone https://github.com/OOKAMISAMA/APIS.git
+cd APIS
+cp .env.example .env
+```
+
+生成 32 字节（64 位十六进制）AES-256-GCM 主密钥并填入 `.env` 的 `APIS_MASTER_KEY`：
+
+```bash
+openssl rand -hex 32
+```
+
+> [!IMPORTANT]
+> `APIS_MASTER_KEY` 用于加密存储在 SQLite 中的所有 LLM API Key，且在未单独设置 `APIS_JWT_SECRET` 时派生管理员 JWT 签名密钥。请务必离线妥善备份 `.env` 或 `/data/.master.key`；一旦丢失主密钥，已加密的 LLM API Key 无法解密恢复。
+
+---
+
+## 2. Docker 镜像档位与启动
+
+APIS 通过多阶段 `Dockerfile`（`scratch` 运行基底 + `-trimpath -ldflags="-s -w"` + 内置 `-healthcheck`）提供两种构建档位：
+
+| 构建档位 | `.env` 设置 | 实测镜像体积 | Agent 发行包托管方式 | 推荐场景 |
+| :--- | :--- | :---: | :--- | :--- |
+| **Slim 生产默认** | `INCLUDE_AGENTS=false` | **21.1 MB**（`< 30 MB`） | 挂载 `./data/downloads` 本地文件，或配置 `APIS_AGENT_RELEASE_BASE_URL` 自动 302 跳转 | 常规公网云服务器，升级 Agent 无需重建中心端镜像 |
+| **All-in-One 离线版** | `INCLUDE_AGENTS=true` | **40.3 MB** | 镜像内 `/app/downloads` 预置 `amd64` + `arm64` 静态 Agent 与 `SHA256SUMS` | 断外网 / 纯内网单镜像开箱即用 |
+
+### 启动服务
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+确认健康检查状态变为 `healthy`：
+
+```bash
+curl -fsS http://127.0.0.1:8080/api/v1/health
+# 预期输出: {"status":"ok"}
+```
+
+---
+
+## 3. Agent 发行包托管策略
+
+中心端自动暴露以下公开下载端点（严格文件名白名单，禁止路径穿越）：
+
+- `GET /install.sh`（别名 `/install-agent.sh`、`/downloads/install-agent.sh`）：优先返回 `APIS_DOWNLOADS_DIR/install-agent.sh`，默认直接下发编译期内嵌脚本。
+- `GET /downloads/{filename}`（允许 `apis-agent-linux-amd64`、`apis-agent-linux-arm64`、`SHA256SUMS`、`install-agent.sh`）：
+  1. **本地托管（第一优先级）**：依次查找 `/data/downloads`（宿主机 `./data/downloads`）与容器内置 `/app/downloads`。
+  2. **上游 302 跳转（第二优先级）**：本地未命中时，若设置了 `APIS_AGENT_RELEASE_BASE_URL`（如 `https://github.com/OOKAMISAMA/APIS/releases/latest/download`），返回 `302 Found` 跳转至 `<base>/<filename>`，`curl -fsSL` 与浏览器均自动跟随。
+
+### 手动准备本地托管包（Slim 镜像自托管推荐）
+
+```bash
+mkdir -p ./data/downloads
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ./data/downloads/apis-agent-linux-amd64 ./cmd/agent
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ./data/downloads/apis-agent-linux-arm64 ./cmd/agent
+(cd ./data/downloads && sha256sum apis-agent-linux-amd64 apis-agent-linux-arm64 > SHA256SUMS)
+```
+
+---
+
+## 4. 反向代理配置模板（HTTPS + WSS + SSE 禁用缓冲）
+
+> [!WARNING]
+> APIS 的 Web 工作台依赖 **SSE（`GET /api/v1/events`）** 实时推送 AI 推理与终端流，被管端依赖 **WSS（`GET /api/v1/agent/ws`）** 保持长连接。反代必须显式**禁用响应缓冲**并放宽长连接读取超时，否则会出现终端输出卡顿或 Agent 频繁断连。
+
+### 方案 A：Caddy（推荐，自动签发 Let's Encrypt 证书）
+
+创建 `/etc/caddy/Caddyfile`：
+
+```caddyfile
+apis.yourdomain.com {
+    encode zstd gzip
+
+    # SSE 实时事件流：强制立即刷出（禁用缓冲）
+    handle /api/v1/events* {
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            transport http {
+                read_timeout 0
+                write_timeout 0
+            }
+        }
+    }
+
+    # Agent WSS 与 HTTPS 长轮询通道：透传 Upgrade 并关闭读取超时
+    handle /api/v1/agent/* {
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            transport http {
+                read_timeout 0
+                write_timeout 0
+            }
+        }
+    }
+
+    # Web SPA、REST API 与发行包下载
+    handle {
+        reverse_proxy 127.0.0.1:8080
+    }
+}
+```
+
+重载生效：`sudo systemctl reload caddy`。
+
+### 方案 B：Nginx（TLS 1.2/1.3 + WSS Upgrade + SSE 禁用缓冲）
+
+创建 `/etc/nginx/conf.d/apis.conf`：
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+upstream apis_backend {
+    server 127.0.0.1:8080;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name apis.yourdomain.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name apis.yourdomain.com;
+
+    ssl_certificate     /etc/letsencrypt/live/apis.yourdomain.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/apis.yourdomain.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    client_max_body_size 8m;
+
+    # 1. Agent WSS 长连接入口
+    location = /api/v1/agent/ws {
+        proxy_pass http://apis_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # 2. Web 统一 SSE 事件流（必须关闭缓冲与 gzip，确保逐 Token/逐行实时回显）
+    location = /api/v1/events {
+        proxy_pass http://apis_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        chunked_transfer_encoding on;
+        add_header X-Accel-Buffering no always;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # 3. Agent HTTPS 长轮询兜底通道（支持 30s 挂起）
+    location ^~ /api/v1/agent/ {
+        proxy_pass http://apis_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 120s;
+    }
+
+    # 4. Web 前端静态资源、REST API 与 Agent 发行包下载
+    location / {
+        proxy_pass http://apis_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+校验并重载：`sudo nginx -t && sudo systemctl reload nginx`。
+
+---
+
+## 5. 被管节点接入与运维管理
+
+### 5.1 在线一键安装（推荐）
+
+在 Web 端 `/nodes` → **添加节点** → **在线一键安装** 生成 15 分钟一次性命令并执行：
+
+```bash
+curl -fsSL "https://apis.yourdomain.com/install.sh" | sudo sh -s -- \
+  --server "https://apis.yourdomain.com" \
+  --token "<REGISTER_TOKEN>" \
+  --tags "prod,web"
+```
+
+安装脚本常用可选参数：
+- `--arch amd64|arm64`：显式指定架构（默认根据 `uname -m` 自动识别）
+- `--name <node_name>`：自定义节点名称（默认取主机 `hostname`）
+- `--download-base <url>`：覆盖二进制与 `SHA256SUMS` 下载基址
+- `--ca-file /path/to/ca.pem`：自签名 CA 环境下指定信任证书（同步写入 `config.yaml`）
+- `--uninstall`：停止并移除 `apis-agent.service`、`/usr/local/bin/apis-agent` 与 `/etc/apis-agent`
+
+### 5.2 离线 / 中继 / 代理节点部署
+
+1. 在 Web 端 `/nodes` → **添加节点** → **离线 / 手动配置** 中填写节点名称、接入方式（直连 / HTTP·SOCKS5 代理 / 经由中继）及可选 Relay 监听地址（须绑定具体内网网卡 IP，如 `10.0.1.10:9443`，严禁 `0.0.0.0`）。
+2. 按弹窗 3 步引导下载 `apis-agent-linux-<arch>` 与 `SHA256SUMS` 校验安装，落盘 `/etc/apis-agent/config.yaml` 并强制 `sudo chmod 600 /etc/apis-agent/config.yaml`，随后注册并启动 `apis-agent.service`。
+
+### 5.3 查看日志与卸载
+
+```bash
+# 查看 Agent 实时日志
+sudo journalctl -u apis-agent -f
+
+# 彻底卸载 Agent
+curl -fsSL "https://apis.yourdomain.com/install.sh" | sudo sh -s -- --uninstall
+```
+
+---
+
+## 6. 数据备份、恢复与安全加固
+
+1. **在线热备份 SQLite（WAL 模式）**：
+   ```bash
+   # 建议使用 sqlite3 .backup 或停机拷贝 data/apis.db* 与 .env
+   mkdir -p ./backups
+   cp ./data/apis.db ./data/apis.db-wal ./data/apis.db-shm ./backups/ 2>/dev/null || cp ./data/apis.db ./backups/
+   ```
+   务必同时备份 `.env`（含 `APIS_MASTER_KEY`）或 `./data/.master.key`。
+2. **安全检查清单**：
+   - 保持 `APIS_BIND_ADDR=127.0.0.1:8080` 与 `APIS_COOKIE_SECURE=true`，仅通过 TLS 反代对外暴露。
+   - 被管端确认 `stat -c '%a' /etc/apis-agent/config.yaml` 输出 `600`。
+   - 中继节点确认 `ss -tlnp | grep apis-agent` 仅监听私有内网 IP，无 `0.0.0.0` / `[::]` 暴露。
+   - 若某台节点主机疑似泄露，立即在 `/nodes` 点击**吊销凭证（Revoke）**，中心端将瞬间断开其 WSS/长轮询会话并永久作废密钥。

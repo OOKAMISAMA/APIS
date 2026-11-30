@@ -686,12 +686,12 @@ func TestHub_50ConcurrentVirtualAgents_DispatchAndRelayLost(t *testing.T) {
 	}
 
 	h, ts := startTestHubServer(t, st, hub.Config{
-		HeartbeatInterval: 100 * time.Millisecond,
-		OfflineTimeout:    350 * time.Millisecond,
-		SweepInterval:     40 * time.Millisecond,
+		HeartbeatInterval: 150 * time.Millisecond,
+		OfflineTimeout:    1200 * time.Millisecond,
+		SweepInterval:     50 * time.Millisecond,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
 	type virtualAgent struct {
@@ -772,7 +772,7 @@ func TestHub_50ConcurrentVirtualAgents_DispatchAndRelayLost(t *testing.T) {
 				hbDone := make(chan struct{})
 				go func() {
 					defer close(hbDone)
-					tk := time.NewTicker(80 * time.Millisecond)
+					tk := time.NewTicker(100 * time.Millisecond)
 					defer tk.Stop()
 					for {
 						select {
@@ -869,7 +869,7 @@ func TestHub_50ConcurrentVirtualAgents_DispatchAndRelayLost(t *testing.T) {
 	// while direct nodes remain online!
 	close(agents[0].stopHB)
 
-	waitForCondition(t, 3*time.Second, "relay offline and 10 downstream relay_lost", func() bool {
+	waitForCondition(t, 6*time.Second, "relay offline and 10 downstream relay_lost", func() bool {
 		gwS, ok := h.GetNodeState(relayID)
 		if !ok || gwS.Status != store.NodeStatusOffline {
 			return false

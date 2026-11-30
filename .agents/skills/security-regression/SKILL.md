@@ -1,0 +1,71 @@
+---
+name: security-regression
+description: Run the full APIS security redline regression matrix across AST guard (L1/L2/L3), L4 TLS blind relay, PGID kill executor, auth/token/revocation APIs, static code audits, and optional E2E red-team suites.
+---
+
+# APIS 全量安全红线回归矩阵
+
+在合并高危模块改动、升级依赖或发布新版本前执行本 Skill，确保 `AGENTS.md` 中的全部安全铁律零退化。
+
+## 1. Go 全量竞态与安全对抗单测
+
+```bash
+go test -race -count=1 ./...
+```
+
+重点安全测试包（可单独 `-v` 复核）：
+- **Shell AST 风控引擎（L1/L2/L3 确定性判定）**：
+  ```bash
+  go test -v -race -count=1 ./internal/server/guard/...
+  ```
+- **定向 L4 TLS 盲转发中继（禁通配监听、禁代理头解析、端到端 TLS 透传）**：
+  ```bash
+  go test -v -race -count=1 ./internal/agent/relay/...
+  ```
+- **进程组超时强杀与输出限流执行器（含 Linux PID 1 孤儿回收）**：
+  ```bash
+  go test -v -race -count=1 ./internal/agent/executor/...
+  ```
+- **鉴权、防爆破 429、一次性 Token、L3 强确认审批与 SQLite 加密**：
+  ```bash
+  go test -v -race -count=1 ./internal/server/api/... ./internal/server/store/... ./internal/server/hub/...
+  ```
+
+## 2. 源码红线静态审计（必须全部零命中）
+
+```bash
+# 1) guard 目录严禁使用 regexp 替代 AST
+git grep -n "regexp" internal/server/guard/
+
+# 2) relay 目录严禁引入 crypto/tls 或 net/http（确保纯 L4 盲转发）
+git grep -n '"crypto/tls"\|"net/http"' internal/agent/relay/
+
+# 3) 前端严禁使用 dangerouslySetInnerHTML（防止 XSS）
+git grep -n "dangerouslySetInnerHTML" web/src/
+
+# 4) Agent 必须保持 CGO_ENABLED=0 静态交叉编译通过
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/agent
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/agent
+```
+
+## 3. 前端类型检查与安装脚本语法核验
+
+```bash
+cd web && npx tsc --noEmit && npm run build
+sh -n scripts/install-agent.sh
+```
+
+## 4. 多容器 E2E 异常边界与红队回归（可选，需 Docker）
+
+如需完整复跑 M4 隔离拓扑红队测试（S1–S5 与 E1–E7）：
+
+```bash
+bash tests/e2e/scripts/bootstrap.sh
+bash tests/e2e/scripts/verify-isolation.sh
+python3 tests/e2e/scripts/verify-s1-ast-bypass.py
+python3 tests/e2e/scripts/verify-s2-l3-redline.py
+python3 tests/e2e/scripts/verify-s3-auto-mode.py
+python3 tests/e2e/scripts/verify-s4-relay-security.py
+python3 tests/e2e/scripts/verify-s5-auth-attacks.py
+bash tests/e2e/scripts/teardown.sh --purge
+```
