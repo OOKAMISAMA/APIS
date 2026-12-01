@@ -4,9 +4,9 @@ ARG NODE_IMAGE=node:22-alpine
 ARG GO_IMAGE=golang:1.26-alpine
 
 # ==============================================================================
-# Stage 1: Build React 18 + Vite production SPA bundle
+# Stage 1: Build React 18 + Vite production SPA bundle (native on build host)
 # ==============================================================================
-FROM ${NODE_IMAGE} AS web-builder
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web-builder
 
 WORKDIR /src/web
 
@@ -20,7 +20,7 @@ RUN npm run build
 # Stage 2: Build stripped static apis-server (with go:embed web/dist)
 #          and optionally dual-arch Linux Agents when INCLUDE_AGENTS=true
 # ==============================================================================
-FROM ${GO_IMAGE} AS go-builder
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS go-builder
 
 RUN apk add --no-cache ca-certificates tzdata
 
@@ -37,12 +37,12 @@ COPY --from=web-builder /src/web/dist ./web/dist
 
 ARG VERSION=1.0.0
 ARG INCLUDE_AGENTS=false
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
 
 RUN mkdir -p /out/downloads /out/data && \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-      go build -tags embed_web -trimpath -ldflags="-s -w" \
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
+      go build -trimpath -tags embed_web -ldflags="-s -w" \
       -o /out/apis-server ./cmd/server && \
     if [ "${INCLUDE_AGENTS}" = "true" ]; then \
       CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \

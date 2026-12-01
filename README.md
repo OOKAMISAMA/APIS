@@ -47,16 +47,24 @@ flowchart LR
 
 ## 快速开始（Docker Compose）
 
-### 1. 准备配置并启动中心端
+### 1. 准备配置并启动中心端（直接拉取 GHCR 多架构镜像）
+
+在服务器仅需准备 `docker-compose.yml` 与 `.env`（支持 `linux/amd64` 与 `linux/arm64`）：
 
 ```bash
 cp .env.example .env
 # 生成 32 字节主密钥写入 .env 中的 APIS_MASTER_KEY（用于加密 LLM API Key）
 openssl rand -hex 32
 
-# 默认构建 Slim 单容器镜像（< 30MB）；纯内网部署可在 .env 中设 INCLUDE_AGENTS=true
-docker compose up -d --build
+# 默认拉取 ghcr.io/ookamisama/apis:latest（可在 .env 中将 APIS_IMAGE 锁定为 :v1.0.0）
+# 建议同时在 .env 中设置 APIS_AGENT_RELEASE_BASE_URL=https://github.com/OOKAMISAMA/APIS/releases/latest/download
+docker compose up -d
 ```
+
+> 如需从本地源码构建或打入双架构静态 Agent 制作纯内网 All-in-One 镜像（`.env` 中设 `INCLUDE_AGENTS=true`），使用构建覆写文件启动：
+> ```bash
+> docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+> ```
 
 服务默认监听 `127.0.0.1:8080`，建议前置 **Caddy** 或 **Nginx** 开启 HTTPS（完整配置模板见 [DEPLOY.md](DEPLOY.md)）。首次访问 Web 端设置管理员密码并配置任意 OpenAI 兼容 LLM Provider 即可使用。
 

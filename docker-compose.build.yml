@@ -1,0 +1,12 @@
+# Compose override for building APIS from local source (or INCLUDE_AGENTS=true offline image).
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  apis-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${APIS_VERSION:-1.0.0}
+        INCLUDE_AGENTS: ${INCLUDE_AGENTS:-false}
+    image: apis-server:${APIS_VERSION:-latest}

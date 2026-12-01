@@ -1,0 +1,186 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run version label (builds & verifies only; skips Release and GHCR push)"
+        required: false
+        default: "v0.0.0-dryrun"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Frontend & Backend Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build frontend SPA
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Go unit tests
+        run: go test -race -count=1 ./...
+
+  release:
+    name: Build Static Agents & Publish Release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve release version
+        id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${EVENT_NAME}" = "push" ]; then
+            RAW_TAG="${REF_NAME}"
+          else
+            RAW_TAG="${INPUT_VERSION:-v0.0.0-dryrun}"
+          fi
+          VERSION="${RAW_TAG#v}"
+          echo "raw_tag=${RAW_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cross-compile static Linux Agents & generate SHA256SUMS
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist/release"
+          mkdir -p "${OUT_DIR}"
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w -X main.defaultAgentVersion=${VERSION}" \
+            -o "${OUT_DIR}/apis-agent-linux-amd64" ./cmd/agent
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+            go build -trimpath -ldflags="-s -w -X main.defaultAgentVersion=${VERSION}" \
+            -o "${OUT_DIR}/apis-agent-linux-arm64" ./cmd/agent
+
+          tr -d '\r' < scripts/install-agent.sh > "${OUT_DIR}/install-agent.sh"
+          chmod 0755 "${OUT_DIR}/install-agent.sh"
+
+          (
+            cd "${OUT_DIR}"
+            sha256sum apis-agent-linux-amd64 apis-agent-linux-arm64 install-agent.sh > SHA256SUMS
+            sha256sum -c SHA256SUMS
+            cat SHA256SUMS
+          )
+
+          for bin in "${OUT_DIR}/apis-agent-linux-amd64" "${OUT_DIR}/apis-agent-linux-arm64"; do
+            info="$(file "${bin}")"
+            echo "${info}"
+            echo "${info}" | grep -q "statically linked"
+          done
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/release/apis-agent-linux-amd64
+            dist/release/apis-agent-linux-arm64
+            dist/release/install-agent.sh
+            dist/release/SHA256SUMS
+
+  docker:
+    name: Build & Push Multi-Arch Docker Image
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve image version
+        id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${EVENT_NAME}" = "push" ]; then
+            RAW_TAG="${REF_NAME}"
+          else
+            RAW_TAG="${INPUT_VERSION:-v0.0.0-dryrun}"
+          fi
+          VERSION="${RAW_TAG#v}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=raw,value=dryrun,enable=${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+            INCLUDE_AGENTS=false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

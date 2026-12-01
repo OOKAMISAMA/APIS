@@ -6,7 +6,18 @@
 
 ## 1. 环境准备与主密钥生成
 
-推荐配置：1 vCPU / 512 MB RAM 以上的 Linux 云服务器（已安装 Docker Engine 与 Docker Compose v2）及一个已解析的域名（如 `apis.yourdomain.com`）。
+推荐配置：1 vCPU / 512 MB RAM 以上的 Linux 云服务器（`amd64` 或 `arm64`，已安装 Docker Engine 与 Docker Compose v2）及一个已解析的域名（如 `apis.yourdomain.com`）。
+
+若直接拉取 GHCR 预构建多架构镜像（推荐），在 VPS 上**无需克隆完整源码仓库**，仅下载 `docker-compose.yml` 与 `.env.example` 即可：
+
+```bash
+mkdir -p apis && cd apis
+curl -fsSLO https://raw.githubusercontent.com/OOKAMISAMA/APIS/main/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/OOKAMISAMA/APIS/main/.env.example
+cp .env.example .env
+```
+
+如需本地源码构建或定制 All-in-One 离线镜像，再克隆完整仓库：
 
 ```bash
 git clone https://github.com/OOKAMISAMA/APIS.git
@@ -25,21 +36,44 @@ openssl rand -hex 32
 
 ---
 
-## 2. Docker 镜像档位与启动
+## 2. Docker 镜像部署与启动
 
-APIS 通过多阶段 `Dockerfile`（`scratch` 运行基底 + `-trimpath -ldflags="-s -w"` + 内置 `-healthcheck`）提供两种构建档位：
+### 方式一：直接拉取 GHCR 预构建多架构镜像（推荐）
+
+每次推送 `v*` 标签后，GitHub Actions 会自动向 GHCR 发布支持 `linux/amd64` 与 `linux/arm64` 的 Slim 生产镜像（`ghcr.io/ookamisama/apis:latest`、次版本如 `:v1.0` 及精确版本如 `:v1.0.0`）。
+
+在 `.env` 中可按需锁定镜像版本与 GitHub Release Agent 兜底基址：
+
+```dotenv
+# 拉取最新稳定版，或锁定版本如 ghcr.io/ookamisama/apis:v1.0.0
+APIS_IMAGE=ghcr.io/ookamisama/apis:latest
+# 可选：未放置本地 ./data/downloads 时，自动 302 跳转至 GitHub Release 下载 Agent 与 SHA256SUMS
+APIS_AGENT_RELEASE_BASE_URL=https://github.com/OOKAMISAMA/APIS/releases/latest/download
+```
+
+直接拉取并启动：
+
+```bash
+docker compose pull
+docker compose up -d
+docker compose ps
+```
+
+### 方式二：本地源码构建（Slim / All-in-One 离线版）
+
+APIS 通过多阶段 `Dockerfile`（`scratch` 运行基底 + `-trimpath -ldflags="-s -w"` + 内置 `-healthcheck`）提供两种本地构建档位，通过叠加 `docker-compose.build.yml` 启用源码构建：
 
 | 构建档位 | `.env` 设置 | 实测镜像体积 | Agent 发行包托管方式 | 推荐场景 |
 | :--- | :--- | :---: | :--- | :--- |
 | **Slim 生产默认** | `INCLUDE_AGENTS=false` | **21.1 MB**（`< 30 MB`） | 挂载 `./data/downloads` 本地文件，或配置 `APIS_AGENT_RELEASE_BASE_URL` 自动 302 跳转 | 常规公网云服务器，升级 Agent 无需重建中心端镜像 |
 | **All-in-One 离线版** | `INCLUDE_AGENTS=true` | **40.3 MB** | 镜像内 `/app/downloads` 预置 `amd64` + `arm64` 静态 Agent 与 `SHA256SUMS` | 断外网 / 纯内网单镜像开箱即用 |
 
-### 启动服务
-
 ```bash
-docker compose up -d --build
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 docker compose ps
 ```
+
+### 启动后健康检查
 
 确认健康检查状态变为 `healthy`：
 

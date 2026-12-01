@@ -1,12 +1,10 @@
 services:
   apis-server:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        VERSION: ${APIS_VERSION:-1.0.0}
-        INCLUDE_AGENTS: ${INCLUDE_AGENTS:-false}
-    image: apis-server:${APIS_VERSION:-latest}
+    # Prebuilt multi-arch (linux/amd64, linux/arm64) image from GHCR.
+    # Pin a specific version via APIS_IMAGE=ghcr.io/ookamisama/apis:v1.0.0 in .env.
+    # For local source builds or INCLUDE_AGENTS=true offline images, run:
+    #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+    image: ${APIS_IMAGE:-ghcr.io/ookamisama/apis:latest}
     container_name: apis-server
     restart: unless-stopped
     ports:
