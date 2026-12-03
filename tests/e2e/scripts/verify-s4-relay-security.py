@@ -115,19 +115,30 @@ def main():
     local_pcap = os.path.join(tempfile.gettempdir(), "s4_relay_9443.pcap")
 
     try:
-        # 2a. Send an authenticated HTTPS request carrying node_db01's REAL node_secret via relay 172.29.0.10:9443
+        # 2a. Send an authenticated HTTPS request signed with node_db01's derived key via relay 172.29.0.10:9443
+        import hashlib, hmac, secrets
+        hb_body = '{"v":1,"msg_id":"s4_hb","type":"HEARTBEAT","ts":1700000000000,"payload":{"cpu_pct":1,"mem_pct":1,"disk_pct":1,"load_1m":0.1,"uptime_sec":1,"running_tasks":[]}}'
+        ts_ms = str(int(time.time() * 1000))
+        nonce_hex = secrets.token_hex(32)
+        key_bytes = hashlib.sha256(db_secret.encode("utf-8")).digest()
+        body_hash = hashlib.sha256(hb_body.encode("utf-8")).hexdigest()
+        canonical = f"apis-http-req-v1|POST|/api/v1/agent/report|{db_node_id}|{ts_ms}|{nonce_hex}|{body_hash}"
+        sig_hex = hmac.new(key_bytes, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
         auth_probe = run_cmd([
             "docker", "exec", DB_CONTAINER, "curl", "-sS", "-o", "/dev/null", "-w", "HTTP %{http_code}",
             "--max-time", "5",
             "--resolve", "apis.local:9443:172.29.0.10",
             "-H", f"X-APIS-Node-ID: {db_node_id}",
-            "-H", f"X-APIS-Node-Secret: {db_secret}",
+            "-H", f"X-APIS-Timestamp: {ts_ms}",
+            "-H", f"X-APIS-Nonce: {nonce_hex}",
+            "-H", f"X-APIS-Signature: {sig_hex}",
             "-H", "Content-Type: application/json",
-            "-d", '{"v":1,"msg_id":"s4_hb","type":"HEARTBEAT","ts":1700000000000,"payload":{"cpu_pct":1,"mem_pct":1,"disk_pct":1,"load_1m":0.1,"uptime_sec":1,"running_tasks":[]}}',
+            "-d", hb_body,
             "https://apis.local:9443/api/v1/agent/report",
         ], check=False)
         auth_probe_out = auth_probe.stdout.strip()
-        print(f"[S4-2a] Authenticated TLS request carrying real node_secret via relay -> {auth_probe_out} {auth_probe.stderr.strip()}")
+        print(f"[S4-2a] Authenticated HMAC TLS request via relay -> {auth_probe_out} {auth_probe.stderr.strip()}")
         if "HTTP 200" not in auth_probe_out:
             print(f"[S4][FAIL] Expected HTTP 200 for authenticated TLS request via relay, got: {auth_probe_out}")
             ok = False

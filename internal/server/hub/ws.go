@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/coder/websocket"
@@ -62,57 +63,147 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(protocol.MaxFrameBytes)
 
-	// Step 1: Enforce AuthTimeout for the first AUTH_REQ frame.
+	// Enforce a single AuthTimeout deadline across the entire mutual handshake:
+	// AUTH_HELLO -> AUTH_CHALLENGE -> AUTH_REQ -> AUTH_ACK.
 	authCtx, authCancel := context.WithTimeout(r.Context(), h.cfg.AuthTimeout)
+	defer authCancel()
+
+	// Step 1: Read first frame (MUST be AUTH_HELLO; legacy plaintext AUTH_REQ is rejected).
 	msgType, data, err := conn.Read(authCtx)
-	authCancel()
-	if err != nil {
-		_ = conn.CloseNow()
-		return
-	}
-	if msgType != websocket.MessageText {
+	if err != nil || msgType != websocket.MessageText {
 		_ = conn.CloseNow()
 		return
 	}
 
 	env, err := protocol.UnmarshalEnvelope(data)
-	if err != nil || env.Type != protocol.TypeAuthReq {
-		_ = conn.CloseNow()
-		return
-	}
-
-	var authReq protocol.AuthReqPayload
-	if err := env.DecodePayload(&authReq); err != nil {
-		_ = conn.CloseNow()
-		return
-	}
-
-	// Step 2: Authenticate against SQLite (outside all Hub locks).
-	node, err := h.authenticateNodeCredentials(r.Context(), authReq.NodeID, authReq.NodeSecret)
 	if err != nil {
+		_ = conn.CloseNow()
+		return
+	}
+	if env.Type == protocol.TypeAuthReq {
+		h.cfg.Logger.Warn("rejected legacy plaintext AUTH_REQ first frame on WSS",
+			"audit_event", "legacy_wss_auth_rejected",
+			"remote_addr", r.RemoteAddr,
+		)
+		h.writeSingleWSFrame(authCtx, conn, protocol.TypeAuthAck, protocol.AuthAckPayload{
+			OK:         false,
+			ErrorCode:  protocol.ErrCodeAuthUpgradeRequired,
+			Error:      "challenge-response authentication required",
+			ServerTime: h.cfg.Now().UnixMilli(),
+		})
+		closeAfterAuthReject(conn, protocol.ErrCodeAuthUpgradeRequired)
+		return
+	}
+	if env.Type != protocol.TypeAuthHello {
+		_ = conn.CloseNow()
+		return
+	}
+
+	var hello protocol.AuthHelloPayload
+	if err := env.DecodePayload(&hello); err != nil {
+		_ = conn.CloseNow()
+		return
+	}
+	hello.NodeID = strings.TrimSpace(hello.NodeID)
+	if protocol.ValidateCanonicalField("node_id", hello.NodeID) != nil || protocol.ValidateNonceHex(hello.ClientNonce) != nil {
+		h.writeSingleWSFrame(authCtx, conn, protocol.TypeAuthAck, protocol.AuthAckPayload{
+			OK:         false,
+			ErrorCode:  protocol.ErrCodeAuthFailed,
+			Error:      "authentication failed",
+			ServerTime: h.cfg.Now().UnixMilli(),
+		})
+		closeAfterAuthReject(conn, protocol.ErrCodeAuthFailed)
+		return
+	}
+
+	// Step 2: Lookup node key K = decodeHex(nodes.secret_hash) outside Hub locks.
+	node, authKey, err := h.lookupNodeAuthKey(authCtx, hello.NodeID)
+	if err != nil {
+		serverTime := h.cfg.Now().UnixMilli()
 		ackPayload := protocol.AuthAckPayload{
 			OK:         false,
-			ServerTime: h.cfg.Now().UnixMilli(),
+			ServerTime: serverTime,
 		}
 		if errors.Is(err, ErrNodeRevoked) {
 			ackPayload.ErrorCode = protocol.ErrCodeRevoked
 			ackPayload.Error = "credentials revoked"
+			if sig, serr := protocol.SignWSRevocation(h.signingPrivKey, hello.NodeID, hello.ClientNonce, serverTime); serr == nil {
+				ackPayload.ServerSig = sig
+			}
 		} else {
 			ackPayload.ErrorCode = protocol.ErrCodeAuthFailed
 			ackPayload.Error = "authentication failed"
 		}
-		h.writeSingleWSFrame(r.Context(), conn, protocol.TypeAuthAck, ackPayload)
+		h.writeSingleWSFrame(authCtx, conn, protocol.TypeAuthAck, ackPayload)
 		closeAfterAuthReject(conn, ackPayload.ErrorCode)
 		return
 	}
 
-	// Step 3: Prepare wsSession and pre-enqueue AUTH_ACK so it is strictly the
+	// Step 3: Generate server_nonce + server_time and send AUTH_CHALLENGE with server_proof.
+	serverNonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		_ = conn.CloseNow()
+		return
+	}
+	serverTime := h.cfg.Now().UnixMilli()
+	serverProof := protocol.ComputeServerProof(authKey, node.ID, hello.ClientNonce, serverNonce, serverTime)
+
+	challengeEnv, err := protocol.NewEnvelope(newMessageID(), protocol.TypeAuthChallenge, serverTime, protocol.AuthChallengePayload{
+		ServerNonce: serverNonce,
+		ServerTime:  serverTime,
+		ServerProof: serverProof,
+	})
+	if err != nil {
+		_ = conn.CloseNow()
+		return
+	}
+	challengeData, err := protocol.MarshalEnvelope(challengeEnv)
+	if err != nil {
+		_ = conn.CloseNow()
+		return
+	}
+	if err := conn.Write(authCtx, websocket.MessageText, challengeData); err != nil {
+		_ = conn.CloseNow()
+		return
+	}
+
+	// Step 4: Read AUTH_REQ and verify client_proof in constant time.
+	msgType, reqData, err := conn.Read(authCtx)
+	if err != nil || msgType != websocket.MessageText {
+		_ = conn.CloseNow()
+		return
+	}
+	reqEnv, err := protocol.UnmarshalEnvelope(reqData)
+	if err != nil || reqEnv.Type != protocol.TypeAuthReq {
+		_ = conn.CloseNow()
+		return
+	}
+	var authReq protocol.AuthReqPayload
+	if err := reqEnv.DecodePayload(&authReq); err != nil {
+		_ = conn.CloseNow()
+		return
+	}
+	if strings.TrimSpace(authReq.NodeID) != node.ID ||
+		!protocol.VerifyClientProof(authKey, node.ID, hello.ClientNonce, serverNonce, serverTime, authReq.ClientProof) {
+		h.writeSingleWSFrame(authCtx, conn, protocol.TypeAuthAck, protocol.AuthAckPayload{
+			OK:         false,
+			ErrorCode:  protocol.ErrCodeAuthFailed,
+			Error:      "authentication failed",
+			ServerTime: h.cfg.Now().UnixMilli(),
+		})
+		closeAfterAuthReject(conn, protocol.ErrCodeAuthFailed)
+		return
+	}
+	authCancel()
+
+	// Step 5: Prepare wsSession and pre-enqueue AUTH_ACK so it is strictly the
 	// very first outbound frame written before any concurrent EXEC_REQ.
 	sess := newWSSession(node.ID, conn, h.cfg.SendQueueSize)
 	ackEnv, err := protocol.NewEnvelope(newMessageID(), protocol.TypeAuthAck, h.cfg.Now().UnixMilli(), protocol.AuthAckPayload{
 		OK:                   true,
 		HeartbeatIntervalSec: h.heartbeatIntervalSec(),
 		ServerTime:           h.cfg.Now().UnixMilli(),
+		AuthMode:             protocol.AuthModeChallengeV1,
 	})
 	if err != nil {
 		_ = conn.CloseNow()
@@ -120,13 +211,16 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	sess.sendCh <- ackEnv
 
-	if err := h.activateAuthenticatedNode(r.Context(), node, authReq, TransportWSS, sess); err != nil {
+	if err := h.activateAuthenticatedNode(r.Context(), node, hello.AgentMeta, TransportWSS, sess); err != nil {
 		if errors.Is(err, ErrNodeRevoked) {
+			revokeTime := h.cfg.Now().UnixMilli()
+			revokeSig, _ := protocol.SignWSRevocation(h.signingPrivKey, node.ID, hello.ClientNonce, revokeTime)
 			h.writeSingleWSFrame(r.Context(), conn, protocol.TypeAuthAck, protocol.AuthAckPayload{
 				OK:         false,
 				ErrorCode:  protocol.ErrCodeRevoked,
 				Error:      "credentials revoked",
-				ServerTime: h.cfg.Now().UnixMilli(),
+				ServerTime: revokeTime,
+				ServerSig:  revokeSig,
 			})
 			closeAfterAuthReject(conn, protocol.ErrCodeRevoked)
 			return

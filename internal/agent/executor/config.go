@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 )
@@ -227,9 +228,60 @@ var defaultNonInteractiveEnv = map[string]string{
 	"NONINTERACTIVE":           "1",
 }
 
+// blockedExtraEnvKeys lists the 15 explicit high-risk dynamic-linker, command
+// search, shell hook, and runtime-injection environment variables that EXEC_REQ.env
+// is strictly forbidden from setting or overriding (matched case-insensitively
+// after key normalization, in addition to LD_* and BASH_FUNC_* prefixes).
+var blockedExtraEnvKeys = map[string]struct{}{
+	"LD_PRELOAD":      {},
+	"LD_LIBRARY_PATH": {},
+	"LD_AUDIT":        {},
+	"LD_DEBUG_OUTPUT": {},
+	"PATH":            {},
+	"IFS":             {},
+	"ENV":             {},
+	"BASH_ENV":        {},
+	"SHELLOPTS":       {},
+	"PS4":             {},
+	"PROMPT_COMMAND":  {},
+	"GCONV_PATH":      {},
+	"LOCPATH":         {},
+	"PYTHONPATH":      {},
+	"NODE_OPTIONS":    {},
+}
+
+func normalizeBlockedEnvKey(k string) string {
+	trimmed := strings.TrimFunc(k, func(r rune) bool {
+		return r == 0 || unicode.IsSpace(r)
+	})
+	return strings.ToUpper(trimmed)
+}
+
+// isBlockedExtraEnvKey reports whether an EXEC_REQ.env key targets any of the
+// 15 explicitly forbidden variables, any LD_* dynamic-linker variable, or any
+// BASH_FUNC_* exported function variable (case-insensitive after normalization).
+func isBlockedExtraEnvKey(k string) (string, bool) {
+	norm := normalizeBlockedEnvKey(k)
+	if norm == "" {
+		return "", false
+	}
+	if _, blocked := blockedExtraEnvKeys[norm]; blocked {
+		return norm, true
+	}
+	if strings.HasPrefix(norm, "LD_") {
+		return norm, true
+	}
+	if strings.HasPrefix(norm, "BASH_FUNC_") {
+		return norm, true
+	}
+	return "", false
+}
+
 // buildEnv merges base environment variables, mandatory non-interactive defaults,
-// and caller-supplied EXEC_REQ.env overrides (highest precedence).
-func buildEnv(baseEnv []string, extra map[string]string) []string {
+// and validated caller-supplied EXEC_REQ.env overrides. Host baseEnv entries
+// (such as system PATH) are preserved, while EXEC_REQ.env is prevented from
+// setting or overriding blacklisted high-risk variables and non-POSIX keys.
+func buildEnv(baseEnv []string, extra map[string]string, logger *slog.Logger, taskID string) []string {
 	if baseEnv == nil {
 		baseEnv = os.Environ()
 	}
@@ -279,15 +331,43 @@ func buildEnv(baseEnv []string, extra map[string]string) []string {
 		setKV(k, defaultNonInteractiveEnv[k])
 	}
 
-	// Apply EXEC_REQ.env overrides in deterministic order.
+	// Apply validated EXEC_REQ.env overrides in deterministic order, enforcing
+	// the high-risk deny list and strict POSIX key format.
 	if len(extra) > 0 {
 		extraKeys := make([]string, 0, len(extra))
 		for k := range extra {
 			extraKeys = append(extraKeys, k)
 		}
 		sort.Strings(extraKeys)
+
+		blockedCanonicalSet := make(map[string]struct{})
+		var blockedRaw []string
 		for _, k := range extraKeys {
+			if canonical, blocked := isBlockedExtraEnvKey(k); blocked {
+				blockedCanonicalSet[canonical] = struct{}{}
+				blockedRaw = append(blockedRaw, k)
+				continue
+			}
+			if !isStrictExtraEnvKey(k) {
+				continue
+			}
 			setKV(k, extra[k])
+		}
+
+		if len(blockedRaw) > 0 && logger != nil {
+			blockedCanonical := make([]string, 0, len(blockedCanonicalSet))
+			for ck := range blockedCanonicalSet {
+				blockedCanonical = append(blockedCanonical, ck)
+			}
+			sort.Strings(blockedCanonical)
+			logger.Warn("SECURITY AUDIT: blocked dangerous EXEC_REQ.env override",
+				"severity", "WARN",
+				"audit_event", "executor_blocked_env_override",
+				"task_id", taskID,
+				"blocked_keys", strings.Join(blockedCanonical, ","),
+				"raw_keys", strings.Join(blockedRaw, ","),
+				"count", len(blockedRaw),
+			)
 		}
 	}
 
@@ -305,6 +385,27 @@ func isValidEnvKey(k string) bool {
 	}
 	if strings.ContainsAny(k, "=\x00") {
 		return false
+	}
+	return true
+}
+
+// isStrictExtraEnvKey enforces strict POSIX identifier naming ([A-Za-z_][A-Za-z0-9_]*)
+// for untrusted caller-supplied EXEC_REQ.env keys, blocking whitespace padding,
+// control characters, and shell function injection forms.
+func isStrictExtraEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
 	}
 	return true
 }

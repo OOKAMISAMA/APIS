@@ -1,13 +1,18 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
 )
 
 func TestSPAHandler_StaticAssetsFallbackAndAPINotFound(t *testing.T) {
@@ -117,6 +122,14 @@ func TestReleaseAssetRoutes_LocalRedirectAndAllowlist(t *testing.T) {
 		t.Fatalf("GET /downloads/SHA256SUMS: got %d %q", rec.Code, rec.Body.String())
 	}
 
+	// 2b. Missing local SHA256SUMS.sig redirects (302) to configured upstream base URL.
+	req = httptest.NewRequest(http.MethodGet, "/downloads/SHA256SUMS.sig", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://releases.example.com/apis/v1.0.0/SHA256SUMS.sig" {
+		t.Fatalf("GET /downloads/SHA256SUMS.sig: got %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
 	// 3. Missing local arm64 binary redirects (302) to configured upstream base URL.
 	req = httptest.NewRequest(http.MethodGet, "/downloads/apis-agent-linux-arm64", nil)
 	rec = httptest.NewRecorder()
@@ -129,7 +142,7 @@ func TestReleaseAssetRoutes_LocalRedirectAndAllowlist(t *testing.T) {
 	}
 
 	// 4. Non-allowlisted files and traversal attempts return 404.
-	for _, p := range []string{"/downloads/apis.db", "/downloads/.master.key", "/downloads/..%2F..%2Fetc%2Fpasswd"} {
+	for _, p := range []string{"/downloads/apis.db", "/downloads/.master.key", "/downloads/.server-signing.key", "/downloads/..%2F..%2Fetc%2Fpasswd"} {
 		req = httptest.NewRequest(http.MethodGet, p, nil)
 		rec = httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
@@ -174,5 +187,84 @@ func TestRunHealthcheck(t *testing.T) {
 	}
 	if got := healthcheckURL("0.0.0.0:9090"); got != "http://127.0.0.1:9090/api/v1/health" {
 		t.Fatalf("healthcheckURL(0.0.0.0:9090) = %q", got)
+	}
+}
+
+func TestResolveServerSigningKey_PersistenceRotationAndFailClosed(t *testing.T) {
+	// 1. First boot in a non-existent nested directory creates parent dir (0700) + .server-signing.key (0600).
+	nestedDBPath := filepath.Join(t.TempDir(), "fresh-data", "sub", "apis.db")
+	keyFile := filepath.Join(filepath.Dir(nestedDBPath), ".server-signing.key")
+
+	priv1, pubs1, err := resolveServerSigningKey(nestedDBPath, "", "")
+	if err != nil {
+		t.Fatalf("resolveServerSigningKey(first boot): %v", err)
+	}
+	if len(priv1) != ed25519.PrivateKeySize {
+		t.Fatalf("priv1 len = %d, want %d", len(priv1), ed25519.PrivateKeySize)
+	}
+	if len(pubs1) != 1 {
+		t.Fatalf("pubs1 len = %d, want 1", len(pubs1))
+	}
+	info, err := os.Stat(keyFile)
+	if err != nil {
+		t.Fatalf("stat persisted key file: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("key file perm = %04o, want 0600", info.Mode().Perm())
+	}
+
+	// 2. Second boot reloads exact same keypair (stable public key across restarts).
+	priv2, pubs2, err := resolveServerSigningKey(nestedDBPath, "", "")
+	if err != nil {
+		t.Fatalf("resolveServerSigningKey(second boot): %v", err)
+	}
+	if !priv2.Equal(priv1) || len(pubs2) != 1 || pubs2[0] != pubs1[0] {
+		t.Fatalf("reloaded key mismatch: pubs1=%v pubs2=%v", pubs1, pubs2)
+	}
+
+	// 3. Optional extra public key enables dual-key seamless rotation list.
+	extraPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(extra): %v", err)
+	}
+	extraPubB64, err := protocol.EncodeServerPublicKey(extraPub)
+	if err != nil {
+		t.Fatalf("EncodeServerPublicKey(extra): %v", err)
+	}
+	_, rotPubs, err := resolveServerSigningKey(nestedDBPath, "", extraPubB64)
+	if err != nil {
+		t.Fatalf("resolveServerSigningKey(rotation): %v", err)
+	}
+	if len(rotPubs) != 2 || rotPubs[0] != pubs1[0] || rotPubs[1] != extraPubB64 {
+		t.Fatalf("rotPubs = %v, want [%s, %s]", rotPubs, pubs1[0], extraPubB64)
+	}
+
+	// Invalid extra public key fails closed.
+	if _, _, err := resolveServerSigningKey(nestedDBPath, "", "not-a-valid-key"); err == nil {
+		t.Fatal("expected error for invalid extra public key")
+	}
+
+	// 4. Corrupted key file fails closed and is NEVER silently overwritten.
+	corruptPath := filepath.Join(t.TempDir(), ".server-signing.key")
+	corruptContent := "corrupted-not-hex\n"
+	if err := os.WriteFile(corruptPath, []byte(corruptContent), 0o600); err != nil {
+		t.Fatalf("write corrupt key: %v", err)
+	}
+	if _, _, err := resolveServerSigningKey(":memory:", corruptPath, ""); err == nil {
+		t.Fatal("expected error for corrupted signing key file")
+	}
+	afterRaw, err := os.ReadFile(corruptPath)
+	if err != nil || string(afterRaw) != corruptContent {
+		t.Fatalf("corrupted key file must not be overwritten, got %q err=%v", string(afterRaw), err)
+	}
+
+	// 5. Overly permissive permissions rejected on Unix.
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(keyFile, 0o644); err != nil {
+			t.Fatalf("chmod 0644: %v", err)
+		}
+		if _, _, err := resolveServerSigningKey(nestedDBPath, "", ""); err == nil {
+			t.Fatal("expected error for 0644 signing key permissions on Unix")
+		}
 	}
 }

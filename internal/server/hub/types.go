@@ -2,7 +2,10 @@ package hub
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
+	"io"
+	"log/slog"
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
@@ -15,9 +18,13 @@ import (
 const RevokedSecretHash = "revoked"
 
 // HTTP authentication headers used by the HTTPS long-polling fallback endpoints.
+// Aliased from internal/protocol (Single Source of Truth).
 const (
-	HeaderNodeID     = "X-APIS-Node-ID"
-	HeaderNodeSecret = "X-APIS-Node-Secret"
+	HeaderNodeID      = protocol.HeaderNodeID
+	HeaderTimestamp   = protocol.HeaderTimestamp
+	HeaderNonce       = protocol.HeaderNonce
+	HeaderSignature   = protocol.HeaderSignature
+	HeaderServerProof = protocol.HeaderServerProof
 )
 
 // ConnectionLostWarning is the system warning attached to tasks that lose
@@ -26,15 +33,19 @@ const ConnectionLostWarning = "目标节点在执行期间断联，无法确认�
 
 // Sentinel errors returned by Hub operations.
 var (
-	ErrNodeNotFound   = errors.New("hub: node not found")
-	ErrNodeOffline    = errors.New("hub: node is offline")
-	ErrNodeRevoked    = errors.New("hub: node credentials revoked")
-	ErrAuthFailed     = errors.New("hub: authentication failed")
-	ErrTaskNotFound   = errors.New("hub: task not found")
-	ErrTaskExists     = errors.New("hub: task already exists")
-	ErrInvalidRequest = errors.New("hub: invalid request")
-	ErrHubClosed      = errors.New("hub: hub closed")
-	ErrSendQueueFull  = errors.New("hub: node outbound queue is full")
+	ErrNodeNotFound       = errors.New("hub: node not found")
+	ErrNodeOffline        = errors.New("hub: node is offline")
+	ErrNodeRevoked        = errors.New("hub: node credentials revoked")
+	ErrAuthFailed         = errors.New("hub: authentication failed")
+	ErrClockSkew          = errors.New("hub: request timestamp outside allowed clock skew window")
+	ErrReplayDetected     = errors.New("hub: request nonce replay detected")
+	ErrLegacyAuthRejected = errors.New("hub: legacy plaintext authentication rejected")
+	ErrQueryNotAllowed    = errors.New("hub: query parameters are not permitted on signed agent endpoints")
+	ErrTaskNotFound       = errors.New("hub: task not found")
+	ErrTaskExists         = errors.New("hub: task already exists")
+	ErrInvalidRequest     = errors.New("hub: invalid request")
+	ErrHubClosed          = errors.New("hub: hub closed")
+	ErrSendQueueFull      = errors.New("hub: node outbound queue is full")
 )
 
 // TransportKind describes how an agent is currently attached to the Hub.
@@ -50,6 +61,9 @@ const (
 // Zero values fall back to protocol defaults.
 type Config struct {
 	AuthTimeout         time.Duration
+	AuthClockSkew       time.Duration
+	NonceReplayWindow   time.Duration
+	MaxReplayEntries    int
 	HeartbeatInterval   time.Duration
 	OfflineTimeout      time.Duration
 	SweepInterval       time.Duration
@@ -58,6 +72,8 @@ type Config struct {
 	WriteTimeout        time.Duration
 	SendQueueSize       int
 	MaxPollQueueSize    int
+	SigningPrivateKey   ed25519.PrivateKey
+	Logger              *slog.Logger
 	Now                 func() time.Time
 	OnNodeStatus        func(NodeStatusEvent)
 }
@@ -65,6 +81,18 @@ type Config struct {
 func (c Config) withDefaults() Config {
 	if c.AuthTimeout <= 0 {
 		c.AuthTimeout = time.Duration(protocol.DefaultAuthTimeoutSec) * time.Second
+	}
+	if c.AuthClockSkew <= 0 {
+		c.AuthClockSkew = time.Duration(protocol.AuthClockSkewSec) * time.Second
+	}
+	if c.NonceReplayWindow <= 0 {
+		c.NonceReplayWindow = time.Duration(protocol.AuthReplayWindowSec) * time.Second
+	}
+	if minWindow := 2 * c.AuthClockSkew; c.NonceReplayWindow < minWindow {
+		c.NonceReplayWindow = minWindow
+	}
+	if c.MaxReplayEntries <= 0 {
+		c.MaxReplayEntries = 100000
 	}
 	if c.HeartbeatInterval <= 0 {
 		c.HeartbeatInterval = time.Duration(protocol.DefaultHeartbeatIntervalSec) * time.Second
@@ -89,6 +117,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxPollQueueSize <= 0 {
 		c.MaxPollQueueSize = 256
+	}
+	if c.Logger == nil {
+		c.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	if c.Now == nil {
 		c.Now = func() time.Time { return time.Now().UTC() }

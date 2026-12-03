@@ -36,13 +36,33 @@ func (h *Hub) DispatchCommand(
 	if nodeID == "" || strings.TrimSpace(req.Command) == "" {
 		return nil, fmt.Errorf("dispatch command: missing node_id or command: %w", ErrInvalidRequest)
 	}
+	if err := protocol.ValidateCanonicalField("node_id", nodeID); err != nil {
+		return nil, fmt.Errorf("dispatch command: %v: %w", err, ErrInvalidRequest)
+	}
 	if strings.TrimSpace(req.TaskID) == "" {
 		req.TaskID = "task_" + strings.TrimPrefix(newMessageID(), "msg_")
+	} else {
+		req.TaskID = strings.TrimSpace(req.TaskID)
+	}
+	if err := protocol.ValidateCanonicalField("task_id", req.TaskID); err != nil {
+		return nil, fmt.Errorf("dispatch command: %v: %w", err, ErrInvalidRequest)
 	}
 	req.TimeoutSec = req.EffectiveTimeoutSec()
 	req.MaxOutputBytes = req.EffectiveMaxOutputBytes()
 
 	now := h.cfg.Now()
+	nonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		return nil, fmt.Errorf("generate EXEC_REQ nonce: %w", err)
+	}
+	req.IssuedAt = now.UnixMilli()
+	req.Nonce = nonce
+	sig, err := protocol.SignExecReq(h.signingPrivKey, nodeID, req)
+	if err != nil {
+		return nil, fmt.Errorf("sign EXEC_REQ: %w", err)
+	}
+	req.ServerSig = sig
+
 	env, err := protocol.NewEnvelope(newMessageID(), protocol.TypeExecReq, now.UnixMilli(), req)
 	if err != nil {
 		return nil, fmt.Errorf("build EXEC_REQ envelope: %w", err)
@@ -109,10 +129,30 @@ func (h *Hub) CancelCommand(ctx context.Context, nodeID, taskID string) error {
 	if nodeID == "" || taskID == "" {
 		return fmt.Errorf("cancel command: missing node_id or task_id: %w", ErrInvalidRequest)
 	}
+	if err := protocol.ValidateCanonicalField("node_id", nodeID); err != nil {
+		return fmt.Errorf("cancel command: %v: %w", err, ErrInvalidRequest)
+	}
+	if err := protocol.ValidateCanonicalField("task_id", taskID); err != nil {
+		return fmt.Errorf("cancel command: %v: %w", err, ErrInvalidRequest)
+	}
 
-	env, err := protocol.NewEnvelope(newMessageID(), protocol.TypeExecCancel, h.cfg.Now().UnixMilli(), protocol.ExecCancelPayload{
-		TaskID: taskID,
-	})
+	now := h.cfg.Now()
+	nonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		return fmt.Errorf("generate EXEC_CANCEL nonce: %w", err)
+	}
+	cancelPayload := protocol.ExecCancelPayload{
+		TaskID:   taskID,
+		IssuedAt: now.UnixMilli(),
+		Nonce:    nonce,
+	}
+	sig, err := protocol.SignExecCancel(h.signingPrivKey, nodeID, cancelPayload)
+	if err != nil {
+		return fmt.Errorf("sign EXEC_CANCEL: %w", err)
+	}
+	cancelPayload.ServerSig = sig
+
+	env, err := protocol.NewEnvelope(newMessageID(), protocol.TypeExecCancel, now.UnixMilli(), cancelPayload)
 	if err != nil {
 		return fmt.Errorf("build EXEC_CANCEL envelope: %w", err)
 	}

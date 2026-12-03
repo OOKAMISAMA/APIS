@@ -31,12 +31,37 @@ func buildHTTPClients(cfg *Config, serverURL *url.URL) (wsClient *http.Client, l
 		baseTransport = defaultTransport()
 	}
 
+	rejectRedirect := func(req *http.Request, via []*http.Request) error {
+		if cfg.Logger != nil {
+			var statusCode int
+			if req != nil && req.Response != nil {
+				statusCode = req.Response.StatusCode
+			}
+			var sourceURL string
+			if len(via) > 0 && via[len(via)-1] != nil && via[len(via)-1].URL != nil {
+				sourceURL = via[len(via)-1].URL.String()
+			}
+			var targetURL string
+			if req != nil && req.URL != nil {
+				targetURL = req.URL.String()
+			}
+			cfg.Logger.Warn("SECURITY WARNING: blocked HTTP redirect on agent client transport",
+				"audit_event", "http_redirect_blocked",
+				"node_id", cfg.NodeID,
+				"status_code", statusCode,
+				"source_url", sourceURL,
+				"redirect_location", targetURL,
+			)
+		}
+		return http.ErrUseLastResponse
+	}
+
 	if customRoundTripper != nil {
 		if cfg.ProxyURL != "" || cfg.RelayViaAddr != "" || cfg.TLSConfig != nil {
 			return nil, nil, fmt.Errorf("agent client: custom HTTPClient.Transport is not *http.Transport and cannot be combined with ProxyURL, RelayViaAddr, or TLSConfig")
 		}
-		wsClient = &http.Client{Transport: customRoundTripper}
-		lpClient = &http.Client{Transport: customRoundTripper}
+		wsClient = &http.Client{Transport: customRoundTripper, CheckRedirect: rejectRedirect}
+		lpClient = &http.Client{Transport: customRoundTripper, CheckRedirect: rejectRedirect}
 		return wsClient, lpClient, nil
 	}
 
@@ -86,14 +111,16 @@ func buildHTTPClients(cfg *Config, serverURL *url.URL) (wsClient *http.Client, l
 
 	// Both clients intentionally leave Timeout=0 because per-operation contexts
 	// enforce exact timeouts (DialTimeout, AuthTimeout, LongPollTimeout, ReportTimeout).
-	wsClient = &http.Client{Transport: baseTransport}
-	lpClient = &http.Client{Transport: baseTransport}
+	// Both strictly refuse HTTP 3xx redirects to prevent credential leakage and
+	// cross-origin command hijacking.
+	wsClient = &http.Client{Transport: baseTransport, CheckRedirect: rejectRedirect}
+	lpClient = &http.Client{Transport: baseTransport, CheckRedirect: rejectRedirect}
 	return wsClient, lpClient, nil
 }
 
 func defaultTransport() *http.Transport {
 	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 nil, // Explicitly disable HTTP_PROXY/HTTPS_PROXY; only use proxy_url when configured.
 		MaxIdleConns:          16,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,

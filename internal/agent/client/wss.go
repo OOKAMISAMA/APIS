@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -106,13 +107,39 @@ func (c *Client) runWSSSession(ctx context.Context, backoff *Backoff) (dialFaile
 	})
 	dialCancel()
 	if err != nil {
-		if resp != nil && resp.Body != nil {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-			_ = resp.Body.Close()
+		if resp != nil {
+			var body []byte
+			if resp.Body != nil {
+				body, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+				_ = resp.Body.Close()
+			}
 			if resp.StatusCode == http.StatusForbidden {
-				if parsed := parseHTTPError(resp.StatusCode, body); errors.Is(parsed, protocol.ErrRevoked) {
-					return false, protocol.ErrRevoked
+				// An HTTP 403 before WebSocket upgrade cannot carry a client_nonce-bound
+				// Ed25519 revocation signature. Never trigger permanent exit here.
+				var errBody httpErrorBody
+				if len(body) > 0 && json.Unmarshal(body, &errBody) == nil &&
+					(errBody.ErrorCode == protocol.ErrCodeRevoked || errBody.Error == string(protocol.ErrCodeRevoked)) {
+					c.cfg.Logger.Error("CRITICAL: rejected unsigned HTTP 403 ERR_REVOKED during WSS upgrade; refusing permanent exit",
+						"severity", "CRITICAL",
+						"audit_event", "unsigned_wss_http_revocation_rejected",
+						"node_id", c.cfg.NodeID,
+						"server_url", c.cfg.ServerURL,
+					)
+					return false, fmt.Errorf("%w: %w: unsigned HTTP 403 ERR_REVOKED on WSS upgrade", ErrServerAuthFailed, ErrRevocationSignatureInvalid)
 				}
+			}
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+				loc := resp.Header.Get("Location")
+				c.cfg.Logger.Warn("WSS handshake received unexpected 3xx redirect; aborting without following",
+					"node_id", c.cfg.NodeID,
+					"server_url", c.cfg.ServerURL,
+					"status_code", resp.StatusCode,
+					"location", loc,
+				)
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				return true, fmt.Errorf("%w: WSS dial %q returned HTTP %d (location=%q)", ErrRedirectBlocked, c.cfg.ServerURL, resp.StatusCode, loc)
 			}
 		}
 		if ctx.Err() != nil {
@@ -187,20 +214,171 @@ func (c *Client) authenticateWSS(ctx context.Context, conn *websocket.Conn) (pro
 	authCtx, cancel := context.WithTimeout(ctx, c.cfg.AuthTimeout)
 	defer cancel()
 
-	authData, err := c.marshalNewEnvelope(protocol.TypeAuthReq, c.buildAuthReqPayload())
+	// Step 1: Generate 32-byte random client_nonce and send AUTH_HELLO (ZERO plaintext secret).
+	clientNonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: generate client_nonce: %w", err)
+	}
+	helloData, err := c.marshalNewEnvelope(protocol.TypeAuthHello, c.buildAuthHelloPayload(clientNonce))
 	if err != nil {
 		return protocol.AuthAckPayload{}, err
 	}
-
-	if err := conn.Write(authCtx, websocket.MessageText, authData); err != nil {
-		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: write AUTH_REQ: %w", err)
+	if err := conn.Write(authCtx, websocket.MessageText, helloData); err != nil {
+		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: write AUTH_HELLO: %w", err)
 	}
 
-	msgType, data, err := conn.Read(authCtx)
+	// Step 2: Read server AUTH_CHALLENGE (reject AUTH_ACK ok=true downgrade attacks).
+	msgType, challengeRaw, err := conn.Read(authCtx)
 	if err != nil {
 		var closeErr websocket.CloseError
 		if errors.As(err, &closeErr) && closeErr.Reason == string(protocol.ErrCodeRevoked) {
-			return protocol.AuthAckPayload{}, protocol.ErrRevoked
+			c.cfg.Logger.Error("CRITICAL: ignored unsigned WSS CloseReason ERR_REVOKED during handshake; backing off to verify revocation on reconnect",
+				"severity", "CRITICAL",
+				"audit_event", "unsigned_ws_close_revocation_ignored",
+				"node_id", c.cfg.NodeID,
+				"server_url", c.cfg.ServerURL,
+			)
+			return protocol.AuthAckPayload{}, fmt.Errorf("%w: %w: unsigned WS close reason ERR_REVOKED", ErrServerAuthFailed, ErrRevocationSignatureInvalid)
+		}
+		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: read AUTH_CHALLENGE: %w", err)
+	}
+	if msgType != websocket.MessageText {
+		_ = conn.CloseNow()
+		c.cfg.Logger.Error("CRITICAL: unexpected non-text frame during WSS authentication handshake; disconnecting",
+			"severity", "CRITICAL",
+			"audit_event", "server_auth_unexpected_frame",
+			"node_id", c.cfg.NodeID,
+			"frame_type", msgType,
+		)
+		return protocol.AuthAckPayload{}, fmt.Errorf("%w: unexpected AUTH_CHALLENGE frame type %v", ErrServerAuthFailed, msgType)
+	}
+
+	challengeEnv, err := protocol.UnmarshalEnvelope(challengeRaw)
+	if err != nil {
+		_ = conn.CloseNow()
+		c.cfg.Logger.Error("CRITICAL: malformed envelope received instead of AUTH_CHALLENGE; disconnecting",
+			"severity", "CRITICAL",
+			"audit_event", "server_auth_malformed_challenge",
+			"node_id", c.cfg.NodeID,
+			"err", err,
+		)
+		return protocol.AuthAckPayload{}, fmt.Errorf("%w: decode AUTH_CHALLENGE envelope: %w", ErrServerAuthFailed, err)
+	}
+
+	if challengeEnv.Type == protocol.TypeAuthAck {
+		var earlyAck protocol.AuthAckPayload
+		if decErr := challengeEnv.DecodePayload(&earlyAck); decErr != nil {
+			_ = conn.CloseNow()
+			return protocol.AuthAckPayload{}, fmt.Errorf("%w: decode early AUTH_ACK: %w", ErrServerAuthFailed, decErr)
+		}
+		if earlyAck.IsRevoked() {
+			if verr := c.verifyWSRevocation(earlyAck, clientNonce); verr != nil {
+				_ = conn.CloseNow()
+				return earlyAck, verr
+			}
+			_ = conn.Close(websocket.StatusNormalClosure, "revoked")
+			return earlyAck, protocol.ErrRevoked
+		}
+		if earlyAck.OK {
+			_ = conn.CloseNow()
+			c.cfg.Logger.Error("CRITICAL: server attempted authentication downgrade by sending AUTH_ACK ok=true without AUTH_CHALLENGE; disconnecting immediately",
+				"severity", "CRITICAL",
+				"audit_event", "server_auth_downgrade_attempt",
+				"node_id", c.cfg.NodeID,
+				"server_url", c.cfg.ServerURL,
+			)
+			return earlyAck, fmt.Errorf("%w: server sent AUTH_ACK ok=true without AUTH_CHALLENGE", ErrServerAuthFailed)
+		}
+		return earlyAck, fmt.Errorf("%w: %s (%s)", ErrAuthFailed, earlyAck.Error, earlyAck.ErrorCode)
+	}
+
+	if challengeEnv.Type != protocol.TypeAuthChallenge {
+		_ = conn.CloseNow()
+		c.cfg.Logger.Error("CRITICAL: unexpected message type instead of AUTH_CHALLENGE; suspected unauthorized server; disconnecting immediately",
+			"severity", "CRITICAL",
+			"audit_event", "server_auth_unexpected_frame",
+			"node_id", c.cfg.NodeID,
+			"server_url", c.cfg.ServerURL,
+			"got_type", challengeEnv.Type,
+		)
+		return protocol.AuthAckPayload{}, fmt.Errorf("%w: expected %s, got %s", ErrServerAuthFailed, protocol.TypeAuthChallenge, challengeEnv.Type)
+	}
+
+	var challenge protocol.AuthChallengePayload
+	if err := challengeEnv.DecodePayload(&challenge); err != nil {
+		_ = conn.CloseNow()
+		c.cfg.Logger.Error("CRITICAL: failed to decode AUTH_CHALLENGE payload; disconnecting immediately",
+			"severity", "CRITICAL",
+			"audit_event", "server_auth_malformed_challenge",
+			"node_id", c.cfg.NodeID,
+			"err", err,
+		)
+		return protocol.AuthAckPayload{}, fmt.Errorf("%w: decode AUTH_CHALLENGE payload: %w", ErrServerAuthFailed, err)
+	}
+
+	// Step 3: Validate server_nonce, ±5m clock skew, and server_proof (constant-time).
+	if err := protocol.ValidateNonceHex(challenge.ServerNonce); err != nil {
+		_ = conn.CloseNow()
+		c.cfg.Logger.Error("CRITICAL: invalid server_nonce in AUTH_CHALLENGE; disconnecting immediately",
+			"severity", "CRITICAL",
+			"audit_event", "server_auth_invalid_nonce",
+			"node_id", c.cfg.NodeID,
+			"server_url", c.cfg.ServerURL,
+		)
+		return protocol.AuthAckPayload{}, fmt.Errorf("%w: invalid server_nonce: %w", ErrServerAuthFailed, err)
+	}
+
+	localNowMs := c.cfg.Now().UnixMilli()
+	if err := protocol.ValidateClockSkew(localNowMs, challenge.ServerTime, c.cfg.AuthClockSkew); err != nil {
+		_ = conn.CloseNow()
+		c.cfg.Logger.Error("CRITICAL: AUTH_CHALLENGE server_time exceeds allowed clock skew; disconnecting immediately",
+			"severity", "CRITICAL",
+			"audit_event", "server_auth_clock_skew",
+			"node_id", c.cfg.NodeID,
+			"server_url", c.cfg.ServerURL,
+			"local_time_ms", localNowMs,
+			"server_time_ms", challenge.ServerTime,
+			"max_skew_ms", c.cfg.AuthClockSkew.Milliseconds(),
+		)
+		return protocol.AuthAckPayload{}, fmt.Errorf("%w: %w: %w", ErrServerAuthFailed, ErrClockSkew, err)
+	}
+
+	if !protocol.VerifyServerProof(c.authKey, c.cfg.NodeID, clientNonce, challenge.ServerNonce, challenge.ServerTime, challenge.ServerProof) {
+		_ = conn.CloseNow()
+		c.cfg.Logger.Error("CRITICAL: server_proof verification failed; suspected unauthorized central server; disconnecting immediately",
+			"severity", "CRITICAL",
+			"audit_event", "server_proof_mismatch",
+			"node_id", c.cfg.NodeID,
+			"server_url", c.cfg.ServerURL,
+		)
+		return protocol.AuthAckPayload{}, fmt.Errorf("%w: server_proof mismatch", ErrServerAuthFailed)
+	}
+
+	// Step 4: Server identity cryptographically verified; compute and send client_proof.
+	clientProof := protocol.ComputeClientProof(c.authKey, c.cfg.NodeID, clientNonce, challenge.ServerNonce, challenge.ServerTime)
+	authReqData, err := c.marshalNewEnvelope(protocol.TypeAuthReq, protocol.AuthReqPayload{
+		NodeID:      c.cfg.NodeID,
+		ClientProof: clientProof,
+	})
+	if err != nil {
+		return protocol.AuthAckPayload{}, err
+	}
+	if err := conn.Write(authCtx, websocket.MessageText, authReqData); err != nil {
+		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: write AUTH_REQ: %w", err)
+	}
+
+	// Step 5: Read terminal AUTH_ACK.
+	msgType, ackRaw, err := conn.Read(authCtx)
+	if err != nil {
+		var closeErr websocket.CloseError
+		if errors.As(err, &closeErr) && closeErr.Reason == string(protocol.ErrCodeRevoked) {
+			c.cfg.Logger.Error("CRITICAL: ignored unsigned WSS CloseReason ERR_REVOKED awaiting AUTH_ACK; backing off to verify revocation on reconnect",
+				"severity", "CRITICAL",
+				"audit_event", "unsigned_ws_close_revocation_ignored",
+				"node_id", c.cfg.NodeID,
+				"server_url", c.cfg.ServerURL,
+			)
+			return protocol.AuthAckPayload{}, fmt.Errorf("%w: %w: unsigned WS close reason ERR_REVOKED", ErrServerAuthFailed, ErrRevocationSignatureInvalid)
 		}
 		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: read AUTH_ACK: %w", err)
 	}
@@ -208,19 +386,23 @@ func (c *Client) authenticateWSS(ctx context.Context, conn *websocket.Conn) (pro
 		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: unexpected AUTH_ACK frame type %v", msgType)
 	}
 
-	env, err := protocol.UnmarshalEnvelope(data)
+	ackEnv, err := protocol.UnmarshalEnvelope(ackRaw)
 	if err != nil {
 		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: decode AUTH_ACK envelope: %w", err)
 	}
-	if env.Type != protocol.TypeAuthAck {
-		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: expected %s, got %s", protocol.TypeAuthAck, env.Type)
+	if ackEnv.Type != protocol.TypeAuthAck {
+		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: expected %s, got %s", protocol.TypeAuthAck, ackEnv.Type)
 	}
 
 	var ack protocol.AuthAckPayload
-	if err := env.DecodePayload(&ack); err != nil {
+	if err := ackEnv.DecodePayload(&ack); err != nil {
 		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: decode AUTH_ACK payload: %w", err)
 	}
 	if ack.IsRevoked() {
+		if verr := c.verifyWSRevocation(ack, clientNonce); verr != nil {
+			_ = conn.CloseNow()
+			return ack, verr
+		}
 		_ = conn.Close(websocket.StatusNormalClosure, "revoked")
 		return ack, protocol.ErrRevoked
 	}
@@ -261,6 +443,15 @@ func (c *Client) wssReadLoop(runCtx context.Context, sess *wssSession, unacked *
 		msgType, data, err := sess.conn.Read(sess.ctx)
 		if err != nil {
 			if sess.ctx.Err() == nil {
+				var closeErr websocket.CloseError
+				if errors.As(err, &closeErr) && closeErr.Reason == string(protocol.ErrCodeRevoked) {
+					c.cfg.Logger.Error("CRITICAL: ignored unsigned WSS CloseReason ERR_REVOKED on active session; will reconnect to verify signed revocation",
+						"severity", "CRITICAL",
+						"audit_event", "unsigned_ws_close_revocation_ignored",
+						"node_id", c.cfg.NodeID,
+						"server_url", c.cfg.ServerURL,
+					)
+				}
 				sess.fail(fmt.Errorf("agent client: read WSS frame: %w", err))
 			}
 			return

@@ -80,35 +80,87 @@ func TestEnvelopeWireFormatAndNilPayload(t *testing.T) {
 }
 
 func TestMessagePayloadsRoundTripAndWireKeys(t *testing.T) {
-	t.Run("AUTH_REQ direct omits optional relay fields", func(t *testing.T) {
-		in := AuthReqPayload{
-			NodeID:       "node_app01",
-			NodeSecret:   "sec_123456",
-			AgentVersion: "0.1.0",
-			OSInfo:       "Debian 12",
-			Arch:         "amd64",
-			InternalIP:   "10.0.0.10",
-			ConnectMode:  ConnectModeDirect,
+	t.Run("AUTH_HELLO direct omits optional relay fields", func(t *testing.T) {
+		in := AuthHelloPayload{
+			NodeID:      "node_app01",
+			ClientNonce: strings.Repeat("a", AuthNonceHexLen),
+			AgentMeta: AgentMeta{
+				AgentVersion: "0.1.0",
+				OSInfo:       "Debian 12",
+				Arch:         "amd64",
+				InternalIP:   "10.0.0.10",
+				ConnectMode:  ConnectModeDirect,
+			},
+			ProtocolVer: AuthProtocolV2,
 		}
-		payloadMap := roundTripAndInspectPayload(t, "msg_auth_direct", TypeAuthReq, 1764118297001, in, &AuthReqPayload{})
-		assertHasKeys(t, payloadMap, "node_id", "node_secret", "agent_version", "os_info", "arch", "internal_ip", "connect_mode")
-		assertMissingKeys(t, payloadMap, "via_relay_node_id", "relay_listen_addr")
+		payloadMap := roundTripAndInspectPayload(t, "msg_auth_hello_direct", TypeAuthHello, 1764118297001, in, &AuthHelloPayload{})
+		assertHasKeys(t, payloadMap, "node_id", "client_nonce", "agent_meta", "protocol_ver")
+		assertMissingKeys(t, payloadMap, "node_secret", "capabilities")
+
+		var metaMap map[string]json.RawMessage
+		if err := json.Unmarshal(payloadMap["agent_meta"], &metaMap); err != nil {
+			t.Fatalf("unmarshal agent_meta: %v", err)
+		}
+		assertHasKeys(t, metaMap, "agent_version", "os_info", "arch", "internal_ip", "connect_mode")
+		assertMissingKeys(t, metaMap, "via_relay_node_id", "relay_listen_addr")
 	})
 
-	t.Run("AUTH_REQ relay includes optional relay fields", func(t *testing.T) {
-		in := AuthReqPayload{
-			NodeID:          "node_db01",
-			NodeSecret:      "sec_db01",
-			AgentVersion:    "0.1.0",
-			OSInfo:          "Ubuntu 24.04",
-			Arch:            "arm64",
-			InternalIP:      "10.0.1.20",
-			ConnectMode:     ConnectModeRelay,
-			ViaRelayNodeID:  "node_gw01",
-			RelayListenAddr: "10.0.0.5:9443",
+	t.Run("AUTH_HELLO relay includes optional relay fields", func(t *testing.T) {
+		in := AuthHelloPayload{
+			NodeID:      "node_db01",
+			ClientNonce: strings.Repeat("b", AuthNonceHexLen),
+			AgentMeta: AgentMeta{
+				AgentVersion:    "0.1.0",
+				OSInfo:          "Ubuntu 24.04",
+				Arch:            "arm64",
+				InternalIP:      "10.0.1.20",
+				ConnectMode:     ConnectModeRelay,
+				ViaRelayNodeID:  "node_gw01",
+				RelayListenAddr: "10.0.0.5:9443",
+			},
 		}
-		payloadMap := roundTripAndInspectPayload(t, "msg_auth_relay", TypeAuthReq, 1764118297002, in, &AuthReqPayload{})
-		assertHasKeys(t, payloadMap, "via_relay_node_id", "relay_listen_addr")
+		payloadMap := roundTripAndInspectPayload(t, "msg_auth_hello_relay", TypeAuthHello, 1764118297002, in, &AuthHelloPayload{})
+		var metaMap map[string]json.RawMessage
+		if err := json.Unmarshal(payloadMap["agent_meta"], &metaMap); err != nil {
+			t.Fatalf("unmarshal agent_meta: %v", err)
+		}
+		assertHasKeys(t, metaMap, "via_relay_node_id", "relay_listen_addr")
+	})
+
+	t.Run("AUTH_CHALLENGE round-trip", func(t *testing.T) {
+		in := AuthChallengePayload{
+			ServerNonce: strings.Repeat("c", AuthNonceHexLen),
+			ServerTime:  1764118297050,
+			ServerProof: strings.Repeat("d", 64),
+		}
+		payloadMap := roundTripAndInspectPayload(t, "msg_auth_challenge", TypeAuthChallenge, 1764118297050, in, &AuthChallengePayload{})
+		assertHasKeys(t, payloadMap, "server_nonce", "server_time", "server_proof")
+	})
+
+	t.Run("AUTH_REQ WSS carries only node_id and client_proof without node_secret", func(t *testing.T) {
+		in := AuthReqPayload{
+			NodeID:      "node_app01",
+			ClientProof: strings.Repeat("e", 64),
+		}
+		payloadMap := roundTripAndInspectPayload(t, "msg_auth_req_wss", TypeAuthReq, 1764118297060, in, &AuthReqPayload{})
+		assertHasKeys(t, payloadMap, "node_id", "client_proof")
+		assertMissingKeys(t, payloadMap, "node_secret", "agent_meta")
+	})
+
+	t.Run("AUTH_REQ LongPoll carries node_id and agent_meta without node_secret", func(t *testing.T) {
+		in := AuthReqPayload{
+			NodeID: "node_lp01",
+			AgentMeta: &AgentMeta{
+				AgentVersion: "1.0.0",
+				OSInfo:       "Debian 12",
+				Arch:         "amd64",
+				InternalIP:   "10.0.0.15",
+				ConnectMode:  ConnectModeDirect,
+			},
+		}
+		payloadMap := roundTripAndInspectPayload(t, "msg_auth_req_lp", TypeAuthReq, 1764118297070, in, &AuthReqPayload{})
+		assertHasKeys(t, payloadMap, "node_id", "agent_meta")
+		assertMissingKeys(t, payloadMap, "node_secret", "client_proof")
 	})
 
 	t.Run("AUTH_ACK success and revoked", func(t *testing.T) {
@@ -290,7 +342,8 @@ func TestExecReqEffectiveLimits(t *testing.T) {
 
 func TestEnumValidation(t *testing.T) {
 	validMessageTypes := []MessageType{
-		TypeAuthReq, TypeAuthAck, TypeHeartbeat, TypeHeartbeatAck,
+		TypeAuthHello, TypeAuthChallenge, TypeAuthReq, TypeAuthAck,
+		TypeHeartbeat, TypeHeartbeatAck,
 		TypeExecReq, TypeExecStream, TypeExecDone, TypeExecCancel,
 	}
 	for _, mt := range validMessageTypes {

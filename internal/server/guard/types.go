@@ -1,6 +1,10 @@
 package guard
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/OOKAMISAMA/APIS/internal/guard/l3"
+)
 
 // RiskLevel represents the deterministic command risk tier defined by APIS.
 type RiskLevel string
@@ -20,13 +24,13 @@ const (
 type RuleID string
 
 const (
-	// L3 red-line rule IDs.
-	RuleL3RmProtectedPath   RuleID = "L3_RM_PROTECTED_PATH"
-	RuleL3BlockDeviceTool   RuleID = "L3_BLOCK_DEVICE_TOOL"
-	RuleL3SystemPower       RuleID = "L3_SYSTEM_POWER"
-	RuleL3RootPermRecursive RuleID = "L3_ROOT_PERM_RECURSIVE"
-	RuleL3RawDeviceWrite    RuleID = "L3_RAW_DEVICE_WRITE"
-	RuleL3ForkBomb          RuleID = "L3_FORK_BOMB"
+	// L3 red-line rule IDs (Single Source of Truth in internal/guard/l3).
+	RuleL3RmProtectedPath   RuleID = RuleID(l3.RuleRmProtectedPath)
+	RuleL3BlockDeviceTool   RuleID = RuleID(l3.RuleBlockDeviceTool)
+	RuleL3SystemPower       RuleID = RuleID(l3.RuleSystemPower)
+	RuleL3RootPermRecursive RuleID = RuleID(l3.RuleRootPermRecursive)
+	RuleL3RawDeviceWrite    RuleID = RuleID(l3.RuleRawDeviceWrite)
+	RuleL3ForkBomb          RuleID = RuleID(l3.RuleForkBomb)
 
 	// L1 allowlist rule IDs.
 	RuleL1BuiltinAllowlist RuleID = "L1_BUILTIN_ALLOWLIST"

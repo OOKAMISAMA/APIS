@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -19,11 +20,13 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
 	"github.com/OOKAMISAMA/APIS/internal/server/api"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
@@ -38,6 +41,8 @@ const fallbackDownloadsDir = "/app/downloads"
 type serverRunOptions struct {
 	ListenAddr          string
 	DBPath              string
+	SigningKeyPath      string
+	ExtraPublicKey      string
 	WebDir              string
 	DownloadsDir        string
 	AgentReleaseBaseURL string
@@ -47,6 +52,7 @@ var allowedDownloadAssets = map[string]struct{}{
 	"apis-agent-linux-amd64": {},
 	"apis-agent-linux-arm64": {},
 	"SHA256SUMS":             {},
+	"SHA256SUMS.sig":         {},
 	"install-agent.sh":       {},
 }
 
@@ -54,6 +60,7 @@ func main() {
 	var (
 		listenAddr          = flag.String("listen", envOrDefault("APIS_LISTEN_ADDR", ":8080"), "HTTP listen address")
 		dbPath              = flag.String("db", envOrDefault("APIS_DB_PATH", "./data/apis.db"), "SQLite database file path")
+		signingKeyPath      = flag.String("signing-key", strings.TrimSpace(os.Getenv("APIS_SIGNING_KEY_FILE")), "Optional path to persisted Ed25519 server signing key (default: <db-dir>/.server-signing.key)")
 		webDir              = flag.String("web-dir", strings.TrimSpace(os.Getenv("APIS_WEB_DIR")), "Optional built frontend SPA directory (overrides go:embed web/dist)")
 		downloadsDir        = flag.String("downloads-dir", envOrDefault("APIS_DOWNLOADS_DIR", "./downloads"), "Directory holding hosted Agent release binaries and SHA256SUMS")
 		agentReleaseBaseURL = flag.String("agent-release-base-url", strings.TrimSpace(os.Getenv("APIS_AGENT_RELEASE_BASE_URL")), "Optional upstream release base URL for 302 fallback when Agent binaries are not hosted locally")
@@ -77,6 +84,8 @@ func main() {
 	opts := serverRunOptions{
 		ListenAddr:          *listenAddr,
 		DBPath:              *dbPath,
+		SigningKeyPath:      *signingKeyPath,
+		ExtraPublicKey:      strings.TrimSpace(os.Getenv("APIS_SERVER_EXTRA_PUBLIC_KEY")),
 		WebDir:              *webDir,
 		DownloadsDir:        *downloadsDir,
 		AgentReleaseBaseURL: *agentReleaseBaseURL,
@@ -105,6 +114,15 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		return err
 	}
 
+	signingPrivKey, serverPubKeys, err := resolveServerSigningKey(opts.DBPath, opts.SigningKeyPath, opts.ExtraPublicKey)
+	if err != nil {
+		return err
+	}
+	logger.Info("server Ed25519 command signing key ready",
+		"server_signing_public_key", serverPubKeys[0],
+		"pinned_public_key_count", len(serverPubKeys),
+	)
+
 	var jwtSecret []byte
 	if raw := strings.TrimSpace(os.Getenv("APIS_JWT_SECRET")); raw != "" {
 		jwtSecret = []byte(raw)
@@ -124,6 +142,8 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	defer broker.Close()
 
 	h, err := hub.New(st, hub.Config{
+		SigningPrivateKey: signingPrivKey,
+		Logger:            logger.With("component", "hub"),
 		OnNodeStatus: func(ev hub.NodeStatusEvent) {
 			logger.Info("node status changed",
 				"node_id", ev.NodeID,
@@ -177,6 +197,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		RegisterConfig: api.RegisterConfig{
 			DefaultServerAddr: strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_ADDR")),
 			DefaultServerURL:  strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_URL")),
+			ServerPublicKeys:  serverPubKeys,
 		},
 		MasterKey:             masterKey,
 		JWTSecret:             jwtSecret,
@@ -312,7 +333,7 @@ func registerReleaseAssetRoutes(mux *http.ServeMux, downloadDirs []string, relea
 		}
 
 		if localPath, ok := findLocalDownloadFile(downloadDirs, name); ok {
-			if name == "SHA256SUMS" {
+			if name == "SHA256SUMS" || name == "SHA256SUMS.sig" {
 				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-cache")
 			} else {
@@ -428,6 +449,136 @@ func resolveMasterKey(dbPath string) ([]byte, error) {
 		return nil, fmt.Errorf("generate ephemeral master key: %w", err)
 	}
 	return key, nil
+}
+
+// resolveServerSigningKey loads or initializes the central server's Ed25519
+// signing keypair persisted at <data-dir>/.server-signing.key (strict 0600)
+// and returns the private key plus 1..2 canonical Base64 public keys (only
+// public keys are ever exposed externally).
+func resolveServerSigningKey(dbPath, explicitKeyPath, extraPubKeyRaw string) (ed25519.PrivateKey, []string, error) {
+	keyFile := strings.TrimSpace(explicitKeyPath)
+	if keyFile == "" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		keyFile = filepath.Join(filepath.Dir(dbPath), ".server-signing.key")
+	}
+
+	var privKey ed25519.PrivateKey
+	if keyFile != "" {
+		info, statErr := os.Stat(keyFile)
+		if statErr == nil {
+			if info.IsDir() {
+				return nil, nil, fmt.Errorf("server signing key path %q is a directory", keyFile)
+			}
+			if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+				return nil, nil, fmt.Errorf("server signing key %q has overly permissive mode %04o; require 0600", keyFile, info.Mode().Perm())
+			}
+			raw, err := os.ReadFile(keyFile)
+			if err != nil {
+				return nil, nil, fmt.Errorf("read server signing key %q: %w", keyFile, err)
+			}
+			seed, err := hex.DecodeString(strings.TrimSpace(string(raw)))
+			if err != nil || len(seed) != ed25519.SeedSize {
+				return nil, nil, fmt.Errorf("invalid server signing key %q: expected %d-byte hex Ed25519 seed (refusing to overwrite)", keyFile, ed25519.SeedSize)
+			}
+			privKey = ed25519.NewKeyFromSeed(seed)
+		} else if errors.Is(statErr, os.ErrNotExist) {
+			if dir := filepath.Dir(keyFile); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					return nil, nil, fmt.Errorf("create signing key directory %q: %w", dir, err)
+				}
+			}
+			seed := make([]byte, ed25519.SeedSize)
+			if _, err := rand.Read(seed); err != nil {
+				return nil, nil, fmt.Errorf("generate Ed25519 signing seed: %w", err)
+			}
+			if err := writeSecretFileAtomic(keyFile, []byte(hex.EncodeToString(seed)+"\n"), 0o600); err != nil {
+				return nil, nil, fmt.Errorf("persist server signing key %q: %w", keyFile, err)
+			}
+			privKey = ed25519.NewKeyFromSeed(seed)
+		} else {
+			return nil, nil, fmt.Errorf("stat server signing key %q: %w", keyFile, statErr)
+		}
+	} else {
+		_, ephemeralPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, nil, fmt.Errorf("generate ephemeral Ed25519 signing key: %w", err)
+		}
+		privKey = ephemeralPriv
+	}
+
+	pubKey, ok := privKey.Public().(ed25519.PublicKey)
+	if !ok {
+		return nil, nil, fmt.Errorf("derive Ed25519 public key: %w", protocol.ErrInvalidPrivateKey)
+	}
+	primaryPubB64, err := protocol.EncodeServerPublicKey(pubKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode Ed25519 public key: %w", err)
+	}
+
+	rawPubKeys := []string{primaryPubB64}
+	if extra := strings.TrimSpace(extraPubKeyRaw); extra != "" {
+		rawPubKeys = append(rawPubKeys, extra)
+	}
+	parsedPubs, err := protocol.ParseServerPublicKeys(rawPubKeys)
+	if err != nil {
+		return nil, nil, fmt.Errorf("validate server signing public keys: %w", err)
+	}
+	canonicalPubs := make([]string, 0, len(parsedPubs))
+	for _, pub := range parsedPubs {
+		encoded, err := protocol.EncodeServerPublicKey(pub)
+		if err != nil {
+			return nil, nil, fmt.Errorf("canonicalize server public key: %w", err)
+		}
+		canonicalPubs = append(canonicalPubs, encoded)
+	}
+	return privKey, canonicalPubs, nil
+}
+
+func writeSecretFileAtomic(targetPath string, content []byte, perm os.FileMode) error {
+	dir := filepath.Dir(targetPath)
+	var randSuffix [8]byte
+	if _, err := rand.Read(randSuffix[:]); err != nil {
+		return fmt.Errorf("generate temp suffix: %w", err)
+	}
+	tmpPath := filepath.Join(dir, fmt.Sprintf(".%s.tmp.%s", filepath.Base(targetPath), hex.EncodeToString(randSuffix[:])))
+
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return fmt.Errorf("create temp key file %q: %w", tmpPath, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(perm); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("chmod temp key file %q: %w", tmpPath, err)
+		}
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write temp key file %q: %w", tmpPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync temp key file %q: %w", tmpPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp key file %q: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("rename temp key file to %q: %w", targetPath, err)
+	}
+	cleanup = false
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(targetPath, perm); err != nil {
+			return fmt.Errorf("chmod key file %q: %w", targetPath, err)
+		}
+	}
+	return nil
 }
 
 func newSPAHandler(fsys fs.FS) http.Handler {

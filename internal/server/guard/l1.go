@@ -7,10 +7,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/OOKAMISAMA/APIS/internal/guard/l3"
 	"mvdan.cc/sh/v3/syntax"
 )
 
-type argValidator func(args []resolvedWord) (ok bool, reason string)
+type argValidator func(args []l3.ResolvedWord) (ok bool, reason string)
 
 // builtinGroupA lists pure read-only diagnostic commands that have no file
 // writing or arbitrary command execution flags.
@@ -305,7 +306,7 @@ func checkL1Stmt(stmt *syntax.Stmt, policy *policySnapshot) (failRes Result, use
 			Level:          RiskLevelL2,
 			RuleID:         RuleL2DisallowedSyntax,
 			Reason:         "L1 禁止后台执行(&)、取反(!)或协程语法，降级为 L2 审批",
-			MatchedCommand: printNode(stmt),
+			MatchedCommand: l3.PrintNode(stmt),
 		}, false, false
 	}
 
@@ -314,7 +315,7 @@ func checkL1Stmt(stmt *syntax.Stmt, policy *policySnapshot) (failRes Result, use
 			Level:          RiskLevelL2,
 			RuleID:         RuleL2Redirection,
 			Reason:         "L1 严格禁止任何输入/输出重定向语法，降级为 L2 审批",
-			MatchedCommand: printNode(stmt),
+			MatchedCommand: l3.PrintNode(stmt),
 		}, false, false
 	}
 
@@ -336,7 +337,7 @@ func checkL1Stmt(stmt *syntax.Stmt, policy *policySnapshot) (failRes Result, use
 				Level:          RiskLevelL2,
 				RuleID:         RuleL2DisallowedSyntax,
 				Reason:         fmt.Sprintf("L1 禁止运算符 %q（含 stderr 重定向管道），降级为 L2 审批", cmd.Op.String()),
-				MatchedCommand: printNode(stmt),
+				MatchedCommand: l3.PrintNode(stmt),
 			}, false, false
 		}
 
@@ -348,7 +349,7 @@ func checkL1Stmt(stmt *syntax.Stmt, policy *policySnapshot) (failRes Result, use
 			Level:          RiskLevelL2,
 			RuleID:         RuleL2DisallowedSyntax,
 			Reason:         fmt.Sprintf("L1 禁止子 Shell、代码块、控制流或函数定义等复杂语法（%T），降级为 L2 审批", cmd),
-			MatchedCommand: printNode(stmt),
+			MatchedCommand: l3.PrintNode(stmt),
 		}, false, false
 	}
 }
@@ -359,7 +360,7 @@ func checkL1CallExpr(call *syntax.CallExpr, policy *policySnapshot) (failRes Res
 			Level:          RiskLevelL2,
 			RuleID:         RuleL2EnvAssignment,
 			Reason:         "L1 禁止前置环境变量赋值或纯变量赋值语句，降级为 L2 审批",
-			MatchedCommand: printNode(call),
+			MatchedCommand: l3.PrintNode(call),
 		}, false, false
 	}
 
@@ -378,12 +379,12 @@ func checkL1CallExpr(call *syntax.CallExpr, policy *policySnapshot) (failRes Res
 				Level:          RiskLevelL2,
 				RuleID:         RuleL2DynamicExpansion,
 				Reason:         reason,
-				MatchedCommand: printNode(call),
+				MatchedCommand: l3.PrintNode(call),
 			}, false, false
 		}
 	}
 
-	args := resolveWords(call.Args)
+	args := l3.ResolveWords(call.Args)
 
 	// L1 command name must be a single unquoted, unescaped literal without '/'.
 	cmdWord := args[0]
@@ -392,7 +393,7 @@ func checkL1CallExpr(call *syntax.CallExpr, policy *policySnapshot) (failRes Res
 			Level:          RiskLevelL2,
 			RuleID:         RuleL2CommandNotAllowed,
 			Reason:         fmt.Sprintf("L1 要求命令名为无路径、无引号、无转义的纯字面量（实际为 %s），降级为 L2 审批", cmdWord.Raw),
-			MatchedCommand: formatCommandSummary(args),
+			MatchedCommand: l3.FormatCommandSummary(args),
 		}, false, false
 	}
 
@@ -405,7 +406,7 @@ func checkL1CallExpr(call *syntax.CallExpr, policy *policySnapshot) (failRes Res
 				Level:          RiskLevelL2,
 				RuleID:         RuleL2CommandNotAllowed,
 				Reason:         fmt.Sprintf("内置只读命令 %q 已被安全策略禁用，降级为 L2 审批", cmdName),
-				MatchedCommand: formatCommandSummary(args),
+				MatchedCommand: l3.FormatCommandSummary(args),
 			}, false, false
 		}
 		return Result{}, false, true
@@ -418,7 +419,7 @@ func checkL1CallExpr(call *syntax.CallExpr, policy *policySnapshot) (failRes Res
 				Level:          RiskLevelL2,
 				RuleID:         RuleL2CommandNotAllowed,
 				Reason:         fmt.Sprintf("内置命令 %q 已被安全策略禁用，降级为 L2 审批", cmdName),
-				MatchedCommand: formatCommandSummary(args),
+				MatchedCommand: l3.FormatCommandSummary(args),
 			}, false, false
 		}
 		if valid, reason := entry.validate(args); !valid {
@@ -426,7 +427,7 @@ func checkL1CallExpr(call *syntax.CallExpr, policy *policySnapshot) (failRes Res
 				Level:          RiskLevelL2,
 				RuleID:         RuleL2ArgNotAllowed,
 				Reason:         reason,
-				MatchedCommand: formatCommandSummary(args),
+				MatchedCommand: l3.FormatCommandSummary(args),
 			}, false, false
 		}
 		return Result{}, false, true
@@ -441,7 +442,7 @@ func checkL1CallExpr(call *syntax.CallExpr, policy *policySnapshot) (failRes Res
 		Level:          RiskLevelL2,
 		RuleID:         RuleL2CommandNotAllowed,
 		Reason:         fmt.Sprintf("命令 %q 未命中 L1 只读白名单，降级为 L2 审批", cmdName),
-		MatchedCommand: formatCommandSummary(args),
+		MatchedCommand: l3.FormatCommandSummary(args),
 	}, false, false
 }
 
@@ -455,7 +456,7 @@ func checkL1WordParts(w *syntax.Word) (reason string, ok bool) {
 	// Expand any valid Bash brace expressions (e.g. `{a,b}`, `{1..1000000}`)
 	// on a shallow copy so the live AST node is never mutated (preventing
 	// upstream syntax.Printer panics on empty brace alternatives like `{a,}`).
-	cp := splitBracesCopy(w)
+	cp := l3.SplitBracesCopy(w)
 	for _, part := range cp.Parts {
 		switch p := part.(type) {
 		case *syntax.Lit:
@@ -503,7 +504,7 @@ func checkL1WordParts(w *syntax.Word) (reason string, ok bool) {
 
 // --- Group B Strict Parameter Validators ---
 
-func validateSystemctlL1(args []resolvedWord) (bool, string) {
+func validateSystemctlL1(args []l3.ResolvedWord) (bool, string) {
 	allowedNoValLong := map[string]bool{
 		"--no-pager": true, "--full": true, "--plain": true, "--no-legend": true,
 		"--failed": true, "--all": true, "--user": true, "--system": true,
@@ -585,7 +586,7 @@ func validateSystemctlL1(args []resolvedWord) (bool, string) {
 	}
 }
 
-func validateDockerL1(args []resolvedWord) (bool, string) {
+func validateDockerL1(args []l3.ResolvedWord) (bool, string) {
 	i := 1
 	for i < len(args) {
 		tok := args[i].Literal
@@ -627,7 +628,7 @@ func validateDockerL1(args []resolvedWord) (bool, string) {
 	}
 }
 
-func validateCurlL1(args []resolvedWord) (bool, string) {
+func validateCurlL1(args []l3.ResolvedWord) (bool, string) {
 	allowedNoValShort := map[byte]bool{
 		'I': true, 's': true, 'S': true, 'L': true, 'k': true,
 		'v': true, 'i': true, '4': true, '6': true, 'f': true, 'g': true,
@@ -728,7 +729,7 @@ func validateCurlL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validateIPL1(args []resolvedWord) (bool, string) {
+func validateIPL1(args []l3.ResolvedWord) (bool, string) {
 	allowedOpts := map[string]bool{
 		"4": true, "6": true,
 		"br": true, "brief": true,
@@ -796,7 +797,7 @@ func validateIPL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validateTopL1(args []resolvedWord) (bool, string) {
+func validateTopL1(args []l3.ResolvedWord) (bool, string) {
 	valShort := map[byte]bool{
 		'd': true, 'n': true, 'p': true, 'u': true, 'U': true,
 		'o': true, 'O': true, 'w': true, 'E': true, 'e': true,
@@ -856,7 +857,7 @@ func validateTopL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validatePingL1(args []resolvedWord) (bool, string) {
+func validatePingL1(args []l3.ResolvedWord) (bool, string) {
 	valShort := map[byte]bool{
 		'c': true, 'i': true, 'I': true, 'W': true, 'w': true,
 		's': true, 't': true, 'm': true, 'M': true, 'Q': true,
@@ -938,7 +939,7 @@ func validatePingL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validateSSL1(args []resolvedWord) (bool, string) {
+func validateSSL1(args []l3.ResolvedWord) (bool, string) {
 	valShort := map[byte]bool{'A': true, 'f': true, 'N': true, 'F': true}
 	valLong := map[string]bool{"--query": true, "--family": true, "--net": true, "--filter": true}
 
@@ -959,7 +960,7 @@ func validateSSL1(args []resolvedWord) (bool, string) {
 				flag = tok[:eq]
 				hasEq = true
 			}
-			if isLongOptPrefix(flag, "--kill") || isLongOptPrefix(flag, "--diag") {
+			if l3.IsLongOptPrefix(flag, "--kill") || l3.IsLongOptPrefix(flag, "--diag") {
 				return false, fmt.Sprintf("ss 禁止高危/写盘选项 %q，降级为 L2", tok)
 			}
 			if !hasEq && valLong[flag] {
@@ -985,7 +986,7 @@ func validateSSL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validateJournalctlL1(args []resolvedWord) (bool, string) {
+func validateJournalctlL1(args []l3.ResolvedWord) (bool, string) {
 	forbiddenLong := []string{
 		"--vacuum-size",
 		"--vacuum-time",
@@ -1014,7 +1015,7 @@ func validateJournalctlL1(args []resolvedWord) (bool, string) {
 				return false, fmt.Sprintf("journalctl 禁止变更/清理/密钥写入选项 %q，降级为 L2", tok)
 			}
 			for _, bad := range forbiddenLong {
-				if isLongOptPrefix(flag, bad) {
+				if l3.IsLongOptPrefix(flag, bad) {
 					return false, fmt.Sprintf("journalctl 禁止变更/清理/密钥写入选项 %q，降级为 L2", tok)
 				}
 			}
@@ -1023,7 +1024,7 @@ func validateJournalctlL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validateDmesgL1(args []resolvedWord) (bool, string) {
+func validateDmesgL1(args []l3.ResolvedWord) (bool, string) {
 	valShort := map[byte]bool{'f': true, 'l': true, 's': true, 'F': true}
 	valLong := map[string]bool{
 		"--facility": true, "--level": true, "--buffer-size": true,
@@ -1042,10 +1043,10 @@ func validateDmesgL1(args []resolvedWord) (bool, string) {
 				flag = tok[:eq]
 				hasEq = true
 			}
-			if isLongOptPrefix(flag, "--clear") ||
-				isLongOptPrefix(flag, "--read-clear") ||
+			if l3.IsLongOptPrefix(flag, "--clear") ||
+				l3.IsLongOptPrefix(flag, "--read-clear") ||
 				strings.HasPrefix(flag, "--console") ||
-				isLongOptPrefix(flag, "--console-level") {
+				l3.IsLongOptPrefix(flag, "--console-level") {
 				return false, fmt.Sprintf("dmesg 禁止清空/控制台变更选项 %q，降级为 L2", tok)
 			}
 			if !hasEq && valLong[flag] {
@@ -1072,7 +1073,7 @@ func validateDmesgL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validateSortL1(args []resolvedWord) (bool, string) {
+func validateSortL1(args []l3.ResolvedWord) (bool, string) {
 	valShort := map[byte]bool{'k': true, 't': true, 'T': true, 'S': true}
 	valLong := map[string]bool{
 		"--key": true, "--field-separator": true, "--temporary-directory": true,
@@ -1091,7 +1092,7 @@ func validateSortL1(args []resolvedWord) (bool, string) {
 				flag = tok[:eq]
 				hasEq = true
 			}
-			if isLongOptPrefix(flag, "--output") || isLongOptPrefix(flag, "--compress-program") {
+			if l3.IsLongOptPrefix(flag, "--output") || l3.IsLongOptPrefix(flag, "--compress-program") {
 				return false, fmt.Sprintf("sort 禁止写盘或外部命令选项 %q，降级为 L2", tok)
 			}
 			if !hasEq && valLong[flag] {
@@ -1117,12 +1118,12 @@ func validateSortL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validateUniqL1(args []resolvedWord) (bool, string) {
+func validateUniqL1(args []l3.ResolvedWord) (bool, string) {
 	valShort := map[byte]bool{'f': true, 's': true, 'w': true}
 	valLong := map[string]bool{"--skip-fields": true, "--skip-chars": true, "--check-chars": true}
 
 	endOfOpts := false
-	var positional []resolvedWord
+	var positional []l3.ResolvedWord
 
 	for i := 1; i < len(args); i++ {
 		tok := args[i].Literal
@@ -1167,7 +1168,7 @@ func validateUniqL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validateFileL1(args []resolvedWord) (bool, string) {
+func validateFileL1(args []l3.ResolvedWord) (bool, string) {
 	valShort := map[byte]bool{'m': true, 'e': true, 'f': true, 'F': true, 'P': true}
 	valLong := map[string]bool{
 		"--magic-file": true, "--exclude": true, "--files-from": true,
@@ -1186,7 +1187,7 @@ func validateFileL1(args []resolvedWord) (bool, string) {
 				flag = tok[:eq]
 				hasEq = true
 			}
-			if isLongOptPrefix(flag, "--compile") {
+			if l3.IsLongOptPrefix(flag, "--compile") {
 				return false, fmt.Sprintf("file 禁止编译写盘选项 %q，降级为 L2", tok)
 			}
 			if !hasEq && valLong[flag] {
@@ -1212,7 +1213,7 @@ func validateFileL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validateDateL1(args []resolvedWord) (bool, string) {
+func validateDateL1(args []l3.ResolvedWord) (bool, string) {
 	valShort := map[byte]bool{'d': true, 'f': true, 'r': true}
 	valLong := map[string]bool{"--date": true, "--file": true, "--reference": true, "--rfc-3339": true}
 
@@ -1231,10 +1232,10 @@ func validateDateL1(args []resolvedWord) (bool, string) {
 					flag = tok[:eq]
 					hasEq = true
 				}
-				if isLongOptPrefix(flag, "--set") {
+				if l3.IsLongOptPrefix(flag, "--set") {
 					return false, fmt.Sprintf("date 禁止修改系统时间选项 %q，降级为 L2", tok)
 				}
-				if !hasEq && matchesLongValFlag(flag, valLong) {
+				if !hasEq && l3.MatchesLongValFlag(flag, valLong) {
 					i++
 				}
 				continue
@@ -1264,7 +1265,7 @@ func validateDateL1(args []resolvedWord) (bool, string) {
 	return true, ""
 }
 
-func validateHostnameL1(args []resolvedWord) (bool, string) {
+func validateHostnameL1(args []l3.ResolvedWord) (bool, string) {
 	allowed := map[string]bool{
 		"-a": true, "-A": true, "-d": true, "-f": true,
 		"-i": true, "-I": true, "-s": true, "-y": true,

@@ -163,6 +163,11 @@ if [[ ! -s "$APP01_CFG" || -z "$(find_node_id node-app01)" ]]; then
         -d "{\"register_token\":\"$REG_TOK\",\"name\":\"node-app01\",\"hostname\":\"node-app01\",\"os_info\":\"Alpine Linux\",\"arch\":\"amd64\",\"internal_ip\":\"172.28.0.30\",\"connect_mode\":\"direct\"}")"
     APP01_ID="$(echo "$REG_RESP" | jq -r '.node_id')"
     APP01_SECRET="$(echo "$REG_RESP" | jq -r '.node_secret')"
+    APP01_PUB_KEYS_YAML="$(echo "$REG_RESP" | jq -r '(.server_public_keys // (if .server_public_key then [.server_public_key] else [] end)) | map("    - \"" + . + "\"") | join("\n")')"
+    if [[ -z "$APP01_PUB_KEYS_YAML" ]]; then
+        echo "[bootstrap] ERROR: /api/v1/agent/register response missing server_public_keys: $REG_RESP" >&2
+        exit 1
+    fi
     cat > "$APP01_CFG" <<EOF
 server:
   addr: "tls-proxy:443"
@@ -171,6 +176,8 @@ server:
 auth:
   node_id: "${APP01_ID}"
   node_secret: "${APP01_SECRET}"
+  server_public_key:
+${APP01_PUB_KEYS_YAML}
 
 agent:
   internal_ip: "172.28.0.30"

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
@@ -28,6 +29,59 @@ import (
 	"github.com/coder/websocket"
 )
 
+func testEd25519KeyPair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey, string) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	b64, err := protocol.EncodeServerPublicKey(pub)
+	if err != nil {
+		t.Fatalf("EncodeServerPublicKey: %v", err)
+	}
+	return pub, priv, b64
+}
+
+func signTestExecReq(t *testing.T, priv ed25519.PrivateKey, nodeID string, req protocol.ExecReqPayload, issuedAtMs int64) protocol.ExecReqPayload {
+	t.Helper()
+	if req.IssuedAt == 0 {
+		req.IssuedAt = issuedAtMs
+	}
+	if req.Nonce == "" {
+		n, err := protocol.GenerateNonceHex()
+		if err != nil {
+			t.Fatalf("GenerateNonceHex: %v", err)
+		}
+		req.Nonce = n
+	}
+	sig, err := protocol.SignExecReq(priv, nodeID, req)
+	if err != nil {
+		t.Fatalf("SignExecReq: %v", err)
+	}
+	req.ServerSig = sig
+	return req
+}
+
+func signTestExecCancel(t *testing.T, priv ed25519.PrivateKey, nodeID string, cancel protocol.ExecCancelPayload, issuedAtMs int64) protocol.ExecCancelPayload {
+	t.Helper()
+	if cancel.IssuedAt == 0 {
+		cancel.IssuedAt = issuedAtMs
+	}
+	if cancel.Nonce == "" {
+		n, err := protocol.GenerateNonceHex()
+		if err != nil {
+			t.Fatalf("GenerateNonceHex: %v", err)
+		}
+		cancel.Nonce = n
+	}
+	sig, err := protocol.SignExecCancel(priv, nodeID, cancel)
+	if err != nil {
+		t.Fatalf("SignExecCancel: %v", err)
+	}
+	cancel.ServerSig = sig
+	return cancel
+}
+
 func mustMarshalEnv(t *testing.T, msgType protocol.MessageType, payload any) []byte {
 	t.Helper()
 	env, err := protocol.NewEnvelope("test-msg", msgType, time.Now().UnixMilli(), payload)
@@ -43,12 +97,13 @@ func mustMarshalEnv(t *testing.T, msgType protocol.MessageType, payload any) []b
 
 func TestDeriveLongPollURLsAndValidation(t *testing.T) {
 	tests := []struct {
-		name       string
-		serverURL  string
-		pollOvr    string
-		reportOvr  string
-		wantPoll   string
-		wantReport string
+		name          string
+		serverURL     string
+		allowInsecure bool
+		pollOvr       string
+		reportOvr     string
+		wantPoll      string
+		wantReport    string
 	}{
 		{
 			name:       "wss standard path",
@@ -57,10 +112,11 @@ func TestDeriveLongPollURLsAndValidation(t *testing.T) {
 			wantReport: "https://apis.example.com/api/v1/agent/report",
 		},
 		{
-			name:       "ws local port",
-			serverURL:  "ws://127.0.0.1:8080/api/v1/agent/ws",
-			wantPoll:   "http://127.0.0.1:8080/api/v1/agent/poll",
-			wantReport: "http://127.0.0.1:8080/api/v1/agent/report",
+			name:          "ws local port with explicit opt-in",
+			serverURL:     "ws://127.0.0.1:8080/api/v1/agent/ws",
+			allowInsecure: true,
+			wantPoll:      "http://127.0.0.1:8080/api/v1/agent/poll",
+			wantReport:    "http://127.0.0.1:8080/api/v1/agent/report",
 		},
 		{
 			name:       "explicit overrides",
@@ -72,14 +128,17 @@ func TestDeriveLongPollURLsAndValidation(t *testing.T) {
 		},
 	}
 
+	_, _, testPubKey := testEd25519KeyPair(t)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			c, err := New(Config{
-				ServerURL:  tc.serverURL,
-				PollURL:    tc.pollOvr,
-				ReportURL:  tc.reportOvr,
-				NodeID:     "node-1",
-				NodeSecret: "secret-1",
+				ServerURL:              tc.serverURL,
+				AllowInsecureTransport: tc.allowInsecure,
+				PollURL:                tc.pollOvr,
+				ReportURL:              tc.reportOvr,
+				NodeID:                 "node-1",
+				NodeSecret:             "secret-1",
+				ServerPublicKeys:       []string{testPubKey},
 			})
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -96,13 +155,13 @@ func TestDeriveLongPollURLsAndValidation(t *testing.T) {
 		})
 	}
 
-	if _, err := New(Config{ServerURL: "ws://127.0.0.1/ws", NodeID: "n", NodeSecret: "s", ProxyURL: "http://127.0.0.1:3128", RelayViaAddr: "127.0.0.1:9443"}); err == nil {
+	if _, err := New(Config{ServerURL: "ws://127.0.0.1/ws", AllowInsecureTransport: true, NodeID: "n", NodeSecret: "s", ServerPublicKeys: []string{testPubKey}, ProxyURL: "http://127.0.0.1:3128", RelayViaAddr: "127.0.0.1:9443"}); err == nil {
 		t.Fatal("expected error when both ProxyURL and RelayViaAddr are set")
 	}
-	if _, err := New(Config{ServerURL: "ftp://127.0.0.1/ws", NodeID: "n", NodeSecret: "s"}); err == nil {
+	if _, err := New(Config{ServerURL: "ftp://127.0.0.1/ws", NodeID: "n", NodeSecret: "s", ServerPublicKeys: []string{testPubKey}}); err == nil {
 		t.Fatal("expected error for unsupported ServerURL scheme")
 	}
-	if _, err := New(Config{ServerURL: "ws://127.0.0.1/ws", NodeID: "n", NodeSecret: "s", ProxyURL: "ftp://127.0.0.1:21"}); err == nil {
+	if _, err := New(Config{ServerURL: "ws://127.0.0.1/ws", AllowInsecureTransport: true, NodeID: "n", NodeSecret: "s", ServerPublicKeys: []string{testPubKey}, ProxyURL: "ftp://127.0.0.1:21"}); err == nil {
 		t.Fatal("expected error for unsupported ProxyURL scheme")
 	}
 }
@@ -160,7 +219,117 @@ func TestBackoffProgressionAndJitterBounds(t *testing.T) {
 	}
 }
 
+// performMockWSSMutualAuth performs a valid P1-1 server-side WSS handshake
+// (AUTH_HELLO -> AUTH_CHALLENGE -> AUTH_REQ -> AUTH_ACK) in unit tests.
+func performMockWSSMutualAuth(t *testing.T, ctx context.Context, conn *websocket.Conn, expectedNodeID, secret string) (protocol.AuthHelloPayload, bool) {
+	t.Helper()
+	_, helloRaw, err := conn.Read(ctx)
+	if err != nil {
+		return protocol.AuthHelloPayload{}, false
+	}
+	helloEnv, err := protocol.UnmarshalEnvelope(helloRaw)
+	if err != nil || helloEnv.Type != protocol.TypeAuthHello {
+		t.Errorf("expected AUTH_HELLO, got env=%v err=%v", helloEnv, err)
+		return protocol.AuthHelloPayload{}, false
+	}
+	var hello protocol.AuthHelloPayload
+	if err := helloEnv.DecodePayload(&hello); err != nil {
+		t.Errorf("decode AUTH_HELLO: %v", err)
+		return protocol.AuthHelloPayload{}, false
+	}
+	if expectedNodeID != "" && hello.NodeID != expectedNodeID {
+		t.Errorf("AUTH_HELLO node_id = %q, want %q", hello.NodeID, expectedNodeID)
+		return hello, false
+	}
+	key, err := protocol.DeriveAuthKey(secret)
+	if err != nil {
+		t.Errorf("derive key: %v", err)
+		return hello, false
+	}
+	serverNonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		t.Errorf("generate server nonce: %v", err)
+		return hello, false
+	}
+	serverTime := time.Now().UnixMilli()
+	serverProof := protocol.ComputeServerProof(key, hello.NodeID, hello.ClientNonce, serverNonce, serverTime)
+	if err := conn.Write(ctx, websocket.MessageText, mustMarshalEnv(t, protocol.TypeAuthChallenge, protocol.AuthChallengePayload{
+		ServerNonce: serverNonce,
+		ServerTime:  serverTime,
+		ServerProof: serverProof,
+	})); err != nil {
+		return hello, false
+	}
+
+	_, reqRaw, err := conn.Read(ctx)
+	if err != nil {
+		return hello, false
+	}
+	reqEnv, err := protocol.UnmarshalEnvelope(reqRaw)
+	if err != nil || reqEnv.Type != protocol.TypeAuthReq {
+		t.Errorf("expected AUTH_REQ after challenge, got env=%v err=%v", reqEnv, err)
+		return hello, false
+	}
+	var authReq protocol.AuthReqPayload
+	if err := reqEnv.DecodePayload(&authReq); err != nil {
+		t.Errorf("decode AUTH_REQ: %v", err)
+		return hello, false
+	}
+	if authReq.NodeID != hello.NodeID || !protocol.VerifyClientProof(key, hello.NodeID, hello.ClientNonce, serverNonce, serverTime, authReq.ClientProof) {
+		t.Errorf("AUTH_REQ client_proof verification failed for node %q", hello.NodeID)
+		return hello, false
+	}
+
+	ackBytes := mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
+		OK:                   true,
+		HeartbeatIntervalSec: 15,
+		ServerTime:           time.Now().UnixMilli(),
+		AuthMode:             protocol.AuthModeChallengeV1,
+	})
+	if err := conn.Write(ctx, websocket.MessageText, ackBytes); err != nil {
+		return hello, false
+	}
+	return hello, true
+}
+
+func verifyMockHTTPRequest(t *testing.T, r *http.Request, expectedNodeID, secret string, body []byte) ([protocol.AuthKeyBytes]byte, string, string, bool) {
+	t.Helper()
+	var zero [protocol.AuthKeyBytes]byte
+	if r.Header.Get("X-APIS-Node-Secret") != "" {
+		t.Errorf("SECURITY FAILURE: deprecated X-APIS-Node-Secret header sent on %s %s", r.Method, r.URL.Path)
+		return zero, "", "", false
+	}
+	nodeID := r.Header.Get(HeaderNodeID)
+	tsStr := r.Header.Get(HeaderTimestamp)
+	nonce := r.Header.Get(HeaderNonce)
+	sig := r.Header.Get(HeaderSignature)
+	if nodeID != expectedNodeID {
+		return zero, "", "", false
+	}
+	key, err := protocol.DeriveAuthKey(secret)
+	if err != nil {
+		return zero, "", "", false
+	}
+	if !protocol.VerifyHTTPRequestSignature(key, r.Method, r.URL.Path, nodeID, tsStr, nonce, body, sig) {
+		return zero, "", "", false
+	}
+	return key, tsStr, nonce, true
+}
+
+func writeSignedMockHTTP(w http.ResponseWriter, r *http.Request, key [protocol.AuthKeyBytes]byte, nodeID, tsStr, nonce string, status int, body []byte) {
+	proof := protocol.ComputeHTTPResponseProof(key, r.Method, r.URL.Path, nodeID, tsStr, nonce, status, body)
+	w.Header().Set(HeaderServerProof, proof)
+	if status == http.StatusNoContent {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
 func TestWSSConnectAuthHeartbeatAndExec(t *testing.T) {
+	_, srvPriv, srvPubB64 := testEd25519KeyPair(t)
 	var (
 		authReceived      atomic.Int32
 		heartbeatReceived atomic.Int32
@@ -178,47 +347,29 @@ func TestWSSConnectAuthHeartbeatAndExec(t *testing.T) {
 		defer conn.CloseNow()
 		ctx := r.Context()
 
-		// 1. Read AUTH_REQ
-		_, data, err := conn.Read(ctx)
-		if err != nil {
+		// 1. Complete P1-1 mutual challenge-response handshake
+		hello, ok := performMockWSSMutualAuth(t, ctx, conn, "node-alpha", "sec-alpha")
+		if !ok {
 			return
 		}
-		env, err := protocol.UnmarshalEnvelope(data)
-		if err != nil || env.Type != protocol.TypeAuthReq {
-			t.Errorf("expected AUTH_REQ, got env=%v err=%v", env, err)
-			return
-		}
-		var authReq protocol.AuthReqPayload
-		if err := env.DecodePayload(&authReq); err != nil {
-			t.Errorf("decode AUTH_REQ: %v", err)
-			return
-		}
-		if authReq.NodeID != "node-alpha" || authReq.NodeSecret != "sec-alpha" || authReq.ConnectMode != protocol.ConnectModeDirect {
-			t.Errorf("unexpected AUTH_REQ: %+v", authReq)
+		if hello.AgentMeta.ConnectMode != protocol.ConnectModeDirect {
+			t.Errorf("unexpected AUTH_HELLO meta: %+v", hello.AgentMeta)
 			return
 		}
 		authReceived.Add(1)
 
-		// Send AUTH_ACK
-		ackBytes := mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
-			OK:                   true,
-			HeartbeatIntervalSec: 15,
-			ServerTime:           time.Now().UnixMilli(),
-		})
-		if err := conn.Write(ctx, websocket.MessageText, ackBytes); err != nil {
-			return
-		}
-
-		// Send EXEC_REQ and EXEC_CANCEL from server
-		reqBytes := mustMarshalEnv(t, protocol.TypeExecReq, protocol.ExecReqPayload{
-			TaskID:  "task-1",
-			Command: "uname -a",
-		})
+		// Send signed EXEC_REQ and EXEC_CANCEL from server
+		reqBytes := mustMarshalEnv(t, protocol.TypeExecReq, signTestExecReq(t, srvPriv, "node-alpha", protocol.ExecReqPayload{
+			TaskID:         "task-1",
+			Command:        "uname -a",
+			TimeoutSec:     60,
+			MaxOutputBytes: protocol.DefaultMaxOutputBytes,
+		}, time.Now().UnixMilli()))
 		_ = conn.Write(ctx, websocket.MessageText, reqBytes)
 
-		cancelBytes := mustMarshalEnv(t, protocol.TypeExecCancel, protocol.ExecCancelPayload{
+		cancelBytes := mustMarshalEnv(t, protocol.TypeExecCancel, signTestExecCancel(t, srvPriv, "node-alpha", protocol.ExecCancelPayload{
 			TaskID: "task-2",
-		})
+		}, time.Now().UnixMilli()))
 		_ = conn.Write(ctx, websocket.MessageText, cancelBytes)
 
 		// Read client frames
@@ -271,8 +422,10 @@ func TestWSSConnectAuthHeartbeatAndExec(t *testing.T) {
 	var err error
 	c, err = New(Config{
 		ServerURL:                 wsURL,
+		AllowInsecureTransport:    true,
 		NodeID:                    "node-alpha",
 		NodeSecret:                "sec-alpha",
+		ServerPublicKeys:          []string{srvPubB64},
 		AgentVersion:              "1.0.0",
 		OSInfo:                    "linux",
 		Arch:                      "amd64",
@@ -413,6 +566,7 @@ func TestWSSConnectAuthHeartbeatAndExec(t *testing.T) {
 }
 
 func TestWSSRevokedStopsImmediately(t *testing.T) {
+	_, srvPriv, srvPubB64 := testEd25519KeyPair(t)
 	var dialCount atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -423,14 +577,30 @@ func TestWSSRevokedStopsImmediately(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		ctx := r.Context()
-		_, _, err = conn.Read(ctx)
+		_, raw, err := conn.Read(ctx)
 		if err != nil {
 			return
 		}
+		env, err := protocol.UnmarshalEnvelope(raw)
+		if err != nil || env.Type != protocol.TypeAuthHello {
+			return
+		}
+		var hello protocol.AuthHelloPayload
+		if err := env.DecodePayload(&hello); err != nil {
+			return
+		}
+		srvTime := time.Now().UnixMilli()
+		revSig, err := protocol.SignWSRevocation(srvPriv, hello.NodeID, hello.ClientNonce, srvTime)
+		if err != nil {
+			t.Errorf("SignWSRevocation: %v", err)
+			return
+		}
 		ack := mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
-			OK:        false,
-			ErrorCode: protocol.ErrCodeRevoked,
-			Error:     "credentials revoked",
+			OK:         false,
+			ErrorCode:  protocol.ErrCodeRevoked,
+			Error:      "credentials revoked",
+			ServerTime: srvTime,
+			ServerSig:  revSig,
 		})
 		_ = conn.Write(ctx, websocket.MessageText, ack)
 		_ = conn.Close(websocket.StatusPolicyViolation, string(protocol.ErrCodeRevoked))
@@ -439,11 +609,13 @@ func TestWSSRevokedStopsImmediately(t *testing.T) {
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/agent/ws"
 	c, err := New(Config{
-		ServerURL:   wsURL,
-		NodeID:      "node-revoked",
-		NodeSecret:  "sec-revoked",
-		BackoffBase: 10 * time.Millisecond,
-		BackoffMax:  20 * time.Millisecond,
+		ServerURL:              wsURL,
+		AllowInsecureTransport: true,
+		NodeID:                 "node-revoked",
+		NodeSecret:             "sec-revoked",
+		ServerPublicKeys:       []string{srvPubB64},
+		BackoffBase:            10 * time.Millisecond,
+		BackoffMax:             20 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -474,14 +646,7 @@ func TestHalfOpenTCPDetectionTriggersReconnect(t *testing.T) {
 		defer conn.CloseNow()
 		ctx := r.Context()
 
-		if _, _, err := conn.Read(ctx); err != nil {
-			return
-		}
-		ack := mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
-			OK:         true,
-			ServerTime: time.Now().UnixMilli(),
-		})
-		if err := conn.Write(ctx, websocket.MessageText, ack); err != nil {
+		if _, ok := performMockWSSMutualAuth(t, ctx, conn, "node-halfopen", "sec-halfopen"); !ok {
 			return
 		}
 
@@ -515,11 +680,14 @@ func TestHalfOpenTCPDetectionTriggersReconnect(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	_, _, testPubKey := testEd25519KeyPair(t)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/agent/ws"
 	c, err := New(Config{
 		ServerURL:                 wsURL,
+		AllowInsecureTransport:    true,
 		NodeID:                    "node-halfopen",
 		NodeSecret:                "sec-halfopen",
+		ServerPublicKeys:          []string{testPubKey},
 		HeartbeatIntervalOverride: 40 * time.Millisecond,
 		MaxMissedHeartbeatAcks:    2,
 		BackoffBase:               20 * time.Millisecond,
@@ -548,6 +716,7 @@ func TestHalfOpenTCPDetectionTriggersReconnect(t *testing.T) {
 }
 
 func TestWSSFallbackToHTTPSLongPolling(t *testing.T) {
+	_, srvPriv, srvPubB64 := testEd25519KeyPair(t)
 	var (
 		wsAttempts      atomic.Int32
 		lpAuthCount     atomic.Int32
@@ -568,22 +737,16 @@ func TestWSSFallbackToHTTPSLongPolling(t *testing.T) {
 		http.Error(w, "upgrade blocked by firewall", http.StatusBadGateway)
 	})
 
-	checkHeaders := func(w http.ResponseWriter, r *http.Request) bool {
-		if r.Header.Get(HeaderNodeID) != "node-lp" || r.Header.Get(HeaderNodeSecret) != "sec-lp" {
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error_code":"ERR_AUTH_FAILED","error":"bad headers"}`))
-			return false
-		}
-		return true
-	}
-
 	mux.HandleFunc("/api/v1/agent/report", func(w http.ResponseWriter, r *http.Request) {
-		if !checkHeaders(w, r) {
-			return
-		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		key, tsStr, nonce, ok := verifyMockHTTPRequest(t, r, "node-lp", "sec-lp", body)
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error_code":"ERR_AUTH_FAILED","error":"bad headers"}`))
 			return
 		}
 		env, err := protocol.UnmarshalEnvelope(body)
@@ -592,69 +755,72 @@ func TestWSSFallbackToHTTPSLongPolling(t *testing.T) {
 			return
 		}
 
-		w.Header().Set("Content-Type", "application/json")
 		switch env.Type {
 		case protocol.TypeAuthReq:
 			lpAuthCount.Add(1)
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
+			respBody := mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
 				OK:                   true,
 				HeartbeatIntervalSec: 15,
 				ServerTime:           time.Now().UnixMilli(),
-			}))
+				AuthMode:             protocol.AuthModeLongPollHMACV1,
+			})
+			writeSignedMockHTTP(w, r, key, "node-lp", tsStr, nonce, http.StatusOK, respBody)
 
 		case protocol.TypeHeartbeat:
 			lpHBCount.Add(1)
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(mustMarshalEnv(t, protocol.TypeHeartbeatAck, protocol.HeartbeatAckPayload{
+			respBody := mustMarshalEnv(t, protocol.TypeHeartbeatAck, protocol.HeartbeatAckPayload{
 				ServerTime: time.Now().UnixMilli(),
-			}))
+			})
+			writeSignedMockHTTP(w, r, key, "node-lp", tsStr, nonce, http.StatusOK, respBody)
 
 		case protocol.TypeExecStream:
 			var st protocol.ExecStreamPayload
 			if err := env.DecodePayload(&st); err == nil {
 				streamCh <- st
 			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			writeSignedMockHTTP(w, r, key, "node-lp", tsStr, nonce, http.StatusOK, []byte(`{"ok":true}`))
 
 		case protocol.TypeExecDone:
 			var dn protocol.ExecDonePayload
 			if err := env.DecodePayload(&dn); err == nil {
 				doneCh <- dn
 			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			writeSignedMockHTTP(w, r, key, "node-lp", tsStr, nonce, http.StatusOK, []byte(`{"ok":true}`))
 		}
 	})
 
 	mux.HandleFunc("/api/v1/agent/poll", func(w http.ResponseWriter, r *http.Request) {
-		if !checkHeaders(w, r) {
+		key, tsStr, nonce, ok := verifyMockHTTPRequest(t, r, "node-lp", "sec-lp", nil)
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error_code":"ERR_AUTH_FAILED","error":"bad headers"}`))
 			return
 		}
 		n := lpPollCount.Add(1)
 		switch n {
 		case 1:
-			// Simulate idle timeout -> 204 No Content -> client immediately re-polls.
-			w.WriteHeader(http.StatusNoContent)
+			// Simulate idle timeout -> 204 No Content with X-APIS-Server-Proof -> client immediately re-polls.
+			writeSignedMockHTTP(w, r, key, "node-lp", tsStr, nonce, http.StatusNoContent, nil)
 		case 2:
-			reqEnv, _ := protocol.NewEnvelope("m1", protocol.TypeExecReq, time.Now().UnixMilli(), protocol.ExecReqPayload{
-				TaskID:  "lp-task-1",
-				Command: "uptime",
-			})
-			cancelEnv, _ := protocol.NewEnvelope("m2", protocol.TypeExecCancel, time.Now().UnixMilli(), protocol.ExecCancelPayload{
+			reqEnv, _ := protocol.NewEnvelope("m1", protocol.TypeExecReq, time.Now().UnixMilli(), signTestExecReq(t, srvPriv, "node-lp", protocol.ExecReqPayload{
+				TaskID:         "lp-task-1",
+				Command:        "uptime",
+				TimeoutSec:     60,
+				MaxOutputBytes: protocol.DefaultMaxOutputBytes,
+			}, time.Now().UnixMilli()))
+			cancelEnv, _ := protocol.NewEnvelope("m2", protocol.TypeExecCancel, time.Now().UnixMilli(), signTestExecCancel(t, srvPriv, "node-lp", protocol.ExecCancelPayload{
 				TaskID: "lp-task-cancel",
-			})
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			}, time.Now().UnixMilli()))
+			respBody, _ := json.Marshal(map[string]any{
 				"messages": []*protocol.Envelope{reqEnv, cancelEnv},
 			})
+			writeSignedMockHTTP(w, r, key, "node-lp", tsStr, nonce, http.StatusOK, respBody)
 		default:
 			// Hold briefly until request cancelled.
 			select {
 			case <-r.Context().Done():
 			case <-time.After(100 * time.Millisecond):
-				w.WriteHeader(http.StatusNoContent)
+				writeSignedMockHTTP(w, r, key, "node-lp", tsStr, nonce, http.StatusNoContent, nil)
 			}
 		}
 	})
@@ -669,8 +835,10 @@ func TestWSSFallbackToHTTPSLongPolling(t *testing.T) {
 	var err error
 	c, err = New(Config{
 		ServerURL:                 wsURL,
+		AllowInsecureTransport:    true,
 		NodeID:                    "node-lp",
 		NodeSecret:                "sec-lp",
+		ServerPublicKeys:          []string{srvPubB64},
 		WSSFallbackFailureCount:   3,
 		BackoffBase:               10 * time.Millisecond,
 		BackoffMax:                20 * time.Millisecond,
@@ -792,6 +960,7 @@ func TestWSSFallbackToHTTPSLongPolling(t *testing.T) {
 }
 
 func TestLongPollRevokedStopsImmediately(t *testing.T) {
+	_, srvPriv, srvPubB64 := testEd25519KeyPair(t)
 	var pollCalls atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/agent/ws", func(w http.ResponseWriter, r *http.Request) {
@@ -799,23 +968,44 @@ func TestLongPollRevokedStopsImmediately(t *testing.T) {
 	})
 	mux.HandleFunc("/api/v1/agent/report", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		key, tsStr, nonce, ok := verifyMockHTTPRequest(t, r, "node-lp-rev", "sec-lp-rev", body)
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		env, _ := protocol.UnmarshalEnvelope(body)
 		if env != nil && env.Type == protocol.TypeAuthReq {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
+			writeSignedMockHTTP(w, r, key, "node-lp-rev", tsStr, nonce, http.StatusOK, mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
 				OK:         true,
 				ServerTime: time.Now().UnixMilli(),
 			}))
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(mustMarshalEnv(t, protocol.TypeHeartbeatAck, protocol.HeartbeatAckPayload{}))
+		writeSignedMockHTTP(w, r, key, "node-lp-rev", tsStr, nonce, http.StatusOK, mustMarshalEnv(t, protocol.TypeHeartbeatAck, protocol.HeartbeatAckPayload{}))
 	})
 	mux.HandleFunc("/api/v1/agent/poll", func(w http.ResponseWriter, r *http.Request) {
 		pollCalls.Add(1)
+		revSig, err := protocol.SignHTTPRevocation(
+			srvPriv,
+			r.Method,
+			r.URL.Path,
+			r.Header.Get(HeaderNodeID),
+			r.Header.Get(HeaderTimestamp),
+			r.Header.Get(HeaderNonce),
+		)
+		if err != nil {
+			t.Errorf("SignHTTPRevocation: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		respBytes, _ := json.Marshal(httpErrorBody{
+			ErrorCode: protocol.ErrCodeRevoked,
+			Error:     "credentials revoked",
+			ServerSig: revSig,
+		})
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"error_code":"ERR_REVOKED","error":"credentials revoked"}`))
+		_, _ = w.Write(respBytes)
 	})
 
 	srv := httptest.NewServer(mux)
@@ -823,8 +1013,10 @@ func TestLongPollRevokedStopsImmediately(t *testing.T) {
 
 	c, err := New(Config{
 		ServerURL:                 "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/agent/ws",
+		AllowInsecureTransport:    true,
 		NodeID:                    "node-lp-rev",
 		NodeSecret:                "sec-lp-rev",
+		ServerPublicKeys:          []string{srvPubB64},
 		WSSFallbackFailureCount:   1,
 		BackoffBase:               10 * time.Millisecond,
 		HeartbeatIntervalOverride: 1 * time.Second,
@@ -854,22 +1046,13 @@ func TestHTTPProxyDialerWiring(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		ctx := r.Context()
-		_, data, err := conn.Read(ctx)
-		if err != nil {
+		hello, ok := performMockWSSMutualAuth(t, ctx, conn, "node-http-proxy", "sec-proxy")
+		if !ok {
 			return
 		}
-		env, err := protocol.UnmarshalEnvelope(data)
-		if err != nil || env.Type != protocol.TypeAuthReq {
-			return
-		}
-		var req protocol.AuthReqPayload
-		if err := env.DecodePayload(&req); err == nil && req.ConnectMode == protocol.ConnectModeProxy {
+		if hello.AgentMeta.ConnectMode == protocol.ConnectModeProxy {
 			targetAuthed.Add(1)
 		}
-		_ = conn.Write(ctx, websocket.MessageText, mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
-			OK:         true,
-			ServerTime: time.Now().UnixMilli(),
-		}))
 		for {
 			_, frame, err := conn.Read(ctx)
 			if err != nil {
@@ -934,12 +1117,15 @@ func TestHTTPProxyDialerWiring(t *testing.T) {
 	}))
 	defer proxySrv.Close()
 
+	_, _, testPubKey := testEd25519KeyPair(t)
 	connectedCh := make(chan struct{}, 1)
 	wsURL := "ws" + strings.TrimPrefix(target.URL, "http") + "/api/v1/agent/ws"
 	c, err := New(Config{
 		ServerURL:                 wsURL,
+		AllowInsecureTransport:    true,
 		NodeID:                    "node-http-proxy",
 		NodeSecret:                "sec-proxy",
+		ServerPublicKeys:          []string{testPubKey},
 		ProxyURL:                  proxySrv.URL,
 		HeartbeatIntervalOverride: 50 * time.Millisecond,
 		OnModeChange: func(mode TransportMode) {
@@ -985,21 +1171,13 @@ func TestSOCKS5ProxyDialerWiring(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		ctx := r.Context()
-		_, data, err := conn.Read(ctx)
-		if err != nil {
+		hello, ok := performMockWSSMutualAuth(t, ctx, conn, "", "sec-socks")
+		if !ok {
 			return
 		}
-		env, err := protocol.UnmarshalEnvelope(data)
-		if err == nil && env.Type == protocol.TypeAuthReq {
-			var req protocol.AuthReqPayload
-			if err := env.DecodePayload(&req); err == nil && req.ConnectMode == protocol.ConnectModeProxy {
-				targetAuthed.Add(1)
-			}
+		if hello.AgentMeta.ConnectMode == protocol.ConnectModeProxy {
+			targetAuthed.Add(1)
 		}
-		_ = conn.Write(ctx, websocket.MessageText, mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
-			OK:         true,
-			ServerTime: time.Now().UnixMilli(),
-		}))
 		for {
 			_, frame, err := conn.Read(ctx)
 			if err != nil {
@@ -1032,6 +1210,7 @@ func TestSOCKS5ProxyDialerWiring(t *testing.T) {
 		}
 	}()
 
+	_, _, testPubKey := testEd25519KeyPair(t)
 	for _, scheme := range []string{"socks5", "socks5h"} {
 		t.Run(scheme, func(t *testing.T) {
 			beforeHits := socksHits.Load()
@@ -1040,8 +1219,10 @@ func TestSOCKS5ProxyDialerWiring(t *testing.T) {
 
 			c, err := New(Config{
 				ServerURL:                 wsURL,
+				AllowInsecureTransport:    true,
 				NodeID:                    "node-socks-" + scheme,
 				NodeSecret:                "sec-socks",
+				ServerPublicKeys:          []string{testPubKey},
 				ProxyURL:                  scheme + "://" + ln.Addr().String(),
 				HeartbeatIntervalOverride: 50 * time.Millisecond,
 				OnModeChange: func(mode TransportMode) {
@@ -1186,7 +1367,7 @@ func TestRelayViaAddrPreservesSNIAndHost(t *testing.T) {
 	var (
 		gotSNI   string
 		gotHost  string
-		gotAuth  protocol.AuthReqPayload
+		gotMeta  protocol.AgentMeta
 		resultMu sync.Mutex
 	)
 
@@ -1198,29 +1379,19 @@ func TestRelayViaAddrPreservesSNIAndHost(t *testing.T) {
 		defer conn.CloseNow()
 		ctx := r.Context()
 
-		_, data, err := conn.Read(ctx)
-		if err != nil {
+		hello, ok := performMockWSSMutualAuth(t, ctx, conn, "node-db01", "sec-db01")
+		if !ok {
 			return
 		}
-		env, err := protocol.UnmarshalEnvelope(data)
-		if err != nil || env.Type != protocol.TypeAuthReq {
-			return
-		}
-		var req protocol.AuthReqPayload
-		_ = env.DecodePayload(&req)
 
 		resultMu.Lock()
 		if r.TLS != nil {
 			gotSNI = r.TLS.ServerName
 		}
 		gotHost = r.Host
-		gotAuth = req
+		gotMeta = hello.AgentMeta
 		resultMu.Unlock()
 
-		_ = conn.Write(ctx, websocket.MessageText, mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
-			OK:         true,
-			ServerTime: time.Now().UnixMilli(),
-		}))
 		for {
 			_, frame, err := conn.Read(ctx)
 			if err != nil {
@@ -1272,6 +1443,7 @@ func TestRelayViaAddrPreservesSNIAndHost(t *testing.T) {
 		}
 	}()
 
+	_, _, testPubKey := testEd25519KeyPair(t)
 	connectedCh := make(chan struct{}, 1)
 	c, err := New(Config{
 		// Logical hostname does not resolve in DNS; RelayViaAddr handles the TCP dial.
@@ -1280,6 +1452,7 @@ func TestRelayViaAddrPreservesSNIAndHost(t *testing.T) {
 		ViaRelayNodeID:            "node-gw01",
 		NodeID:                    "node-db01",
 		NodeSecret:                "sec-db01",
+		ServerPublicKeys:          []string{testPubKey},
 		TLSConfig:                 &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
 		HeartbeatIntervalOverride: 50 * time.Millisecond,
 		OnModeChange: func(mode TransportMode) {
@@ -1319,11 +1492,11 @@ func TestRelayViaAddrPreservesSNIAndHost(t *testing.T) {
 	if !strings.HasPrefix(gotHost, logicalHost) {
 		t.Fatalf("HTTP Host = %q, want prefix %q", gotHost, logicalHost)
 	}
-	if gotAuth.ConnectMode != protocol.ConnectModeRelay {
-		t.Fatalf("ConnectMode = %q, want %q", gotAuth.ConnectMode, protocol.ConnectModeRelay)
+	if gotMeta.ConnectMode != protocol.ConnectModeRelay {
+		t.Fatalf("ConnectMode = %q, want %q", gotMeta.ConnectMode, protocol.ConnectModeRelay)
 	}
-	if gotAuth.ViaRelayNodeID != "node-gw01" {
-		t.Fatalf("ViaRelayNodeID = %q, want %q", gotAuth.ViaRelayNodeID, "node-gw01")
+	if gotMeta.ViaRelayNodeID != "node-gw01" {
+		t.Fatalf("ViaRelayNodeID = %q, want %q", gotMeta.ViaRelayNodeID, "node-gw01")
 	}
 }
 
@@ -1360,10 +1533,13 @@ func generateTestCert(t *testing.T, dnsName string) (tls.Certificate, *x509.Cert
 }
 
 func TestConcurrentSendsAndDisconnectedError(t *testing.T) {
+	_, _, testPubKey := testEd25519KeyPair(t)
 	c, err := New(Config{
-		ServerURL:  "ws://127.0.0.1:1/api/v1/agent/ws",
-		NodeID:     "node-disc",
-		NodeSecret: "sec-disc",
+		ServerURL:              "ws://127.0.0.1:1/api/v1/agent/ws",
+		AllowInsecureTransport: true,
+		NodeID:                 "node-disc",
+		NodeSecret:             "sec-disc",
+		ServerPublicKeys:       []string{testPubKey},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1383,13 +1559,9 @@ func TestConcurrentSendsAndDisconnectedError(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		ctx := r.Context()
-		if _, _, err := conn.Read(ctx); err != nil {
+		if _, ok := performMockWSSMutualAuth(t, ctx, conn, "node-conc", "sec-conc"); !ok {
 			return
 		}
-		_ = conn.Write(ctx, websocket.MessageText, mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
-			OK:         true,
-			ServerTime: time.Now().UnixMilli(),
-		}))
 		for {
 			_, frame, err := conn.Read(ctx)
 			if err != nil {
@@ -1412,8 +1584,10 @@ func TestConcurrentSendsAndDisconnectedError(t *testing.T) {
 	connectedCh := make(chan struct{}, 1)
 	c2, err := New(Config{
 		ServerURL:                 "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/agent/ws",
+		AllowInsecureTransport:    true,
 		NodeID:                    "node-conc",
 		NodeSecret:                "sec-conc",
+		ServerPublicKeys:          []string{testPubKey},
 		HeartbeatIntervalOverride: 50 * time.Millisecond,
 		OnModeChange: func(mode TransportMode) {
 			if mode == TransportWSS {

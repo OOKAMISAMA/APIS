@@ -1,7 +1,8 @@
 #!/bin/sh
 # APIS Managed Node Agent Installer & Uninstaller
-# Supports Linux amd64 / arm64, SHA256SUMS verification, online one-time token registration,
-# 0600 config hardening (/etc/apis-agent/config.yaml), and systemd service lifecycle.
+# Supports Linux amd64 / arm64, HTTPS-only transport hardening, Ed25519 SHA256SUMS.sig verification,
+# SHA256SUMS integrity verification, online one-time token registration, 0600 config hardening
+# (/etc/apis-agent/config.yaml), optional non-root --user execution, and systemd service lifecycle.
 set -eu
 
 BIN_PATH="/usr/local/bin/apis-agent"
@@ -9,6 +10,11 @@ CONFIG_DIR="/etc/apis-agent"
 CONFIG_PATH="${CONFIG_DIR}/config.yaml"
 SERVICE_NAME="apis-agent"
 SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+# Built-in Ed25519 release signing public key (44-char standard Base64 of raw 32-byte Ed25519 key,
+# RFC 8032 / OpenSSL Ed25519 / Go crypto/ed25519 interoperable).
+RELEASE_SIGNING_PUBLIC_KEY_PLACEHOLDER="REPLACE_WITH_APIS_RELEASE_ED25519_PUBLIC_KEY_B64"
+RELEASE_SIGNING_PUBLIC_KEY="XPimvt3OFw+nzH3I9LqCNDnh2K1EDgZtJrTig3MK340="
 
 ACTION="install"
 SERVER_URL=""
@@ -18,11 +24,21 @@ NODE_NAME=""
 NODE_TAGS=""
 DOWNLOAD_BASE=""
 CA_FILE=""
+RUN_USER=""
+RUN_GROUP=""
+SIGNING_PUBKEY=""
+ALLOW_HTTP="0"
+SKIP_SIG_VERIFY="0"
 SKIP_SYSTEMD="0"
+DERIVED_USE_INSECURE_TRANSPORT="0"
 TMP_DIR=""
 
 log() {
   printf '[apis-install] %s\n' "$*"
+}
+
+warn() {
+  printf '[apis-install] WARNING: %s\n' "$*" >&2
 }
 
 err() {
@@ -48,16 +64,20 @@ Usage:
   install-agent.sh --uninstall
 
 Options:
-  --server <URL>         APIS control server base URL (e.g. https://apis.example.com)
-  --token <TOKEN>        One-time registration token issued from APIS Web UI
-  --arch <amd64|arm64>   Target CPU architecture (auto-detected if omitted)
-  --name <NAME>          Node display name (defaults to system hostname)
-  --tags <t1,t2>         Optional comma-separated node tags
-  --download-base <URL>  Override Agent binary & SHA256SUMS download base URL
-  --ca-file <PATH>       Optional custom CA certificate PEM path for TLS verification
-  --skip-systemd         Write binary and config without registering/starting systemd unit
-  --uninstall            Stop service and remove apis-agent binary, unit, and config
-  -h, --help             Show this help message
+  --server <URL>              APIS control server base URL (https:// required by default)
+  --token <TOKEN>             One-time registration token issued from APIS Web UI
+  --arch <amd64|arm64>        Target CPU architecture (auto-detected if omitted)
+  --name <NAME>               Node display name (defaults to system hostname)
+  --tags <t1,t2>              Optional comma-separated node tags
+  --download-base <URL>       Override Agent binary, SHA256SUMS & SHA256SUMS.sig download base URL (https:// required by default)
+  --ca-file <PATH>            Optional custom CA certificate PEM path for TLS verification
+  --user <USER>               Run apis-agent systemd unit as an existing non-root user with hardened defaults
+  --signing-pubkey <KEY|FILE> Override Ed25519 release signing public key (44-char Base64 or SPKI PEM file)
+  --allow-http                Allow insecure http:// for --server / --download-base (INSECURE: LAN/dev only)
+  --skip-sig-verify           Skip SHA256SUMS.sig Ed25519 signature verification (INSECURE: unsigned local/dev builds only)
+  --skip-systemd              Write binary and config without registering/starting systemd unit
+  --uninstall                 Stop service and remove apis-agent binary, unit, and config
+  -h, --help                  Show this help message
 EOF
 }
 
@@ -137,6 +157,32 @@ parse_args() {
         CA_FILE="${1#*=}"
         shift
         ;;
+      --user)
+        [ "$#" -ge 2 ] || die "--user requires a value"
+        RUN_USER="$2"
+        shift 2
+        ;;
+      --user=*)
+        RUN_USER="${1#*=}"
+        shift
+        ;;
+      --signing-pubkey)
+        [ "$#" -ge 2 ] || die "--signing-pubkey requires a value"
+        SIGNING_PUBKEY="$2"
+        shift 2
+        ;;
+      --signing-pubkey=*)
+        SIGNING_PUBKEY="${1#*=}"
+        shift
+        ;;
+      --allow-http)
+        ALLOW_HTTP="1"
+        shift
+        ;;
+      --skip-sig-verify)
+        SKIP_SIG_VERIFY="1"
+        shift
+        ;;
       --skip-systemd)
         SKIP_SYSTEMD="1"
         shift
@@ -187,12 +233,166 @@ detect_arch() {
   esac
 }
 
-curl_fetch() {
-  if [ -n "$CA_FILE" ]; then
-    curl --cacert "$CA_FILE" "$@"
-  else
-    curl "$@"
+validate_http_url() {
+  label="$1"
+  raw_url="$2"
+  lower_url="$(printf '%s' "$raw_url" | tr '[:upper:]' '[:lower:]')"
+  case "$lower_url" in
+    https://*)
+      return 0
+      ;;
+    http://*)
+      if [ "$ALLOW_HTTP" != "1" ]; then
+        die "${label} uses insecure http:// (${raw_url}); use https:// or explicitly pass --allow-http for isolated LAN/dev environments"
+      fi
+      warn "${label} uses plaintext http:// (${raw_url}) because --allow-http was explicitly set; TLS transport authentication is disabled"
+      return 0
+      ;;
+    *)
+      die "${label} must start with https:// (or http:// with --allow-http); got: ${raw_url}"
+      ;;
+  esac
+}
+
+normalize_url_scheme() {
+  raw_url="${1%/}"
+  lower_url="$(printf '%s' "$raw_url" | tr '[:upper:]' '[:lower:]')"
+  case "$lower_url" in
+    https://*)
+      rest="$(printf '%s' "$raw_url" | cut -c9-)"
+      printf 'https://%s' "$rest"
+      ;;
+    http://*)
+      rest="$(printf '%s' "$raw_url" | cut -c8-)"
+      printf 'http://%s' "$rest"
+      ;;
+    *)
+      printf '%s' "$raw_url"
+      ;;
+  esac
+}
+
+validate_node_name() {
+  if [ -z "$NODE_NAME" ]; then
+    return 0
   fi
+
+  # Reject newlines, carriage returns, and any ASCII control characters (0x01-0x1F, 0x7F)
+  # to prevent systemd unit injection or log forging.
+  stripped_name="$(printf '%s' "$NODE_NAME" | LC_ALL=C tr -d '\001-\037\177'; printf 'x')"
+  if [ "$stripped_name" != "${NODE_NAME}x" ]; then
+    die "invalid --name value: must not contain newlines, carriage returns, or control characters"
+  fi
+}
+
+validate_run_user() {
+  if [ -z "$RUN_USER" ]; then
+    return 0
+  fi
+
+  # Pure POSIX case validation (avoids grep line-by-line matching and locale ranges):
+  # enforces ^[a-z_][a-z0-9_-]*[$]?$ across the entire value including any newlines.
+  case "$RUN_USER" in
+    [!abcdefghijklmnopqrstuvwxyz_]*|*[!abcdefghijklmnopqrstuvwxyz0123456789_'$'-]*|*'$'?*)
+      die "invalid --user value: ${RUN_USER} (expected a valid POSIX username)"
+      ;;
+  esac
+
+  target_uid="$(id -u "$RUN_USER" 2>/dev/null || true)"
+  if [ -z "$target_uid" ]; then
+    die "user does not exist: ${RUN_USER} (create it first, e.g. useradd --system --no-create-home --shell /usr/sbin/nologin ${RUN_USER})"
+  fi
+
+  if [ "$target_uid" -eq 0 ]; then
+    die "--user requires a non-root user (got UID 0 for '${RUN_USER}'); omit --user to run as root"
+  fi
+
+  RUN_GROUP="$(id -gn "$RUN_USER" 2>/dev/null || true)"
+  [ -n "$RUN_GROUP" ] || die "failed to resolve primary group for user: ${RUN_USER}"
+}
+
+curl_fetch() {
+  if [ "$ALLOW_HTTP" = "1" ]; then
+    if [ -n "$CA_FILE" ]; then
+      curl --proto '=http,https' --proto-redir '=http,https' --cacert "$CA_FILE" "$@"
+    else
+      curl --proto '=http,https' --proto-redir '=http,https' "$@"
+    fi
+  else
+    if [ -n "$CA_FILE" ]; then
+      curl --proto '=https' --proto-redir '=https' --tlsv1.2 --cacert "$CA_FILE" "$@"
+    else
+      curl --proto '=https' --proto-redir '=https' --tlsv1.2 "$@"
+    fi
+  fi
+}
+
+prepare_signing_pubkey_pem() {
+  out_pem="$1"
+  key_input="$SIGNING_PUBKEY"
+  if [ -z "$key_input" ]; then
+    key_input="$RELEASE_SIGNING_PUBLIC_KEY"
+  fi
+
+  if [ -z "$key_input" ] || [ "$key_input" = "$RELEASE_SIGNING_PUBLIC_KEY_PLACEHOLDER" ]; then
+    die "release signing public key is not configured (placeholder still set); pass --signing-pubkey <BASE64_OR_PEM_FILE>, or use --skip-sig-verify ONLY for unsigned local/dev builds"
+  fi
+
+  if [ -f "$key_input" ]; then
+    [ -r "$key_input" ] || die "--signing-pubkey file is not readable: ${key_input}"
+    cp "$key_input" "$out_pem"
+    return 0
+  fi
+
+  case "$key_input" in
+    *"BEGIN PUBLIC KEY"*)
+      printf '%s\n' "$key_input" > "$out_pem"
+      return 0
+      ;;
+  esac
+
+  cleaned_b64="$(printf '%s' "$key_input" | tr -d ' \t\r\n')"
+  if ! printf '%s' "$cleaned_b64" | grep -Eq '^[A-Za-z0-9+/]{43}=$'; then
+    die "invalid Ed25519 signing public key (expected 44-char standard Base64 or readable SPKI PEM file)"
+  fi
+
+  # RFC 8410 SPKI DER prefix for Ed25519 (OID 1.3.101.112):
+  # hex 302a300506032b6570032100 = 12 bytes = 96 bits = exact 16 Base64 chars "MCowBQYDK2VwAyEA".
+  printf '%s\n' '-----BEGIN PUBLIC KEY-----' "MCowBQYDK2VwAyEA${cleaned_b64}" '-----END PUBLIC KEY-----' > "$out_pem"
+}
+
+verify_sha256sums_signature() {
+  sums_file="$1"
+  sig_b64_file="$2"
+
+  if [ "$SKIP_SIG_VERIFY" = "1" ]; then
+    warn "Skipping SHA256SUMS.sig Ed25519 signature verification (--skip-sig-verify); DO NOT use in production!"
+    return 0
+  fi
+
+  command -v openssl >/dev/null 2>&1 \
+    || die "openssl (>= 1.1.1 with Ed25519 support) is required to verify SHA256SUMS.sig (or pass --skip-sig-verify for unsigned local/dev builds)"
+
+  pub_pem="${TMP_DIR}/release-signing.pub.pem"
+  sig_bin="${TMP_DIR}/SHA256SUMS.sig.bin"
+  prepare_signing_pubkey_pem "$pub_pem"
+
+  if ! tr -d '\r\n' < "$sig_b64_file" | openssl base64 -d -A > "$sig_bin" 2>/dev/null; then
+    die "failed to Base64-decode SHA256SUMS.sig"
+  fi
+
+  sig_len="$(wc -c < "$sig_bin" | tr -d '[:space:]')"
+  if [ "$sig_len" != "64" ]; then
+    die "invalid Ed25519 signature length in SHA256SUMS.sig (got ${sig_len} bytes, expected 64)"
+  fi
+
+  verify_err_file="${TMP_DIR}/openssl-verify.err"
+  if ! openssl pkeyutl -verify -rawin -pubin -inkey "$pub_pem" -sigfile "$sig_bin" -in "$sums_file" >/dev/null 2>"$verify_err_file"; then
+    verify_err="$(tr '\r\n' '  ' < "$verify_err_file" 2>/dev/null || true)"
+    die "SHA256SUMS.sig Ed25519 signature verification FAILED! Refusing to install binary (${verify_err})"
+  fi
+
+  log "SHA256SUMS.sig Ed25519 signature verified."
 }
 
 compute_sha256() {
@@ -236,8 +436,8 @@ json_escape() {
 
 yaml_escape() {
   printf '%s' "$1" | sed \
-    -e 's/\\/\\\\/g' \
-    -e 's/"/\\"/g' \
+    -e 's|\\|\\\\|g' \
+    -e 's|"|\\"|g' \
     | tr '\r\n' '  '
 }
 
@@ -277,7 +477,32 @@ extract_json_string() {
   key="$2"
   printf '%s' "$json_body" \
     | tr -d '\r\n' \
-    | sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"
+    | sed -n "s|.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*|\1|p"
+}
+
+extract_json_string_array() {
+  json_body="$1"
+  key="$2"
+  printf '%s' "$json_body" \
+    | tr -d '\r\n' \
+    | awk -v k="\"${key}\"" '
+      {
+        idx = index($0, k)
+        if (idx == 0) exit 0
+        rest = substr($0, idx + length(k))
+        if (match(rest, /^[[:space:]]*:[[:space:]]*\[/)) {
+          rest = substr(rest, RSTART + RLENGTH)
+          end_idx = index(rest, "]")
+          if (end_idx == 0) exit 0
+          inner = substr(rest, 1, end_idx - 1)
+          while (match(inner, /"[^"]*"/)) {
+            item = substr(inner, RSTART + 1, RLENGTH - 2)
+            if (length(item) > 0) print item
+            inner = substr(inner, RSTART + RLENGTH)
+          }
+        }
+      }
+    '
 }
 
 detect_hostname() {
@@ -317,20 +542,25 @@ detect_internal_ip() {
 }
 
 derive_endpoints() {
-  normalized="${SERVER_URL%/}"
+  normalized="$(normalize_url_scheme "$SERVER_URL")"
   case "$normalized" in
     https://*)
       ws_scheme="wss"
       default_port="443"
+      DERIVED_USE_INSECURE_TRANSPORT="0"
       rest="${normalized#https://}"
       ;;
     http://*)
+      if [ "$ALLOW_HTTP" != "1" ]; then
+        die "--server uses insecure http:// (${SERVER_URL}); use https:// or explicitly pass --allow-http"
+      fi
       ws_scheme="ws"
       default_port="80"
+      DERIVED_USE_INSECURE_TRANSPORT="1"
       rest="${normalized#http://}"
       ;;
     *)
-      die "--server must start with https:// or http:// (got: ${SERVER_URL})"
+      die "--server must start with https:// (or http:// with --allow-http); got: ${SERVER_URL}"
       ;;
   esac
 
@@ -404,29 +634,44 @@ do_install() {
     die "--ca-file is not readable: ${CA_FILE}"
   fi
 
-  SERVER_URL="${SERVER_URL%/}"
+  validate_node_name
+  validate_run_user
+
+  SERVER_URL="$(normalize_url_scheme "$SERVER_URL")"
+  validate_http_url "--server" "$SERVER_URL"
   derive_endpoints
   detect_arch
 
   if [ -z "$DOWNLOAD_BASE" ]; then
     DOWNLOAD_BASE="${SERVER_URL}/downloads"
   else
-    DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
+    DOWNLOAD_BASE="$(normalize_url_scheme "$DOWNLOAD_BASE")"
+    validate_http_url "--download-base" "$DOWNLOAD_BASE"
   fi
 
   BIN_NAME="apis-agent-linux-${TARGET_ARCH}"
   TMP_DIR="$(mktemp -d)"
+  chmod 0700 "$TMP_DIR"
 
   log "Detected architecture: linux/${TARGET_ARCH}"
-  log "Downloading ${BIN_NAME} and SHA256SUMS from ${DOWNLOAD_BASE}..."
+  log "Downloading SHA256SUMS from ${DOWNLOAD_BASE}..."
 
   curl_fetch -fsSL "${DOWNLOAD_BASE}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS" \
     || die "failed to download ${DOWNLOAD_BASE}/SHA256SUMS"
-  curl_fetch -fsSL "${DOWNLOAD_BASE}/${BIN_NAME}" -o "${TMP_DIR}/${BIN_NAME}" \
-    || die "failed to download ${DOWNLOAD_BASE}/${BIN_NAME}"
+
+  if [ "$SKIP_SIG_VERIFY" != "1" ]; then
+    log "Downloading SHA256SUMS.sig from ${DOWNLOAD_BASE}..."
+    curl_fetch -fsSL "${DOWNLOAD_BASE}/SHA256SUMS.sig" -o "${TMP_DIR}/SHA256SUMS.sig" \
+      || die "failed to download ${DOWNLOAD_BASE}/SHA256SUMS.sig (use --skip-sig-verify ONLY for unsigned local/dev builds)"
+  fi
+  verify_sha256sums_signature "${TMP_DIR}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS.sig"
 
   EXPECTED_SHA="$(lookup_expected_sha256 "${TMP_DIR}/SHA256SUMS" "$BIN_NAME")"
   [ -n "$EXPECTED_SHA" ] || die "SHA256SUMS does not contain a valid checksum entry for ${BIN_NAME}"
+
+  log "Downloading ${BIN_NAME} from ${DOWNLOAD_BASE}..."
+  curl_fetch -fsSL "${DOWNLOAD_BASE}/${BIN_NAME}" -o "${TMP_DIR}/${BIN_NAME}" \
+    || die "failed to download ${DOWNLOAD_BASE}/${BIN_NAME}"
 
   ACTUAL_SHA="$(compute_sha256 "${TMP_DIR}/${BIN_NAME}")"
   if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
@@ -487,12 +732,22 @@ do_install() {
   NODE_SECRET="$(extract_json_string "$REG_BODY" "node_secret")"
   [ -n "$NODE_ID" ] && [ -n "$NODE_SECRET" ] || die "registration response missing node_id or node_secret"
 
+  SERVER_PUB_KEYS="$(extract_json_string_array "$REG_BODY" "server_public_keys")"
+  if [ -z "$SERVER_PUB_KEYS" ]; then
+    SINGLE_PUB_KEY="$(extract_json_string "$REG_BODY" "server_public_key")"
+    if [ -n "$SINGLE_PUB_KEY" ]; then
+      SERVER_PUB_KEYS="$SINGLE_PUB_KEY"
+    fi
+  fi
+  [ -n "$SERVER_PUB_KEYS" ] || die "registration response missing server_public_key(s)"
+
   # Harden permissions strictly before writing credentials.
   umask 077
   mkdir -p "$CONFIG_DIR"
   chmod 0700 "$CONFIG_DIR"
 
-  CFG_TMP="${CONFIG_DIR}/.config.yaml.tmp.$$"
+  CFG_TMP="$(mktemp "${TMP_DIR}/config.yaml.XXXXXX")"
+  chmod 0600 "$CFG_TMP"
   {
     printf 'server:\n'
     printf '  addr: "%s"\n' "$(yaml_escape "$DERIVED_SERVER_ADDR")"
@@ -500,15 +755,37 @@ do_install() {
     printf '\nauth:\n'
     printf '  node_id: "%s"\n' "$(yaml_escape "$NODE_ID")"
     printf '  node_secret: "%s"\n' "$(yaml_escape "$NODE_SECRET")"
+    printf '  server_public_key:\n'
+    printf '%s\n' "$SERVER_PUB_KEYS" | while IFS= read -r pub_key; do
+      [ -n "$pub_key" ] || continue
+      printf '    - "%s"\n' "$(yaml_escape "$pub_key")"
+    done
     if [ -n "$CA_FILE" ]; then
       printf '\ntls:\n'
       printf '  ca_file: "%s"\n' "$(yaml_escape "$CA_FILE")"
     fi
   } > "$CFG_TMP"
-  chmod 0600 "$CFG_TMP"
-  mv -f "$CFG_TMP" "$CONFIG_PATH"
+  rm -f "$CONFIG_PATH"
+  install -m 0600 "$CFG_TMP" "$CONFIG_PATH"
+  rm -f "$CFG_TMP"
   chmod 0600 "$CONFIG_PATH"
-  log "Wrote hardened configuration to ${CONFIG_PATH} (mode 0600)"
+
+  if [ -n "$RUN_USER" ]; then
+    chown "${RUN_USER}:${RUN_GROUP}" "$CONFIG_DIR" "$CONFIG_PATH"
+    chmod 0700 "$CONFIG_DIR"
+    chmod 0600 "$CONFIG_PATH"
+    log "Wrote hardened configuration to ${CONFIG_PATH} (owner ${RUN_USER}:${RUN_GROUP}, mode 0600)"
+    if [ -n "$CA_FILE" ] && command -v su >/dev/null 2>&1; then
+      if ! su -s /bin/sh "$RUN_USER" -c 'test -r "$1"' _ "$CA_FILE" 2>/dev/null; then
+        warn "user '${RUN_USER}' cannot read --ca-file (${CA_FILE}); ensure it is readable before starting ${SERVICE_NAME}"
+      fi
+    fi
+  else
+    chown 0:0 "$CONFIG_DIR" "$CONFIG_PATH"
+    chmod 0700 "$CONFIG_DIR"
+    chmod 0600 "$CONFIG_PATH"
+    log "Wrote hardened configuration to ${CONFIG_PATH} (mode 0600)"
+  fi
 
   if [ "$SKIP_SYSTEMD" = "1" ]; then
     log "Skipped systemd setup (--skip-systemd). Node registered as ${NODE_ID}."
@@ -519,16 +796,54 @@ do_install() {
     die "systemd is not active on this host; run ${BIN_PATH} -config ${CONFIG_PATH} manually or pass --skip-systemd"
   fi
 
+  EXEC_START="${BIN_PATH} -config ${CONFIG_PATH}"
+  if [ "$DERIVED_USE_INSECURE_TRANSPORT" = "1" ]; then
+    warn "Appending --allow-insecure-transport to systemd ExecStart because --server uses plaintext http:// (--allow-http)"
+    EXEC_START="${EXEC_START} --allow-insecure-transport"
+  fi
+
+  UNIT_DESC_NAME="$(printf '%s' "$NODE_NAME" | LC_ALL=C tr -d '\001-\037\177')"
   umask 022
-  cat > "$SERVICE_PATH" <<EOF
+  if [ -n "$RUN_USER" ]; then
+    cat > "$SERVICE_PATH" <<EOF
 [Unit]
-Description=APIS Managed Node Agent (${NODE_NAME})
+Description=APIS Managed Node Agent (${UNIT_DESC_NAME})
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${BIN_PATH} -config ${CONFIG_PATH}
+User=${RUN_USER}
+Group=${RUN_GROUP}
+ExecStart=${EXEC_START}
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+# Hardened least-privilege defaults for non-root execution.
+# Note: If restricted sudoers rules are needed to modify system configuration,
+# override via 'systemctl edit ${SERVICE_NAME}': set NoNewPrivileges=false and
+# adjust ProtectSystem (e.g. ProtectSystem=false or ReadWritePaths=...) as needed.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    log "Configured non-root systemd unit for user '${RUN_USER}' (${SERVICE_PATH})"
+  else
+    cat > "$SERVICE_PATH" <<EOF
+[Unit]
+Description=APIS Managed Node Agent (${UNIT_DESC_NAME})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${EXEC_START}
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
@@ -537,6 +852,8 @@ NoNewPrivileges=false
 [Install]
 WantedBy=multi-user.target
 EOF
+    log "Tip: For least-privilege deployment, consider re-installing with --user <non-root-user>."
+  fi
 
   systemctl daemon-reload
   systemctl enable --now "${SERVICE_NAME}"

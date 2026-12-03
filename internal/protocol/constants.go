@@ -18,26 +18,58 @@ const (
 	ExecDisconnectGraceSec      = 15
 	WSSFallbackFailureCount     = 3
 	LongPollTimeoutSec          = 30
+
+	// Mutual challenge-response & HTTP HMAC authentication limits (P1-1).
+	AuthNonceBytes      = 32  // 256-bit random nonce
+	AuthNonceHexLen     = 64  // lowercase hex representation of AuthNonceBytes
+	AuthClockSkewSec    = 300 // ±5 minutes maximum allowed clock skew
+	AuthReplayWindowSec = 600 // 10 minutes (= 2 * AuthClockSkewSec) Nonce anti-replay window
+	AuthProtocolV2      = 2   // Bidirectional challenge-response protocol version
+
+	// Command-level Ed25519 signature & anti-replay limits (P1-2).
+	ExecSigClockSkewSec = 120 // ±120 seconds maximum allowed command IssuedAt skew
+	ExecReplayWindowSec = 240 // 4 minutes (= 2 * ExecSigClockSkewSec) anti-replay retention
+	MaxServerPublicKeys = 2   // Maximum pinned Ed25519 server public keys per node (active + rotation)
+)
+
+// AuthMode values reported in AuthAckPayload.AuthMode.
+const (
+	AuthModeChallengeV1    = "challenge_v1"
+	AuthModeLongPollHMACV1 = "longpoll_hmac_v1"
+)
+
+// HTTP authentication headers used by the HTTPS long-polling fallback endpoints.
+// Plaintext X-APIS-Node-Secret is permanently abolished.
+const (
+	HeaderNodeID      = "X-APIS-Node-ID"
+	HeaderTimestamp   = "X-APIS-Timestamp"
+	HeaderNonce       = "X-APIS-Nonce"
+	HeaderSignature   = "X-APIS-Signature"
+	HeaderServerProof = "X-APIS-Server-Proof"
 )
 
 // MessageType identifies the kind of message carried by an Envelope.
 type MessageType string
 
 const (
-	TypeAuthReq      MessageType = "AUTH_REQ"
-	TypeAuthAck      MessageType = "AUTH_ACK"
-	TypeHeartbeat    MessageType = "HEARTBEAT"
-	TypeHeartbeatAck MessageType = "HEARTBEAT_ACK"
-	TypeExecReq      MessageType = "EXEC_REQ"
-	TypeExecStream   MessageType = "EXEC_STREAM"
-	TypeExecDone     MessageType = "EXEC_DONE"
-	TypeExecCancel   MessageType = "EXEC_CANCEL"
+	TypeAuthHello     MessageType = "AUTH_HELLO"
+	TypeAuthChallenge MessageType = "AUTH_CHALLENGE"
+	TypeAuthReq       MessageType = "AUTH_REQ"
+	TypeAuthAck       MessageType = "AUTH_ACK"
+	TypeHeartbeat     MessageType = "HEARTBEAT"
+	TypeHeartbeatAck  MessageType = "HEARTBEAT_ACK"
+	TypeExecReq       MessageType = "EXEC_REQ"
+	TypeExecStream    MessageType = "EXEC_STREAM"
+	TypeExecDone      MessageType = "EXEC_DONE"
+	TypeExecCancel    MessageType = "EXEC_CANCEL"
 )
 
-// Valid reports whether t is one of the 8 supported protocol message types.
+// Valid reports whether t is one of the 10 supported protocol message types.
 func (t MessageType) Valid() bool {
 	switch t {
-	case TypeAuthReq,
+	case TypeAuthHello,
+		TypeAuthChallenge,
+		TypeAuthReq,
 		TypeAuthAck,
 		TypeHeartbeat,
 		TypeHeartbeatAck,
@@ -116,10 +148,14 @@ const TaskStatusConnectionLost = "CONNECTION_LOST"
 type ErrorCode string
 
 const (
-	ErrCodeRevoked        ErrorCode = "ERR_REVOKED"
-	ErrCodeAuthFailed     ErrorCode = "ERR_AUTH_FAILED"
-	ErrCodeInvalidMessage ErrorCode = "ERR_INVALID_MESSAGE"
-	ErrCodeFrameTooLarge  ErrorCode = "ERR_FRAME_TOO_LARGE"
+	ErrCodeRevoked             ErrorCode = "ERR_REVOKED"
+	ErrCodeAuthFailed          ErrorCode = "ERR_AUTH_FAILED"
+	ErrCodeInvalidMessage      ErrorCode = "ERR_INVALID_MESSAGE"
+	ErrCodeFrameTooLarge       ErrorCode = "ERR_FRAME_TOO_LARGE"
+	ErrCodeServerAuthFailed    ErrorCode = "ERR_SERVER_AUTH_FAILED"
+	ErrCodeClockSkew           ErrorCode = "ERR_CLOCK_SKEW"
+	ErrCodeReplayDetected      ErrorCode = "ERR_REPLAY_DETECTED"
+	ErrCodeAuthUpgradeRequired ErrorCode = "ERR_AUTH_UPGRADE_REQUIRED"
 )
 
 // Sentinel errors returned by protocol encoding, decoding, and validation helpers.
@@ -130,4 +166,12 @@ var (
 	ErrFrameTooLarge      = errors.New("protocol: frame exceeds max size")
 	ErrEmptyPayload       = errors.New("protocol: empty payload")
 	ErrRevoked            = errors.New("protocol: node credentials revoked")
+	ErrInvalidAuthKey     = errors.New("protocol: invalid auth key")
+	ErrInvalidNonce       = errors.New("protocol: invalid auth nonce")
+	ErrInvalidProof       = errors.New("protocol: invalid auth proof")
+	ErrClockSkew          = errors.New("protocol: clock skew exceeds allowed window")
+	ErrInvalidPublicKey   = errors.New("protocol: invalid server public key")
+	ErrTooManyPublicKeys  = errors.New("protocol: too many server public keys")
+	ErrInvalidPrivateKey  = errors.New("protocol: invalid server private key")
+	ErrInvalidSignature   = errors.New("protocol: invalid server signature")
 )

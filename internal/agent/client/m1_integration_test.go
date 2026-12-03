@@ -50,6 +50,9 @@ func newM1Env(t *testing.T, hubCfg hub.Config, regCfg api.RegisterConfig) *m1Env
 		t.Fatalf("hub.New: %v", err)
 	}
 
+	if len(regCfg.ServerPublicKeys) == 0 {
+		regCfg.ServerPublicKeys = []string{h.ServerPublicKeyBase64()}
+	}
 	regSvc, err := api.NewRegistrationService(st, h, regCfg)
 	if err != nil {
 		_ = h.Close()
@@ -399,8 +402,10 @@ func TestM1_50ConcurrentVirtualAgents_DirectAndRelay_ExecAndHeartbeat(t *testing
 		var err error
 		c, err = client.New(client.Config{
 			ServerURL:                 env.wsURL(),
+			AllowInsecureTransport:    true,
 			NodeID:                    sp.nodeID,
 			NodeSecret:                sp.nodeSecret,
+			ServerPublicKeys:          []string{env.hub.ServerPublicKeyBase64()},
 			AgentVersion:              "1.0.0-m1",
 			OSInfo:                    "linux",
 			Arch:                      "amd64",
@@ -569,18 +574,57 @@ func TestM1_HeartbeatTimeout_TransitionsToOffline(t *testing.T) {
 	}
 	defer conn.CloseNow()
 
-	authEnv, _ := protocol.NewEnvelope("auth-1", protocol.TypeAuthReq, time.Now().UnixMilli(), protocol.AuthReqPayload{
-		NodeID:      reg.NodeID,
-		NodeSecret:  reg.NodeSecret,
+	authRawWSS := func(conn *websocket.Conn, nodeID, nodeSecret string, meta protocol.AgentMeta) {
+		clientNonce, err := protocol.GenerateNonceHex()
+		if err != nil {
+			t.Fatalf("generate client nonce: %v", err)
+		}
+		helloEnv, _ := protocol.NewEnvelope("hello-1", protocol.TypeAuthHello, time.Now().UnixMilli(), protocol.AuthHelloPayload{
+			NodeID:      nodeID,
+			ClientNonce: clientNonce,
+			AgentMeta:   meta,
+			ProtocolVer: protocol.AuthProtocolV2,
+		})
+		helloRaw, _ := protocol.MarshalEnvelope(helloEnv)
+		if err := conn.Write(ctx, websocket.MessageText, helloRaw); err != nil {
+			t.Fatalf("write AUTH_HELLO: %v", err)
+		}
+		_, chRaw, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("read AUTH_CHALLENGE: %v", err)
+		}
+		chEnv, err := protocol.UnmarshalEnvelope(chRaw)
+		if err != nil || chEnv.Type != protocol.TypeAuthChallenge {
+			t.Fatalf("expected AUTH_CHALLENGE, got %v err=%v", chEnv, err)
+		}
+		var ch protocol.AuthChallengePayload
+		if err := chEnv.DecodePayload(&ch); err != nil {
+			t.Fatalf("decode AUTH_CHALLENGE: %v", err)
+		}
+		key, err := protocol.DeriveAuthKey(nodeSecret)
+		if err != nil {
+			t.Fatalf("derive auth key: %v", err)
+		}
+		if !protocol.VerifyServerProof(key, nodeID, clientNonce, ch.ServerNonce, ch.ServerTime, ch.ServerProof) {
+			t.Fatalf("server_proof mismatch")
+		}
+		clientProof := protocol.ComputeClientProof(key, nodeID, clientNonce, ch.ServerNonce, ch.ServerTime)
+		authEnv, _ := protocol.NewEnvelope("auth-1", protocol.TypeAuthReq, time.Now().UnixMilli(), protocol.AuthReqPayload{
+			NodeID:      nodeID,
+			ClientProof: clientProof,
+		})
+		authRaw, _ := protocol.MarshalEnvelope(authEnv)
+		if err := conn.Write(ctx, websocket.MessageText, authRaw); err != nil {
+			t.Fatalf("write AUTH_REQ: %v", err)
+		}
+		if _, _, err := conn.Read(ctx); err != nil {
+			t.Fatalf("read AUTH_ACK: %v", err)
+		}
+	}
+
+	authRawWSS(conn, reg.NodeID, reg.NodeSecret, protocol.AgentMeta{
 		ConnectMode: protocol.ConnectModeDirect,
 	})
-	authRaw, _ := protocol.MarshalEnvelope(authEnv)
-	if err := conn.Write(ctx, websocket.MessageText, authRaw); err != nil {
-		t.Fatalf("write AUTH_REQ: %v", err)
-	}
-	if _, _, err := conn.Read(ctx); err != nil {
-		t.Fatalf("read AUTH_ACK: %v", err)
-	}
 
 	// Send one heartbeat and consume HEARTBEAT_ACK.
 	hbEnv, _ := protocol.NewEnvelope("hb-1", protocol.TypeHeartbeat, time.Now().UnixMilli(), protocol.HeartbeatPayload{
@@ -670,11 +714,45 @@ func TestM1_RelayLostStateLinkage_HubAndSQLite(t *testing.T) {
 	}
 	defer gwConn.CloseNow()
 
+	gwNonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		t.Fatalf("generate gw nonce: %v", err)
+	}
+	gwHello, _ := protocol.NewEnvelope("gw-hello", protocol.TypeAuthHello, time.Now().UnixMilli(), protocol.AuthHelloPayload{
+		NodeID:      gwReg.NodeID,
+		ClientNonce: gwNonce,
+		AgentMeta: protocol.AgentMeta{
+			ConnectMode:     protocol.ConnectModeDirect,
+			RelayListenAddr: "10.0.0.5:9443",
+		},
+		ProtocolVer: protocol.AuthProtocolV2,
+	})
+	gwHelloRaw, _ := protocol.MarshalEnvelope(gwHello)
+	if err := gwConn.Write(ctx, websocket.MessageText, gwHelloRaw); err != nil {
+		t.Fatalf("write gw AUTH_HELLO: %v", err)
+	}
+	_, gwChRaw, err := gwConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read gw AUTH_CHALLENGE: %v", err)
+	}
+	gwChEnv, err := protocol.UnmarshalEnvelope(gwChRaw)
+	if err != nil || gwChEnv.Type != protocol.TypeAuthChallenge {
+		t.Fatalf("expected gw AUTH_CHALLENGE, got %v err=%v", gwChEnv, err)
+	}
+	var gwCh protocol.AuthChallengePayload
+	if err := gwChEnv.DecodePayload(&gwCh); err != nil {
+		t.Fatalf("decode gw AUTH_CHALLENGE: %v", err)
+	}
+	gwKey, err := protocol.DeriveAuthKey(gwReg.NodeSecret)
+	if err != nil {
+		t.Fatalf("derive gw key: %v", err)
+	}
+	if !protocol.VerifyServerProof(gwKey, gwReg.NodeID, gwNonce, gwCh.ServerNonce, gwCh.ServerTime, gwCh.ServerProof) {
+		t.Fatalf("gw server_proof mismatch")
+	}
 	gwAuth, _ := protocol.NewEnvelope("gw-auth", protocol.TypeAuthReq, time.Now().UnixMilli(), protocol.AuthReqPayload{
-		NodeID:          gwReg.NodeID,
-		NodeSecret:      gwReg.NodeSecret,
-		ConnectMode:     protocol.ConnectModeDirect,
-		RelayListenAddr: "10.0.0.5:9443",
+		NodeID:      gwReg.NodeID,
+		ClientProof: protocol.ComputeClientProof(gwKey, gwReg.NodeID, gwNonce, gwCh.ServerNonce, gwCh.ServerTime),
 	})
 	gwAuthRaw, _ := protocol.MarshalEnvelope(gwAuth)
 	if err := gwConn.Write(ctx, websocket.MessageText, gwAuthRaw); err != nil {
@@ -696,8 +774,10 @@ func TestM1_RelayLostStateLinkage_HubAndSQLite(t *testing.T) {
 	startDownstream := func(cCtx context.Context, reg api.OnlineRegisterResponse) {
 		c, err := client.New(client.Config{
 			ServerURL:                 env.wsURL(),
+			AllowInsecureTransport:    true,
 			NodeID:                    reg.NodeID,
 			NodeSecret:                reg.NodeSecret,
+			ServerPublicKeys:          reg.ServerPublicKeys,
 			ConnectMode:               protocol.ConnectModeRelay,
 			ViaRelayNodeID:            gwReg.NodeID,
 			HeartbeatIntervalOverride: 50 * time.Millisecond,
@@ -800,8 +880,9 @@ func TestM1_TokenSecurity_OfflineConfig_And_LiveRevocation(t *testing.T) {
 		OfflineTimeout:    5 * time.Second,
 		SweepInterval:     50 * time.Millisecond,
 	}, api.RegisterConfig{
-		TokenTTL: 15 * time.Minute,
-		Now:      clock,
+		TokenTTL:               15 * time.Minute,
+		AllowInsecureTransport: true,
+		Now:                    clock,
 	})
 
 	// 4a. Concurrent race on a single register_token: strictly 1 succeeds, 19 rejected.
@@ -886,9 +967,12 @@ func TestM1_TokenSecurity_OfflineConfig_And_LiveRevocation(t *testing.T) {
 	}
 
 	// Parse credentials directly from generated config.yaml to prove it is valid & usable.
-	parsedURL, parsedID, parsedSecret := parseSimpleConfigYAML(t, offOut.ConfigYAML)
+	parsedURL, parsedID, parsedSecret, parsedPubKeys := parseSimpleConfigYAML(t, offOut.ConfigYAML)
 	if parsedID != offOut.NodeID || parsedSecret != offOut.NodeSecret || parsedURL != env.wsURL() {
 		t.Fatalf("config.yaml mismatch: url=%q id=%q secret_match=%v", parsedURL, parsedID, parsedSecret == offOut.NodeSecret)
+	}
+	if len(parsedPubKeys) != 1 || parsedPubKeys[0] != env.hub.ServerPublicKeyBase64() {
+		t.Fatalf("config.yaml server_public_key = %v, want [%q]", parsedPubKeys, env.hub.ServerPublicKeyBase64())
 	}
 
 	// Verify DB never stores plaintext secret.
@@ -904,8 +988,10 @@ func TestM1_TokenSecurity_OfflineConfig_And_LiveRevocation(t *testing.T) {
 	connectedCh := make(chan struct{}, 1)
 	c, err := client.New(client.Config{
 		ServerURL:                 parsedURL,
+		AllowInsecureTransport:    true,
 		NodeID:                    parsedID,
 		NodeSecret:                parsedSecret,
+		ServerPublicKeys:          parsedPubKeys,
 		HeartbeatIntervalOverride: 60 * time.Millisecond,
 		BackoffBase:               20 * time.Millisecond,
 		BackoffMax:                40 * time.Millisecond,
@@ -970,11 +1056,13 @@ func TestM1_TokenSecurity_OfflineConfig_And_LiveRevocation(t *testing.T) {
 
 	// Subsequent fresh client attempt must immediately receive ERR_REVOKED and exit on first try.
 	c2, err := client.New(client.Config{
-		ServerURL:   parsedURL,
-		NodeID:      parsedID,
-		NodeSecret:  parsedSecret,
-		BackoffBase: 10 * time.Millisecond,
-		BackoffMax:  20 * time.Millisecond,
+		ServerURL:              parsedURL,
+		AllowInsecureTransport: true,
+		NodeID:                 parsedID,
+		NodeSecret:             parsedSecret,
+		ServerPublicKeys:       parsedPubKeys,
+		BackoffBase:            10 * time.Millisecond,
+		BackoffMax:             20 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("client.New(re-attempt): %v", err)
@@ -985,10 +1073,21 @@ func TestM1_TokenSecurity_OfflineConfig_And_LiveRevocation(t *testing.T) {
 	}
 }
 
-func parseSimpleConfigYAML(t *testing.T, yamlText string) (serverURL, nodeID, nodeSecret string) {
+func parseSimpleConfigYAML(t *testing.T, yamlText string) (serverURL, nodeID, nodeSecret string, pubKeys []string) {
 	t.Helper()
+	inPubKeys := false
 	for _, line := range strings.Split(yamlText, "\n") {
 		trimmed := strings.TrimSpace(line)
+		if inPubKeys && strings.HasPrefix(trimmed, "-") {
+			item := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "-")), `"`)
+			if item != "" {
+				pubKeys = append(pubKeys, item)
+			}
+			continue
+		}
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			inPubKeys = false
+		}
 		switch {
 		case strings.HasPrefix(trimmed, "url:"):
 			serverURL = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "url:")), `"`)
@@ -996,12 +1095,14 @@ func parseSimpleConfigYAML(t *testing.T, yamlText string) (serverURL, nodeID, no
 			nodeID = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "node_id:")), `"`)
 		case strings.HasPrefix(trimmed, "node_secret:"):
 			nodeSecret = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "node_secret:")), `"`)
+		case strings.HasPrefix(trimmed, "server_public_key:"):
+			inPubKeys = true
 		}
 	}
-	if serverURL == "" || nodeID == "" || nodeSecret == "" {
+	if serverURL == "" || nodeID == "" || nodeSecret == "" || len(pubKeys) == 0 {
 		t.Fatalf("failed to parse config.yaml:\n%s", yamlText)
 	}
-	return serverURL, nodeID, nodeSecret
+	return serverURL, nodeID, nodeSecret, pubKeys
 }
 
 // -----------------------------------------------------------------------------
@@ -1037,8 +1138,10 @@ func TestM1_ExecDisconnectGracePeriod_ResumeAndConnectionLost(t *testing.T) {
 	var err error
 	c, err = client.New(client.Config{
 		ServerURL:                 tunWSURL,
+		AllowInsecureTransport:    true,
 		NodeID:                    reg.NodeID,
 		NodeSecret:                reg.NodeSecret,
+		ServerPublicKeys:          reg.ServerPublicKeys,
 		HeartbeatIntervalOverride: 80 * time.Millisecond,
 		MaxMissedHeartbeatAcks:    5,
 		BackoffBase:               30 * time.Millisecond,
@@ -1307,8 +1410,10 @@ func TestM1_HalfOpenDetection_ReconnectsToRealHub(t *testing.T) {
 	var err error
 	c, err = client.New(client.Config{
 		ServerURL:                 proxyWSURL,
+		AllowInsecureTransport:    true,
 		NodeID:                    reg.NodeID,
 		NodeSecret:                reg.NodeSecret,
+		ServerPublicKeys:          reg.ServerPublicKeys,
 		HeartbeatIntervalOverride: 40 * time.Millisecond,
 		MaxMissedHeartbeatAcks:    2,
 		BackoffBase:               20 * time.Millisecond,
@@ -1501,9 +1606,11 @@ func TestM1_ProxyFailureAndBackoffRecovery(t *testing.T) {
 	var err error
 	c, err = client.New(client.Config{
 		ServerURL:                 env.wsURL(),
+		AllowInsecureTransport:    true,
 		ProxyURL:                  proxySrv.URL,
 		NodeID:                    reg.NodeID,
 		NodeSecret:                reg.NodeSecret,
+		ServerPublicKeys:          reg.ServerPublicKeys,
 		DialTimeout:               500 * time.Millisecond,
 		AuthTimeout:               1 * time.Second,
 		HeartbeatIntervalOverride: 50 * time.Millisecond,
@@ -1598,7 +1705,9 @@ func TestM1_3xWSSFailure_FallbackToRealHubLongPolling(t *testing.T) {
 	}
 	defer h.Close()
 
-	regSvc, err := api.NewRegistrationService(st, h, api.RegisterConfig{})
+	regSvc, err := api.NewRegistrationService(st, h, api.RegisterConfig{
+		ServerPublicKeys: []string{h.ServerPublicKeyBase64()},
+	})
 	if err != nil {
 		t.Fatalf("api.NewRegistrationService: %v", err)
 	}
@@ -1642,8 +1751,10 @@ func TestM1_3xWSSFailure_FallbackToRealHubLongPolling(t *testing.T) {
 	var c *client.Client
 	c, err = client.New(client.Config{
 		ServerURL:                 "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/agent/ws",
+		AllowInsecureTransport:    true,
 		NodeID:                    reg.NodeID,
 		NodeSecret:                reg.NodeSecret,
+		ServerPublicKeys:          reg.ServerPublicKeys,
 		WSSFallbackFailureCount:   3,
 		BackoffBase:               15 * time.Millisecond,
 		BackoffMax:                30 * time.Millisecond,

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -18,11 +19,14 @@ import (
 // supporting WSS with half-open TCP detection, exponential backoff with jitter,
 // proxy/relay dialing, and automatic fallback to HTTPS long polling.
 type Client struct {
-	cfg          Config
-	pollURL      string
-	reportURL    string
-	wsHTTPClient *http.Client
-	lpHTTPClient *http.Client
+	cfg           Config
+	authKey       [protocol.AuthKeyBytes]byte // K = SHA-256(node_secret); plaintext node_secret is never retained or sent
+	serverPubKeys []ed25519.PublicKey         // 1..2 pinned central server Ed25519 public keys
+	execReplay    *execReplayCache            // bounded (task_id, nonce) anti-replay cache
+	pollURL       string
+	reportURL     string
+	wsHTTPClient  *http.Client
+	lpHTTPClient  *http.Client
 
 	mu       sync.RWMutex
 	mode     TransportMode
@@ -32,10 +36,18 @@ type Client struct {
 
 // New validates cfg and constructs a ready-to-run Client.
 func New(cfg Config) (*Client, error) {
-	serverURL, pollURL, reportURL, err := cfg.applyDefaultsAndValidate()
+	serverURL, pollURL, reportURL, serverPubKeys, err := cfg.applyDefaultsAndValidate()
 	if err != nil {
 		return nil, err
 	}
+
+	authKey, err := protocol.DeriveAuthKey(cfg.NodeSecret)
+	if err != nil {
+		return nil, fmt.Errorf("agent client: derive auth key: %w", err)
+	}
+	// Defense in depth: scrub plaintext node_secret from Client.cfg so transport
+	// layers can never accidentally serialize or leak it over the wire.
+	cfg.NodeSecret = ""
 
 	wsHTTPClient, lpHTTPClient, err := buildHTTPClients(&cfg, serverURL)
 	if err != nil {
@@ -43,12 +55,15 @@ func New(cfg Config) (*Client, error) {
 	}
 
 	return &Client{
-		cfg:          cfg,
-		pollURL:      pollURL,
-		reportURL:    reportURL,
-		wsHTTPClient: wsHTTPClient,
-		lpHTTPClient: lpHTTPClient,
-		mode:         TransportDisconnected,
+		cfg:           cfg,
+		authKey:       authKey,
+		serverPubKeys: serverPubKeys,
+		execReplay:    newExecReplayCache(cfg.ExecReplayWindow, cfg.ExecReplayMaxEntries),
+		pollURL:       pollURL,
+		reportURL:     reportURL,
+		wsHTTPClient:  wsHTTPClient,
+		lpHTTPClient:  lpHTTPClient,
+		mode:          TransportDisconnected,
 	}, nil
 }
 
@@ -96,7 +111,17 @@ func (c *Client) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if dialFailed {
+			if errors.Is(err, ErrServerAuthFailed) {
+				// Server authentication failures (forged server_proof, downgrade attack,
+				// or server clock skew) MUST NEVER count toward WSS->LongPoll fallback.
+				consecutiveWSSFailures = 0
+				c.cfg.Logger.Error("CRITICAL: WSS server authentication rejected; refusing LongPoll fallback and backing off",
+					"severity", "CRITICAL",
+					"audit_event", "wss_server_auth_rejected",
+					"node_id", c.cfg.NodeID,
+					"err", err,
+				)
+			} else if dialFailed {
 				consecutiveWSSFailures++
 				c.cfg.Logger.Warn("WSS dial/upgrade failed",
 					"node_id", c.cfg.NodeID,
@@ -248,10 +273,8 @@ func (c *Client) clearLongPollSession(sess *longPollSession) {
 	}
 }
 
-func (c *Client) buildAuthReqPayload() protocol.AuthReqPayload {
-	return protocol.AuthReqPayload{
-		NodeID:          c.cfg.NodeID,
-		NodeSecret:      c.cfg.NodeSecret,
+func (c *Client) buildAgentMeta() protocol.AgentMeta {
+	return protocol.AgentMeta{
 		AgentVersion:    c.cfg.AgentVersion,
 		OSInfo:          c.cfg.OSInfo,
 		Arch:            c.cfg.Arch,
@@ -259,6 +282,23 @@ func (c *Client) buildAuthReqPayload() protocol.AuthReqPayload {
 		ConnectMode:     c.cfg.ConnectMode,
 		ViaRelayNodeID:  c.cfg.ViaRelayNodeID,
 		RelayListenAddr: c.cfg.RelayListenAddr,
+	}
+}
+
+func (c *Client) buildAuthHelloPayload(clientNonce string) protocol.AuthHelloPayload {
+	return protocol.AuthHelloPayload{
+		NodeID:      c.cfg.NodeID,
+		ClientNonce: clientNonce,
+		AgentMeta:   c.buildAgentMeta(),
+		ProtocolVer: protocol.AuthProtocolV2,
+	}
+}
+
+func (c *Client) buildLongPollAuthReqPayload() protocol.AuthReqPayload {
+	meta := c.buildAgentMeta()
+	return protocol.AuthReqPayload{
+		NodeID:    c.cfg.NodeID,
+		AgentMeta: &meta,
 	}
 }
 
@@ -310,6 +350,12 @@ func (c *Client) marshalNewEnvelope(msgType protocol.MessageType, payload any) (
 // dispatchInbound handles server-initiated command envelopes asynchronously
 // using the client's outer Run context so in-flight commands survive transient
 // transport reconnects.
+//
+// Security invariant (P1-2): every EXEC_REQ and EXEC_CANCEL MUST pass the
+// following checks in strict order before dispatching to Executor callbacks:
+//  1. Ed25519 signature verification against locally pinned server_public_key(s);
+//  2. IssuedAt timestamp within ±120s window (using injected c.cfg.Now());
+//  3. (task_id, nonce) absent from local bounded anti-replay cache.
 func (c *Client) dispatchInbound(runCtx context.Context, env *protocol.Envelope) {
 	if env == nil {
 		return
@@ -319,6 +365,9 @@ func (c *Client) dispatchInbound(runCtx context.Context, env *protocol.Envelope)
 		var req protocol.ExecReqPayload
 		if err := env.DecodePayload(&req); err != nil {
 			c.cfg.Logger.Warn("failed to decode EXEC_REQ payload", "msg_id", env.MsgID, "err", err)
+			return
+		}
+		if err := c.verifyExecReq(env.MsgID, req); err != nil {
 			return
 		}
 		if c.cfg.OnExecReq != nil {
@@ -331,6 +380,9 @@ func (c *Client) dispatchInbound(runCtx context.Context, env *protocol.Envelope)
 			c.cfg.Logger.Warn("failed to decode EXEC_CANCEL payload", "msg_id", env.MsgID, "err", err)
 			return
 		}
+		if err := c.verifyExecCancel(env.MsgID, cancelReq); err != nil {
+			return
+		}
 		if c.cfg.OnExecCancel != nil {
 			go c.cfg.OnExecCancel(runCtx, cancelReq)
 		}
@@ -338,6 +390,140 @@ func (c *Client) dispatchInbound(runCtx context.Context, env *protocol.Envelope)
 	default:
 		c.cfg.Logger.Debug("ignoring unexpected inbound message type", "type", env.Type, "msg_id", env.MsgID)
 	}
+}
+
+func (c *Client) verifyExecReq(msgID string, req protocol.ExecReqPayload) error {
+	// Step 1 (MUST run first): Ed25519 signature verification against pinned server_public_key(s).
+	if err := protocol.VerifyExecReq(c.serverPubKeys, c.cfg.NodeID, req); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected EXEC_REQ with invalid or missing Ed25519 signature",
+			"severity", "CRITICAL",
+			"audit_event", "exec_req_signature_invalid",
+			"node_id", c.cfg.NodeID,
+			"task_id", req.TaskID,
+			"msg_id", msgID,
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w", ErrExecSignatureInvalid, err)
+	}
+
+	// Step 2: Validate IssuedAt freshness within ±120s window using injected clock.
+	now := c.cfg.Now()
+	if err := protocol.ValidateClockSkew(now.UnixMilli(), req.IssuedAt, c.cfg.ExecSigWindow); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected EXEC_REQ outside allowed issued_at time window",
+			"severity", "CRITICAL",
+			"audit_event", "exec_req_expired_or_skewed",
+			"node_id", c.cfg.NodeID,
+			"task_id", req.TaskID,
+			"msg_id", msgID,
+			"issued_at", req.IssuedAt,
+			"local_time_ms", now.UnixMilli(),
+			"max_window_ms", c.cfg.ExecSigWindow.Milliseconds(),
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w", ErrExecTimestampExpired, err)
+	}
+
+	// Step 3: Check & record (task_id, nonce) in local bounded anti-replay cache.
+	if c.execReplay == nil || !c.execReplay.CheckAndRecord(req.TaskID, req.Nonce, now) {
+		c.cfg.Logger.Error("CRITICAL: rejected replayed EXEC_REQ (task_id, nonce) or replay cache exhausted",
+			"severity", "CRITICAL",
+			"audit_event", "exec_req_replay_detected",
+			"node_id", c.cfg.NodeID,
+			"task_id", req.TaskID,
+			"msg_id", msgID,
+			"nonce", req.Nonce,
+		)
+		return ErrExecReplayDetected
+	}
+	return nil
+}
+
+func (c *Client) verifyExecCancel(msgID string, cancelReq protocol.ExecCancelPayload) error {
+	// Step 1 (MUST run first): Ed25519 signature verification against pinned server_public_key(s).
+	if err := protocol.VerifyExecCancel(c.serverPubKeys, c.cfg.NodeID, cancelReq); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected EXEC_CANCEL with invalid or missing Ed25519 signature",
+			"severity", "CRITICAL",
+			"audit_event", "exec_cancel_signature_invalid",
+			"node_id", c.cfg.NodeID,
+			"task_id", cancelReq.TaskID,
+			"msg_id", msgID,
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w", ErrExecSignatureInvalid, err)
+	}
+
+	// Step 2: Validate IssuedAt freshness within ±120s window using injected clock.
+	now := c.cfg.Now()
+	if err := protocol.ValidateClockSkew(now.UnixMilli(), cancelReq.IssuedAt, c.cfg.ExecSigWindow); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected EXEC_CANCEL outside allowed issued_at time window",
+			"severity", "CRITICAL",
+			"audit_event", "exec_cancel_expired_or_skewed",
+			"node_id", c.cfg.NodeID,
+			"task_id", cancelReq.TaskID,
+			"msg_id", msgID,
+			"issued_at", cancelReq.IssuedAt,
+			"local_time_ms", now.UnixMilli(),
+			"max_window_ms", c.cfg.ExecSigWindow.Milliseconds(),
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w", ErrExecTimestampExpired, err)
+	}
+
+	// Step 3: Check & record (task_id, nonce) in local bounded anti-replay cache.
+	if c.execReplay == nil || !c.execReplay.CheckAndRecord(cancelReq.TaskID, cancelReq.Nonce, now) {
+		c.cfg.Logger.Error("CRITICAL: rejected replayed EXEC_CANCEL (task_id, nonce) or replay cache exhausted",
+			"severity", "CRITICAL",
+			"audit_event", "exec_cancel_replay_detected",
+			"node_id", c.cfg.NodeID,
+			"task_id", cancelReq.TaskID,
+			"msg_id", msgID,
+			"nonce", cancelReq.Nonce,
+		)
+		return ErrExecReplayDetected
+	}
+	return nil
+}
+
+func (c *Client) verifyWSRevocation(ack protocol.AuthAckPayload, clientNonce string) error {
+	if err := protocol.VerifyWSRevocation(c.serverPubKeys, c.cfg.NodeID, clientNonce, ack.ServerTime, ack.ServerSig); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected unsigned or forged WSS ERR_REVOKED notice; refusing permanent exit",
+			"severity", "CRITICAL",
+			"audit_event", "forged_ws_revocation_rejected",
+			"node_id", c.cfg.NodeID,
+			"server_url", c.cfg.ServerURL,
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w: %w", ErrServerAuthFailed, ErrRevocationSignatureInvalid, err)
+	}
+	localNowMs := c.cfg.Now().UnixMilli()
+	if err := protocol.ValidateClockSkew(localNowMs, ack.ServerTime, c.cfg.AuthClockSkew); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected WSS ERR_REVOKED notice with stale server_time; refusing permanent exit",
+			"severity", "CRITICAL",
+			"audit_event", "forged_ws_revocation_clock_skew",
+			"node_id", c.cfg.NodeID,
+			"server_url", c.cfg.ServerURL,
+			"server_time_ms", ack.ServerTime,
+			"local_time_ms", localNowMs,
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w: %w", ErrServerAuthFailed, ErrRevocationSignatureInvalid, err)
+	}
+	return nil
+}
+
+func (c *Client) verifyHTTPRevocation(method, urlPath, reqTS, reqNonce, serverSig string) error {
+	if err := protocol.VerifyHTTPRevocation(c.serverPubKeys, method, urlPath, c.cfg.NodeID, reqTS, reqNonce, serverSig); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected unsigned or forged HTTP ERR_REVOKED notice; refusing permanent exit",
+			"severity", "CRITICAL",
+			"audit_event", "forged_http_revocation_rejected",
+			"node_id", c.cfg.NodeID,
+			"method", method,
+			"path", urlPath,
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w: %w", ErrServerAuthFailed, ErrRevocationSignatureInvalid, err)
+	}
+	return nil
 }
 
 func newMsgID(now time.Time) string {
@@ -371,18 +557,26 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 type httpErrorBody struct {
 	ErrorCode protocol.ErrorCode `json:"error_code"`
 	Error     string             `json:"error"`
+	ServerSig string             `json:"server_sig,omitempty"`
 }
 
-func parseHTTPError(statusCode int, body []byte) error {
+func (c *Client) parseSignedHTTPError(method, urlPath, reqTS, reqNonce string, statusCode int, body []byte) error {
 	if len(body) > 0 {
 		var errBody httpErrorBody
 		if err := json.Unmarshal(body, &errBody); err == nil {
 			if errBody.ErrorCode == protocol.ErrCodeRevoked || errBody.Error == string(protocol.ErrCodeRevoked) {
+				if verr := c.verifyHTTPRevocation(method, urlPath, reqTS, reqNonce, errBody.ServerSig); verr != nil {
+					return verr
+				}
 				return protocol.ErrRevoked
 			}
-			if statusCode == http.StatusUnauthorized || errBody.ErrorCode == protocol.ErrCodeAuthFailed {
+			if statusCode == http.StatusUnauthorized ||
+				errBody.ErrorCode == protocol.ErrCodeAuthFailed ||
+				errBody.ErrorCode == protocol.ErrCodeClockSkew ||
+				errBody.ErrorCode == protocol.ErrCodeReplayDetected ||
+				errBody.ErrorCode == protocol.ErrCodeAuthUpgradeRequired {
 				if errBody.Error != "" {
-					return fmt.Errorf("%w: %s", ErrAuthFailed, errBody.Error)
+					return fmt.Errorf("%w: %s (%s)", ErrAuthFailed, errBody.Error, errBody.ErrorCode)
 				}
 				return ErrAuthFailed
 			}
@@ -393,6 +587,9 @@ func parseHTTPError(statusCode int, body []byte) error {
 			var ack protocol.AuthAckPayload
 			if err := env.DecodePayload(&ack); err == nil {
 				if ack.IsRevoked() {
+					if verr := c.verifyHTTPRevocation(method, urlPath, reqTS, reqNonce, ack.ServerSig); verr != nil {
+						return verr
+					}
 					return protocol.ErrRevoked
 				}
 				if !ack.OK {

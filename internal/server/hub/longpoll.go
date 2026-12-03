@@ -5,39 +5,200 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
+
+const deprecatedHeaderNodeSecret = "X-APIS-Node-Secret"
 
 type httpErrorResponse struct {
 	ErrorCode protocol.ErrorCode `json:"error_code"`
 	Error     string             `json:"error"`
+	ServerSig string             `json:"server_sig,omitempty"`
 }
 
 type pollMessagesResponse struct {
 	Messages []*protocol.Envelope `json:"messages"`
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+type longPollAuthContext struct {
+	node         *store.Node
+	key          [protocol.AuthKeyBytes]byte
+	method       string
+	path         string
+	timestampStr string
+	nonce        string
 }
 
-func writeAuthError(w http.ResponseWriter, err error) {
-	if errors.Is(err, ErrNodeRevoked) {
-		writeJSON(w, http.StatusForbidden, httpErrorResponse{
-			ErrorCode: protocol.ErrCodeRevoked,
-			Error:     "credentials revoked",
-		})
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal error"}`))
 		return
 	}
-	writeJSON(w, http.StatusUnauthorized, httpErrorResponse{
-		ErrorCode: protocol.ErrCodeAuthFailed,
-		Error:     "authentication failed",
-	})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
+func writeSignedJSON(w http.ResponseWriter, authCtx *longPollAuthContext, status int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal error"}`))
+		return
+	}
+	proof := protocol.ComputeHTTPResponseProof(
+		authCtx.key,
+		authCtx.method,
+		authCtx.path,
+		authCtx.node.ID,
+		authCtx.timestampStr,
+		authCtx.nonce,
+		status,
+		raw,
+	)
+	w.Header().Set(protocol.HeaderServerProof, proof)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
+func writeSignedNoContent(w http.ResponseWriter, authCtx *longPollAuthContext) {
+	proof := protocol.ComputeHTTPResponseProof(
+		authCtx.key,
+		authCtx.method,
+		authCtx.path,
+		authCtx.node.ID,
+		authCtx.timestampStr,
+		authCtx.nonce,
+		http.StatusNoContent,
+		nil,
+	)
+	w.Header().Set(protocol.HeaderServerProof, proof)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Hub) writeAuthError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, ErrNodeRevoked):
+		resp := httpErrorResponse{
+			ErrorCode: protocol.ErrCodeRevoked,
+			Error:     "credentials revoked",
+		}
+		if r != nil && r.URL != nil {
+			nodeID := strings.TrimSpace(r.Header.Get(protocol.HeaderNodeID))
+			tsStr := strings.TrimSpace(r.Header.Get(protocol.HeaderTimestamp))
+			nonce := strings.TrimSpace(r.Header.Get(protocol.HeaderNonce))
+			if sig, serr := protocol.SignHTTPRevocation(h.signingPrivKey, r.Method, r.URL.Path, nodeID, tsStr, nonce); serr == nil {
+				resp.ServerSig = sig
+			}
+		}
+		writeJSON(w, http.StatusForbidden, resp)
+	case errors.Is(err, ErrQueryNotAllowed):
+		writeJSON(w, http.StatusBadRequest, httpErrorResponse{
+			ErrorCode: protocol.ErrCodeInvalidMessage,
+			Error:     "query parameters are not permitted on signed agent endpoints",
+		})
+	case errors.Is(err, ErrLegacyAuthRejected):
+		writeJSON(w, http.StatusUnauthorized, httpErrorResponse{
+			ErrorCode: protocol.ErrCodeAuthUpgradeRequired,
+			Error:     "legacy plaintext authentication rejected; upgrade agent",
+		})
+	case errors.Is(err, ErrClockSkew):
+		writeJSON(w, http.StatusUnauthorized, httpErrorResponse{
+			ErrorCode: protocol.ErrCodeClockSkew,
+			Error:     "request timestamp outside allowed clock skew window",
+		})
+	case errors.Is(err, ErrReplayDetected):
+		writeJSON(w, http.StatusUnauthorized, httpErrorResponse{
+			ErrorCode: protocol.ErrCodeReplayDetected,
+			Error:     "request nonce replay detected",
+		})
+	default:
+		writeJSON(w, http.StatusUnauthorized, httpErrorResponse{
+			ErrorCode: protocol.ErrCodeAuthFailed,
+			Error:     "authentication failed",
+		})
+	}
+}
+
+// authenticateHTTPRequest enforces strict HMAC-SHA256 authentication, ±5m clock
+// skew tolerance, empty query string constraint, and Nonce anti-replay on
+// LongPoll endpoints (/api/v1/agent/report and /api/v1/agent/poll).
+func (h *Hub) authenticateHTTPRequest(r *http.Request, body []byte) (*longPollAuthContext, error) {
+	// Reject any unsigned query string smuggling on signed agent endpoints.
+	if r.URL != nil && r.URL.RawQuery != "" {
+		return nil, ErrQueryNotAllowed
+	}
+
+	// Explicitly reject deprecated plaintext secret header.
+	if r.Header.Get(deprecatedHeaderNodeSecret) != "" {
+		h.cfg.Logger.Warn("rejected deprecated plaintext X-APIS-Node-Secret header",
+			"audit_event", "legacy_longpoll_auth_rejected",
+			"path", r.URL.Path,
+			"remote_addr", r.RemoteAddr,
+		)
+		return nil, ErrLegacyAuthRejected
+	}
+
+	nodeID := strings.TrimSpace(r.Header.Get(protocol.HeaderNodeID))
+	timestampStr := strings.TrimSpace(r.Header.Get(protocol.HeaderTimestamp))
+	nonce := strings.TrimSpace(r.Header.Get(protocol.HeaderNonce))
+	signature := strings.TrimSpace(r.Header.Get(protocol.HeaderSignature))
+
+	if protocol.ValidateCanonicalField("node_id", nodeID) != nil ||
+		protocol.ValidateCanonicalField("path", r.URL.Path) != nil ||
+		timestampStr == "" || nonce == "" || signature == "" {
+		return nil, ErrAuthFailed
+	}
+
+	reqTSMs, err := strconv.ParseInt(timestampStr, 10, 64)
+	if err != nil {
+		return nil, ErrAuthFailed
+	}
+	now := h.cfg.Now()
+	if err := protocol.ValidateClockSkew(now.UnixMilli(), reqTSMs, h.cfg.AuthClockSkew); err != nil {
+		return nil, ErrClockSkew
+	}
+	if err := protocol.ValidateNonceHex(nonce); err != nil {
+		return nil, ErrAuthFailed
+	}
+
+	node, key, err := h.lookupNodeAuthKey(r.Context(), nodeID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Verify HMAC BEFORE recording nonce so unauthenticated traffic cannot fill replayCache.
+	if !protocol.VerifyHTTPRequestSignature(key, r.Method, r.URL.Path, node.ID, timestampStr, nonce, body, signature) {
+		return nil, ErrAuthFailed
+	}
+
+	if h.replayCache != nil && !h.replayCache.CheckAndRecord(node.ID, nonce, now) {
+		h.cfg.Logger.Warn("blocked replayed LongPoll request nonce",
+			"audit_event", "longpoll_nonce_replay_blocked",
+			"node_id", node.ID,
+			"path", r.URL.Path,
+		)
+		return nil, ErrReplayDetected
+	}
+
+	return &longPollAuthContext{
+		node:         node,
+		key:          key,
+		method:       r.Method,
+		path:         r.URL.Path,
+		timestampStr: timestampStr,
+		nonce:        strings.ToLower(nonce),
+	}, nil
 }
 
 func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +221,13 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Authenticate HTTP signature & anti-replay BEFORE decoding untrusted body JSON.
+	authCtx, err := h.authenticateHTTPRequest(r, body)
+	if err != nil {
+		h.writeAuthError(w, r, err)
+		return
+	}
+
 	env, err := protocol.UnmarshalEnvelope(body)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, httpErrorResponse{
@@ -69,11 +237,8 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	headerNodeID := strings.TrimSpace(r.Header.Get(HeaderNodeID))
-	headerNodeSecret := r.Header.Get(HeaderNodeSecret)
-
-	// Special handling for AUTH_REQ: accept credentials from headers or AUTH_REQ payload.
-	if env.Type == protocol.TypeAuthReq {
+	switch env.Type {
+	case protocol.TypeAuthReq:
 		var authReq protocol.AuthReqPayload
 		if err := env.DecodePayload(&authReq); err != nil {
 			writeJSON(w, http.StatusBadRequest, httpErrorResponse{
@@ -82,26 +247,18 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		nodeID := headerNodeID
-		nodeSecret := headerNodeSecret
-		if nodeID == "" {
-			nodeID = strings.TrimSpace(authReq.NodeID)
-		} else if authReq.NodeID != "" && strings.TrimSpace(authReq.NodeID) != nodeID {
-			writeAuthError(w, ErrAuthFailed)
+		if reqNodeID := strings.TrimSpace(authReq.NodeID); reqNodeID != "" && reqNodeID != authCtx.node.ID {
+			h.writeAuthError(w, r, ErrAuthFailed)
 			return
-		}
-		if nodeSecret == "" {
-			nodeSecret = authReq.NodeSecret
 		}
 
-		node, err := h.authenticateNodeCredentials(r.Context(), nodeID, nodeSecret)
-		if err != nil {
-			writeAuthError(w, err)
-			return
+		var meta protocol.AgentMeta
+		if authReq.AgentMeta != nil {
+			meta = *authReq.AgentMeta
 		}
-		if err := h.activateAuthenticatedNode(r.Context(), node, authReq, TransportLongPoll, nil); err != nil {
+		if err := h.activateAuthenticatedNode(r.Context(), authCtx.node, meta, TransportLongPoll, nil); err != nil {
 			if errors.Is(err, ErrNodeRevoked) {
-				writeAuthError(w, ErrNodeRevoked)
+				h.writeAuthError(w, r, ErrNodeRevoked)
 				return
 			}
 			writeJSON(w, http.StatusInternalServerError, httpErrorResponse{
@@ -115,23 +272,14 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 			OK:                   true,
 			HeartbeatIntervalSec: h.heartbeatIntervalSec(),
 			ServerTime:           h.cfg.Now().UnixMilli(),
+			AuthMode:             protocol.AuthModeLongPollHMACV1,
 		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
-		writeJSON(w, http.StatusOK, ackEnv)
-		return
-	}
+		writeSignedJSON(w, authCtx, http.StatusOK, ackEnv)
 
-	// All other report types strictly require X-APIS-Node-ID and X-APIS-Node-Secret headers.
-	node, err := h.authenticateNodeCredentials(r.Context(), headerNodeID, headerNodeSecret)
-	if err != nil {
-		writeAuthError(w, err)
-		return
-	}
-
-	switch env.Type {
 	case protocol.TypeHeartbeat:
 		var hb protocol.HeartbeatPayload
 		if err := env.DecodePayload(&hb); err != nil {
@@ -141,9 +289,9 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if err := h.handleHeartbeat(r.Context(), node.ID, hb, TransportLongPoll); err != nil {
+		if err := h.handleHeartbeat(r.Context(), authCtx.node.ID, hb, TransportLongPoll); err != nil {
 			if errors.Is(err, ErrNodeRevoked) {
-				writeAuthError(w, ErrNodeRevoked)
+				h.writeAuthError(w, r, ErrNodeRevoked)
 				return
 			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "heartbeat processing failed"})
@@ -156,7 +304,7 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
-		writeJSON(w, http.StatusOK, ackEnv)
+		writeSignedJSON(w, authCtx, http.StatusOK, ackEnv)
 
 	case protocol.TypeExecStream:
 		var stream protocol.ExecStreamPayload
@@ -167,8 +315,8 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		h.handleExecStream(node.ID, stream)
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		h.handleExecStream(authCtx.node.ID, stream)
+		writeSignedJSON(w, authCtx, http.StatusOK, map[string]bool{"ok": true})
 
 	case protocol.TypeExecDone:
 		var done protocol.ExecDonePayload
@@ -179,8 +327,8 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		h.handleExecDone(node.ID, done)
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		h.handleExecDone(authCtx.node.ID, done)
+		writeSignedJSON(w, authCtx, http.StatusOK, map[string]bool{"ok": true})
 
 	default:
 		writeJSON(w, http.StatusBadRequest, httpErrorResponse{
@@ -191,12 +339,9 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handlePoll(w http.ResponseWriter, r *http.Request) {
-	nodeID := strings.TrimSpace(r.Header.Get(HeaderNodeID))
-	nodeSecret := r.Header.Get(HeaderNodeSecret)
-
-	node, err := h.authenticateNodeCredentials(r.Context(), nodeID, nodeSecret)
+	authCtx, err := h.authenticateHTTPRequest(r, nil)
 	if err != nil {
-		writeAuthError(w, err)
+		h.writeAuthError(w, r, err)
 		return
 	}
 
@@ -207,13 +352,13 @@ func (h *Hub) handlePoll(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		if h.closed {
 			h.mu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
+			writeSignedNoContent(w, authCtx)
 			return
 		}
-		sess := h.ensureNodeSessionLocked(node.ID)
+		sess := h.ensureNodeSessionLocked(authCtx.node.ID)
 		if sess.revoked {
 			h.mu.Unlock()
-			writeAuthError(w, ErrNodeRevoked)
+			h.writeAuthError(w, r, ErrNodeRevoked)
 			return
 		}
 		if sess.wsConn == nil {
@@ -223,7 +368,7 @@ func (h *Hub) handlePoll(w http.ResponseWriter, r *http.Request) {
 			msgs := sess.pollQueue
 			sess.pollQueue = nil
 			h.mu.Unlock()
-			writeJSON(w, http.StatusOK, pollMessagesResponse{Messages: msgs})
+			writeSignedJSON(w, authCtx, http.StatusOK, pollMessagesResponse{Messages: msgs})
 			return
 		}
 
@@ -237,24 +382,24 @@ func (h *Hub) handlePoll(w http.ResponseWriter, r *http.Request) {
 		var ok bool
 		select {
 		case <-r.Context().Done():
-			h.removePollWaiter(node.ID, waiterID)
+			h.removePollWaiter(authCtx.node.ID, waiterID)
 			return
 		case <-h.closedCh:
-			h.removePollWaiter(node.ID, waiterID)
-			w.WriteHeader(http.StatusNoContent)
+			h.removePollWaiter(authCtx.node.ID, waiterID)
+			writeSignedNoContent(w, authCtx)
 			return
 		case <-timer.C:
-			h.removePollWaiter(node.ID, waiterID)
-			w.WriteHeader(http.StatusNoContent)
+			h.removePollWaiter(authCtx.node.ID, waiterID)
+			writeSignedNoContent(w, authCtx)
 			return
 		case wakeup, ok = <-waitCh:
-			h.removePollWaiter(node.ID, waiterID)
+			h.removePollWaiter(authCtx.node.ID, waiterID)
 			if !ok {
-				w.WriteHeader(http.StatusNoContent)
+				writeSignedNoContent(w, authCtx)
 				return
 			}
 			if wakeup.revoked {
-				writeAuthError(w, ErrNodeRevoked)
+				h.writeAuthError(w, r, ErrNodeRevoked)
 				return
 			}
 			// Loop around to drain pollQueue (or keep waiting if another poller drained it).

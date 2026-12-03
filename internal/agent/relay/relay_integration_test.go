@@ -85,7 +85,9 @@ func newDualAgentTLSEnv(t *testing.T, hubCfg hub.Config) *dualAgentTLSEnv {
 	}
 	env.hub = h
 
-	regSvc, err := api.NewRegistrationService(st, h, api.RegisterConfig{})
+	regSvc, err := api.NewRegistrationService(st, h, api.RegisterConfig{
+		ServerPublicKeys: []string{h.ServerPublicKeyBase64()},
+	})
 	if err != nil {
 		_ = h.Close()
 		_ = st.Close()
@@ -497,11 +499,12 @@ func TestDualAgentRelay_TLS13BlindForwarding_ZeroDecryptionAndByteIdentity(t *te
 	// Start gw-01 agent client (direct TLS 1.3 to central server).
 	gwCtx, gwCancel := context.WithCancel(context.Background())
 	gwClient, err := client.New(client.Config{
-		ServerURL:       env.directWSURL(),
-		NodeID:          gwReg.NodeID,
-		NodeSecret:      gwReg.NodeSecret,
-		ConnectMode:     protocol.ConnectModeDirect,
-		RelayListenAddr: gwRelay.Addr().String(),
+		ServerURL:        env.directWSURL(),
+		NodeID:           gwReg.NodeID,
+		NodeSecret:       gwReg.NodeSecret,
+		ServerPublicKeys: gwReg.ServerPublicKeys,
+		ConnectMode:      protocol.ConnectModeDirect,
+		RelayListenAddr:  gwRelay.Addr().String(),
 		TLSConfig: &tls.Config{
 			MinVersion: tls.VersionTLS13,
 			RootCAs:    env.caPool,
@@ -531,12 +534,13 @@ func TestDualAgentRelay_TLS13BlindForwarding_ZeroDecryptionAndByteIdentity(t *te
 	dbCtx, dbCancel := context.WithCancel(context.Background())
 	var dbClient *client.Client
 	dbClient, err = client.New(client.Config{
-		ServerURL:      "wss://" + testServerDNSName + "/api/v1/agent/ws",
-		RelayViaAddr:   tap1.Addr(),
-		NodeID:         dbReg.NodeID,
-		NodeSecret:     dbReg.NodeSecret,
-		ConnectMode:    protocol.ConnectModeRelay,
-		ViaRelayNodeID: gwReg.NodeID,
+		ServerURL:        "wss://" + testServerDNSName + "/api/v1/agent/ws",
+		RelayViaAddr:     tap1.Addr(),
+		NodeID:           dbReg.NodeID,
+		NodeSecret:       dbReg.NodeSecret,
+		ServerPublicKeys: dbReg.ServerPublicKeys,
+		ConnectMode:      protocol.ConnectModeRelay,
+		ViaRelayNodeID:   gwReg.NodeID,
 		TLSConfig: &tls.Config{
 			MinVersion: tls.VersionTLS13,
 			RootCAs:    env.caPool,
@@ -789,11 +793,12 @@ func TestDualAgentRelay_KillRelayMarksDownstreamRelayLost(t *testing.T) {
 
 			gwCtx, gwCancel := context.WithCancel(context.Background())
 			gwClient, err := client.New(client.Config{
-				ServerURL:       env.directWSURL(),
-				NodeID:          gwReg.NodeID,
-				NodeSecret:      gwReg.NodeSecret,
-				ConnectMode:     protocol.ConnectModeDirect,
-				RelayListenAddr: gwRelay.Addr().String(),
+				ServerURL:        env.directWSURL(),
+				NodeID:           gwReg.NodeID,
+				NodeSecret:       gwReg.NodeSecret,
+				ServerPublicKeys: gwReg.ServerPublicKeys,
+				ConnectMode:      protocol.ConnectModeDirect,
+				RelayListenAddr:  gwRelay.Addr().String(),
 				TLSConfig: &tls.Config{
 					MinVersion: tls.VersionTLS13,
 					RootCAs:    env.caPool,
@@ -819,12 +824,13 @@ func TestDualAgentRelay_KillRelayMarksDownstreamRelayLost(t *testing.T) {
 
 			dbCtx, dbCancel := context.WithCancel(context.Background())
 			dbClient, err := client.New(client.Config{
-				ServerURL:      "wss://" + testServerDNSName + "/api/v1/agent/ws",
-				RelayViaAddr:   gwRelay.Addr().String(),
-				NodeID:         dbReg.NodeID,
-				NodeSecret:     dbReg.NodeSecret,
-				ConnectMode:    protocol.ConnectModeRelay,
-				ViaRelayNodeID: gwReg.NodeID,
+				ServerURL:        "wss://" + testServerDNSName + "/api/v1/agent/ws",
+				RelayViaAddr:     gwRelay.Addr().String(),
+				NodeID:           dbReg.NodeID,
+				NodeSecret:       dbReg.NodeSecret,
+				ServerPublicKeys: dbReg.ServerPublicKeys,
+				ConnectMode:      protocol.ConnectModeRelay,
+				ViaRelayNodeID:   gwReg.NodeID,
 				TLSConfig: &tls.Config{
 					MinVersion: tls.VersionTLS13,
 					RootCAs:    env.caPool,
@@ -972,11 +978,12 @@ func TestDualAgentRelay_MultiDownstreamSimultaneousRelayLost(t *testing.T) {
 
 	gwCtx, gwCancel := context.WithCancel(context.Background())
 	gwClient, err := client.New(client.Config{
-		ServerURL:       env.directWSURL(),
-		NodeID:          gwReg.NodeID,
-		NodeSecret:      gwReg.NodeSecret,
-		ConnectMode:     protocol.ConnectModeDirect,
-		RelayListenAddr: gwRelay.Addr().String(),
+		ServerURL:        env.directWSURL(),
+		NodeID:           gwReg.NodeID,
+		NodeSecret:       gwReg.NodeSecret,
+		ServerPublicKeys: gwReg.ServerPublicKeys,
+		ConnectMode:      protocol.ConnectModeDirect,
+		RelayListenAddr:  gwRelay.Addr().String(),
 		TLSConfig: &tls.Config{
 			MinVersion: tls.VersionTLS13,
 			RootCAs:    env.caPool,
@@ -1003,12 +1010,13 @@ func TestDualAgentRelay_MultiDownstreamSimultaneousRelayLost(t *testing.T) {
 	startDownstream := func(reg api.OnlineRegisterResponse) (context.CancelFunc, *sync.WaitGroup) {
 		ctx, cancel := context.WithCancel(context.Background())
 		c, err := client.New(client.Config{
-			ServerURL:      "wss://" + testServerDNSName + "/api/v1/agent/ws",
-			RelayViaAddr:   gwRelay.Addr().String(),
-			NodeID:         reg.NodeID,
-			NodeSecret:     reg.NodeSecret,
-			ConnectMode:    protocol.ConnectModeRelay,
-			ViaRelayNodeID: gwReg.NodeID,
+			ServerURL:        "wss://" + testServerDNSName + "/api/v1/agent/ws",
+			RelayViaAddr:     gwRelay.Addr().String(),
+			NodeID:           reg.NodeID,
+			NodeSecret:       reg.NodeSecret,
+			ServerPublicKeys: reg.ServerPublicKeys,
+			ConnectMode:      protocol.ConnectModeRelay,
+			ViaRelayNodeID:   gwReg.NodeID,
 			TLSConfig: &tls.Config{
 				MinVersion: tls.VersionTLS13,
 				RootCAs:    env.caPool,

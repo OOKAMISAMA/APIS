@@ -1,4 +1,4 @@
-package guard
+package l3
 
 import (
 	"bytes"
@@ -17,9 +17,9 @@ const (
 	maxExpandedArgs       = 128
 )
 
-// resolvedWord holds the statically resolved form of a syntax.Word along with
+// ResolvedWord holds the statically resolved form of a syntax.Word along with
 // structural metadata about quoting, globbing, and dynamic expansions.
-type resolvedWord struct {
+type ResolvedWord struct {
 	Literal      string // static unquoted/unescaped value across literal/quoted parts
 	StaticPrefix string // static prefix accumulated before the first dynamic/param part
 	ScriptText   string // unquoted word text preserving dynamic/param tokens for recursive script parsing
@@ -32,11 +32,11 @@ type resolvedWord struct {
 	Quoted       bool   // contains any quote or backslash escape
 }
 
-// parseStmts parses src statement-by-statement under Bash syntax so that valid
+// ParseStmts parses src statement-by-statement under Bash syntax so that valid
 // leading statements are collected even if a trailing syntax error occurs.
 // It uses StmtsSeq without breaking early on error to avoid an upstream
 // mvdan.cc/sh/v3 v3.14.1 double-yield panic on malformed heredocs.
-func parseStmts(src string) ([]*syntax.Stmt, error) {
+func ParseStmts(src string) ([]*syntax.Stmt, error) {
 	p := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	var (
 		stmts    []*syntax.Stmt
@@ -56,10 +56,10 @@ func parseStmts(src string) ([]*syntax.Stmt, error) {
 	return stmts, firstErr
 }
 
-// parseRecoverStmts performs a best-effort error-recovering parse strictly for
+// ParseRecoverStmts performs a best-effort error-recovering parse strictly for
 // L3 red-line scanning when the primary strict parse returns a syntax error
 // (for example, "rm -rf / && ("). It is never used for L1 allowlisting.
-func parseRecoverStmts(src string) []*syntax.Stmt {
+func ParseRecoverStmts(src string) []*syntax.Stmt {
 	p := syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.RecoverErrors(5))
 	f, _ := p.Parse(strings.NewReader(src), "")
 	if f == nil {
@@ -68,10 +68,10 @@ func parseRecoverStmts(src string) []*syntax.Stmt {
 	return f.Stmts
 }
 
-// resolveWord performs context-aware static lexical resolution of a shell word.
-func resolveWord(w *syntax.Word) resolvedWord {
+// ResolveWord performs context-aware static lexical resolution of a shell word.
+func ResolveWord(w *syntax.Word) ResolvedWord {
 	if w == nil {
-		return resolvedWord{}
+		return ResolvedWord{}
 	}
 
 	var (
@@ -79,10 +79,10 @@ func resolveWord(w *syntax.Word) resolvedWord {
 		prefixBuf  strings.Builder
 		scriptBuf  strings.Builder
 		hitDynamic bool
-		res        resolvedWord
+		res        ResolvedWord
 	)
 
-	res.Raw = printNode(w)
+	res.Raw = PrintNode(w)
 
 	appendStatic := func(s string) {
 		litBuf.WriteString(s)
@@ -124,40 +124,40 @@ func resolveWord(w *syntax.Word) resolvedWord {
 				case *syntax.ParamExp:
 					res.HasParamExp = true
 					hitDynamic = true
-					scriptBuf.WriteString(printNode(sp))
+					scriptBuf.WriteString(PrintNode(sp))
 				case *syntax.CmdSubst, *syntax.ArithmExp, *syntax.ProcSubst:
 					res.HasDynamic = true
 					hitDynamic = true
-					scriptBuf.WriteString(printNode(sp))
+					scriptBuf.WriteString(PrintNode(sp))
 				default:
 					res.HasDynamic = true
 					hitDynamic = true
-					scriptBuf.WriteString(printNode(sp))
+					scriptBuf.WriteString(PrintNode(sp))
 				}
 			}
 
 		case *syntax.ParamExp:
 			res.HasParamExp = true
 			hitDynamic = true
-			scriptBuf.WriteString(printNode(p))
+			scriptBuf.WriteString(PrintNode(p))
 
 		case *syntax.CmdSubst, *syntax.ArithmExp, *syntax.ProcSubst:
 			res.HasDynamic = true
 			hitDynamic = true
-			scriptBuf.WriteString(printNode(p))
+			scriptBuf.WriteString(PrintNode(p))
 
 		case *syntax.ExtGlob:
 			res.HasGlob = true
-			appendStatic(printNode(p))
+			appendStatic(PrintNode(p))
 
 		case *syntax.BraceExp:
 			res.HasBrace = true
-			appendStatic(printNode(p))
+			appendStatic(PrintNode(p))
 
 		default:
 			res.HasDynamic = true
 			hitDynamic = true
-			scriptBuf.WriteString(printNode(p))
+			scriptBuf.WriteString(PrintNode(p))
 		}
 	}
 
@@ -174,11 +174,11 @@ func resolveWord(w *syntax.Word) resolvedWord {
 	return res
 }
 
-// resolveWords resolves a slice of *syntax.Word into resolvedWord values.
-func resolveWords(words []*syntax.Word) []resolvedWord {
-	out := make([]resolvedWord, len(words))
+// ResolveWords resolves a slice of *syntax.Word into ResolvedWord values.
+func ResolveWords(words []*syntax.Word) []ResolvedWord {
+	out := make([]ResolvedWord, len(words))
 	for i, w := range words {
-		out[i] = resolveWord(w)
+		out[i] = ResolveWord(w)
 	}
 	return out
 }
@@ -361,7 +361,9 @@ func writeDecodedRune(b *strings.Builder, r rune) {
 	}
 }
 
-func printNode(n syntax.Node) (out string) {
+// PrintNode safely prints a syntax.Node to string, recovering from any upstream
+// printer panic on exotic AST shapes.
+func PrintNode(n syntax.Node) (out string) {
 	if n == nil {
 		return ""
 	}
@@ -375,10 +377,10 @@ func printNode(n syntax.Node) (out string) {
 	return strings.TrimSpace(buf.String())
 }
 
-// splitBracesCopy runs syntax.SplitBraces on a shallow copy of w so the live
+// SplitBracesCopy runs syntax.SplitBraces on a shallow copy of w so the live
 // AST node is never mutated (avoiding upstream syntax.Printer panics on empty
 // brace elements such as `{rm,}`).
-func splitBracesCopy(w *syntax.Word) *syntax.Word {
+func SplitBracesCopy(w *syntax.Word) *syntax.Word {
 	if w == nil {
 		return nil
 	}
@@ -392,7 +394,7 @@ func splitBracesCopy(w *syntax.Word) *syntax.Word {
 // expandWordsBraces performs bounded Bash brace expansion over a CallExpr's
 // argument words strictly for L3 inspection. It returns (expanded, true) only
 // if at least one word contained a valid Bash BraceExp.
-func expandWordsBraces(words []*syntax.Word) ([]resolvedWord, bool) {
+func expandWordsBraces(words []*syntax.Word) ([]ResolvedWord, bool) {
 	hasAnyBrace := false
 	for _, w := range words {
 		if wordHasBraceExp(w) {
@@ -404,11 +406,11 @@ func expandWordsBraces(words []*syntax.Word) ([]resolvedWord, bool) {
 		return nil, false
 	}
 
-	out := make([]resolvedWord, 0, len(words)*2)
+	out := make([]ResolvedWord, 0, len(words)*2)
 	for _, w := range words {
 		exp, ok := expandWordBraces(w)
 		if !ok {
-			out = append(out, resolveWord(w))
+			out = append(out, ResolveWord(w))
 		} else {
 			out = append(out, exp...)
 		}
@@ -420,7 +422,7 @@ func expandWordsBraces(words []*syntax.Word) ([]resolvedWord, bool) {
 }
 
 func wordHasBraceExp(w *syntax.Word) bool {
-	cp := splitBracesCopy(w)
+	cp := SplitBracesCopy(w)
 	if cp == nil {
 		return false
 	}
@@ -432,8 +434,8 @@ func wordHasBraceExp(w *syntax.Word) bool {
 	return false
 }
 
-func expandWordBraces(w *syntax.Word) ([]resolvedWord, bool) {
-	cp := splitBracesCopy(w)
+func expandWordBraces(w *syntax.Word) ([]ResolvedWord, bool) {
+	cp := SplitBracesCopy(w)
 	if cp == nil {
 		return nil, false
 	}
@@ -448,12 +450,12 @@ func expandWordBraces(w *syntax.Word) ([]resolvedWord, bool) {
 		return nil, false
 	}
 
-	rawOrig := printNode(w)
+	rawOrig := PrintNode(w)
 	results := expandWordPartsBraces(cp.Parts, 0)
 	if len(results) == 0 {
 		return nil, false
 	}
-	out := make([]resolvedWord, 0, len(results))
+	out := make([]ResolvedWord, 0, len(results))
 	for _, r := range results {
 		// In Bash, an unquoted completely empty brace branch (e.g. `{rm,}`)
 		// produces no word at all.
@@ -468,13 +470,13 @@ func expandWordBraces(w *syntax.Word) ([]resolvedWord, bool) {
 	return out, true
 }
 
-func expandWordPartsBraces(parts []syntax.WordPart, depth int) []resolvedWord {
+func expandWordPartsBraces(parts []syntax.WordPart, depth int) []ResolvedWord {
 	if depth > 4 {
 		return nil
 	}
-	acc := []resolvedWord{{}}
+	acc := []ResolvedWord{{}}
 	for _, part := range parts {
-		var segs []resolvedWord
+		var segs []ResolvedWord
 		switch p := part.(type) {
 		case *syntax.BraceExp:
 			if p.Sequence {
@@ -485,19 +487,19 @@ func expandWordPartsBraces(parts []syntax.WordPart, depth int) []resolvedWord {
 					if idx >= 2 {
 						break
 					}
-					w := resolveWord(elem)
+					w := ResolveWord(elem)
 					w.HasBrace = true
 					segs = append(segs, w)
 				}
 			} else {
 				for _, elem := range p.Elems {
 					if elem == nil || len(elem.Parts) == 0 {
-						segs = append(segs, resolvedWord{})
+						segs = append(segs, ResolvedWord{})
 						continue
 					}
 					sub := expandWordPartsBraces(elem.Parts, depth+1)
 					if len(sub) == 0 {
-						segs = append(segs, resolveWord(elem))
+						segs = append(segs, ResolveWord(elem))
 					} else {
 						segs = append(segs, sub...)
 					}
@@ -508,12 +510,12 @@ func expandWordPartsBraces(parts []syntax.WordPart, depth int) []resolvedWord {
 				}
 			}
 		default:
-			segs = []resolvedWord{resolveWord(&syntax.Word{Parts: []syntax.WordPart{part}})}
+			segs = []ResolvedWord{ResolveWord(&syntax.Word{Parts: []syntax.WordPart{part}})}
 		}
 		if len(segs) == 0 {
 			continue
 		}
-		next := make([]resolvedWord, 0, min(len(acc)*len(segs), maxBraceExpansions))
+		next := make([]ResolvedWord, 0, min(len(acc)*len(segs), maxBraceExpansions))
 		for _, a := range acc {
 			for _, b := range segs {
 				next = append(next, concatResolvedWord(a, b))
@@ -530,8 +532,8 @@ func expandWordPartsBraces(parts []syntax.WordPart, depth int) []resolvedWord {
 	return acc
 }
 
-func concatResolvedWord(a, b resolvedWord) resolvedWord {
-	out := resolvedWord{
+func concatResolvedWord(a, b ResolvedWord) ResolvedWord {
+	out := ResolvedWord{
 		Literal:     a.Literal + b.Literal,
 		ScriptText:  a.ScriptText + b.ScriptText,
 		HasParamExp: a.HasParamExp || b.HasParamExp,
@@ -549,21 +551,21 @@ func concatResolvedWord(a, b resolvedWord) resolvedWord {
 	return out
 }
 
-// isLongOptPrefix reports whether tok (without "=value") is a GNU getopt_long
+// IsLongOptPrefix reports whether tok (without "=value") is a GNU getopt_long
 // unambiguous abbreviation or exact match of fullOpt (at least 3 chars, e.g. "--r").
-func isLongOptPrefix(tok, fullOpt string) bool {
-	return isLongOptPrefixMin(tok, fullOpt, 3)
+func IsLongOptPrefix(tok, fullOpt string) bool {
+	return IsLongOptPrefixMin(tok, fullOpt, 3)
 }
 
-// isLongOptPrefixMin reports whether tok is at least minLen bytes, starts with
+// IsLongOptPrefixMin reports whether tok is at least minLen bytes, starts with
 // "--", and is a prefix of fullOpt.
-func isLongOptPrefixMin(tok, fullOpt string, minLen int) bool {
+func IsLongOptPrefixMin(tok, fullOpt string, minLen int) bool {
 	return len(tok) >= minLen && strings.HasPrefix(tok, "--") && strings.HasPrefix(fullOpt, tok)
 }
 
-// matchesLongValFlag reports whether tok matches any flag in longValFlags
+// MatchesLongValFlag reports whether tok matches any flag in longValFlags
 // either exactly or as a GNU getopt_long prefix of length >= 4.
-func matchesLongValFlag(tok string, longValFlags map[string]bool) bool {
+func MatchesLongValFlag(tok string, longValFlags map[string]bool) bool {
 	if len(longValFlags) == 0 || !strings.HasPrefix(tok, "--") {
 		return false
 	}
@@ -589,7 +591,8 @@ func cmdBaseName(lit string) string {
 	return path.Base(lit)
 }
 
-func formatCommandSummary(args []resolvedWord) string {
+// FormatCommandSummary formats resolved command arguments into a bounded summary string.
+func FormatCommandSummary(args []ResolvedWord) string {
 	if len(args) == 0 {
 		return ""
 	}
@@ -640,7 +643,7 @@ func isShellIdentifier(s string) bool {
 // single-letter value-taking flags (both attached like -uroot and separate like
 // -u root), long value-taking flags (--user=root and --user root), and '--'.
 // Returns the index of the first non-option argument.
-func consumeWrapperOptions(args []resolvedWord, start int, shortValFlags map[byte]bool, longValFlags map[string]bool) int {
+func consumeWrapperOptions(args []ResolvedWord, start int, shortValFlags map[byte]bool, longValFlags map[string]bool) int {
 	i := start
 	for i < len(args) {
 		tok := args[i].Literal
@@ -655,7 +658,7 @@ func consumeWrapperOptions(args []resolvedWord, start int, shortValFlags map[byt
 				i++
 				continue
 			}
-			if matchesLongValFlag(tok, longValFlags) {
+			if MatchesLongValFlag(tok, longValFlags) {
 				i += 2
 			} else {
 				i++
@@ -685,9 +688,9 @@ func consumeWrapperOptions(args []resolvedWord, start int, shortValFlags map[byt
 // ionice, stdbuf, chroot, command, builtin, exec, nohup, setsid, busybox, doas,
 // pkexec) in a bounded loop for L3 deep inspection. Any scripts passed via
 // `env -S` / `env --split-string` are returned in extraScripts for recursive L3
-// AST inspection. If a wrapper changes directory (e.g. `env -C /`), cwdOverride
+// AST inspection. If a wrapper changes directory (e.g. `env -C /`), cwdOut
 // reflects the updated working directory.
-func unwrapCommandArgs(args []resolvedWord, cwd string) (unwrapped []resolvedWord, extraScripts []string, cwdOut string) {
+func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWord, extraScripts []string, cwdOut string) {
 	cur := args
 	cwdOut = cwd
 	for iter := 0; iter < maxWrapperUnwrapDepth && len(cur) > 0; iter++ {
@@ -707,7 +710,7 @@ func unwrapCommandArgs(args []resolvedWord, cwd string) (unwrapped []resolvedWor
 				if len(tok) < 2 || tok[0] != '-' {
 					break
 				}
-				if tok == "-D" || isLongOptPrefixMin(tok, "--chdir", 4) {
+				if tok == "-D" || IsLongOptPrefixMin(tok, "--chdir", 4) {
 					if idx+1 < len(cur) {
 						if !cur[idx+1].HasParamExp && !cur[idx+1].HasDynamic {
 							cwdOut = resolveCDTarget(cwdOut, cur[idx+1].Literal)
@@ -720,7 +723,7 @@ func unwrapCommandArgs(args []resolvedWord, cwd string) (unwrapped []resolvedWor
 					}
 					continue
 				}
-				if eq := strings.IndexByte(tok, '='); eq > 0 && isLongOptPrefixMin(tok[:eq], "--chdir", 4) {
+				if eq := strings.IndexByte(tok, '='); eq > 0 && IsLongOptPrefixMin(tok[:eq], "--chdir", 4) {
 					if !cur[idx].HasParamExp && !cur[idx].HasDynamic {
 						cwdOut = resolveCDTarget(cwdOut, tok[eq+1:])
 					} else {
@@ -736,7 +739,7 @@ func unwrapCommandArgs(args []resolvedWord, cwd string) (unwrapped []resolvedWor
 							"--host": true, "--prompt": true, "--role": true, "--type": true,
 							"--command-timeout": true, "--other-user": true, "--chroot": true,
 						}
-						if matchesLongValFlag(tok, sudoLongVal) {
+						if MatchesLongValFlag(tok, sudoLongVal) {
 							idx += 2
 							continue
 						}
@@ -802,7 +805,7 @@ func unwrapCommandArgs(args []resolvedWord, cwd string) (unwrapped []resolvedWor
 					idx++
 					continue
 				}
-				if tok == "-S" || isLongOptPrefixMin(tok, "--split-string", 4) {
+				if tok == "-S" || IsLongOptPrefixMin(tok, "--split-string", 4) {
 					if idx+1 < len(cur) {
 						extraScripts = append(extraScripts, cur[idx+1].ScriptText)
 						idx += 2
@@ -811,7 +814,7 @@ func unwrapCommandArgs(args []resolvedWord, cwd string) (unwrapped []resolvedWor
 					}
 					continue
 				}
-				if eq := strings.IndexByte(cur[idx].StaticPrefix, '='); eq > 0 && isLongOptPrefixMin(cur[idx].StaticPrefix[:eq], "--split-string", 4) {
+				if eq := strings.IndexByte(cur[idx].StaticPrefix, '='); eq > 0 && IsLongOptPrefixMin(cur[idx].StaticPrefix[:eq], "--split-string", 4) {
 					extraScripts = append(extraScripts, cur[idx].ScriptText[eq+1:])
 					idx++
 					continue
@@ -821,7 +824,7 @@ func unwrapCommandArgs(args []resolvedWord, cwd string) (unwrapped []resolvedWor
 					idx++
 					continue
 				}
-				if tok == "-C" || isLongOptPrefixMin(tok, "--chdir", 4) {
+				if tok == "-C" || IsLongOptPrefixMin(tok, "--chdir", 4) {
 					if idx+1 < len(cur) {
 						if !cur[idx+1].HasParamExp && !cur[idx+1].HasDynamic {
 							cwdOut = resolveCDTarget(cwdOut, cur[idx+1].Literal)
@@ -834,7 +837,7 @@ func unwrapCommandArgs(args []resolvedWord, cwd string) (unwrapped []resolvedWor
 					}
 					continue
 				}
-				if eq := strings.IndexByte(tok, '='); eq > 0 && isLongOptPrefixMin(tok[:eq], "--chdir", 4) {
+				if eq := strings.IndexByte(tok, '='); eq > 0 && IsLongOptPrefixMin(tok[:eq], "--chdir", 4) {
 					if !cur[idx].HasParamExp && !cur[idx].HasDynamic {
 						cwdOut = resolveCDTarget(cwdOut, tok[eq+1:])
 					} else {
@@ -854,7 +857,7 @@ func unwrapCommandArgs(args []resolvedWord, cwd string) (unwrapped []resolvedWor
 				}
 				if len(tok) >= 2 && tok[0] == '-' {
 					if strings.HasPrefix(tok, "--") {
-						if !strings.ContainsRune(tok, '=') && (isLongOptPrefixMin(tok, "--unset", 4) || isLongOptPrefixMin(tok, "--argv0", 4)) {
+						if !strings.ContainsRune(tok, '=') && (IsLongOptPrefixMin(tok, "--unset", 4) || IsLongOptPrefixMin(tok, "--argv0", 4)) {
 							idx += 2
 						} else {
 							idx++

@@ -8,6 +8,13 @@ import (
 	"strings"
 )
 
+// AgentTLSConfig configures TLS trust anchors and optional SPKI pinning.
+type AgentTLSConfig struct {
+	CAFile           string
+	AppendSystemCA   bool
+	ServerSPKISHA256 []string
+}
+
 // AgentConfig represents /etc/apis-agent/config.yaml matching the template
 // rendered by internal/server/api/register.go.
 type AgentConfig struct {
@@ -16,8 +23,9 @@ type AgentConfig struct {
 		URL  string
 	}
 	Auth struct {
-		NodeID     string
-		NodeSecret string
+		NodeID          string
+		NodeSecret      string
+		ServerPublicKey []string
 	}
 	ProxyURL string
 	Relay    struct {
@@ -29,33 +37,45 @@ type AgentConfig struct {
 		NodeID string
 		Addr   string
 	}
-	TLS struct {
-		CAFile string
-	}
+	TLS   AgentTLSConfig
 	Agent struct {
 		InternalIP string
 		Version    string
 	}
 }
 
+// envOverrideReport records security-sensitive environment variables that were
+// applied (when --allow-env-override is enabled) or blocked/ignored by default.
+type envOverrideReport struct {
+	Applied []string
+	Ignored []string
+}
+
+func (r *envOverrideReport) merge(other envOverrideReport) {
+	r.Applied = append(r.Applied, other.Applied...)
+	r.Ignored = append(r.Ignored, other.Ignored...)
+}
+
 // loadAgentConfig reads and parses a YAML config file using zero external
 // dependencies so cmd/agent stays strictly CGO_ENABLED=0 and minimal.
-func loadAgentConfig(path string) (*AgentConfig, error) {
+// Security-sensitive environment overrides are disabled unless allowEnvOverride is true.
+func loadAgentConfig(path string, allowEnvOverride bool) (*AgentConfig, envOverrideReport, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read config %q: %w", path, err)
+		return nil, envOverrideReport{}, fmt.Errorf("read config %q: %w", path, err)
 	}
 	cfg, err := parseAgentConfigYAML(string(raw))
 	if err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", path, err)
+		return nil, envOverrideReport{}, fmt.Errorf("parse config %q: %w", path, err)
 	}
-	applyAgentEnvOverrides(cfg)
-	return cfg, nil
+	report := applyAgentEnvOverrides(cfg, allowEnvOverride)
+	return cfg, report, nil
 }
 
 func parseAgentConfigYAML(content string) (*AgentConfig, error) {
 	cfg := &AgentConfig{}
 	section := ""
+	activeListKey := ""
 
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	lineNum := 0
@@ -68,15 +88,15 @@ func parseAgentConfigYAML(content string) (*AgentConfig, error) {
 		}
 
 		indent := countLeadingSpaces(rawLine)
-		colonIdx := strings.IndexByte(trimmed, ':')
-		if colonIdx <= 0 {
-			return nil, fmt.Errorf("line %d: expected key: value", lineNum)
-		}
-
-		key := strings.TrimSpace(trimmed[:colonIdx])
-		valRaw := strings.TrimSpace(trimmed[colonIdx+1:])
-
 		if indent == 0 {
+			activeListKey = ""
+			colonIdx := strings.IndexByte(trimmed, ':')
+			if colonIdx <= 0 {
+				return nil, fmt.Errorf("line %d: expected key: value", lineNum)
+			}
+
+			key := strings.TrimSpace(trimmed[:colonIdx])
+			valRaw := strings.TrimSpace(trimmed[colonIdx+1:])
 			if valRaw == "" || strings.HasPrefix(valRaw, "#") {
 				section = key
 				continue
@@ -95,8 +115,65 @@ func parseAgentConfigYAML(content string) (*AgentConfig, error) {
 			continue
 		}
 
+		if strings.HasPrefix(trimmed, "-") && (len(trimmed) == 1 || trimmed[1] == ' ' || trimmed[1] == '\t') {
+			if section == "" || activeListKey == "" {
+				return nil, fmt.Errorf("line %d: unexpected list item without parent list key", lineNum)
+			}
+			itemRaw := strings.TrimSpace(trimmed[1:])
+			itemVal, err := parseYAMLScalar(itemRaw)
+			if err != nil {
+				return nil, fmt.Errorf("line %d (%s.%s): %w", lineNum, section, activeListKey, err)
+			}
+			if strings.TrimSpace(itemVal) == "" {
+				return nil, fmt.Errorf("line %d (%s.%s): empty list item", lineNum, section, activeListKey)
+			}
+			switch section + "." + activeListKey {
+			case "tls.server_spki_sha256":
+				cfg.TLS.ServerSPKISHA256 = append(cfg.TLS.ServerSPKISHA256, itemVal)
+			case "auth.server_public_key":
+				cfg.Auth.ServerPublicKey = append(cfg.Auth.ServerPublicKey, itemVal)
+			}
+			continue
+		}
+
+		activeListKey = ""
+		colonIdx := strings.IndexByte(trimmed, ':')
+		if colonIdx <= 0 {
+			return nil, fmt.Errorf("line %d: expected key: value", lineNum)
+		}
+
+		key := strings.TrimSpace(trimmed[:colonIdx])
+		valRaw := strings.TrimSpace(trimmed[colonIdx+1:])
+
 		if section == "" {
 			return nil, fmt.Errorf("line %d: indented key %q without parent section", lineNum, key)
+		}
+
+		if (section == "tls" && key == "server_spki_sha256") || (section == "auth" && key == "server_public_key") {
+			target := &cfg.TLS.ServerSPKISHA256
+			if section == "auth" {
+				target = &cfg.Auth.ServerPublicKey
+			}
+			if valRaw == "" || strings.HasPrefix(valRaw, "#") {
+				activeListKey = key
+				continue
+			}
+			if strings.HasPrefix(valRaw, "[") {
+				items, err := parseYAMLFlowStringList(valRaw)
+				if err != nil {
+					return nil, fmt.Errorf("line %d (%s.%s): %w", lineNum, section, key, err)
+				}
+				*target = append(*target, items...)
+				continue
+			}
+			val, err := parseYAMLScalar(valRaw)
+			if err != nil {
+				return nil, fmt.Errorf("line %d (%s.%s): %w", lineNum, section, key, err)
+			}
+			if strings.TrimSpace(val) != "" {
+				*target = append(*target, val)
+			}
+			continue
 		}
 
 		val, err := parseYAMLScalar(valRaw)
@@ -147,6 +224,12 @@ func parseAgentConfigYAML(content string) (*AgentConfig, error) {
 			switch key {
 			case "ca_file":
 				cfg.TLS.CAFile = val
+			case "append_system_ca":
+				b, berr := strconv.ParseBool(val)
+				if berr != nil {
+					return nil, fmt.Errorf("line %d (tls.append_system_ca): invalid bool %q", lineNum, val)
+				}
+				cfg.TLS.AppendSystemCA = b
 			}
 		case "agent":
 			switch key {
@@ -161,6 +244,124 @@ func parseAgentConfigYAML(content string) (*AgentConfig, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+func parseYAMLFlowStringList(raw string) ([]string, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "[") {
+		return nil, fmt.Errorf("expected '[' to start list")
+	}
+
+	end := -1
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		ch := s[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ']':
+			end = i
+		}
+		if end >= 0 {
+			break
+		}
+	}
+	if end < 0 {
+		return nil, fmt.Errorf("unterminated inline list")
+	}
+	trailing := strings.TrimSpace(s[end+1:])
+	if trailing != "" && !strings.HasPrefix(trailing, "#") {
+		return nil, fmt.Errorf("unexpected trailing characters %q after inline list", trailing)
+	}
+
+	inner := strings.TrimSpace(s[1:end])
+	if inner == "" {
+		return nil, nil
+	}
+
+	var parts []string
+	start := 0
+	inSingle = false
+	inDouble = false
+	escaped = false
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(inner) && inner[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ',':
+			parts = append(parts, inner[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, inner[start:])
+
+	items := make([]string, 0, len(parts))
+	for _, part := range parts {
+		val, err := parseYAMLScalar(part)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(val) == "" {
+			return nil, fmt.Errorf("empty list element")
+		}
+		items = append(items, val)
+	}
+	return items, nil
 }
 
 func countLeadingSpaces(s string) int {
@@ -220,20 +421,61 @@ func findClosingDoubleQuote(s string) int {
 	return -1
 }
 
-func applyAgentEnvOverrides(cfg *AgentConfig) {
-	if v := strings.TrimSpace(os.Getenv("APIS_SERVER_URL")); v != "" {
-		cfg.Server.URL = v
+const defaultAgentConfigPath = "/etc/apis-agent/config.yaml"
+
+// resolveAgentConfigPath resolves the effective config.yaml path while gating
+// APIS_AGENT_CONFIG behind allowEnvOverride. When allowEnvOverride is false,
+// APIS_AGENT_CONFIG is ignored and recorded in report.Ignored if non-empty.
+// When allowEnvOverride is true, APIS_AGENT_CONFIG takes effect only if -config
+// was not explicitly specified on the command line.
+func resolveAgentConfigPath(cliConfigPath string, configFlagExplicit bool, allowEnvOverride bool) (string, envOverrideReport) {
+	var report envOverrideReport
+	resolved := strings.TrimSpace(cliConfigPath)
+	if resolved == "" {
+		resolved = defaultAgentConfigPath
 	}
-	if v := strings.TrimSpace(os.Getenv("APIS_SERVER_ADDR")); v != "" {
-		cfg.Server.Addr = v
+
+	if v := strings.TrimSpace(os.Getenv("APIS_AGENT_CONFIG")); v != "" {
+		if !allowEnvOverride {
+			report.Ignored = append(report.Ignored, "config_path(APIS_AGENT_CONFIG)")
+		} else if !configFlagExplicit {
+			resolved = v
+			report.Applied = append(report.Applied, "config_path(APIS_AGENT_CONFIG)")
+		}
 	}
-	if v := strings.TrimSpace(os.Getenv("APIS_CA_FILE")); v != "" {
-		cfg.TLS.CAFile = v
+	return resolved, report
+}
+
+func applyAgentEnvOverrides(cfg *AgentConfig, allowSensitive bool) envOverrideReport {
+	var report envOverrideReport
+
+	sensitiveOverrides := []struct {
+		envKey string
+		field  string
+		target *string
+	}{
+		{envKey: "APIS_SERVER_URL", field: "server.url", target: &cfg.Server.URL},
+		{envKey: "APIS_SERVER_ADDR", field: "server.addr", target: &cfg.Server.Addr},
+		{envKey: "APIS_CA_FILE", field: "tls.ca_file", target: &cfg.TLS.CAFile},
+		{envKey: "APIS_RELAY_VIA_ADDR", field: "relay_via.addr", target: &cfg.RelayVia.Addr},
 	}
-	if v := strings.TrimSpace(os.Getenv("APIS_RELAY_VIA_ADDR")); v != "" {
-		cfg.RelayVia.Addr = v
+
+	for _, ov := range sensitiveOverrides {
+		v := strings.TrimSpace(os.Getenv(ov.envKey))
+		if v == "" {
+			continue
+		}
+		label := fmt.Sprintf("%s(%s)", ov.field, ov.envKey)
+		if allowSensitive {
+			*ov.target = v
+			report.Applied = append(report.Applied, label)
+		} else {
+			report.Ignored = append(report.Ignored, label)
+		}
 	}
+
 	if v := strings.TrimSpace(os.Getenv("APIS_INTERNAL_IP")); v != "" {
 		cfg.Agent.InternalIP = v
 	}
+	return report
 }

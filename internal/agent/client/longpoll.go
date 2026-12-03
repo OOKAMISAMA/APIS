@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,7 +60,8 @@ type pollResponse struct {
 }
 
 func (c *Client) runLongPollSession(ctx context.Context, backoff *Backoff) error {
-	// Step A: Authenticate via POST /api/v1/agent/report with AUTH_REQ envelope.
+	// Step A: Authenticate via signed POST /api/v1/agent/report with AUTH_REQ
+	// (no plaintext secret) and verify X-APIS-Server-Proof on response.
 	ack, err := c.authenticateLongPoll(ctx)
 	if err != nil {
 		return err
@@ -104,12 +107,12 @@ func (c *Client) authenticateLongPoll(ctx context.Context) (protocol.AuthAckPayl
 	authCtx, cancel := context.WithTimeout(ctx, c.cfg.AuthTimeout)
 	defer cancel()
 
-	authData, err := c.marshalNewEnvelope(protocol.TypeAuthReq, c.buildAuthReqPayload())
+	authData, err := c.marshalNewEnvelope(protocol.TypeAuthReq, c.buildLongPollAuthReqPayload())
 	if err != nil {
 		return protocol.AuthAckPayload{}, err
 	}
 
-	body, err := c.postReport(authCtx, authData, nil)
+	body, reqMethod, reqPath, reqTS, reqNonce, err := c.postReportWithMeta(authCtx, authData, nil)
 	if err != nil {
 		return protocol.AuthAckPayload{}, err
 	}
@@ -127,6 +130,9 @@ func (c *Client) authenticateLongPoll(ctx context.Context) (protocol.AuthAckPayl
 		return protocol.AuthAckPayload{}, fmt.Errorf("agent client: decode long-poll AUTH_ACK payload: %w", err)
 	}
 	if ack.IsRevoked() {
+		if verr := c.verifyHTTPRevocation(reqMethod, reqPath, reqTS, reqNonce, ack.ServerSig); verr != nil {
+			return ack, verr
+		}
 		return ack, protocol.ErrRevoked
 	}
 	if !ack.OK {
@@ -148,7 +154,12 @@ func (c *Client) longPollLoop(runCtx context.Context, sess *longPollSession) {
 			sess.fail(fmt.Errorf("agent client: build poll request: %w", err))
 			return
 		}
-		c.setAuthHeaders(req)
+		tsStr, nonce, err := c.signHTTPRequest(req, nil)
+		if err != nil {
+			cancel()
+			sess.fail(err)
+			return
+		}
 
 		resp, err := c.lpHTTPClient.Do(req)
 		if err != nil {
@@ -174,10 +185,20 @@ func (c *Client) longPollLoop(runCtx context.Context, sess *longPollSession) {
 
 		switch resp.StatusCode {
 		case http.StatusNoContent:
-			// Idle timeout on server; immediately re-poll.
+			// Enforce X-APIS-Server-Proof even on 204 No Content so a rogue server
+			// cannot silently stall the Agent in an unauthenticated poll loop.
+			if err := c.verifyHTTPResponseProof(req.Method, req.URL.Path, tsStr, nonce, resp.StatusCode, nil, resp.Header.Get(protocol.HeaderServerProof)); err != nil {
+				sess.fail(err)
+				return
+			}
 			continue
 
 		case http.StatusOK:
+			// Verify X-APIS-Server-Proof BEFORE unmarshaling or dispatching ANY EXEC_REQ.
+			if err := c.verifyHTTPResponseProof(req.Method, req.URL.Path, tsStr, nonce, resp.StatusCode, body, resp.Header.Get(protocol.HeaderServerProof)); err != nil {
+				sess.fail(err)
+				return
+			}
 			if len(bytes.TrimSpace(body)) == 0 {
 				continue
 			}
@@ -194,7 +215,18 @@ func (c *Client) longPollLoop(runCtx context.Context, sess *longPollSession) {
 			}
 
 		default:
-			parsedErr := parseHTTPError(resp.StatusCode, body)
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+				loc := resp.Header.Get("Location")
+				c.cfg.Logger.Warn("long-poll GET received unexpected 3xx redirect; aborting session",
+					"node_id", c.cfg.NodeID,
+					"url", c.pollURL,
+					"status_code", resp.StatusCode,
+					"location", loc,
+				)
+				sess.fail(fmt.Errorf("%w: GET %q returned HTTP %d (location=%q)", ErrRedirectBlocked, c.pollURL, resp.StatusCode, loc))
+				return
+			}
+			parsedErr := c.parseSignedHTTPError(req.Method, req.URL.Path, tsStr, nonce, resp.StatusCode, body)
 			sess.fail(parsedErr)
 			return
 		}
@@ -215,7 +247,10 @@ func (c *Client) longPollHeartbeatLoop(runCtx context.Context, sess *longPollSes
 		body, err := c.postReport(hbCtx, data, sess)
 		cancel()
 		if err != nil {
-			if errors.Is(err, protocol.ErrRevoked) || errors.Is(err, ErrAuthFailed) {
+			if errors.Is(err, protocol.ErrRevoked) ||
+				errors.Is(err, ErrAuthFailed) ||
+				errors.Is(err, ErrServerAuthFailed) ||
+				errors.Is(err, ErrRedirectBlocked) {
 				sess.fail(err)
 				return false
 			}
@@ -263,6 +298,11 @@ func (c *Client) longPollHeartbeatLoop(runCtx context.Context, sess *longPollSes
 }
 
 func (c *Client) postReport(ctx context.Context, data []byte, activeSess *longPollSession) ([]byte, error) {
+	body, _, _, _, _, err := c.postReportWithMeta(ctx, data, activeSess)
+	return body, err
+}
+
+func (c *Client) postReportWithMeta(ctx context.Context, data []byte, activeSess *longPollSession) ([]byte, string, string, string, string, error) {
 	reqCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -272,34 +312,92 @@ func (c *Client) postReport(ctx context.Context, data []byte, activeSess *longPo
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.reportURL, bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("agent client: build report request: %w", err)
+		return nil, "", "", "", "", fmt.Errorf("agent client: build report request: %w", err)
 	}
-	c.setAuthHeaders(req)
+	tsStr, nonce, err := c.signHTTPRequest(req, data)
+	if err != nil {
+		return nil, "", "", "", "", err
+	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.lpHTTPClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("agent client: POST %q: %w", c.reportURL, err)
+		return nil, req.Method, req.URL.Path, tsStr, nonce, fmt.Errorf("agent client: POST %q: %w", c.reportURL, err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, protocol.MaxFrameBytes))
 	if err != nil {
-		return nil, fmt.Errorf("agent client: read report response: %w", err)
+		return nil, req.Method, req.URL.Path, tsStr, nonce, fmt.Errorf("agent client: read report response: %w", err)
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		parsedErr := parseHTTPError(resp.StatusCode, body)
-		if errors.Is(parsedErr, protocol.ErrRevoked) && activeSess != nil {
-			activeSess.fail(protocol.ErrRevoked)
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := resp.Header.Get("Location")
+		c.cfg.Logger.Warn("long-poll POST received unexpected 3xx redirect; aborting request",
+			"node_id", c.cfg.NodeID,
+			"url", c.reportURL,
+			"status_code", resp.StatusCode,
+			"location", loc,
+		)
+		redirectErr := fmt.Errorf("%w: POST %q returned HTTP %d (location=%q)", ErrRedirectBlocked, c.reportURL, resp.StatusCode, loc)
+		if activeSess != nil {
+			activeSess.fail(redirectErr)
 		}
-		return nil, parsedErr
+		return nil, req.Method, req.URL.Path, tsStr, nonce, redirectErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		parsedErr := c.parseSignedHTTPError(req.Method, req.URL.Path, tsStr, nonce, resp.StatusCode, body)
+		if activeSess != nil {
+			if errors.Is(parsedErr, protocol.ErrRevoked) {
+				activeSess.fail(protocol.ErrRevoked)
+			} else if errors.Is(parsedErr, ErrServerAuthFailed) {
+				activeSess.fail(parsedErr)
+			}
+		}
+		return nil, req.Method, req.URL.Path, tsStr, nonce, parsedErr
 	}
 
-	return body, nil
+	// Verify X-APIS-Server-Proof on every 2xx response before trusting response body.
+	if err := c.verifyHTTPResponseProof(req.Method, req.URL.Path, tsStr, nonce, resp.StatusCode, body, resp.Header.Get(protocol.HeaderServerProof)); err != nil {
+		if activeSess != nil {
+			activeSess.fail(err)
+		}
+		return nil, req.Method, req.URL.Path, tsStr, nonce, err
+	}
+
+	return body, req.Method, req.URL.Path, tsStr, nonce, nil
 }
 
-func (c *Client) setAuthHeaders(req *http.Request) {
-	req.Header.Set(HeaderNodeID, c.cfg.NodeID)
-	req.Header.Set(HeaderNodeSecret, c.cfg.NodeSecret)
+func (c *Client) signHTTPRequest(req *http.Request, body []byte) (string, string, error) {
+	if req.URL == nil || req.URL.RawQuery != "" {
+		return "", "", fmt.Errorf("agent client: signed HTTP request must not contain query parameters")
+	}
+	nonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		return "", "", fmt.Errorf("agent client: generate HTTP request nonce: %w", err)
+	}
+	tsStr := strconv.FormatInt(c.cfg.Now().UnixMilli(), 10)
+	sig := protocol.ComputeHTTPRequestSignature(c.authKey, req.Method, req.URL.Path, c.cfg.NodeID, tsStr, nonce, body)
+
+	req.Header.Set(protocol.HeaderNodeID, c.cfg.NodeID)
+	req.Header.Set(protocol.HeaderTimestamp, tsStr)
+	req.Header.Set(protocol.HeaderNonce, nonce)
+	req.Header.Set(protocol.HeaderSignature, sig)
+	return tsStr, nonce, nil
+}
+
+func (c *Client) verifyHTTPResponseProof(method, urlPath, reqTS, reqNonce string, statusCode int, respBody []byte, providedProof string) error {
+	providedProof = strings.TrimSpace(providedProof)
+	if !protocol.VerifyHTTPResponseProof(c.authKey, method, urlPath, c.cfg.NodeID, reqTS, reqNonce, statusCode, respBody, providedProof) {
+		c.cfg.Logger.Error("CRITICAL: X-APIS-Server-Proof verification failed on LongPoll response; suspected unauthorized central server; aborting session",
+			"severity", "CRITICAL",
+			"audit_event", "longpoll_server_proof_mismatch",
+			"node_id", c.cfg.NodeID,
+			"method", method,
+			"path", urlPath,
+			"status_code", statusCode,
+		)
+		return fmt.Errorf("%w: invalid or missing %s on %s %s (HTTP %d)", ErrServerAuthFailed, protocol.HeaderServerProof, method, urlPath, statusCode)
+	}
+	return nil
 }

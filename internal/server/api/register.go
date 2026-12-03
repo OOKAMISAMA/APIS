@@ -41,6 +41,7 @@ var (
 	ErrRegisterTokenUsed    = errors.New("api: register token has already been used")
 	ErrInvalidRequest       = errors.New("api: invalid request")
 	ErrInvalidRelayListen   = errors.New("api: relay listen_addr must bind to a specific internal IP, not wildcard")
+	ErrInsecureServerURL    = errors.New("api: insecure plaintext server_url scheme rejected")
 	ErrNodeNotFound         = errors.New("api: node not found")
 )
 
@@ -51,12 +52,16 @@ type NodeRevoker interface {
 }
 
 // RegisterConfig configures token TTL, default server endpoints for generated
-// offline configs, and an injectable clock for tests.
+// offline configs, pinned server Ed25519 public keys, and an injectable clock for tests.
 type RegisterConfig struct {
-	TokenTTL          time.Duration
-	DefaultServerAddr string
-	DefaultServerURL  string
-	Now               func() time.Time
+	TokenTTL               time.Duration
+	DefaultServerAddr      string
+	DefaultServerURL       string
+	AllowInsecureTransport bool
+	// ServerPublicKeys holds 1..2 Ed25519 public keys (active + optional rotation key)
+	// pinned during online registration and rendered into offline config.yaml templates.
+	ServerPublicKeys []string
+	Now              func() time.Time
 }
 
 func (c RegisterConfig) withDefaults() RegisterConfig {
@@ -77,9 +82,10 @@ type registerTokenEntry struct {
 // RegistrationService handles one-time token issuance, online agent
 // registration, offline pre-generated config rendering, and credential revocation.
 type RegistrationService struct {
-	store   store.Store
-	revoker NodeRevoker
-	cfg     RegisterConfig
+	store         store.Store
+	revoker       NodeRevoker
+	cfg           RegisterConfig
+	serverPubKeys []string // canonical Base64 Ed25519 public keys (0..2)
 
 	mu     sync.Mutex
 	tokens map[string]*registerTokenEntry
@@ -91,11 +97,27 @@ func NewRegistrationService(st store.Store, revoker NodeRevoker, cfg RegisterCon
 	if st == nil {
 		return nil, fmt.Errorf("new registration service: nil store: %w", ErrInvalidRequest)
 	}
+	var canonicalPubKeys []string
+	if len(cfg.ServerPublicKeys) > 0 {
+		parsed, err := protocol.ParseServerPublicKeys(cfg.ServerPublicKeys)
+		if err != nil {
+			return nil, fmt.Errorf("new registration service: invalid server_public_key: %w", err)
+		}
+		canonicalPubKeys = make([]string, 0, len(parsed))
+		for _, pub := range parsed {
+			encoded, err := protocol.EncodeServerPublicKey(pub)
+			if err != nil {
+				return nil, fmt.Errorf("new registration service: encode server_public_key: %w", err)
+			}
+			canonicalPubKeys = append(canonicalPubKeys, encoded)
+		}
+	}
 	return &RegistrationService{
-		store:   st,
-		revoker: revoker,
-		cfg:     cfg.withDefaults(),
-		tokens:  make(map[string]*registerTokenEntry),
+		store:         st,
+		revoker:       revoker,
+		cfg:           cfg.withDefaults(),
+		serverPubKeys: canonicalPubKeys,
+		tokens:        make(map[string]*registerTokenEntry),
 	}, nil
 }
 
@@ -129,11 +151,14 @@ type OnlineRegisterRequest struct {
 	Tags            []string             `json:"tags,omitempty"`
 }
 
-// OnlineRegisterResponse returns the newly minted node credentials once.
+// OnlineRegisterResponse returns the newly minted node credentials once along
+// with the central server's pinned Ed25519 public key(s) for command verification.
 type OnlineRegisterResponse struct {
-	NodeID     string `json:"node_id"`
-	Name       string `json:"name"`
-	NodeSecret string `json:"node_secret"`
+	NodeID           string   `json:"node_id"`
+	Name             string   `json:"name"`
+	NodeSecret       string   `json:"node_secret"`
+	ServerPublicKey  string   `json:"server_public_key,omitempty"`
+	ServerPublicKeys []string `json:"server_public_keys,omitempty"`
 }
 
 // OfflineNodeRequest describes a node pre-created via the Web UI for manual/offline setup.
@@ -319,11 +344,16 @@ func (s *RegistrationService) RegisterAgent(ctx context.Context, req OnlineRegis
 		return nil, fmt.Errorf("register agent create node: %w", err)
 	}
 
-	return &OnlineRegisterResponse{
+	resp := &OnlineRegisterResponse{
 		NodeID:     nodeID,
 		Name:       name,
 		NodeSecret: nodeSecret,
-	}, nil
+	}
+	if len(s.serverPubKeys) > 0 {
+		resp.ServerPublicKey = s.serverPubKeys[0]
+		resp.ServerPublicKeys = append([]string(nil), s.serverPubKeys...)
+	}
+	return resp, nil
 }
 
 // CreateOfflineNode pre-creates a node storing only SHA-256(node_secret) and
@@ -346,11 +376,16 @@ func (s *RegistrationService) CreateOfflineNode(ctx context.Context, req Offline
 	if serverAddr == "" {
 		serverAddr = strings.TrimSpace(s.cfg.DefaultServerAddr)
 	}
-	if serverAddr == "" && serverURL != "" {
-		serverAddr = deriveServerAddr(serverURL)
-	}
 	if serverURL == "" && serverAddr != "" {
 		serverURL = "wss://" + serverAddr + "/api/v1/agent/ws"
+	}
+	if serverURL != "" {
+		if err := validateOfflineServerURL(serverURL, s.cfg.AllowInsecureTransport); err != nil {
+			return nil, err
+		}
+	}
+	if serverAddr == "" && serverURL != "" {
+		serverAddr = deriveServerAddr(serverURL, s.cfg.AllowInsecureTransport)
 	}
 	if serverURL == "" || serverAddr == "" {
 		return nil, fmt.Errorf("create offline node: server_url or server_addr is required: %w", ErrInvalidRequest)
@@ -436,16 +471,17 @@ func (s *RegistrationService) CreateOfflineNode(ctx context.Context, req Offline
 	}
 
 	configYAML := renderAgentConfigYAML(agentConfigTemplate{
-		ServerAddr:      serverAddr,
-		ServerURL:       serverURL,
-		NodeID:          nodeID,
-		NodeSecret:      nodeSecret,
-		ProxyURL:        proxyURL,
-		RelayEnabled:    relayEnabled,
-		RelayListenAddr: relayListenAddr,
-		RelayMaxConns:   maxConns,
-		ViaRelayNodeID:  viaRelayID,
-		ViaRelayAddr:    viaRelayAddr,
+		ServerAddr:       serverAddr,
+		ServerURL:        serverURL,
+		NodeID:           nodeID,
+		NodeSecret:       nodeSecret,
+		ServerPublicKeys: s.serverPubKeys,
+		ProxyURL:         proxyURL,
+		RelayEnabled:     relayEnabled,
+		RelayListenAddr:  relayListenAddr,
+		RelayMaxConns:    maxConns,
+		ViaRelayNodeID:   viaRelayID,
+		ViaRelayAddr:     viaRelayAddr,
 	})
 
 	return &OfflineNodeResponse{
@@ -536,6 +572,8 @@ func (s *RegistrationService) handleOfflineNode(w http.ResponseWriter, r *http.R
 	resp, err := s.CreateOfflineNode(r.Context(), req)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrInsecureServerURL):
+			writeAPIError(w, http.StatusBadRequest, "insecure server_url scheme rejected; use wss:// or https://")
 		case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrInvalidRelayListen):
 			writeAPIError(w, http.StatusBadRequest, "invalid offline node parameters")
 		case errors.Is(err, ErrNodeNotFound):
@@ -619,33 +657,60 @@ func validateRelayListenAddr(addr string) error {
 	return nil
 }
 
-func deriveServerAddr(rawURL string) string {
+func validateOfflineServerURL(rawURL string, allowInsecure bool) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("create offline node: invalid server_url %q: %w", rawURL, ErrInvalidRequest)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "wss", "https":
+		return nil
+	case "ws", "http":
+		if !allowInsecure {
+			return fmt.Errorf("create offline node: plaintext server_url scheme %q requires wss:// or https://: %w", u.Scheme, ErrInsecureServerURL)
+		}
+		return nil
+	default:
+		return fmt.Errorf("create offline node: unsupported server_url scheme %q: %w", u.Scheme, ErrInvalidRequest)
+	}
+}
+
+func deriveServerAddr(rawURL string, allowInsecure bool) string {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	if _, _, err := net.SplitHostPort(u.Host); err == nil {
-		return u.Host
-	}
 	switch strings.ToLower(u.Scheme) {
+	case "wss", "https":
+		if _, _, err := net.SplitHostPort(u.Host); err == nil {
+			return u.Host
+		}
+		return net.JoinHostPort(u.Host, "443")
 	case "ws", "http":
+		if !allowInsecure {
+			return ""
+		}
+		if _, _, err := net.SplitHostPort(u.Host); err == nil {
+			return u.Host
+		}
 		return net.JoinHostPort(u.Host, "80")
 	default:
-		return net.JoinHostPort(u.Host, "443")
+		return ""
 	}
 }
 
 type agentConfigTemplate struct {
-	ServerAddr      string
-	ServerURL       string
-	NodeID          string
-	NodeSecret      string
-	ProxyURL        string
-	RelayEnabled    bool
-	RelayListenAddr string
-	RelayMaxConns   int
-	ViaRelayNodeID  string
-	ViaRelayAddr    string
+	ServerAddr       string
+	ServerURL        string
+	NodeID           string
+	NodeSecret       string
+	ServerPublicKeys []string
+	ProxyURL         string
+	RelayEnabled     bool
+	RelayListenAddr  string
+	RelayMaxConns    int
+	ViaRelayNodeID   string
+	ViaRelayAddr     string
 }
 
 func renderAgentConfigYAML(t agentConfigTemplate) string {
@@ -656,6 +721,12 @@ func renderAgentConfigYAML(t agentConfigTemplate) string {
 	b.WriteString("\nauth:\n")
 	b.WriteString("  node_id: " + strconv.Quote(t.NodeID) + "\n")
 	b.WriteString("  node_secret: " + strconv.Quote(t.NodeSecret) + "\n")
+	if len(t.ServerPublicKeys) > 0 {
+		b.WriteString("  server_public_key:\n")
+		for _, pubKey := range t.ServerPublicKeys {
+			b.WriteString("    - " + strconv.Quote(pubKey) + "\n")
+		}
+	}
 
 	if t.ProxyURL != "" {
 		b.WriteString("\nproxy_url: " + strconv.Quote(t.ProxyURL) + "\n")

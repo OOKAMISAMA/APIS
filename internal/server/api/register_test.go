@@ -3,6 +3,8 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -397,5 +399,150 @@ func TestRevokeNode_HTTPAndHubKick(t *testing.T) {
 	notFoundResp.Body.Close()
 	if notFoundResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown node revoke, got %d", notFoundResp.StatusCode)
+	}
+}
+
+func TestOfflineNodeCreation_TransportSchemePolicy(t *testing.T) {
+	st := newTestStore(t)
+	svc, err := api.NewRegistrationService(st, nil, api.RegisterConfig{})
+	if err != nil {
+		t.Fatalf("new registration service: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// Default policy must reject plaintext ws:// and http:// server URLs.
+	for _, badURL := range []string{
+		"ws://127.0.0.1:8080/api/v1/agent/ws",
+		"http://127.0.0.1:8080/api/v1/agent/ws",
+	} {
+		if _, err := svc.CreateOfflineNode(context.Background(), api.OfflineNodeRequest{
+			Name:      "insecure-node",
+			ServerURL: badURL,
+		}); !errors.Is(err, api.ErrInsecureServerURL) {
+			t.Fatalf("CreateOfflineNode(%q) err = %v, want api.ErrInsecureServerURL", badURL, err)
+		}
+
+		body, _ := json.Marshal(api.OfflineNodeRequest{
+			Name:      "insecure-http-node",
+			ServerURL: badURL,
+		})
+		resp, err := http.Post(ts.URL+"/api/v1/nodes/offline", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST /api/v1/nodes/offline(%q): %v", badURL, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST /api/v1/nodes/offline(%q) status = %d, want 400", badURL, resp.StatusCode)
+		}
+	}
+
+	// Secure wss:// and https:// derive port 443 by default.
+	for _, secureURL := range []string{
+		"wss://apis.example.com/api/v1/agent/ws",
+		"https://apis.example.com/api/v1/agent/ws",
+	} {
+		out, err := svc.CreateOfflineNode(context.Background(), api.OfflineNodeRequest{
+			Name:      "secure-node",
+			ServerURL: secureURL,
+		})
+		if err != nil {
+			t.Fatalf("CreateOfflineNode(%q): %v", secureURL, err)
+		}
+		if !strings.Contains(out.ConfigYAML, `addr: "apis.example.com:443"`) {
+			t.Fatalf("expected derived addr apis.example.com:443 for %q, got:\n%s", secureURL, out.ConfigYAML)
+		}
+	}
+
+	// Explicit opt-in allows plaintext ws:// and derives port 80 when unspecified.
+	insecureSvc, err := api.NewRegistrationService(st, nil, api.RegisterConfig{
+		AllowInsecureTransport: true,
+	})
+	if err != nil {
+		t.Fatalf("new insecure registration service: %v", err)
+	}
+	out, err := insecureSvc.CreateOfflineNode(context.Background(), api.OfflineNodeRequest{
+		Name:      "dev-ws-node",
+		ServerURL: "ws://127.0.0.1/api/v1/agent/ws",
+	})
+	if err != nil {
+		t.Fatalf("CreateOfflineNode with AllowInsecureTransport=true: %v", err)
+	}
+	if !strings.Contains(out.ConfigYAML, `addr: "127.0.0.1:80"`) {
+		t.Fatalf("expected derived addr 127.0.0.1:80, got:\n%s", out.ConfigYAML)
+	}
+}
+
+func TestRegistration_PinsServerPublicKeysOnlineAndOffline(t *testing.T) {
+	st := newTestStore(t)
+
+	genPub := func() string {
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("GenerateKey: %v", err)
+		}
+		b64, err := protocol.EncodeServerPublicKey(pub)
+		if err != nil {
+			t.Fatalf("EncodeServerPublicKey: %v", err)
+		}
+		return b64
+	}
+	pub1 := genPub()
+	pub2 := genPub()
+	pub3 := genPub()
+
+	// More than 2 public keys must fail closed.
+	if _, err := api.NewRegistrationService(st, nil, api.RegisterConfig{
+		ServerPublicKeys: []string{pub1, pub2, pub3},
+	}); !errors.Is(err, protocol.ErrTooManyPublicKeys) {
+		t.Fatalf("expected ErrTooManyPublicKeys for 3 keys, got %v", err)
+	}
+
+	// Malformed public key must fail closed.
+	if _, err := api.NewRegistrationService(st, nil, api.RegisterConfig{
+		ServerPublicKeys: []string{"invalid-key"},
+	}); !errors.Is(err, protocol.ErrInvalidPublicKey) {
+		t.Fatalf("expected ErrInvalidPublicKey for malformed key, got %v", err)
+	}
+
+	// Dual public key rotation pinning on online register & offline config.yaml.
+	svc, err := api.NewRegistrationService(st, nil, api.RegisterConfig{
+		ServerPublicKeys: []string{pub1, pub2},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistrationService(2 keys): %v", err)
+	}
+
+	tok, err := svc.IssueRegisterToken(context.Background())
+	if err != nil {
+		t.Fatalf("IssueRegisterToken: %v", err)
+	}
+	onlineOut, err := svc.RegisterAgent(context.Background(), api.OnlineRegisterRequest{
+		RegisterToken: tok.RegisterToken,
+		Name:          "pinned-online-01",
+	})
+	if err != nil {
+		t.Fatalf("RegisterAgent: %v", err)
+	}
+	if onlineOut.ServerPublicKey != pub1 {
+		t.Fatalf("online ServerPublicKey = %q, want %q", onlineOut.ServerPublicKey, pub1)
+	}
+	if len(onlineOut.ServerPublicKeys) != 2 || onlineOut.ServerPublicKeys[0] != pub1 || onlineOut.ServerPublicKeys[1] != pub2 {
+		t.Fatalf("online ServerPublicKeys = %v, want [%s, %s]", onlineOut.ServerPublicKeys, pub1, pub2)
+	}
+
+	offlineOut, err := svc.CreateOfflineNode(context.Background(), api.OfflineNodeRequest{
+		Name:      "pinned-offline-01",
+		ServerURL: "wss://apis.example.com/api/v1/agent/ws",
+	})
+	if err != nil {
+		t.Fatalf("CreateOfflineNode: %v", err)
+	}
+	wantBlock := "  server_public_key:\n    - \"" + pub1 + "\"\n    - \"" + pub2 + "\"\n"
+	if !strings.Contains(offlineOut.ConfigYAML, wantBlock) {
+		t.Fatalf("offline config_yaml missing expected auth.server_public_key block:\n%s", offlineOut.ConfigYAML)
 	}
 }

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,23 +74,78 @@ func wsURL(ts *httptest.Server) string {
 	return "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/agent/ws"
 }
 
-func dialAndAuthWS(t *testing.T, ctx context.Context, url string, authReq protocol.AuthReqPayload) (*websocket.Conn, protocol.AuthAckPayload) {
+func dialAndAuthWS(t *testing.T, ctx context.Context, url, nodeID, nodeSecret string, meta protocol.AgentMeta) (*websocket.Conn, protocol.AuthAckPayload) {
 	t.Helper()
 	conn, _, err := websocket.Dial(ctx, url, nil)
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
 	}
-	env, err := protocol.NewEnvelope("auth-1", protocol.TypeAuthReq, time.Now().UnixMilli(), authReq)
+	clientNonce, err := protocol.GenerateNonceHex()
 	if err != nil {
-		t.Fatalf("new auth env: %v", err)
+		t.Fatalf("generate client nonce: %v", err)
 	}
-	raw, err := protocol.MarshalEnvelope(env)
+	helloEnv, err := protocol.NewEnvelope("hello-1", protocol.TypeAuthHello, time.Now().UnixMilli(), protocol.AuthHelloPayload{
+		NodeID:      nodeID,
+		ClientNonce: clientNonce,
+		AgentMeta:   meta,
+		ProtocolVer: protocol.AuthProtocolV2,
+	})
 	if err != nil {
-		t.Fatalf("marshal auth env: %v", err)
+		t.Fatalf("new auth hello env: %v", err)
 	}
-	if err := conn.Write(ctx, websocket.MessageText, raw); err != nil {
+	helloRaw, err := protocol.MarshalEnvelope(helloEnv)
+	if err != nil {
+		t.Fatalf("marshal auth hello: %v", err)
+	}
+	if err := conn.Write(ctx, websocket.MessageText, helloRaw); err != nil {
+		t.Fatalf("write auth hello: %v", err)
+	}
+
+	_, respRaw, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read challenge or early ack: %v", err)
+	}
+	respEnv, err := protocol.UnmarshalEnvelope(respRaw)
+	if err != nil {
+		t.Fatalf("unmarshal challenge/ack: %v", err)
+	}
+	if respEnv.Type == protocol.TypeAuthAck {
+		var ack protocol.AuthAckPayload
+		if err := respEnv.DecodePayload(&ack); err != nil {
+			t.Fatalf("decode early auth ack: %v", err)
+		}
+		return conn, ack
+	}
+	if respEnv.Type != protocol.TypeAuthChallenge {
+		t.Fatalf("expected AUTH_CHALLENGE or AUTH_ACK, got %s", respEnv.Type)
+	}
+
+	var ch protocol.AuthChallengePayload
+	if err := respEnv.DecodePayload(&ch); err != nil {
+		t.Fatalf("decode auth challenge: %v", err)
+	}
+	key, err := protocol.DeriveAuthKey(nodeSecret)
+	if err != nil {
+		t.Fatalf("derive key: %v", err)
+	}
+	// Note: for wrong-secret negative tests we still compute client_proof with
+	// the test's wrong secret so the server rejects AUTH_REQ with ERR_AUTH_FAILED.
+	clientProof := protocol.ComputeClientProof(key, nodeID, clientNonce, ch.ServerNonce, ch.ServerTime)
+	reqEnv, err := protocol.NewEnvelope("auth-1", protocol.TypeAuthReq, time.Now().UnixMilli(), protocol.AuthReqPayload{
+		NodeID:      nodeID,
+		ClientProof: clientProof,
+	})
+	if err != nil {
+		t.Fatalf("new auth req env: %v", err)
+	}
+	reqRaw, err := protocol.MarshalEnvelope(reqEnv)
+	if err != nil {
+		t.Fatalf("marshal auth req: %v", err)
+	}
+	if err := conn.Write(ctx, websocket.MessageText, reqRaw); err != nil {
 		t.Fatalf("write auth req: %v", err)
 	}
+
 	_, ackRaw, err := conn.Read(ctx)
 	if err != nil {
 		t.Fatalf("read auth ack: %v", err)
@@ -104,7 +161,30 @@ func dialAndAuthWS(t *testing.T, ctx context.Context, url string, authReq protoc
 	if err := ackEnv.DecodePayload(&ack); err != nil {
 		t.Fatalf("decode auth ack: %v", err)
 	}
+	// When auth succeeded, assert server_proof was also cryptographically valid.
+	if ack.OK && !protocol.VerifyServerProof(key, nodeID, clientNonce, ch.ServerNonce, ch.ServerTime, ch.ServerProof) {
+		t.Fatalf("server_proof failed verification on successful handshake")
+	}
 	return conn, ack
+}
+
+func signTestHTTPReq(t *testing.T, req *http.Request, nodeID, secret string, body []byte) (string, string, [protocol.AuthKeyBytes]byte) {
+	t.Helper()
+	key, err := protocol.DeriveAuthKey(secret)
+	if err != nil {
+		t.Fatalf("derive key: %v", err)
+	}
+	nonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		t.Fatalf("generate nonce: %v", err)
+	}
+	tsStr := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	sig := protocol.ComputeHTTPRequestSignature(key, req.Method, req.URL.Path, nodeID, tsStr, nonce, body)
+	req.Header.Set(hub.HeaderNodeID, nodeID)
+	req.Header.Set(hub.HeaderTimestamp, tsStr)
+	req.Header.Set(hub.HeaderNonce, nonce)
+	req.Header.Set(hub.HeaderSignature, sig)
+	return tsStr, nonce, key
 }
 
 func sendWSEnvelope(t *testing.T, ctx context.Context, conn *websocket.Conn, msgType protocol.MessageType, payload any) {
@@ -177,29 +257,21 @@ func TestWSS_AuthTimeout_Invalid_Revoked_Superseded(t *testing.T) {
 	}
 
 	// 2. Wrong secret receives AUTH_ACK with ERR_AUTH_FAILED.
-	badConn, badAck := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-		NodeID:     "node-1",
-		NodeSecret: "wrong-secret",
-	})
+	badConn, badAck := dialAndAuthWS(t, ctx, wsURL(ts), "node-1", "wrong-secret", protocol.AgentMeta{})
 	_ = badConn.CloseNow()
 	if badAck.OK || badAck.ErrorCode != protocol.ErrCodeAuthFailed {
 		t.Fatalf("expected ERR_AUTH_FAILED, got %+v", badAck)
 	}
 
 	// 3. Revoked node receives AUTH_ACK with ERR_REVOKED.
-	revConn, revAck := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-		NodeID:     "node-revoked",
-		NodeSecret: "secret-rev",
-	})
+	revConn, revAck := dialAndAuthWS(t, ctx, wsURL(ts), "node-revoked", "secret-rev", protocol.AgentMeta{})
 	_ = revConn.CloseNow()
 	if revAck.OK || !revAck.IsRevoked() {
 		t.Fatalf("expected ERR_REVOKED, got %+v", revAck)
 	}
 
 	// 4. Valid auth succeeds, then superseded by a second connection without marking offline.
-	conn1, ack1 := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-		NodeID:      "node-1",
-		NodeSecret:  "secret-1",
+	conn1, ack1 := dialAndAuthWS(t, ctx, wsURL(ts), "node-1", "secret-1", protocol.AgentMeta{
 		OSInfo:      "Debian 12",
 		InternalIP:  "10.0.1.1",
 		ConnectMode: protocol.ConnectModeDirect,
@@ -208,9 +280,7 @@ func TestWSS_AuthTimeout_Invalid_Revoked_Superseded(t *testing.T) {
 		t.Fatalf("unexpected ack1: %+v", ack1)
 	}
 
-	conn2, ack2 := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-		NodeID:      "node-1",
-		NodeSecret:  "secret-1",
+	conn2, ack2 := dialAndAuthWS(t, ctx, wsURL(ts), "node-1", "secret-1", protocol.AgentMeta{
 		ConnectMode: protocol.ConnectModeDirect,
 	})
 	defer conn2.CloseNow()
@@ -247,7 +317,7 @@ func TestHeartbeatTimeoutAndRelayLostLinkage(t *testing.T) {
 
 	h, ts := startTestHubServer(t, st, hub.Config{
 		HeartbeatInterval: 100 * time.Millisecond,
-		OfflineTimeout:    500 * time.Millisecond,
+		OfflineTimeout:    800 * time.Millisecond,
 		SweepInterval:     40 * time.Millisecond,
 		OnNodeStatus: func(ev hub.NodeStatusEvent) {
 			evMu.Lock()
@@ -257,9 +327,7 @@ func TestHeartbeatTimeoutAndRelayLostLinkage(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	gwConn, gwAck := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-		NodeID:          "gw-01",
-		NodeSecret:      "sec-gw",
+	gwConn, gwAck := dialAndAuthWS(t, ctx, wsURL(ts), "gw-01", "sec-gw", protocol.AgentMeta{
 		ConnectMode:     protocol.ConnectModeDirect,
 		RelayListenAddr: "10.0.0.5:9443",
 	})
@@ -268,9 +336,7 @@ func TestHeartbeatTimeoutAndRelayLostLinkage(t *testing.T) {
 		t.Fatalf("gw auth failed: %+v", gwAck)
 	}
 
-	db1Conn, db1Ack := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-		NodeID:         "db-01",
-		NodeSecret:     "sec-db1",
+	db1Conn, db1Ack := dialAndAuthWS(t, ctx, wsURL(ts), "db-01", "sec-db1", protocol.AgentMeta{
 		ConnectMode:    protocol.ConnectModeRelay,
 		ViaRelayNodeID: "gw-01",
 	})
@@ -279,9 +345,7 @@ func TestHeartbeatTimeoutAndRelayLostLinkage(t *testing.T) {
 		t.Fatalf("db1 auth failed: %+v", db1Ack)
 	}
 
-	db2Conn, db2Ack := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-		NodeID:         "db-02",
-		NodeSecret:     "sec-db2",
+	db2Conn, db2Ack := dialAndAuthWS(t, ctx, wsURL(ts), "db-02", "sec-db2", protocol.AgentMeta{
 		ConnectMode:    protocol.ConnectModeRelay,
 		ViaRelayNodeID: "gw-01",
 	})
@@ -366,25 +430,35 @@ func TestLongPolling_Auth_Report_Poll_Dispatch_And_Revoke(t *testing.T) {
 			t.Fatalf("marshal report env: %v", err)
 		}
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/agent/report", bytes.NewReader(raw))
-		if nodeID != "" {
-			req.Header.Set(hub.HeaderNodeID, nodeID)
-		}
-		if secret != "" {
-			req.Header.Set(hub.HeaderNodeSecret, secret)
-		}
+		tsStr, nonce, key := signTestHTTPReq(t, req, nodeID, secret, raw)
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("do report: %v", err)
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			respBody, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if !protocol.VerifyHTTPResponseProof(key, req.Method, req.URL.Path, nodeID, tsStr, nonce, resp.StatusCode, respBody, resp.Header.Get(hub.HeaderServerProof)) {
+				t.Fatalf("POST /report %d returned invalid or missing %s", resp.StatusCode, hub.HeaderServerProof)
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		}
 		return resp
 	}
 	doPoll := func(nodeID, secret string) *http.Response {
 		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/agent/poll", nil)
-		req.Header.Set(hub.HeaderNodeID, nodeID)
-		req.Header.Set(hub.HeaderNodeSecret, secret)
+		tsStr, nonce, key := signTestHTTPReq(t, req, nodeID, secret, nil)
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("do poll: %v", err)
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			respBody, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if !protocol.VerifyHTTPResponseProof(key, req.Method, req.URL.Path, nodeID, tsStr, nonce, resp.StatusCode, respBody, resp.Header.Get(hub.HeaderServerProof)) {
+				t.Fatalf("GET /poll %d returned invalid or missing %s", resp.StatusCode, hub.HeaderServerProof)
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		}
 		return resp
 	}
@@ -404,11 +478,12 @@ func TestLongPolling_Auth_Report_Poll_Dispatch_And_Revoke(t *testing.T) {
 		t.Fatalf("expected ERR_AUTH_FAILED, got %+v", errBody)
 	}
 
-	// 2. AUTH_REQ via POST /api/v1/agent/report -> 200 OK + AUTH_ACK envelope.
+	// 2. AUTH_REQ via signed POST /api/v1/agent/report -> 200 OK + AUTH_ACK envelope + X-APIS-Server-Proof.
 	authEnv, _ := protocol.NewEnvelope("m1", protocol.TypeAuthReq, time.Now().UnixMilli(), protocol.AuthReqPayload{
-		NodeID:      "lp-01",
-		NodeSecret:  "sec-lp-01",
-		ConnectMode: protocol.ConnectModeDirect,
+		NodeID: "lp-01",
+		AgentMeta: &protocol.AgentMeta{
+			ConnectMode: protocol.ConnectModeDirect,
+		},
 	})
 	authResp := doReport("lp-01", "sec-lp-01", authEnv)
 	defer authResp.Body.Close()
@@ -553,17 +628,14 @@ func TestExecDisconnectGracePeriod_ResumeAndConnectionLost(t *testing.T) {
 	seedNode(t, st, "exec-1", "sec-1", protocol.ConnectModeDirect, "", "")
 
 	h, ts := startTestHubServer(t, st, hub.Config{
-		ExecDisconnectGrace: 500 * time.Millisecond,
+		ExecDisconnectGrace: 800 * time.Millisecond,
 		OfflineTimeout:      5 * time.Second,
 		SweepInterval:       50 * time.Millisecond,
 	})
 	ctx := context.Background()
 
 	// Case A: Disconnect mid-command -> reconnect within grace -> HEARTBEAT includes task_id -> finishes EXEC_DONE.
-	conn1, ack := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-		NodeID:     "exec-1",
-		NodeSecret: "sec-1",
-	})
+	conn1, ack := dialAndAuthWS(t, ctx, wsURL(ts), "exec-1", "sec-1", protocol.AgentMeta{})
 	if !ack.OK {
 		t.Fatalf("auth failed")
 	}
@@ -585,10 +657,7 @@ func TestExecDisconnectGracePeriod_ResumeAndConnectionLost(t *testing.T) {
 	time.Sleep(60 * time.Millisecond)
 
 	// Reconnect within grace (500ms) and send HEARTBEAT listing "task-resume".
-	conn2, ack2 := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-		NodeID:     "exec-1",
-		NodeSecret: "sec-1",
-	})
+	conn2, ack2 := dialAndAuthWS(t, ctx, wsURL(ts), "exec-1", "sec-1", protocol.AgentMeta{})
 	defer conn2.CloseNow()
 	if !ack2.OK {
 		t.Fatalf("reconnect auth failed")
@@ -599,7 +668,7 @@ func TestExecDisconnectGracePeriod_ResumeAndConnectionLost(t *testing.T) {
 	_ = readWSEnvelope(t, ctx, conn2) // HEARTBEAT_ACK
 
 	// Sleep past original grace window to prove grace timer was cancelled!
-	time.Sleep(600 * time.Millisecond)
+	time.Sleep(900 * time.Millisecond)
 
 	sendWSEnvelope(t, ctx, conn2, protocol.TypeExecDone, protocol.ExecDonePayload{
 		TaskID:     "task-resume",
@@ -627,10 +696,7 @@ func TestExecDisconnectGracePeriod_ResumeAndConnectionLost(t *testing.T) {
 	_ = conn2.CloseNow()
 	time.Sleep(40 * time.Millisecond)
 
-	conn3, _ := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-		NodeID:     "exec-1",
-		NodeSecret: "sec-1",
-	})
+	conn3, _ := dialAndAuthWS(t, ctx, wsURL(ts), "exec-1", "sec-1", protocol.AgentMeta{})
 	defer conn3.CloseNow()
 	sendWSEnvelope(t, ctx, conn3, protocol.TypeHeartbeat, protocol.HeartbeatPayload{
 		RunningTasks: []string{},
@@ -736,9 +802,7 @@ func TestHub_50ConcurrentVirtualAgents_DispatchAndRelayLost(t *testing.T) {
 		connectWG.Add(1)
 		go func() {
 			defer connectWG.Done()
-			c, ack := dialAndAuthWS(t, ctx, wsURL(ts), protocol.AuthReqPayload{
-				NodeID:         a.id,
-				NodeSecret:     a.secret,
+			c, ack := dialAndAuthWS(t, ctx, wsURL(ts), a.id, a.secret, protocol.AgentMeta{
 				ConnectMode:    a.mode,
 				ViaRelayNodeID: a.viaRelay,
 			})

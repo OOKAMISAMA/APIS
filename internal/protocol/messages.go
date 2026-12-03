@@ -1,9 +1,7 @@
 package protocol
 
-// AuthReqPayload is sent by an Agent as the first frame after connecting.
-type AuthReqPayload struct {
-	NodeID          string      `json:"node_id"`
-	NodeSecret      string      `json:"node_secret"`
+// AgentMeta describes a managed node's runtime environment and relay topology.
+type AgentMeta struct {
 	AgentVersion    string      `json:"agent_version"`
 	OSInfo          string      `json:"os_info"`
 	Arch            string      `json:"arch"`
@@ -13,13 +11,44 @@ type AuthReqPayload struct {
 	RelayListenAddr string      `json:"relay_listen_addr,omitempty"`
 }
 
-// AuthAckPayload is returned by the Server in response to AUTH_REQ.
+// AuthHelloPayload is sent by an Agent as the first WSS frame to initiate
+// mutual challenge-response authentication. Plaintext node_secret is never sent.
+type AuthHelloPayload struct {
+	NodeID       string    `json:"node_id"`
+	ClientNonce  string    `json:"client_nonce"`
+	AgentMeta    AgentMeta `json:"agent_meta"`
+	ProtocolVer  int       `json:"protocol_ver,omitempty"`
+	Capabilities []string  `json:"capabilities,omitempty"`
+}
+
+// AuthChallengePayload is sent by the Server in response to AUTH_HELLO with
+// its random nonce, timestamp (Unix ms), and HMAC-SHA256 server_proof.
+type AuthChallengePayload struct {
+	ServerNonce string `json:"server_nonce"`
+	ServerTime  int64  `json:"server_time"`
+	ServerProof string `json:"server_proof"`
+}
+
+// AuthReqPayload is sent by an Agent after verifying AUTH_CHALLENGE in WSS
+// (carrying node_id and client_proof), or over signed HTTPS POST /report to
+// activate a LongPoll session (carrying node_id and agent_meta).
+// Plaintext node_secret is strictly forbidden on the wire.
+type AuthReqPayload struct {
+	NodeID      string     `json:"node_id"`
+	ClientProof string     `json:"client_proof,omitempty"`
+	AgentMeta   *AgentMeta `json:"agent_meta,omitempty"`
+}
+
+// AuthAckPayload is returned by the Server in response to AUTH_REQ (or to
+// reject AUTH_HELLO with an error code such as ERR_REVOKED / ERR_AUTH_FAILED).
 type AuthAckPayload struct {
 	OK                   bool      `json:"ok"`
 	ErrorCode            ErrorCode `json:"error_code,omitempty"`
 	Error                string    `json:"error,omitempty"`
 	HeartbeatIntervalSec int       `json:"heartbeat_interval_sec,omitempty"`
 	ServerTime           int64     `json:"server_time"`
+	AuthMode             string    `json:"auth_mode,omitempty"`
+	ServerSig            string    `json:"server_sig,omitempty"`
 }
 
 // IsRevoked reports whether the server rejected authentication due to revoked credentials.
@@ -49,6 +78,9 @@ type ExecReqPayload struct {
 	TimeoutSec     int               `json:"timeout_sec"`
 	MaxOutputBytes int               `json:"max_output_bytes"`
 	Env            map[string]string `json:"env,omitempty"`
+	IssuedAt       int64             `json:"issued_at,omitempty"`
+	Nonce          string            `json:"nonce,omitempty"`
+	ServerSig      string            `json:"server_sig,omitempty"`
 }
 
 // EffectiveTimeoutSec returns TimeoutSec clamped to the protocol default and ceiling.
@@ -90,5 +122,8 @@ type ExecDonePayload struct {
 
 // ExecCancelPayload is sent by the Server to terminate an active command's process group.
 type ExecCancelPayload struct {
-	TaskID string `json:"task_id"`
+	TaskID    string `json:"task_id"`
+	IssuedAt  int64  `json:"issued_at,omitempty"`
+	Nonce     string `json:"nonce,omitempty"`
+	ServerSig string `json:"server_sig,omitempty"`
 }

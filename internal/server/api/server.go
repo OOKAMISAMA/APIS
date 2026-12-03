@@ -117,6 +117,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		if regCfg.Now == nil {
 			regCfg.Now = nowFn
 		}
+		if len(regCfg.ServerPublicKeys) == 0 && cfg.Hub != nil {
+			if pub := cfg.Hub.ServerPublicKeyBase64(); pub != "" {
+				regCfg.ServerPublicKeys = []string{pub}
+			}
+		}
 		var err error
 		regSvc, err = NewRegistrationService(cfg.Store, revoker, regCfg)
 		if err != nil {

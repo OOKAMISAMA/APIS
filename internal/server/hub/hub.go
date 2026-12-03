@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -64,6 +65,14 @@ type Hub struct {
 	// Never acquire h.mu before statusPersistMu; acquire statusPersistMu first,
 	// snapshot current status under h.mu, release h.mu, then write to SQLite.
 	statusPersistMu sync.Mutex
+
+	// replayCache enforces the Nonce anti-replay window for signed LongPoll HTTP requests.
+	replayCache *nonceReplayCache
+
+	// Ed25519 command & revocation signing keypair (immutable after New; never exposed externally).
+	signingPrivKey   ed25519.PrivateKey
+	signingPubKey    ed25519.PublicKey
+	signingPubKeyB64 string
 }
 
 // New constructs and starts a new Agent Hub backed by st.
@@ -72,18 +81,50 @@ func New(st store.Store, cfg Config) (*Hub, error) {
 		return nil, fmt.Errorf("new hub: nil store: %w", ErrInvalidRequest)
 	}
 	cfg = cfg.withDefaults()
+
+	var (
+		privKey ed25519.PrivateKey
+		pubKey  ed25519.PublicKey
+	)
+	if len(cfg.SigningPrivateKey) == 0 {
+		var err error
+		pubKey, privKey, err = ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("new hub: generate ephemeral ed25519 key: %w", err)
+		}
+	} else {
+		if len(cfg.SigningPrivateKey) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("new hub: invalid signing private key length %d: %w", len(cfg.SigningPrivateKey), protocol.ErrInvalidPrivateKey)
+		}
+		privKey = make(ed25519.PrivateKey, ed25519.PrivateKeySize)
+		copy(privKey, cfg.SigningPrivateKey)
+		pubKey = make(ed25519.PublicKey, ed25519.PublicKeySize)
+		copy(pubKey, privKey.Public().(ed25519.PublicKey))
+	}
+	// Scrub private key reference from stored Config copy; retain only in signingPrivKey.
+	cfg.SigningPrivateKey = nil
+
+	pubKeyB64, err := protocol.EncodeServerPublicKey(pubKey)
+	if err != nil {
+		return nil, fmt.Errorf("new hub: encode signing public key: %w", err)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 
 	h := &Hub{
-		store:           st,
-		cfg:             cfg,
-		ctx:             ctx,
-		cancel:          cancel,
-		closedCh:        make(chan struct{}),
-		nodes:           make(map[string]*nodeSession),
-		relayDownstream: make(map[string]map[string]struct{}),
-		tasks:           make(map[string]*activeTask),
-		nodeTasks:       make(map[string]map[string]*activeTask),
+		store:            st,
+		cfg:              cfg,
+		ctx:              ctx,
+		cancel:           cancel,
+		closedCh:         make(chan struct{}),
+		nodes:            make(map[string]*nodeSession),
+		relayDownstream:  make(map[string]map[string]struct{}),
+		tasks:            make(map[string]*activeTask),
+		nodeTasks:        make(map[string]map[string]*activeTask),
+		replayCache:      newNonceReplayCache(cfg.NonceReplayWindow, cfg.MaxReplayEntries),
+		signingPrivKey:   privKey,
+		signingPubKey:    pubKey,
+		signingPubKeyB64: pubKeyB64,
 	}
 
 	h.hydrateFromStore()
@@ -92,6 +133,19 @@ func New(st store.Store, cfg Config) (*Hub, error) {
 	go h.sweepLoop()
 
 	return h, nil
+}
+
+// ServerPublicKey returns a copy of the Hub's Ed25519 signing public key.
+func (h *Hub) ServerPublicKey() ed25519.PublicKey {
+	cp := make(ed25519.PublicKey, len(h.signingPubKey))
+	copy(cp, h.signingPubKey)
+	return cp
+}
+
+// ServerPublicKeyBase64 returns the Hub's Ed25519 signing public key encoded in
+// canonical standard Base64.
+func (h *Hub) ServerPublicKeyBase64() string {
+	return h.signingPubKeyB64
 }
 
 // hydrateFromStore seeds in-memory topology mappings from existing node records.
@@ -322,29 +376,32 @@ func (h *Hub) RevokeNode(ctx context.Context, nodeID string) error {
 	return nil
 }
 
-// authenticateNodeCredentials verifies nodeID and nodeSecret against SQLite.
+// lookupNodeAuthKey fetches the node record from SQLite and decodes its stored
+// SHA-256 secret_hash into the 32-byte symmetric root key K (zero DB migration).
 // Returns ErrNodeRevoked, ErrAuthFailed, or a wrapped store error.
-func (h *Hub) authenticateNodeCredentials(ctx context.Context, nodeID, nodeSecret string) (*store.Node, error) {
+func (h *Hub) lookupNodeAuthKey(ctx context.Context, nodeID string) (*store.Node, [protocol.AuthKeyBytes]byte, error) {
+	var zero [protocol.AuthKeyBytes]byte
 	nodeID = strings.TrimSpace(nodeID)
-	if nodeID == "" || nodeSecret == "" {
-		return nil, ErrAuthFailed
+	if protocol.ValidateCanonicalField("node_id", nodeID) != nil {
+		return nil, zero, ErrAuthFailed
 	}
 
 	node, err := h.store.Nodes().GetByID(ctx, nodeID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, ErrAuthFailed
+			return nil, zero, ErrAuthFailed
 		}
-		return nil, fmt.Errorf("lookup node %q: %w", nodeID, err)
+		return nil, zero, fmt.Errorf("lookup node %q: %w", nodeID, err)
 	}
 
 	if node.SecretHash == RevokedSecretHash {
-		return nil, ErrNodeRevoked
+		return nil, zero, ErrNodeRevoked
 	}
-	if !store.VerifyNodeSecret(nodeSecret, node.SecretHash) {
-		return nil, ErrAuthFailed
+	key, err := protocol.DecodeAuthKeyHex(node.SecretHash)
+	if err != nil {
+		return nil, zero, ErrAuthFailed
 	}
-	return node, nil
+	return node, key, nil
 }
 
 // activateAuthenticatedNode updates node metadata in SQLite and registers the
@@ -352,12 +409,10 @@ func (h *Hub) authenticateNodeCredentials(ctx context.Context, nodeID, nodeSecre
 func (h *Hub) activateAuthenticatedNode(
 	ctx context.Context,
 	node *store.Node,
-	authReq protocol.AuthReqPayload,
+	meta protocol.AgentMeta,
 	transport TransportKind,
 	wsConn *wsSession,
 ) error {
-	now := h.cfg.Now()
-
 	var (
 		superseded *wsSession
 		events     []NodeStatusEvent
@@ -367,6 +422,7 @@ func (h *Hub) activateAuthenticatedNode(
 	// under statusPersistMu so RevokeNode cannot interleave and be resurrected.
 	// Lock order is strictly statusPersistMu -> h.mu; h.mu is never held across I/O.
 	h.statusPersistMu.Lock()
+	now := h.cfg.Now()
 	latest, err := h.store.Nodes().GetByID(ctx, node.ID)
 	if err != nil {
 		h.statusPersistMu.Unlock()
@@ -381,22 +437,22 @@ func (h *Hub) activateAuthenticatedNode(
 	updated := *latest
 	updated.Status = store.NodeStatusOnline
 	updated.LastHeartbeatAt = &now
-	if authReq.ConnectMode.Valid() {
-		updated.ConnectMode = authReq.ConnectMode
+	if meta.ConnectMode.Valid() {
+		updated.ConnectMode = meta.ConnectMode
 	}
-	if authReq.OSInfo != "" {
-		updated.OSInfo = authReq.OSInfo
+	if meta.OSInfo != "" {
+		updated.OSInfo = meta.OSInfo
 	}
-	if authReq.InternalIP != "" {
-		updated.InternalIP = authReq.InternalIP
+	if meta.InternalIP != "" {
+		updated.InternalIP = meta.InternalIP
 	}
-	if authReq.RelayListenAddr != "" {
-		updated.RelayListenAddr = authReq.RelayListenAddr
+	if meta.RelayListenAddr != "" {
+		updated.RelayListenAddr = meta.RelayListenAddr
 	}
-	if authReq.ViaRelayNodeID != "" {
-		via := authReq.ViaRelayNodeID
+	if meta.ViaRelayNodeID != "" {
+		via := meta.ViaRelayNodeID
 		updated.ViaRelayNodeID = &via
-	} else if authReq.ConnectMode == protocol.ConnectModeDirect || authReq.ConnectMode == protocol.ConnectModeProxy {
+	} else if meta.ConnectMode == protocol.ConnectModeDirect || meta.ConnectMode == protocol.ConnectModeProxy {
 		updated.ViaRelayNodeID = nil
 	}
 
@@ -622,6 +678,9 @@ func (h *Hub) sweepLoop() {
 
 func (h *Hub) sweepOnce() {
 	now := h.cfg.Now()
+	if h.replayCache != nil {
+		h.replayCache.Sweep(now)
+	}
 	type expiredNode struct {
 		nodeID         string
 		wsConn         *wsSession

@@ -42,6 +42,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Validate install-agent.sh syntax (sh -n & bash -n)
+        run: |
+          sh -n scripts/install-agent.sh
+          bash -n scripts/install-agent.sh
+
+      - name: Run security regression matrix
+        run: go test -v -race -count=1 -run TestSecurityRegression ./...
+
       - name: Run Go unit tests
         run: go test -race -count=1 ./...
 
@@ -109,6 +117,102 @@ jobs:
             echo "${info}" | grep -q "statically linked"
           done
 
+          sh -n "${OUT_DIR}/install-agent.sh"
+          bash -n "${OUT_DIR}/install-agent.sh"
+
+      - name: Sign SHA256SUMS (Ed25519) & verify signature
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          APIS_RELEASE_SIGNING_KEY: ${{ secrets.APIS_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist/release"
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/apis-sign.XXXXXX")"
+          KEY_FILE="${WORK_DIR}/release-signing.key.pem"
+          PUB_PEM="${WORK_DIR}/release-signing.pub.pem"
+          VERIFY_PUB_PEM="${WORK_DIR}/verify-signing.pub.pem"
+          SIG_BIN="${WORK_DIR}/SHA256SUMS.sig.bin"
+          VERIFY_SIG_BIN="${WORK_DIR}/SHA256SUMS.verify.bin"
+          cleanup_sign() {
+            rm -rf "${WORK_DIR}"
+          }
+          trap cleanup_sign EXIT INT TERM
+
+          IS_TAG_RELEASE="false"
+          if [ "${EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            IS_TAG_RELEASE="true"
+          fi
+
+          PLACEHOLDER="$(sed -n 's/^RELEASE_SIGNING_PUBLIC_KEY_PLACEHOLDER="\([^"]*\)"$/\1/p' "${OUT_DIR}/install-agent.sh")"
+          EMBEDDED_PUBKEY="$(sed -n 's/^RELEASE_SIGNING_PUBLIC_KEY="\([^"]*\)"$/\1/p' "${OUT_DIR}/install-agent.sh")"
+
+          if [ "${IS_TAG_RELEASE}" = "true" ]; then
+            if [ -z "${APIS_RELEASE_SIGNING_KEY:-}" ]; then
+              echo "::error::APIS_RELEASE_SIGNING_KEY secret is required for official tag releases (${GITHUB_REF})"
+              exit 1
+            fi
+            if [ -z "${EMBEDDED_PUBKEY}" ] || [ "${EMBEDDED_PUBKEY}" = "${PLACEHOLDER}" ]; then
+              echo "::error::scripts/install-agent.sh RELEASE_SIGNING_PUBLIC_KEY must be set to the real Ed25519 public key (placeholder forbidden on tag releases)"
+              exit 1
+            fi
+          fi
+
+          umask 077
+          HAS_REAL_KEY="false"
+          if [ -n "${APIS_RELEASE_SIGNING_KEY:-}" ]; then
+            printf '%s\n' "${APIS_RELEASE_SIGNING_KEY}" > "${KEY_FILE}"
+            chmod 0600 "${KEY_FILE}"
+            HAS_REAL_KEY="true"
+          else
+            echo "::warning::APIS_RELEASE_SIGNING_KEY is not configured; generating ephemeral Ed25519 key for workflow_dispatch dry-run only."
+            openssl genpkey -algorithm ED25519 -out "${KEY_FILE}"
+            chmod 0600 "${KEY_FILE}"
+          fi
+
+          openssl pkey -in "${KEY_FILE}" -pubout -out "${PUB_PEM}"
+          DERIVED_SPKI_B64="$(grep -v '^-----' "${PUB_PEM}" | tr -d ' \t\r\n')"
+          case "${DERIVED_SPKI_B64}" in
+            MCowBQYDK2VwAyEA*)
+              DERIVED_PUB_B64="${DERIVED_SPKI_B64#MCowBQYDK2VwAyEA}"
+              ;;
+            *)
+              echo "::error::APIS_RELEASE_SIGNING_KEY is not a valid Ed25519 private key (unexpected SPKI prefix)"
+              exit 1
+              ;;
+          esac
+
+          if [ "${IS_TAG_RELEASE}" = "true" ]; then
+            if [ "${EMBEDDED_PUBKEY}" != "${DERIVED_PUB_B64}" ]; then
+              echo "::error::RELEASE_SIGNING_PUBLIC_KEY in scripts/install-agent.sh does not match public key derived from secrets.APIS_RELEASE_SIGNING_KEY"
+              exit 1
+            fi
+          else
+            if [ -z "${EMBEDDED_PUBKEY}" ] || [ "${EMBEDDED_PUBKEY}" = "${PLACEHOLDER}" ]; then
+              echo "::warning::scripts/install-agent.sh still contains placeholder RELEASE_SIGNING_PUBLIC_KEY (permitted in workflow_dispatch dry-run only)."
+            elif [ "${HAS_REAL_KEY}" = "true" ] && [ "${EMBEDDED_PUBKEY}" != "${DERIVED_PUB_B64}" ]; then
+              echo "::error::RELEASE_SIGNING_PUBLIC_KEY in scripts/install-agent.sh does not match public key derived from secrets.APIS_RELEASE_SIGNING_KEY"
+              exit 1
+            fi
+          fi
+
+          openssl pkeyutl -sign -rawin -inkey "${KEY_FILE}" \
+            -in "${OUT_DIR}/SHA256SUMS" -out "${SIG_BIN}"
+          openssl base64 -A -in "${SIG_BIN}" > "${OUT_DIR}/SHA256SUMS.sig"
+          printf '\n' >> "${OUT_DIR}/SHA256SUMS.sig"
+
+          # End-to-end verification mirroring scripts/install-agent.sh exactly.
+          tr -d '\r\n' < "${OUT_DIR}/SHA256SUMS.sig" | openssl base64 -d -A > "${VERIFY_SIG_BIN}"
+          SIG_LEN="$(wc -c < "${VERIFY_SIG_BIN}" | tr -d '[:space:]')"
+          if [ "${SIG_LEN}" != "64" ]; then
+            echo "::error::Unexpected decoded Ed25519 signature length: ${SIG_LEN}"
+            exit 1
+          fi
+          printf '%s\n' '-----BEGIN PUBLIC KEY-----' "MCowBQYDK2VwAyEA${DERIVED_PUB_B64}" '-----END PUBLIC KEY-----' > "${VERIFY_PUB_PEM}"
+          openssl pkeyutl -verify -rawin -pubin -inkey "${VERIFY_PUB_PEM}" \
+            -sigfile "${VERIFY_SIG_BIN}" -in "${OUT_DIR}/SHA256SUMS"
+          echo "Verified ${OUT_DIR}/SHA256SUMS.sig with Ed25519 public key (${DERIVED_PUB_B64})."
+
       - name: Publish GitHub Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -120,10 +224,11 @@ jobs:
             dist/release/apis-agent-linux-arm64
             dist/release/install-agent.sh
             dist/release/SHA256SUMS
+            dist/release/SHA256SUMS.sig
 
   docker:
     name: Build & Push Multi-Arch Docker Image
-    needs: verify
+    needs: [verify, release]
     runs-on: ubuntu-latest
     permissions:
       contents: read

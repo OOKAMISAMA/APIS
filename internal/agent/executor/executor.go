@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/OOKAMISAMA/APIS/internal/guard/l3"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 )
 
@@ -343,6 +344,54 @@ func (e *Executor) Execute(ctx context.Context, req protocol.ExecReqPayload, rep
 		return done
 	}
 
+	// Local defense-in-depth AST guardrail (F-03 / P2-1): unconditionally reject
+	// L3 catastrophic red-line commands, shell AST parse failures, and NUL bytes
+	// strictly before creating OS pipes or spawning any subprocess.
+	if guardRes := l3.Inspect(req.Command); guardRes.Blocked() {
+		task.markProcDone()
+		var errMsg string
+		switch guardRes.Status {
+		case l3.StatusBlockedL3:
+			errMsg = fmt.Sprintf("executor: blocked by local L3 AST guard [%s]: %s",
+				guardRes.Match.RuleID, guardRes.Match.Reason)
+			e.cfg.Logger.Error("CRITICAL: blocked command by local L3 AST guard",
+				"severity", "CRITICAL",
+				"audit_event", "executor_l3_guard_blocked",
+				"task_id", taskID,
+				"rule_id", string(guardRes.Match.RuleID),
+				"reason", guardRes.Match.Reason,
+				"matched_command", guardRes.Match.MatchedCommand,
+			)
+		case l3.StatusParseError:
+			errMsg = fmt.Sprintf("executor: blocked command due to shell AST parse failure: %v",
+				guardRes.ParseErr)
+			e.cfg.Logger.Error("CRITICAL: blocked command due to shell AST parse failure",
+				"severity", "CRITICAL",
+				"audit_event", "executor_ast_parse_failed",
+				"task_id", taskID,
+				"err", guardRes.ParseErr,
+			)
+		default:
+			errMsg = "executor: blocked command containing illegal NUL byte or invalid AST status"
+			e.cfg.Logger.Error("CRITICAL: blocked invalid command before subprocess start",
+				"severity", "CRITICAL",
+				"audit_event", "executor_invalid_command_blocked",
+				"task_id", taskID,
+				"guard_status", string(guardRes.Status),
+			)
+		}
+
+		done := protocol.ExecDonePayload{
+			TaskID:     taskID,
+			ExitCode:   -1,
+			Status:     protocol.ExecStatusError,
+			DurationMS: e.elapsedMS(startedAt),
+			ErrorMsg:   errMsg,
+		}
+		e.emitDone(ctx, reporter, done)
+		return done
+	}
+
 	outR, outW, errR, errW, err := createPipes()
 	if err != nil {
 		task.markProcDone()
@@ -357,7 +406,7 @@ func (e *Executor) Execute(ctx context.Context, req protocol.ExecReqPayload, rep
 		return done
 	}
 
-	env := buildEnv(e.cfg.BaseEnv, req.Env)
+	env := buildEnv(e.cfg.BaseEnv, req.Env, e.cfg.Logger, taskID)
 	proc, err := e.startFn(e.cfg.Shell, e.cfg.ShellArgs, req.Command, env, outW, errW)
 	// Always close the parent's copies of pipe write ends right after Start
 	// so pipe readers receive EOF once the subprocess tree exits.

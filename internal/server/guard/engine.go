@@ -2,8 +2,9 @@ package guard
 
 import (
 	"fmt"
-	"strings"
 	"sync"
+
+	"github.com/OOKAMISAMA/APIS/internal/guard/l3"
 )
 
 var _ Evaluator = (*Engine)(nil)
@@ -57,55 +58,47 @@ func (e *Engine) BuiltinL1Rules() []RuleMeta {
 
 // BuiltinL3Rules returns read-only metadata for all built-in L3 red-line rules.
 func (e *Engine) BuiltinL3Rules() []RuleMeta {
-	return builtinL3RuleMetas()
+	src := l3.BuiltinRuleMetas()
+	out := make([]RuleMeta, 0, len(src))
+	for _, m := range src {
+		out = append(out, RuleMeta{
+			ID:           m.ID,
+			Level:        RiskLevelL3,
+			Command:      m.Command,
+			Description:  m.Description,
+			Configurable: false,
+		})
+	}
+	return out
 }
 
 // Evaluate parses command into a Bash AST using mvdan.cc/sh/v3/syntax and
 // returns its deterministic risk classification and matched reason.
 func (e *Engine) Evaluate(command string) Result {
-	// Step 0: Reject NUL bytes, while first checking whether stripping/truncating
-	// NUL bytes reveals an L3 catastrophic payload (prevents NUL downgrade).
-	if nulIdx := strings.IndexByte(command, 0); nulIdx >= 0 {
-		stripped := strings.ReplaceAll(command, "\x00", "")
-		if res, hit := checkL3Script(stripped, 0, ""); hit {
-			return res
+	ins := l3.Inspect(command)
+	switch ins.Status {
+	case l3.StatusBlockedL3:
+		return Result{
+			Level:          RiskLevelL3,
+			RuleID:         RuleID(ins.Match.RuleID),
+			Reason:         ins.Match.Reason,
+			MatchedCommand: ins.Match.MatchedCommand,
 		}
-		if nulIdx > 0 {
-			if res, hit := checkL3Script(command[:nulIdx], 0, ""); hit {
-				return res
-			}
-		}
+	case l3.StatusInvalidNUL:
 		return Result{
 			Level:  RiskLevelL2,
 			RuleID: RuleL2InvalidInput,
 			Reason: "命令包含非法 NUL 字节(\\x00)，降级为 L2 审批",
 		}
-	}
-
-	// Step 1: Parse statement-by-statement so leading valid statements are still
-	// inspected for L3 even if a trailing syntax error is present.
-	stmts, parseErr := parseStmts(command)
-
-	// Step 2: L3 catastrophic red-line scan (highest priority; never exempted).
-	if res, hit := checkL3Stmts(stmts, 0, ""); hit {
-		return res
-	}
-
-	// Step 3: Syntax error fail-closed (with error-recovering L3-only secondary
-	// scan so malformed tails like `rm -rf / && (` cannot downgrade L3 to L2).
-	if parseErr != nil {
-		recovered := parseRecoverStmts(command)
-		if res, hit := checkL3Stmts(recovered, 0, ""); hit {
-			return res
-		}
+	case l3.StatusParseError:
 		return Result{
 			Level:  RiskLevelL2,
 			RuleID: RuleL2ParseError,
-			Reason: fmt.Sprintf("Shell AST 语法解析失败（非法或混淆语法），降级为 L2 审批: %v", parseErr),
+			Reason: fmt.Sprintf("Shell AST 语法解析失败（非法或混淆语法），降级为 L2 审批: %v", ins.ParseErr),
 		}
 	}
 
-	if len(stmts) == 0 {
+	if len(ins.Stmts) == 0 {
 		return Result{
 			Level:  RiskLevelL2,
 			RuleID: RuleL2EmptyCommand,
@@ -115,7 +108,7 @@ func (e *Engine) Evaluate(command string) Result {
 
 	// Step 4 & 5: Strict L1 allowlist gate; any failure falls back to L2.
 	policy := e.currentPolicy()
-	return evaluateL1(stmts, policy)
+	return evaluateL1(ins.Stmts, policy)
 }
 
 func (e *Engine) currentPolicy() *policySnapshot {
