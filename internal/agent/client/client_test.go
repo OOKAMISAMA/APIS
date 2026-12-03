@@ -221,7 +221,10 @@ func TestBackoffProgressionAndJitterBounds(t *testing.T) {
 
 // performMockWSSMutualAuth performs a valid P1-1 server-side WSS handshake
 // (AUTH_HELLO -> AUTH_CHALLENGE -> AUTH_REQ -> AUTH_ACK) in unit tests.
-func performMockWSSMutualAuth(t *testing.T, ctx context.Context, conn *websocket.Conn, expectedNodeID, secret string) (protocol.AuthHelloPayload, bool) {
+// Optional beforeAck hooks run strictly after AUTH_REQ client_proof verification
+// and BEFORE AUTH_ACK is written to the socket, guaranteeing happens-before
+// visibility for assertions triggered by client OnModeChange/OnAuthSuccess.
+func performMockWSSMutualAuth(t *testing.T, ctx context.Context, conn *websocket.Conn, expectedNodeID, secret string, beforeAck ...func(protocol.AuthHelloPayload)) (protocol.AuthHelloPayload, bool) {
 	t.Helper()
 	_, helloRaw, err := conn.Read(ctx)
 	if err != nil {
@@ -278,6 +281,12 @@ func performMockWSSMutualAuth(t *testing.T, ctx context.Context, conn *websocket
 	if authReq.NodeID != hello.NodeID || !protocol.VerifyClientProof(key, hello.NodeID, hello.ClientNonce, serverNonce, serverTime, authReq.ClientProof) {
 		t.Errorf("AUTH_REQ client_proof verification failed for node %q", hello.NodeID)
 		return hello, false
+	}
+
+	for _, fn := range beforeAck {
+		if fn != nil {
+			fn(hello)
+		}
 	}
 
 	ackBytes := mustMarshalEnv(t, protocol.TypeAuthAck, protocol.AuthAckPayload{
@@ -348,7 +357,11 @@ func TestWSSConnectAuthHeartbeatAndExec(t *testing.T) {
 		ctx := r.Context()
 
 		// 1. Complete P1-1 mutual challenge-response handshake
-		hello, ok := performMockWSSMutualAuth(t, ctx, conn, "node-alpha", "sec-alpha")
+		hello, ok := performMockWSSMutualAuth(t, ctx, conn, "node-alpha", "sec-alpha", func(h protocol.AuthHelloPayload) {
+			if h.AgentMeta.ConnectMode == protocol.ConnectModeDirect {
+				authReceived.Add(1)
+			}
+		})
 		if !ok {
 			return
 		}
@@ -356,7 +369,6 @@ func TestWSSConnectAuthHeartbeatAndExec(t *testing.T) {
 			t.Errorf("unexpected AUTH_HELLO meta: %+v", hello.AgentMeta)
 			return
 		}
-		authReceived.Add(1)
 
 		// Send signed EXEC_REQ and EXEC_CANCEL from server
 		reqBytes := mustMarshalEnv(t, protocol.TypeExecReq, signTestExecReq(t, srvPriv, "node-alpha", protocol.ExecReqPayload{
@@ -1046,12 +1058,13 @@ func TestHTTPProxyDialerWiring(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		ctx := r.Context()
-		hello, ok := performMockWSSMutualAuth(t, ctx, conn, "node-http-proxy", "sec-proxy")
+		_, ok := performMockWSSMutualAuth(t, ctx, conn, "node-http-proxy", "sec-proxy", func(hello protocol.AuthHelloPayload) {
+			if hello.AgentMeta.ConnectMode == protocol.ConnectModeProxy {
+				targetAuthed.Add(1)
+			}
+		})
 		if !ok {
 			return
-		}
-		if hello.AgentMeta.ConnectMode == protocol.ConnectModeProxy {
-			targetAuthed.Add(1)
 		}
 		for {
 			_, frame, err := conn.Read(ctx)
@@ -1171,12 +1184,13 @@ func TestSOCKS5ProxyDialerWiring(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		ctx := r.Context()
-		hello, ok := performMockWSSMutualAuth(t, ctx, conn, "", "sec-socks")
+		_, ok := performMockWSSMutualAuth(t, ctx, conn, "", "sec-socks", func(hello protocol.AuthHelloPayload) {
+			if hello.AgentMeta.ConnectMode == protocol.ConnectModeProxy {
+				targetAuthed.Add(1)
+			}
+		})
 		if !ok {
 			return
-		}
-		if hello.AgentMeta.ConnectMode == protocol.ConnectModeProxy {
-			targetAuthed.Add(1)
 		}
 		for {
 			_, frame, err := conn.Read(ctx)
@@ -1379,18 +1393,18 @@ func TestRelayViaAddrPreservesSNIAndHost(t *testing.T) {
 		defer conn.CloseNow()
 		ctx := r.Context()
 
-		hello, ok := performMockWSSMutualAuth(t, ctx, conn, "node-db01", "sec-db01")
+		_, ok := performMockWSSMutualAuth(t, ctx, conn, "node-db01", "sec-db01", func(hello protocol.AuthHelloPayload) {
+			resultMu.Lock()
+			if r.TLS != nil {
+				gotSNI = r.TLS.ServerName
+			}
+			gotHost = r.Host
+			gotMeta = hello.AgentMeta
+			resultMu.Unlock()
+		})
 		if !ok {
 			return
 		}
-
-		resultMu.Lock()
-		if r.TLS != nil {
-			gotSNI = r.TLS.ServerName
-		}
-		gotHost = r.Host
-		gotMeta = hello.AgentMeta
-		resultMu.Unlock()
 
 		for {
 			_, frame, err := conn.Read(ctx)
