@@ -1,10 +1,143 @@
 package store
 
 import (
+	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 )
+
+// ProviderType identifies the configured LLM provider preset/mode.
+type ProviderType string
+
+const (
+	ProviderTypeOpenAI     ProviderType = "openai"
+	ProviderTypeClaude     ProviderType = "claude"
+	ProviderTypeGemini     ProviderType = "gemini"
+	ProviderTypeDeepSeek   ProviderType = "deepseek"
+	ProviderTypeOpenCodeGo ProviderType = "opencode_go"
+	ProviderTypeOllamaPro  ProviderType = "ollama_pro"
+	ProviderTypeCodex      ProviderType = "codex"
+)
+
+// IsValid reports whether p is one of the 7 supported provider types.
+func (p ProviderType) IsValid() bool {
+	switch p {
+	case ProviderTypeOpenAI,
+		ProviderTypeClaude,
+		ProviderTypeGemini,
+		ProviderTypeDeepSeek,
+		ProviderTypeOpenCodeGo,
+		ProviderTypeOllamaPro,
+		ProviderTypeCodex:
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultWireAPI returns the default wire protocol for the provider type.
+func (p ProviderType) DefaultWireAPI() WireAPI {
+	switch p {
+	case ProviderTypeClaude:
+		return WireAPIAnthropicMessages
+	case ProviderTypeGemini:
+		return WireAPIGeminiGenerate
+	case ProviderTypeOllamaPro:
+		return WireAPIOllamaChat
+	case ProviderTypeCodex:
+		return WireAPIOpenAIResponses
+	case ProviderTypeOpenAI, ProviderTypeDeepSeek, ProviderTypeOpenCodeGo:
+		return WireAPIOpenAIChat
+	default:
+		return ""
+	}
+}
+
+// SupportsWireAPI reports whether wire is allowed for this provider type.
+func (p ProviderType) SupportsWireAPI(wire WireAPI) bool {
+	switch p {
+	case ProviderTypeOpenAI:
+		return wire == WireAPIOpenAIChat || wire == WireAPIOpenAIResponses
+	case ProviderTypeClaude:
+		return wire == WireAPIAnthropicMessages
+	case ProviderTypeGemini:
+		return wire == WireAPIGeminiGenerate
+	case ProviderTypeDeepSeek:
+		return wire == WireAPIOpenAIChat
+	case ProviderTypeOpenCodeGo:
+		return wire == WireAPIOpenAIChat ||
+			wire == WireAPIOpenAIResponses ||
+			wire == WireAPIAnthropicMessages ||
+			wire == WireAPIGeminiGenerate
+	case ProviderTypeOllamaPro:
+		return wire == WireAPIOllamaChat || wire == WireAPIOpenAIChat
+	case ProviderTypeCodex:
+		return wire == WireAPIOpenAIResponses
+	default:
+		return false
+	}
+}
+
+// SupportsAuthType reports whether auth is allowed for this provider type.
+func (p ProviderType) SupportsAuthType(auth AuthType) bool {
+	switch p {
+	case ProviderTypeOpenAI, ProviderTypeOllamaPro:
+		return auth == AuthTypeAPIKey || auth == AuthTypeNone
+	case ProviderTypeClaude, ProviderTypeGemini, ProviderTypeDeepSeek, ProviderTypeOpenCodeGo:
+		return auth == AuthTypeAPIKey
+	case ProviderTypeCodex:
+		return auth == AuthTypeOAuthCodex
+	default:
+		return false
+	}
+}
+
+// WireAPI identifies the underlying wire protocol driver used to communicate with an LLM provider.
+type WireAPI string
+
+const (
+	WireAPIOpenAIChat        WireAPI = "openai_chat"
+	WireAPIOpenAIResponses   WireAPI = "openai_responses"
+	WireAPIAnthropicMessages WireAPI = "anthropic_messages"
+	WireAPIGeminiGenerate    WireAPI = "gemini_generate"
+	WireAPIOllamaChat        WireAPI = "ollama_chat"
+)
+
+// IsValid reports whether w is one of the 5 supported wire protocols.
+func (w WireAPI) IsValid() bool {
+	switch w {
+	case WireAPIOpenAIChat,
+		WireAPIOpenAIResponses,
+		WireAPIAnthropicMessages,
+		WireAPIGeminiGenerate,
+		WireAPIOllamaChat:
+		return true
+	default:
+		return false
+	}
+}
+
+// AuthType identifies the credential mechanism used to authenticate with an LLM provider.
+type AuthType string
+
+const (
+	AuthTypeAPIKey     AuthType = "api_key"
+	AuthTypeOAuthCodex AuthType = "oauth_codex"
+	AuthTypeNone       AuthType = "none"
+)
+
+// IsValid reports whether a is one of the supported authentication types.
+func (a AuthType) IsValid() bool {
+	switch a {
+	case AuthTypeAPIKey, AuthTypeOAuthCodex, AuthTypeNone:
+		return true
+	default:
+		return false
+	}
+}
 
 // NodeStatus represents the persisted availability state of a managed node.
 type NodeStatus string
@@ -96,6 +229,7 @@ type Message struct {
 	Role          MessageRole
 	Content       string
 	ToolCallsJSON string
+	BlocksJSON    string
 	CreatedAt     time.Time
 }
 
@@ -118,16 +252,87 @@ type CommandExecution struct {
 	CreatedAt       time.Time
 }
 
-// LLMProvider maps to the `llm_providers` table (encrypted OpenAI-compatible provider configs).
+// LLMProvider maps to the `llm_providers` table (multi-protocol encrypted provider configs).
 type LLMProvider struct {
-	ID              string
-	Name            string
-	BaseURL         string
-	APIKeyEncrypted string
-	ModelID         string
-	Temperature     float64
-	MaxToolSteps    int
-	IsDefault       bool
+	ID                   string
+	Name                 string
+	ProviderType         ProviderType
+	WireAPI              WireAPI
+	AuthType             AuthType
+	BaseURL              string
+	APIKeyEncrypted      string
+	OAuthTokensEncrypted string
+	OAuthAccountID       string
+	OAuthExpiresAt       *time.Time
+	ModelID              string
+	Temperature          float64
+	MaxToolSteps         int
+	ExtraConfigJSON      string
+	IsDefault            bool
+}
+
+// ApplyDefaults fills omitted multi-protocol fields with backwards-compatible defaults
+// without overwriting explicitly provided values.
+func (p *LLMProvider) ApplyDefaults() {
+	if p == nil {
+		return
+	}
+	if strings.TrimSpace(string(p.ProviderType)) == "" {
+		p.ProviderType = ProviderTypeOpenAI
+	}
+	if strings.TrimSpace(string(p.WireAPI)) == "" {
+		if def := p.ProviderType.DefaultWireAPI(); def != "" {
+			p.WireAPI = def
+		}
+	}
+	if strings.TrimSpace(string(p.AuthType)) == "" {
+		switch p.ProviderType {
+		case ProviderTypeCodex:
+			p.AuthType = AuthTypeOAuthCodex
+		case ProviderTypeOpenAI, ProviderTypeOllamaPro:
+			if strings.TrimSpace(p.APIKeyEncrypted) == "" {
+				p.AuthType = AuthTypeNone
+			} else {
+				p.AuthType = AuthTypeAPIKey
+			}
+		default:
+			p.AuthType = AuthTypeAPIKey
+		}
+	}
+	if strings.TrimSpace(p.ExtraConfigJSON) == "" {
+		p.ExtraConfigJSON = "{}"
+	}
+}
+
+// Validate checks that ProviderType, WireAPI, AuthType, their combinations,
+// and ExtraConfigJSON are valid according to APIS multi-protocol rules.
+func (p *LLMProvider) Validate() error {
+	if p == nil {
+		return fmt.Errorf("validate llm provider: nil provider: %w", ErrInvalidInput)
+	}
+	if !p.ProviderType.IsValid() {
+		return fmt.Errorf("validate llm provider: unsupported provider_type %q: %w", p.ProviderType, ErrInvalidInput)
+	}
+	if !p.WireAPI.IsValid() {
+		return fmt.Errorf("validate llm provider: unsupported wire_api %q: %w", p.WireAPI, ErrInvalidInput)
+	}
+	if !p.AuthType.IsValid() {
+		return fmt.Errorf("validate llm provider: unsupported auth_type %q: %w", p.AuthType, ErrInvalidInput)
+	}
+	if !p.ProviderType.SupportsWireAPI(p.WireAPI) {
+		return fmt.Errorf("validate llm provider: provider_type %q does not support wire_api %q: %w", p.ProviderType, p.WireAPI, ErrInvalidInput)
+	}
+	if !p.ProviderType.SupportsAuthType(p.AuthType) {
+		return fmt.Errorf("validate llm provider: provider_type %q does not support auth_type %q: %w", p.ProviderType, p.AuthType, ErrInvalidInput)
+	}
+	trimmedExtra := strings.TrimSpace(p.ExtraConfigJSON)
+	if trimmedExtra == "" {
+		return fmt.Errorf("validate llm provider: empty extra_config_json: %w", ErrInvalidInput)
+	}
+	if !strings.HasPrefix(trimmedExtra, "{") || !json.Valid([]byte(trimmedExtra)) {
+		return fmt.Errorf("validate llm provider: extra_config_json must be a valid JSON object: %w", ErrInvalidInput)
+	}
+	return nil
 }
 
 // Setting maps to the `settings` table (key-value JSON configuration).

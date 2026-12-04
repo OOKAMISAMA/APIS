@@ -65,6 +65,7 @@ type LLMProviderRepository interface {
 	GetDefault(ctx context.Context) (*LLMProvider, error)
 	List(ctx context.Context) ([]*LLMProvider, error)
 	Update(ctx context.Context, provider *LLMProvider) error
+	UpdateOAuthTokens(ctx context.Context, id, tokensEncrypted, accountID string, expiresAt *time.Time) error
 	SetDefault(ctx context.Context, id string) error
 	Delete(ctx context.Context, id string) error
 }

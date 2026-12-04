@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -642,5 +643,503 @@ func TestSQLiteConcurrentReadWrite(t *testing.T) {
 
 	for err := range errCh {
 		t.Errorf("concurrent store error: %v", err)
+	}
+}
+
+func TestMigration001To002UpgradeAndBackfill(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v1.db")
+
+	// 1. Construct a genuine v1 (001_init_schema only) SQLite database before opening via OpenSQLite.
+	rawDB, err := sql.Open("sqlite", buildSQLiteDSN(dbPath))
+	if err != nil {
+		t.Fatalf("sql.Open legacy db: %v", err)
+	}
+	rawDB.SetMaxOpenConns(1)
+
+	if _, err := rawDB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			name       TEXT NOT NULL,
+			applied_at INTEGER NOT NULL
+		);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+
+	m1 := schemaMigrations[0]
+	if m1.version != 1 {
+		_ = rawDB.Close()
+		t.Fatalf("expected migration 0 to be version 1, got %d", m1.version)
+	}
+	for i, stmt := range m1.stmts {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("exec v1 stmt %d: %v", i, err)
+		}
+	}
+	nowMS := time.Now().UTC().UnixMilli()
+	if _, err := rawDB.ExecContext(
+		ctx,
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+		m1.version, m1.name, nowMS,
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("record v1 migration: %v", err)
+	}
+
+	// Seed two legacy llm_providers: one with API key, one without API key (e.g. legacy local Ollama).
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO llm_providers (id, name, base_url, api_key_encrypted, model_id, temperature, max_tool_steps, is_default)
+		VALUES
+			('legacy_with_key', 'Legacy OpenAI', 'https://api.openai.com/v1', 'v1:legacy-encrypted-key', 'gpt-4o', 0.1, 15, 1),
+			('legacy_no_key', 'Legacy Local Ollama', 'http://127.0.0.1:11434/v1', '', 'llama3.3', 0.2, 10, 0);
+	`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy providers: %v", err)
+	}
+
+	// Seed a legacy session referencing legacy_with_key and a legacy message (without blocks_json).
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO sessions (id, title, llm_provider_id, auto_mode_until, created_at, updated_at)
+		VALUES ('legacy_sess', 'Legacy Session', 'legacy_with_key', NULL, ?, ?);
+	`, nowMS, nowMS); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy session: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO messages (id, session_id, role, content, tool_calls_json, created_at)
+		VALUES ('legacy_msg', 'legacy_sess', 'assistant', 'legacy reply', '[]', ?);
+	`, nowMS); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy message: %v", err)
+	}
+
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw legacy db: %v", err)
+	}
+
+	// 2. Open with OpenSQLite, which must upgrade 001 -> 002 transactionally.
+	s, err := OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite upgrade 001->002 failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("Close() error: %v", err)
+		}
+	})
+
+	// Re-running Migrate must be completely idempotent.
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("idempotent Migrate() failed: %v", err)
+	}
+
+	var migCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM schema_migrations WHERE version IN (1, 2)`).Scan(&migCount); err != nil {
+		t.Fatalf("query schema_migrations: %v", err)
+	}
+	if migCount != 2 {
+		t.Fatalf("schema_migrations count = %d, want 2", migCount)
+	}
+
+	// Verify legacy provider WITH key.
+	withKey, err := s.LLMProviders().GetByID(ctx, "legacy_with_key")
+	if err != nil {
+		t.Fatalf("GetByID(legacy_with_key): %v", err)
+	}
+	if withKey.ProviderType != ProviderTypeOpenAI ||
+		withKey.WireAPI != WireAPIOpenAIChat ||
+		withKey.AuthType != AuthTypeAPIKey ||
+		withKey.ExtraConfigJSON != "{}" ||
+		withKey.OAuthTokensEncrypted != "" ||
+		withKey.OAuthAccountID != "" ||
+		withKey.OAuthExpiresAt != nil ||
+		!withKey.IsDefault {
+		t.Fatalf("unexpected migrated legacy_with_key: %+v", withKey)
+	}
+
+	// Verify legacy provider WITHOUT key was backfilled to auth_type='none'.
+	noKey, err := s.LLMProviders().GetByID(ctx, "legacy_no_key")
+	if err != nil {
+		t.Fatalf("GetByID(legacy_no_key): %v", err)
+	}
+	if noKey.ProviderType != ProviderTypeOpenAI ||
+		noKey.WireAPI != WireAPIOpenAIChat ||
+		noKey.AuthType != AuthTypeNone ||
+		noKey.ExtraConfigJSON != "{}" ||
+		noKey.APIKeyEncrypted != "" {
+		t.Fatalf("unexpected migrated legacy_no_key: %+v", noKey)
+	}
+
+	// Verify legacy message has empty blocks_json.
+	legacyMsg, err := s.Messages().GetByID(ctx, "legacy_msg")
+	if err != nil {
+		t.Fatalf("GetByID(legacy_msg): %v", err)
+	}
+	if legacyMsg.Content != "legacy reply" || legacyMsg.BlocksJSON != "" {
+		t.Fatalf("unexpected migrated legacy_msg: %+v", legacyMsg)
+	}
+
+	// Verify foreign key sessions.llm_provider_id survived ALTER TABLE intact.
+	if err := s.LLMProviders().Delete(ctx, "legacy_with_key"); err != nil {
+		t.Fatalf("Delete(legacy_with_key): %v", err)
+	}
+	sess, err := s.Sessions().GetByID(ctx, "legacy_sess")
+	if err != nil {
+		t.Fatalf("GetByID(legacy_sess): %v", err)
+	}
+	if sess.LLMProviderID != nil {
+		t.Fatalf("expected session.LLMProviderID to be SET NULL after provider delete, got %q", *sess.LLMProviderID)
+	}
+
+	// Verify SQLite has only non-empty CHECK (no hard enum CHECK) so future provider types are not blocked at DB layer.
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO llm_providers (id, name, provider_type, wire_api, auth_type, base_url, api_key_encrypted, model_id)
+		VALUES ('future_p', 'Future Bedrock', 'bedrock', 'bedrock_converse', 'iam_role', 'https://bedrock.example.com', '', 'claude-future')
+	`); err != nil {
+		t.Fatalf("expected SQLite schema to allow future enum values without hard CHECK, got: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO llm_providers (id, name, provider_type, wire_api, auth_type, base_url, api_key_encrypted, model_id)
+		VALUES ('empty_pt', 'Bad', '   ', 'openai_chat', 'api_key', 'https://api.openai.com/v1', 'v1:x', 'gpt-4o')
+	`); err == nil {
+		t.Fatalf("expected SQLite non-empty CHECK constraint to reject whitespace provider_type")
+	}
+}
+
+func TestLLMProviderMultiProtocolCRUDAndDefaults(t *testing.T) {
+	ctx := context.Background()
+	s := openTestSQLite(t)
+
+	exp := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	allSeven := []*LLMProvider{
+		{
+			ID:              "p_openai",
+			Name:            "OpenAI Responses",
+			ProviderType:    ProviderTypeOpenAI,
+			WireAPI:         WireAPIOpenAIResponses,
+			AuthType:        AuthTypeAPIKey,
+			BaseURL:         "https://api.openai.com/v1",
+			APIKeyEncrypted: "v1:openai-key",
+			ModelID:         "gpt-5.4",
+			Temperature:     0.1,
+			MaxToolSteps:    15,
+			ExtraConfigJSON: `{"thinking_level":"medium","reasoning_summary":"auto"}`,
+			IsDefault:       true,
+		},
+		{
+			ID:              "p_claude",
+			Name:            "Anthropic Claude",
+			ProviderType:    ProviderTypeClaude,
+			WireAPI:         WireAPIAnthropicMessages,
+			AuthType:        AuthTypeAPIKey,
+			BaseURL:         "https://api.anthropic.com",
+			APIKeyEncrypted: "v1:claude-key",
+			ModelID:         "claude-sonnet-4-6",
+			Temperature:     0.1,
+			MaxToolSteps:    15,
+			ExtraConfigJSON: `{"max_tokens":8192,"prompt_caching":true}`,
+		},
+		{
+			ID:              "p_gemini",
+			Name:            "Google Gemini",
+			ProviderType:    ProviderTypeGemini,
+			WireAPI:         WireAPIGeminiGenerate,
+			AuthType:        AuthTypeAPIKey,
+			BaseURL:         "https://generativelanguage.googleapis.com/v1beta",
+			APIKeyEncrypted: "v1:gemini-key",
+			ModelID:         "gemini-2.5-pro",
+			Temperature:     0.1,
+			MaxToolSteps:    15,
+			ExtraConfigJSON: `{"thinking_budget":4096}`,
+		},
+		{
+			ID:              "p_deepseek",
+			Name:            "DeepSeek",
+			ProviderType:    ProviderTypeDeepSeek,
+			WireAPI:         WireAPIOpenAIChat,
+			AuthType:        AuthTypeAPIKey,
+			BaseURL:         "https://api.deepseek.com",
+			APIKeyEncrypted: "v1:deepseek-key",
+			ModelID:         "deepseek-reasoner",
+			Temperature:     0.1,
+			MaxToolSteps:    15,
+			ExtraConfigJSON: `{"thinking_level":"high"}`,
+		},
+		{
+			ID:              "p_opencode",
+			Name:            "OpenCode Go",
+			ProviderType:    ProviderTypeOpenCodeGo,
+			WireAPI:         WireAPIAnthropicMessages,
+			AuthType:        AuthTypeAPIKey,
+			BaseURL:         "https://opencode.ai/zen/go/anthropic",
+			APIKeyEncrypted: "v1:opencode-key",
+			ModelID:         "claude-sonnet-4-6",
+			Temperature:     0.1,
+			MaxToolSteps:    15,
+			ExtraConfigJSON: `{}`,
+		},
+		{
+			ID:              "p_ollama",
+			Name:            "Ollama Local",
+			ProviderType:    ProviderTypeOllamaPro,
+			WireAPI:         WireAPIOllamaChat,
+			AuthType:        AuthTypeNone,
+			BaseURL:         "http://127.0.0.1:11434",
+			APIKeyEncrypted: "",
+			ModelID:         "qwen3-coder",
+			Temperature:     0.1,
+			MaxToolSteps:    15,
+			ExtraConfigJSON: `{"num_ctx":32768}`,
+		},
+		{
+			ID:                   "p_codex",
+			Name:                 "OpenAI Codex",
+			ProviderType:         ProviderTypeCodex,
+			WireAPI:              WireAPIOpenAIResponses,
+			AuthType:             AuthTypeOAuthCodex,
+			BaseURL:              "https://chatgpt.com/backend-api",
+			OAuthTokensEncrypted: "v1:codex-oauth-json",
+			OAuthAccountID:       "acct_1234567890abcdef",
+			OAuthExpiresAt:       &exp,
+			ModelID:              "gpt-5.4",
+			Temperature:          0.1,
+			MaxToolSteps:         15,
+			ExtraConfigJSON:      `{"thinking_level":"low"}`,
+		},
+	}
+
+	for _, want := range allSeven {
+		if err := s.LLMProviders().Create(ctx, want); err != nil {
+			t.Fatalf("Create(%s) error: %v", want.ID, err)
+		}
+		got, err := s.LLMProviders().GetByID(ctx, want.ID)
+		if err != nil {
+			t.Fatalf("GetByID(%s) error: %v", want.ID, err)
+		}
+		if got.ProviderType != want.ProviderType ||
+			got.WireAPI != want.WireAPI ||
+			got.AuthType != want.AuthType ||
+			got.OAuthTokensEncrypted != want.OAuthTokensEncrypted ||
+			got.OAuthAccountID != want.OAuthAccountID ||
+			got.ExtraConfigJSON != want.ExtraConfigJSON {
+			t.Fatalf("provider %s mismatch:\ngot:  %+v\nwant: %+v", want.ID, got, want)
+		}
+		if (got.OAuthExpiresAt == nil) != (want.OAuthExpiresAt == nil) ||
+			(got.OAuthExpiresAt != nil && !got.OAuthExpiresAt.Equal(*want.OAuthExpiresAt)) {
+			t.Fatalf("provider %s OAuthExpiresAt = %v, want %v", want.ID, got.OAuthExpiresAt, want.OAuthExpiresAt)
+		}
+	}
+
+	// Legacy callers omitting new fields must get automatic defaults.
+	legacyWithKey := &LLMProvider{
+		ID:              "p_legacy_key",
+		Name:            "Legacy With Key",
+		BaseURL:         "https://api.openai.com/v1",
+		APIKeyEncrypted: "v1:abc",
+		ModelID:         "gpt-4o",
+		Temperature:     0.1,
+		MaxToolSteps:    15,
+	}
+	if err := s.LLMProviders().Create(ctx, legacyWithKey); err != nil {
+		t.Fatalf("Create(legacyWithKey) error: %v", err)
+	}
+	if legacyWithKey.ProviderType != ProviderTypeOpenAI ||
+		legacyWithKey.WireAPI != WireAPIOpenAIChat ||
+		legacyWithKey.AuthType != AuthTypeAPIKey ||
+		legacyWithKey.ExtraConfigJSON != "{}" {
+		t.Fatalf("unexpected defaults for legacyWithKey: %+v", legacyWithKey)
+	}
+
+	legacyNoKey := &LLMProvider{
+		ID:           "p_legacy_nokey",
+		Name:         "Legacy No Key",
+		BaseURL:      "http://127.0.0.1:11434/v1",
+		ModelID:      "llama3",
+		Temperature:  0.1,
+		MaxToolSteps: 15,
+	}
+	if err := s.LLMProviders().Create(ctx, legacyNoKey); err != nil {
+		t.Fatalf("Create(legacyNoKey) error: %v", err)
+	}
+	if legacyNoKey.ProviderType != ProviderTypeOpenAI ||
+		legacyNoKey.WireAPI != WireAPIOpenAIChat ||
+		legacyNoKey.AuthType != AuthTypeNone ||
+		legacyNoKey.ExtraConfigJSON != "{}" {
+		t.Fatalf("unexpected defaults for legacyNoKey: %+v", legacyNoKey)
+	}
+
+	// Go-layer validation must reject invalid enum values and invalid combinations.
+	invalidCases := []struct {
+		name string
+		p    *LLMProvider
+	}{
+		{
+			name: "unknown provider type",
+			p: &LLMProvider{
+				ID: "bad_pt", Name: "Bad", ProviderType: "unknown", BaseURL: "https://example.com", ModelID: "m",
+			},
+		},
+		{
+			name: "incompatible wire api for codex",
+			p: &LLMProvider{
+				ID: "bad_wire", Name: "Bad", ProviderType: ProviderTypeCodex, WireAPI: WireAPIOpenAIChat, AuthType: AuthTypeOAuthCodex, BaseURL: "https://chatgpt.com/backend-api", ModelID: "gpt-5.4",
+			},
+		},
+		{
+			name: "incompatible auth type for claude",
+			p: &LLMProvider{
+				ID: "bad_auth", Name: "Bad", ProviderType: ProviderTypeClaude, WireAPI: WireAPIAnthropicMessages, AuthType: AuthTypeNone, BaseURL: "https://api.anthropic.com", ModelID: "claude-sonnet-4-6",
+			},
+		},
+		{
+			name: "invalid extra_config_json",
+			p: &LLMProvider{
+				ID: "bad_extra", Name: "Bad", ProviderType: ProviderTypeOpenAI, BaseURL: "https://api.openai.com/v1", ModelID: "gpt-4o", ExtraConfigJSON: "not-json",
+			},
+		},
+	}
+	for _, tc := range invalidCases {
+		if err := s.LLMProviders().Create(ctx, tc.p); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("%s: Create() err = %v, want ErrInvalidInput", tc.name, err)
+		}
+	}
+}
+
+func TestLLMProviderUpdateOAuthTokensAtomic(t *testing.T) {
+	ctx := context.Background()
+	s := openTestSQLite(t)
+
+	initialExp := time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
+	if err := s.LLMProviders().Create(ctx, &LLMProvider{
+		ID:                   "p_codex_atomic",
+		Name:                 "Codex Prod",
+		ProviderType:         ProviderTypeCodex,
+		WireAPI:              WireAPIOpenAIResponses,
+		AuthType:             AuthTypeOAuthCodex,
+		BaseURL:              "https://chatgpt.com/backend-api",
+		APIKeyEncrypted:      "",
+		OAuthTokensEncrypted: "v1:initial-oauth-blob",
+		OAuthAccountID:       "acct_initial_0001",
+		OAuthExpiresAt:       &initialExp,
+		ModelID:              "gpt-5.4",
+		Temperature:          0.3,
+		MaxToolSteps:         25,
+		ExtraConfigJSON:      `{"thinking_level":"medium"}`,
+		IsDefault:            true,
+	}); err != nil {
+		t.Fatalf("Create(p_codex_atomic): %v", err)
+	}
+
+	// Atomically update OAuth tokens only; all other columns must remain untouched.
+	refreshedExp := initialExp.Add(2 * time.Hour)
+	if err := s.LLMProviders().UpdateOAuthTokens(ctx, "p_codex_atomic", "v1:refreshed-oauth-blob", "acct_refreshed_0002", &refreshedExp); err != nil {
+		t.Fatalf("UpdateOAuthTokens(): %v", err)
+	}
+
+	got, err := s.LLMProviders().GetByID(ctx, "p_codex_atomic")
+	if err != nil {
+		t.Fatalf("GetByID(): %v", err)
+	}
+	if got.OAuthTokensEncrypted != "v1:refreshed-oauth-blob" ||
+		got.OAuthAccountID != "acct_refreshed_0002" ||
+		got.OAuthExpiresAt == nil || !got.OAuthExpiresAt.Equal(refreshedExp) {
+		t.Fatalf("OAuth fields not updated as expected: %+v", got)
+	}
+	if got.Name != "Codex Prod" ||
+		got.ProviderType != ProviderTypeCodex ||
+		got.WireAPI != WireAPIOpenAIResponses ||
+		got.AuthType != AuthTypeOAuthCodex ||
+		got.BaseURL != "https://chatgpt.com/backend-api" ||
+		got.ModelID != "gpt-5.4" ||
+		got.Temperature != 0.3 ||
+		got.MaxToolSteps != 25 ||
+		got.ExtraConfigJSON != `{"thinking_level":"medium"}` ||
+		!got.IsDefault {
+		t.Fatalf("non-OAuth fields were unexpectedly modified: %+v", got)
+	}
+
+	// Clearing OAuth tokens via UpdateOAuthTokens("", "", nil) must work.
+	if err := s.LLMProviders().UpdateOAuthTokens(ctx, "p_codex_atomic", "", "", nil); err != nil {
+		t.Fatalf("UpdateOAuthTokens(clear): %v", err)
+	}
+	cleared, err := s.LLMProviders().GetByID(ctx, "p_codex_atomic")
+	if err != nil {
+		t.Fatalf("GetByID(cleared): %v", err)
+	}
+	if cleared.OAuthTokensEncrypted != "" || cleared.OAuthAccountID != "" || cleared.OAuthExpiresAt != nil {
+		t.Fatalf("expected cleared OAuth fields, got: %+v", cleared)
+	}
+
+	if err := s.LLMProviders().UpdateOAuthTokens(ctx, "missing_id", "v1:x", "acct", &refreshedExp); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateOAuthTokens(missing) err = %v, want ErrNotFound", err)
+	}
+	if err := s.LLMProviders().UpdateOAuthTokens(ctx, "", "v1:x", "acct", &refreshedExp); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateOAuthTokens(empty id) err = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestMessageBlocksJSONReadWriteAndLegacyCompat(t *testing.T) {
+	ctx := context.Background()
+	s := openTestSQLite(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	if err := s.Sessions().Create(ctx, &Session{
+		ID:        "sess_blocks",
+		Title:     "Blocks Test",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	blocksPayload := `{"origin":{"provider_type":"claude","wire_api":"anthropic_messages","model_id":"claude-sonnet-4-6"},"blocks":[{"type":"thinking","thinking":"checking disk","thinking_signature":"sig_123"},{"type":"text","text":"Running df -h"}]}`
+
+	if err := s.Messages().Create(ctx, &Message{
+		ID:            "msg_with_blocks",
+		SessionID:     "sess_blocks",
+		Role:          RoleAssistant,
+		Content:       "Running df -h",
+		ToolCallsJSON: "[]",
+		BlocksJSON:    blocksPayload,
+		CreatedAt:     now,
+	}); err != nil {
+		t.Fatalf("create msg_with_blocks: %v", err)
+	}
+
+	// Message with empty BlocksJSON must round-trip as "" (legacy fallback signal).
+	if err := s.Messages().Create(ctx, &Message{
+		ID:        "msg_without_blocks",
+		SessionID: "sess_blocks",
+		Role:      RoleUser,
+		Content:   "check disk usage",
+		CreatedAt: now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("create msg_without_blocks: %v", err)
+	}
+
+	got1, err := s.Messages().GetByID(ctx, "msg_with_blocks")
+	if err != nil {
+		t.Fatalf("GetByID(msg_with_blocks): %v", err)
+	}
+	if got1.BlocksJSON != blocksPayload {
+		t.Fatalf("got1.BlocksJSON = %q, want %q", got1.BlocksJSON, blocksPayload)
+	}
+
+	got2, err := s.Messages().GetByID(ctx, "msg_without_blocks")
+	if err != nil {
+		t.Fatalf("GetByID(msg_without_blocks): %v", err)
+	}
+	if got2.BlocksJSON != "" {
+		t.Fatalf("got2.BlocksJSON = %q, want empty string", got2.BlocksJSON)
+	}
+
+	list, err := s.Messages().ListBySession(ctx, "sess_blocks")
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListBySession() = %d, err=%v", len(list), err)
+	}
+	if list[0].BlocksJSON != blocksPayload || list[1].BlocksJSON != "" {
+		t.Fatalf("unexpected ListBySession BlocksJSON: [0]=%q [1]=%q", list[0].BlocksJSON, list[1].BlocksJSON)
 	}
 }

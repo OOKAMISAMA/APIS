@@ -100,6 +100,21 @@ var schemaMigrations = []migration{
 			);`,
 		},
 	},
+	{
+		version: 2,
+		name:    "002_llm_providers_multi_protocol",
+		stmts: []string{
+			`ALTER TABLE llm_providers ADD COLUMN provider_type TEXT NOT NULL DEFAULT 'openai' CHECK (length(trim(provider_type)) > 0);`,
+			`ALTER TABLE llm_providers ADD COLUMN wire_api TEXT NOT NULL DEFAULT 'openai_chat' CHECK (length(trim(wire_api)) > 0);`,
+			`ALTER TABLE llm_providers ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'api_key' CHECK (length(trim(auth_type)) > 0);`,
+			`ALTER TABLE llm_providers ADD COLUMN oauth_tokens_encrypted TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE llm_providers ADD COLUMN oauth_account_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE llm_providers ADD COLUMN oauth_expires_at INTEGER;`,
+			`ALTER TABLE llm_providers ADD COLUMN extra_config_json TEXT NOT NULL DEFAULT '{}';`,
+			`UPDATE llm_providers SET auth_type = 'none' WHERE TRIM(api_key_encrypted) = '' AND auth_type = 'api_key';`,
+			`ALTER TABLE messages ADD COLUMN blocks_json TEXT NOT NULL DEFAULT '';`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

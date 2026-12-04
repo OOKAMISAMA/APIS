@@ -555,13 +555,14 @@ func (r *sqliteMessageRepo) Create(ctx context.Context, msg *Message) error {
 	}
 	_, err := r.store.db.ExecContext(
 		ctx,
-		`INSERT INTO messages (id, session_id, role, content, tool_calls_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO messages (id, session_id, role, content, tool_calls_json, blocks_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID,
 		msg.SessionID,
 		string(msg.Role),
 		msg.Content,
 		defaultIfEmpty(msg.ToolCallsJSON, "[]"),
+		msg.BlocksJSON,
 		timeOrNowMillis(msg.CreatedAt),
 	)
 	if err != nil {
@@ -576,7 +577,7 @@ func scanMessage(scanner rowScanner) (*Message, error) {
 		role      string
 		createdAt int64
 	)
-	err := scanner.Scan(&m.ID, &m.SessionID, &role, &m.Content, &m.ToolCallsJSON, &createdAt)
+	err := scanner.Scan(&m.ID, &m.SessionID, &role, &m.Content, &m.ToolCallsJSON, &m.BlocksJSON, &createdAt)
 	if err != nil {
 		return nil, err
 	}
@@ -588,7 +589,7 @@ func scanMessage(scanner rowScanner) (*Message, error) {
 func (r *sqliteMessageRepo) GetByID(ctx context.Context, id string) (*Message, error) {
 	row := r.store.db.QueryRowContext(
 		ctx,
-		`SELECT id, session_id, role, content, tool_calls_json, created_at FROM messages WHERE id = ?`,
+		`SELECT id, session_id, role, content, tool_calls_json, blocks_json, created_at FROM messages WHERE id = ?`,
 		id,
 	)
 	msg, err := scanMessage(row)
@@ -601,7 +602,7 @@ func (r *sqliteMessageRepo) GetByID(ctx context.Context, id string) (*Message, e
 func (r *sqliteMessageRepo) ListBySession(ctx context.Context, sessionID string) ([]*Message, error) {
 	rows, err := r.store.db.QueryContext(
 		ctx,
-		`SELECT id, session_id, role, content, tool_calls_json, created_at
+		`SELECT id, session_id, role, content, tool_calls_json, blocks_json, created_at
 		FROM messages WHERE session_id = ? ORDER BY created_at ASC, id ASC`,
 		sessionID,
 	)
@@ -870,8 +871,14 @@ func (r *sqliteLLMProviderRepo) Create(ctx context.Context, provider *LLMProvide
 		return fmt.Errorf("create llm provider: %w", ErrInvalidInput)
 	}
 
-	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if provider.IsDefault {
+	normalized := *provider
+	normalized.ApplyDefaults()
+	if err := normalized.Validate(); err != nil {
+		return fmt.Errorf("create llm provider: %w", err)
+	}
+
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if normalized.IsDefault {
 			if _, err := tx.ExecContext(ctx, `UPDATE llm_providers SET is_default = 0 WHERE is_default = 1`); err != nil {
 				return fmt.Errorf("clear default llm provider: %w", err)
 			}
@@ -880,47 +887,83 @@ func (r *sqliteLLMProviderRepo) Create(ctx context.Context, provider *LLMProvide
 		_, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO llm_providers (
-				id, name, base_url, api_key_encrypted, model_id, temperature, max_tool_steps, is_default
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			provider.ID,
-			provider.Name,
-			provider.BaseURL,
-			provider.APIKeyEncrypted,
-			provider.ModelID,
-			provider.Temperature,
-			provider.MaxToolSteps,
-			boolToSQL(provider.IsDefault),
+				id, name, provider_type, wire_api, auth_type, base_url, api_key_encrypted,
+				oauth_tokens_encrypted, oauth_account_id, oauth_expires_at,
+				model_id, temperature, max_tool_steps, extra_config_json, is_default
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			normalized.ID,
+			normalized.Name,
+			string(normalized.ProviderType),
+			string(normalized.WireAPI),
+			string(normalized.AuthType),
+			normalized.BaseURL,
+			normalized.APIKeyEncrypted,
+			normalized.OAuthTokensEncrypted,
+			normalized.OAuthAccountID,
+			nullableTimeToSQL(normalized.OAuthExpiresAt),
+			normalized.ModelID,
+			normalized.Temperature,
+			normalized.MaxToolSteps,
+			normalized.ExtraConfigJSON,
+			boolToSQL(normalized.IsDefault),
 		)
 		if err != nil {
 			return mapSQLiteErr("create llm provider", err)
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	provider.ProviderType = normalized.ProviderType
+	provider.WireAPI = normalized.WireAPI
+	provider.AuthType = normalized.AuthType
+	provider.ExtraConfigJSON = normalized.ExtraConfigJSON
+	return nil
 }
 
 func scanLLMProvider(scanner rowScanner) (*LLMProvider, error) {
 	var (
-		p         LLMProvider
-		isDefault int
+		p              LLMProvider
+		providerType   string
+		wireAPI        string
+		authType       string
+		oauthExpiresAt sql.NullInt64
+		isDefault      int
 	)
 	err := scanner.Scan(
 		&p.ID,
 		&p.Name,
+		&providerType,
+		&wireAPI,
+		&authType,
 		&p.BaseURL,
 		&p.APIKeyEncrypted,
+		&p.OAuthTokensEncrypted,
+		&p.OAuthAccountID,
+		&oauthExpiresAt,
 		&p.ModelID,
 		&p.Temperature,
 		&p.MaxToolSteps,
+		&p.ExtraConfigJSON,
 		&isDefault,
 	)
 	if err != nil {
 		return nil, err
 	}
+	p.ProviderType = ProviderType(providerType)
+	p.WireAPI = WireAPI(wireAPI)
+	p.AuthType = AuthType(authType)
+	p.OAuthExpiresAt = nullableTimeFromSQL(oauthExpiresAt)
 	p.IsDefault = isDefault != 0
 	return &p, nil
 }
 
-const llmProviderSelectColumns = `id, name, base_url, api_key_encrypted, model_id, temperature, max_tool_steps, is_default`
+const llmProviderSelectColumns = `
+	id, name, provider_type, wire_api, auth_type, base_url, api_key_encrypted,
+	oauth_tokens_encrypted, oauth_account_id, oauth_expires_at,
+	model_id, temperature, max_tool_steps, extra_config_json, is_default`
 
 func (r *sqliteLLMProviderRepo) GetByID(ctx context.Context, id string) (*LLMProvider, error) {
 	row := r.store.db.QueryRowContext(
@@ -976,9 +1019,15 @@ func (r *sqliteLLMProviderRepo) Update(ctx context.Context, provider *LLMProvide
 		return fmt.Errorf("update llm provider: %w", ErrInvalidInput)
 	}
 
-	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if provider.IsDefault {
-			if _, err := tx.ExecContext(ctx, `UPDATE llm_providers SET is_default = 0 WHERE is_default = 1 AND id != ?`, provider.ID); err != nil {
+	normalized := *provider
+	normalized.ApplyDefaults()
+	if err := normalized.Validate(); err != nil {
+		return fmt.Errorf("update llm provider: %w", err)
+	}
+
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if normalized.IsDefault {
+			if _, err := tx.ExecContext(ctx, `UPDATE llm_providers SET is_default = 0 WHERE is_default = 1 AND id != ?`, normalized.ID); err != nil {
 				return fmt.Errorf("clear previous default llm provider: %w", err)
 			}
 		}
@@ -986,23 +1035,62 @@ func (r *sqliteLLMProviderRepo) Update(ctx context.Context, provider *LLMProvide
 		res, err := tx.ExecContext(
 			ctx,
 			`UPDATE llm_providers SET
-				name = ?, base_url = ?, api_key_encrypted = ?, model_id = ?,
-				temperature = ?, max_tool_steps = ?, is_default = ?
+				name = ?, provider_type = ?, wire_api = ?, auth_type = ?,
+				base_url = ?, api_key_encrypted = ?,
+				oauth_tokens_encrypted = ?, oauth_account_id = ?, oauth_expires_at = ?,
+				model_id = ?, temperature = ?, max_tool_steps = ?, extra_config_json = ?, is_default = ?
 			WHERE id = ?`,
-			provider.Name,
-			provider.BaseURL,
-			provider.APIKeyEncrypted,
-			provider.ModelID,
-			provider.Temperature,
-			provider.MaxToolSteps,
-			boolToSQL(provider.IsDefault),
-			provider.ID,
+			normalized.Name,
+			string(normalized.ProviderType),
+			string(normalized.WireAPI),
+			string(normalized.AuthType),
+			normalized.BaseURL,
+			normalized.APIKeyEncrypted,
+			normalized.OAuthTokensEncrypted,
+			normalized.OAuthAccountID,
+			nullableTimeToSQL(normalized.OAuthExpiresAt),
+			normalized.ModelID,
+			normalized.Temperature,
+			normalized.MaxToolSteps,
+			normalized.ExtraConfigJSON,
+			boolToSQL(normalized.IsDefault),
+			normalized.ID,
 		)
 		if err != nil {
 			return mapSQLiteErr("update llm provider", err)
 		}
 		return ensureRowsAffected(res, "update llm provider")
 	})
+	if err != nil {
+		return err
+	}
+
+	provider.ProviderType = normalized.ProviderType
+	provider.WireAPI = normalized.WireAPI
+	provider.AuthType = normalized.AuthType
+	provider.ExtraConfigJSON = normalized.ExtraConfigJSON
+	return nil
+}
+
+func (r *sqliteLLMProviderRepo) UpdateOAuthTokens(ctx context.Context, id, tokensEncrypted, accountID string, expiresAt *time.Time) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("update llm provider oauth tokens: %w", ErrInvalidInput)
+	}
+
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE llm_providers SET
+			oauth_tokens_encrypted = ?, oauth_account_id = ?, oauth_expires_at = ?
+		WHERE id = ?`,
+		tokensEncrypted,
+		accountID,
+		nullableTimeToSQL(expiresAt),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("update llm provider oauth tokens", err)
+	}
+	return ensureRowsAffected(res, "update llm provider oauth tokens")
 }
 
 func (r *sqliteLLMProviderRepo) SetDefault(ctx context.Context, id string) error {
