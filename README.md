@@ -19,6 +19,9 @@ APIS 将大语言模型的推理与多机联查能力，装进一套**极简部�
 - **受控非交互执行器与双层输出截断**
   - `stdin=/dev/null` + `Setpgid` 独立进程组超时强杀（`SIGTERM` → 5s → `SIGKILL`，含 Linux PID 1 孤儿僵尸回收器）。
   - 审计与前端保留完整输出（硬上限 1 MiB + 安全 ANSI 渲染）；喂给 LLM 的管道自动剥离 ANSI 与不可打印字符并做 8 KiB / 首尾 80 行截断。
+- **多协议原生 LLM 供应商引擎（纯 Go 零 Node/TS 运行时）**
+  - 原生支持 **7 种 LLM 供应商模式**：**OpenAI**（Chat Completions / Responses）、**Claude**（Anthropic Messages + Prompt Caching）、**Gemini**（Google GenerateContent + `thoughtSignature`）、**DeepSeek**（多轮推理思维链边界规整）、**OpenCode Go**（按模型系列自动联动多协议子端点）、**Ollama Pro / 自托管 Ollama**（原生 `/api/chat` NDJSON 或 OpenAI 兼容）以及 **OpenAI Codex**（ChatGPT Plus/Pro OAuth 2.0 PKCE 两步手动粘贴回调授权与自动刷新）。
+  - 所有 API Key 与 OAuth Token 均采用 `AES-256-GCM` 加密落盘，内置分层 SSRF 防护（`APIS_LLM_SSRF_POLICY`）与系统代理（`HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`）兼容。
 - **Dark Mode First 响应式双端工作台**
   - 桌面三栏多机并发联查（多节点色标胶囊、实时心跳与 Node Context 备忘）与移动端应急审批（`< 768px` 审批按钮 `>= 44px`、命令行独立横向滚动）。
 
@@ -66,7 +69,10 @@ docker compose up -d
 > docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 > ```
 
-服务默认监听 `127.0.0.1:8080`，建议前置 **Caddy** 或 **Nginx** 开启 HTTPS（完整配置模板见 [DEPLOY.md](DEPLOY.md)）。首次访问 Web 端设置管理员密码并配置任意 OpenAI 兼容 LLM Provider 即可使用。
+服务默认监听 `127.0.0.1:8080`，建议前置 **Caddy** 或 **Nginx** 开启 HTTPS（完整配置模板见 [DEPLOY.md](DEPLOY.md)）。首次访问 Web 端设置管理员密码，在 **系统设置 → LLM 模型配置** 中选择上述任意 7 种供应商模式即可开始排障：
+
+- **OpenAI Codex（远程 Docker / 反向代理两步粘贴 OAuth）**：新建 Provider 选择 `OpenAI Codex`，点击「发起 ChatGPT OAuth 登录」并在新标签页完成授权；浏览器跳转到 `http://localhost:1455/auth/callback?code=...&state=...` 提示无法连接属正常现象，直接复制地址栏完整回调 URL 粘贴回 APIS 弹窗即可完成换票与自动刷新。
+- **Ollama Pro 云端与本机/局域网自托管切换**：在 `Ollama Pro / 自托管 Ollama` 模式中，云端默认使用 `https://ollama.com` + API Key；自托管直接改为 `http://127.0.0.1:11434`、`http://host.docker.internal:11434` 或局域网 IP 并切为无密钥模式。默认 `APIS_LLM_SSRF_POLICY=balanced` 已自动放行 `ollama_pro` / `openai` 访问本机与内网地址；若在公网高安全环境开启 `APIS_LLM_SSRF_POLICY=strict`，可通过 `APIS_LLM_ALLOWED_PRIVATE_HOSTS` 精确放行内网地址（详见 [DEPLOY.md](DEPLOY.md)）。
 
 ### 2. 1 分钟接入 Linux 被管节点
 

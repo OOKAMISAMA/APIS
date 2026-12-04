@@ -282,7 +282,41 @@ curl -fsSL "https://apis.yourdomain.com/install.sh" | sudo sh -s -- --uninstall
 
 ---
 
-## 6. 数据备份、恢复与安全加固
+## 6. 多协议 LLM 供应商配置、Codex OAuth 与 SSRF 策略
+
+APIS 服务端采用纯 Go 实现（零 CGO、零 Node/TS 运行时），在 **系统设置 → LLM 模型配置** 中原生支持 **7 种 LLM 供应商模式**：
+
+| 供应商模式 | 默认协议 (`wire_api`) | 认证方式 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| **OpenAI** | `openai_chat`（可选 `openai_responses`） | API Key / 无密钥（本地兼容网关） | 官方 OpenAI、OneAPI、LiteLLM、vLLM 等兼容接口 |
+| **Claude** | `anthropic_messages` | API Key（`x-api-key`） | Anthropic 官方 Claude 系列（内置 Prompt Caching 与思考块重放） |
+| **Gemini** | `gemini_generate` | API Key（`x-goog-api-key` Header） | Google Gemini 2.5 / 3+ 系列（保留 `thoughtSignature`） |
+| **DeepSeek** | `openai_chat` | API Key（Bearer） | DeepSeek Chat / Reasoner（自动处理多轮 `reasoning_content` 边界） |
+| **OpenCode Go** | 按模型前缀自动联动（可手动覆盖） | API Key | 统一接入 OpenCode Go 旗下 Claude / GPT / Gemini / DeepSeek / Qwen |
+| **Ollama Pro / 自托管 Ollama** | `ollama_chat`（可选 `openai_chat`） | API Key（云端）/ 无密钥（自托管） | Ollama Cloud（`https://ollama.com`）与本机/局域网自托管 Ollama |
+| **OpenAI Codex** | `openai_responses`（固定） | ChatGPT OAuth 2.0 PKCE | ChatGPT Plus/Pro 订阅账号接入 Codex Responses API |
+
+### 6.1 远程 Docker / 反向代理部署下的 Codex OAuth 两步粘贴操作指引
+
+OpenAI Codex 公共 OAuth 客户端仅允许回调至 `http://localhost:1455/auth/callback`，因此在远程云主机、Docker 容器或 Caddy/Nginx 反向代理部署下，浏览器无法直接回调远程服务端。请按以下两步完成授权（`code_verifier` 与 Token 全程仅驻留服务端内存与 `AES-256-GCM` 加密 SQLite，绝不下发前端）：
+
+1. **第一步（发起授权）**：在 Web 设置页新建或编辑 LLM Provider，选择 **OpenAI Codex**，点击 **「发起 ChatGPT OAuth 登录」**，在新标签页打开生成的 OpenAI 授权链接并登录确认。
+2. **第二步（复制并粘贴完整回调 URL）**：授权完成后浏览器会重定向至 `http://localhost:1455/auth/callback?code=...&state=...` 并显示“无法访问此网站 / 连接被拒绝”——**这是正常现象**。直接复制浏览器地址栏中的**完整回调 URL**（必须同时包含 `code` 与 `state`，不支持仅粘贴裸 `code`），粘贴到 APIS 弹窗的回调输入框并提交，即可完成校验、加密落盘与后续自动 Refresh。
+
+> 若服务端宿主机需通过代理访问 `auth.openai.com` 或海外云端 API，在 `.env` / 容器环境中配置标准 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 即可开箱生效。
+
+### 6.2 Ollama Pro 云端与本机/局域网自托管切换及 `APIS_LLM_SSRF_POLICY` 配置
+
+- **Ollama Pro（云端）**：选择 `Ollama Pro / 自托管 Ollama` 模式，保持默认 Base URL `https://ollama.com`，认证方式选 **API Key** 并填入密钥，点击「拉取模型」或输入目标 Model ID（推荐 `num_ctx=32768`）。
+- **本机 / 局域网自托管 Ollama**：将 Base URL 改为 `http://127.0.0.1:11434`（宿主机直连）、`http://host.docker.internal:11434`（容器访问宿主机，Linux Docker 需配合 `extra_hosts: ["host.docker.internal:host-gateway"]`）或局域网地址如 `http://192.168.1.50:11434`，认证方式切为 **无密钥（None）**；点击「拉取模型」可直接读取 `/api/tags` 已拉取模型列表。
+- **出站 SSRF 安全策略（`.env`）**：
+  - `APIS_LLM_SSRF_POLICY=balanced`（**默认**）：云元数据服务（`169.254.0.0/16`、`100.100.100.200`、`metadata.google.internal`、IPv4-mapped IPv6 等）永久拦截；放行 `ollama_pro` 与 `openai` 访问本机环回与 RFC1918 内网；`claude`/`gemini`/`deepseek`/`opencode_go`/`codex` 默认要求公网 HTTPS。
+  - `APIS_LLM_SSRF_POLICY=strict`（**公网高安全推荐**）：所有供应商默认禁止访问环回、RFC1918、CGNAT 与 ULA，仅放行在 `APIS_LLM_ALLOWED_PRIVATE_HOSTS` 中显式列出的内网 CIDR / IP / `host:port`（例如 `APIS_LLM_ALLOWED_PRIVATE_HOSTS=192.168.1.50:11434,host.docker.internal:11434`）。
+  - `APIS_LLM_SSRF_POLICY=allow_private`（**隔离内网环境**）：放行所有供应商访问内网与环回地址，但云元数据（IMDS）与链路本地禁区依然永久不可绕过。
+
+---
+
+## 7. 数据备份、恢复与安全加固
 
 1. **在线热备份 SQLite（WAL 模式）**：
    ```bash

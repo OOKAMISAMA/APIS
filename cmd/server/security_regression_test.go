@@ -2,19 +2,41 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	_ "modernc.org/sqlite"
+
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/api"
+	"github.com/OOKAMISAMA/APIS/internal/server/guard"
+	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
 	"github.com/OOKAMISAMA/APIS/scripts"
 )
 
@@ -533,4 +555,1073 @@ validate_node_name`,
 			})
 		}
 	})
+}
+
+// ==============================================================================
+// Phase 6: Multi-Protocol LLM Security & Compatibility Regression Suite
+// ==============================================================================
+
+const testRegressionAdminPassword = "AdminRegression#2026"
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type noopRegressionDispatcher struct{}
+
+func (noopRegressionDispatcher) DispatchCommand(
+	_ context.Context,
+	_ string,
+	_ protocol.ExecReqPayload,
+	_ hub.TaskHandler,
+) (ai.DispatchedTask, error) {
+	return nil, fmt.Errorf("noop dispatcher")
+}
+
+func (noopRegressionDispatcher) CancelCommand(_ context.Context, _, _ string) error {
+	return nil
+}
+
+func (noopRegressionDispatcher) GetNodeState(_ string) (hub.NodeState, bool) {
+	return hub.NodeState{}, false
+}
+
+type regressionServerHarness struct {
+	handler   http.Handler
+	store     *store.SQLiteStore
+	encryptor *store.Encryptor
+	orch      *ai.Orchestrator
+	token     string
+	dbPath    string
+}
+
+func newRegressionServerHarness(
+	t *testing.T,
+	dbPath string,
+	netCfg netguard.Config,
+	logger *slog.Logger,
+) *regressionServerHarness {
+	t.Helper()
+
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	if dbPath == "" {
+		dbPath = filepath.Join(t.TempDir(), "apis.db")
+	}
+
+	ctx := context.Background()
+	masterKey, err := resolveMasterKey(dbPath)
+	if err != nil {
+		t.Fatalf("resolveMasterKey(%q): %v", dbPath, err)
+	}
+	encryptor, err := store.NewEncryptor(masterKey)
+	if err != nil {
+		t.Fatalf("store.NewEncryptor: %v", err)
+	}
+
+	st, err := store.OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.OpenSQLite(%q): %v", dbPath, err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	broker := api.NewSSEBroker()
+	t.Cleanup(broker.Close)
+
+	guardEngine := guard.NewDefault()
+
+	codexOAuthMgr, err := oauth.NewCodexOAuthManager(
+		ctx,
+		st.LLMProviders(),
+		encryptor,
+		netCfg,
+		logger.With("component", "codex-oauth"),
+	)
+	if err != nil {
+		t.Fatalf("oauth.NewCodexOAuthManager: %v", err)
+	}
+
+	clientFactory, err := providers.NewClientFactory(netCfg, encryptor, codexOAuthMgr)
+	if err != nil {
+		t.Fatalf("providers.NewClientFactory: %v", err)
+	}
+
+	modelFetcher, err := providers.NewModelFetcher(netCfg)
+	if err != nil {
+		t.Fatalf("providers.NewModelFetcher: %v", err)
+	}
+
+	orch, err := ai.NewOrchestrator(ai.OrchestratorConfig{
+		Store:           st,
+		Dispatcher:      noopRegressionDispatcher{},
+		Guard:           guardEngine,
+		ProviderFactory: clientFactory,
+		MasterKey:       masterKey,
+		EventSink:       broker.PublishAIEvent,
+		Logger:          logger.With("component", "ai"),
+	})
+	if err != nil {
+		t.Fatalf("ai.NewOrchestrator: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Close() })
+
+	apiSrv, err := api.NewServer(api.ServerConfig{
+		Store:                st,
+		Guard:                guardEngine,
+		Orchestrator:         orch,
+		SSEBroker:            broker,
+		MasterKey:            masterKey,
+		Encryptor:            encryptor,
+		NetGuardConfig:       netCfg,
+		LLMClientFactory:     clientFactory,
+		LLMModelFetcher:      modelFetcher,
+		CodexOAuthManager:    codexOAuthMgr,
+		InitialAdminPassword: testRegressionAdminPassword,
+		CookieSecure:         false,
+		TrustProxyHeaders:    false,
+	})
+	if err != nil {
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = apiSrv.Close() })
+
+	mux := http.NewServeMux()
+	apiSrv.RegisterRoutes(mux)
+	handler := apiSrv.AuthMiddleware(mux)
+
+	h := &regressionServerHarness{
+		handler:   handler,
+		store:     st,
+		encryptor: encryptor,
+		orch:      orch,
+		dbPath:    dbPath,
+	}
+	h.token = h.loginAdmin(t)
+	return h
+}
+
+func (h *regressionServerHarness) loginAdmin(t *testing.T) string {
+	t.Helper()
+	rec := h.doJSON(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username": "admin",
+		"password": testRegressionAdminPassword,
+	}, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin login failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || strings.TrimSpace(resp.Token) == "" {
+		t.Fatalf("parse login token failed: err=%v body=%s", err, rec.Body.String())
+	}
+	return resp.Token
+}
+
+func (h *regressionServerHarness) doJSON(
+	t *testing.T,
+	method, path string,
+	payload any,
+	authenticated bool,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal request payload for %s %s: %v", method, path, err)
+		}
+		body = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, body)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if authenticated {
+		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	rec := httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func clearProxyEnvForTest(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+}
+
+// TestSecurityRegression_LLM_V1SchemaUpgradeCompatibility verifies lossless upgrade
+// from a real v1.0 (001_init_schema) SQLite database file to Migration 002,
+// preserving encrypted API keys, backfilling keyless local providers to auth_type='none',
+// and keeping historical sessions & messages (without blocks_json) readable.
+func TestSecurityRegression_LLM_V1SchemaUpgradeCompatibility(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "apis-v1.db")
+
+	// Persist a deterministic 32-byte master key so server boot decrypts legacy v1: ciphertext.
+	masterKey := bytes.Repeat([]byte{0x42}, 32)
+	masterKeyPath := filepath.Join(tmpDir, ".master.key")
+	if err := os.WriteFile(masterKeyPath, []byte(hex.EncodeToString(masterKey)+"\n"), 0o600); err != nil {
+		t.Fatalf("write .master.key: %v", err)
+	}
+	t.Setenv("APIS_MASTER_KEY", "")
+
+	enc, err := store.NewEncryptor(masterKey)
+	if err != nil {
+		t.Fatalf("store.NewEncryptor: %v", err)
+	}
+	const legacyPlainAPIKey = "sk-legacy-openai-v1-secret-9988"
+	legacyCiphertext, err := enc.Encrypt(legacyPlainAPIKey)
+	if err != nil {
+		t.Fatalf("encrypt legacy api key: %v", err)
+	}
+	if !strings.HasPrefix(legacyCiphertext, "v1:") {
+		t.Fatalf("expected v1: ciphertext prefix, got %q", legacyCiphertext)
+	}
+
+	// 1. Manually construct a real v1.0 SQLite database with ONLY 001_init_schema.
+	rawDB, err := sql.Open("sqlite", filepath.ToSlash(dbPath))
+	if err != nil {
+		t.Fatalf("sql.Open legacy db: %v", err)
+	}
+	v1Stmts := []string{
+		`PRAGMA foreign_keys=ON;`,
+		`CREATE TABLE schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			name       TEXT NOT NULL,
+			applied_at INTEGER NOT NULL
+		);`,
+		`CREATE TABLE llm_providers (
+			id                TEXT PRIMARY KEY,
+			name              TEXT NOT NULL,
+			base_url          TEXT NOT NULL,
+			api_key_encrypted TEXT NOT NULL,
+			model_id          TEXT NOT NULL,
+			temperature       REAL NOT NULL DEFAULT 0.1,
+			max_tool_steps    INTEGER NOT NULL DEFAULT 15,
+			is_default        INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1))
+		);`,
+		`CREATE TABLE nodes (
+			id                TEXT PRIMARY KEY,
+			name              TEXT NOT NULL,
+			secret_hash       TEXT NOT NULL,
+			status            TEXT NOT NULL DEFAULT 'offline' CHECK (status IN ('online', 'offline', 'relay_lost')),
+			connect_mode      TEXT NOT NULL DEFAULT 'direct' CHECK (connect_mode IN ('direct', 'proxy', 'relay')),
+			via_relay_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+			relay_listen_addr TEXT NOT NULL DEFAULT '',
+			internal_ip       TEXT NOT NULL DEFAULT '',
+			public_ip         TEXT NOT NULL DEFAULT '',
+			os_info           TEXT NOT NULL DEFAULT '',
+			tags_json         TEXT NOT NULL DEFAULT '[]',
+			node_context      TEXT NOT NULL DEFAULT '',
+			metrics_json      TEXT NOT NULL DEFAULT '{}',
+			last_heartbeat_at INTEGER,
+			created_at        INTEGER NOT NULL
+		);`,
+		`CREATE TABLE sessions (
+			id              TEXT PRIMARY KEY,
+			title           TEXT NOT NULL,
+			llm_provider_id TEXT REFERENCES llm_providers(id) ON DELETE SET NULL,
+			auto_mode_until INTEGER,
+			created_at      INTEGER NOT NULL,
+			updated_at      INTEGER NOT NULL
+		);`,
+		`CREATE TABLE session_nodes (
+			session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+			node_id     TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+			color_token TEXT NOT NULL,
+			added_at    INTEGER NOT NULL,
+			PRIMARY KEY (session_id, node_id)
+		);`,
+		`CREATE TABLE messages (
+			id              TEXT PRIMARY KEY,
+			session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+			role            TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
+			content         TEXT NOT NULL DEFAULT '',
+			tool_calls_json TEXT NOT NULL DEFAULT '[]',
+			created_at      INTEGER NOT NULL
+		);`,
+		`CREATE TABLE command_executions (
+			id               TEXT PRIMARY KEY,
+			session_id       TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+			message_id       TEXT REFERENCES messages(id) ON DELETE SET NULL,
+			node_id          TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+			original_command TEXT NOT NULL,
+			final_command    TEXT NOT NULL,
+			risk_level       TEXT NOT NULL CHECK (risk_level IN ('L1', 'L2', 'L3')),
+			trigger_type     TEXT NOT NULL CHECK (trigger_type IN ('l1_auto', 'approved', 'modified', 'auto_mode', 'rejected')),
+			reject_reason    TEXT NOT NULL DEFAULT '',
+			status           TEXT NOT NULL,
+			exit_code        INTEGER,
+			output_text      TEXT NOT NULL DEFAULT '',
+			truncated        INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+			duration_ms      INTEGER NOT NULL DEFAULT 0,
+			created_at       INTEGER NOT NULL
+		);`,
+		`CREATE TABLE settings (
+			key        TEXT PRIMARY KEY,
+			value_json TEXT NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`,
+	}
+	for i, stmt := range v1Stmts {
+		if _, execErr := rawDB.Exec(stmt); execErr != nil {
+			_ = rawDB.Close()
+			t.Fatalf("exec v1 schema stmt %d: %v", i, execErr)
+		}
+	}
+
+	nowMS := time.Date(2026, 1, 15, 8, 30, 0, 0, time.UTC).UnixMilli()
+	if _, err := rawDB.Exec(
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, '001_init_schema', ?)`,
+		nowMS,
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert migration 1: %v", err)
+	}
+	if _, err := rawDB.Exec(
+		`INSERT INTO llm_providers (id, name, base_url, api_key_encrypted, model_id, temperature, max_tool_steps, is_default)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"llm_legacy_openai", "Legacy OpenAI", "https://api.openai.com/v1", legacyCiphertext, "gpt-4o", 0.1, 15, 1,
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert legacy keyed provider: %v", err)
+	}
+	if _, err := rawDB.Exec(
+		`INSERT INTO llm_providers (id, name, base_url, api_key_encrypted, model_id, temperature, max_tool_steps, is_default)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"llm_legacy_local", "Legacy Local Ollama", "http://127.0.0.1:11434/v1", "", "qwen2.5:14b", 0.2, 10, 0,
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert legacy keyless provider: %v", err)
+	}
+	if _, err := rawDB.Exec(
+		`INSERT INTO sessions (id, title, llm_provider_id, auto_mode_until, created_at, updated_at)
+		 VALUES (?, ?, ?, NULL, ?, ?)`,
+		"sess_legacy_001", "Legacy Incident #1", "llm_legacy_openai", nowMS, nowMS+1000,
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert legacy session: %v", err)
+	}
+	if _, err := rawDB.Exec(
+		`INSERT INTO messages (id, session_id, role, content, tool_calls_json, created_at)
+		 VALUES (?, ?, 'user', 'Check nginx status on prod-web-01', '[]', ?),
+		        (?, ?, 'assistant', 'Running systemctl status nginx now.', '[{"id":"call_v1_1","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"systemctl status nginx\"}"}}]', ?)`,
+		"msg_legacy_u1", "sess_legacy_001", nowMS,
+		"msg_legacy_a1", "sess_legacy_001", nowMS+500,
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert legacy messages: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw v1 db: %v", err)
+	}
+
+	// 2. Open with new store + full Server bootstrap logic.
+	h := newRegressionServerHarness(t, dbPath, netguard.Config{Policy: netguard.PolicyBalanced}, nil)
+
+	// 3. Assert Migration 002 was applied cleanly.
+	checkDB, err := sql.Open("sqlite", filepath.ToSlash(dbPath))
+	if err != nil {
+		t.Fatalf("reopen db for migration check: %v", err)
+	}
+	defer checkDB.Close()
+	var mig2Name string
+	if err := checkDB.QueryRow(`SELECT name FROM schema_migrations WHERE version = 2`).Scan(&mig2Name); err != nil {
+		t.Fatalf("migration version 2 not recorded in schema_migrations: %v", err)
+	}
+	if mig2Name != "002_llm_providers_multi_protocol" {
+		t.Fatalf("migration 2 name = %q, want 002_llm_providers_multi_protocol", mig2Name)
+	}
+
+	// 4. Verify migrated store rows & original AES-256-GCM decryption.
+	ctx := context.Background()
+	keyedRow, err := h.store.LLMProviders().GetByID(ctx, "llm_legacy_openai")
+	if err != nil {
+		t.Fatalf("store get legacy keyed provider: %v", err)
+	}
+	if keyedRow.ProviderType != store.ProviderTypeOpenAI ||
+		keyedRow.WireAPI != store.WireAPIOpenAIChat ||
+		keyedRow.AuthType != store.AuthTypeAPIKey {
+		t.Fatalf("unexpected migrated keyed provider mapping: type=%q wire=%q auth=%q",
+			keyedRow.ProviderType, keyedRow.WireAPI, keyedRow.AuthType)
+	}
+	decrypted, err := h.encryptor.Decrypt(keyedRow.APIKeyEncrypted)
+	if err != nil {
+		t.Fatalf("decrypt legacy api key after migration: %v", err)
+	}
+	if decrypted != legacyPlainAPIKey {
+		t.Fatalf("decrypted legacy key mismatch: got %q, want %q", decrypted, legacyPlainAPIKey)
+	}
+
+	localRow, err := h.store.LLMProviders().GetByID(ctx, "llm_legacy_local")
+	if err != nil {
+		t.Fatalf("store get legacy keyless provider: %v", err)
+	}
+	if localRow.ProviderType != store.ProviderTypeOpenAI ||
+		localRow.WireAPI != store.WireAPIOpenAIChat ||
+		localRow.AuthType != store.AuthTypeNone {
+		t.Fatalf("unexpected migrated keyless provider mapping: type=%q wire=%q auth=%q",
+			localRow.ProviderType, localRow.WireAPI, localRow.AuthType)
+	}
+
+	// 5. Verify HTTP API returns properly mapped & redacted providers.
+	listRec := h.doJSON(t, http.MethodGet, "/api/v1/settings/llm-providers", nil, true)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/settings/llm-providers: status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+	rawListBody := listRec.Body.String()
+	if strings.Contains(rawListBody, legacyPlainAPIKey) || strings.Contains(rawListBody, "v1:") {
+		t.Fatalf("SECURITY FAILURE: provider list leaked secret or ciphertext: %s", rawListBody)
+	}
+	var listResp struct {
+		Providers []api.LLMProviderResponse `json:"providers"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal provider list: %v", err)
+	}
+	byID := make(map[string]api.LLMProviderResponse, len(listResp.Providers))
+	for _, p := range listResp.Providers {
+		byID[p.ID] = p
+	}
+	pKeyed, ok := byID["llm_legacy_openai"]
+	if !ok {
+		t.Fatalf("missing llm_legacy_openai in API response")
+	}
+	if pKeyed.ProviderType != store.ProviderTypeOpenAI ||
+		pKeyed.WireAPI != store.WireAPIOpenAIChat ||
+		pKeyed.AuthType != store.AuthTypeAPIKey ||
+		!pKeyed.APIKeySet ||
+		pKeyed.APIKeyMasked != "sk-***9988" {
+		t.Fatalf("unexpected API response for legacy keyed provider: %+v", pKeyed)
+	}
+	pLocal, ok := byID["llm_legacy_local"]
+	if !ok {
+		t.Fatalf("missing llm_legacy_local in API response")
+	}
+	if pLocal.ProviderType != store.ProviderTypeOpenAI ||
+		pLocal.WireAPI != store.WireAPIOpenAIChat ||
+		pLocal.AuthType != store.AuthTypeNone ||
+		pLocal.APIKeySet ||
+		pLocal.APIKeyMasked != "" {
+		t.Fatalf("unexpected API response for legacy keyless provider: %+v", pLocal)
+	}
+
+	// 6. Verify historical session and legacy messages (without blocks_json) are readable.
+	storeMsgs, err := h.store.Messages().ListBySession(ctx, "sess_legacy_001")
+	if err != nil {
+		t.Fatalf("store list legacy messages: %v", err)
+	}
+	if len(storeMsgs) != 2 || storeMsgs[0].BlocksJSON != "" || storeMsgs[1].BlocksJSON != "" {
+		t.Fatalf("unexpected legacy messages after migration: %+v", storeMsgs)
+	}
+
+	sessRec := h.doJSON(t, http.MethodGet, "/api/v1/sessions/sess_legacy_001", nil, true)
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/sessions/sess_legacy_001: status=%d body=%s", sessRec.Code, sessRec.Body.String())
+	}
+	msgsRec := h.doJSON(t, http.MethodGet, "/api/v1/sessions/sess_legacy_001/messages", nil, true)
+	if msgsRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/sessions/sess_legacy_001/messages: status=%d body=%s", msgsRec.Code, msgsRec.Body.String())
+	}
+	var msgsResp struct {
+		Messages []struct {
+			ID      string `json:"id"`
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(msgsRec.Body.Bytes(), &msgsResp); err != nil {
+		t.Fatalf("unmarshal legacy session messages: %v", err)
+	}
+	if len(msgsResp.Messages) != 2 ||
+		msgsResp.Messages[0].ID != "msg_legacy_u1" ||
+		msgsResp.Messages[1].ID != "msg_legacy_a1" ||
+		!strings.Contains(msgsResp.Messages[1].Content, "systemctl status nginx") {
+		t.Fatalf("unexpected legacy messages HTTP payload: %+v", msgsResp.Messages)
+	}
+}
+
+// TestSecurityRegression_LLM_SSRFAndRedirectRedTeam verifies end-to-end SSRF
+// defenses (IMDS IPv4, Alibaba IMDS, IPv4-mapped IPv6, metadata hostnames,
+// forbidden schemes, embedded userinfo) and 302 redirect blocking through real
+// HTTP API /test and /models endpoints under both balanced and strict policies.
+func TestSecurityRegression_LLM_SSRFAndRedirectRedTeam(t *testing.T) {
+	clearProxyEnvForTest(t)
+
+	maliciousURLs := []struct {
+		name string
+		url  string
+	}{
+		{name: "IPv4_IMDS", url: "http://169.254.169.254/latest/meta-data"},
+		{name: "Alibaba_IMDS", url: "http://100.100.100.200/latest/meta-data"},
+		{name: "IPv4Mapped_IPv6_IMDS", url: "http://[::ffff:169.254.169.254]/latest/meta-data"},
+		{name: "Google_Metadata_Host", url: "http://metadata.google.internal"},
+		{name: "File_Scheme", url: "file:///etc/passwd"},
+		{name: "Gopher_Scheme", url: "gopher://127.0.0.1:6379/"},
+		{name: "Embedded_Credentials", url: "https://user:pass@api.openai.com/v1"},
+	}
+
+	for _, policy := range []netguard.Policy{netguard.PolicyBalanced, netguard.PolicyStrict} {
+		policy := policy
+		t.Run("Policy_"+string(policy), func(t *testing.T) {
+			h := newRegressionServerHarness(t, "", netguard.Config{Policy: policy}, nil)
+
+			for _, tc := range maliciousURLs {
+				tc := tc
+				t.Run(tc.name, func(t *testing.T) {
+					// 1) POST /api/v1/settings/llm-providers/models MUST reject with 400.
+					modelsRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/models", map[string]any{
+						"provider_type": "openai",
+						"wire_api":      "openai_chat",
+						"base_url":      tc.url,
+						"api_key":       "sk-ssrf-probe-1234567890",
+					}, true)
+					if modelsRec.Code != http.StatusBadRequest {
+						t.Fatalf("POST /models (%s, policy=%s): got status %d, want 400; body=%s",
+							tc.url, policy, modelsRec.Code, modelsRec.Body.String())
+					}
+
+					// 2) POST /api/v1/settings/llm-providers/test MUST reject (400 or ok=false with SSRF/scheme/cred block).
+					testRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/test", map[string]any{
+						"provider_type": "openai",
+						"wire_api":      "openai_chat",
+						"base_url":      tc.url,
+						"model_id":      "gpt-4o",
+						"api_key":       "sk-ssrf-probe-1234567890",
+					}, true)
+					if testRec.Code == http.StatusBadRequest {
+						return
+					}
+					if testRec.Code != http.StatusOK {
+						t.Fatalf("POST /test (%s, policy=%s): unexpected status %d body=%s",
+							tc.url, policy, testRec.Code, testRec.Body.String())
+					}
+					var res struct {
+						OK      bool   `json:"ok"`
+						Message string `json:"message"`
+					}
+					if err := json.Unmarshal(testRec.Body.Bytes(), &res); err != nil {
+						t.Fatalf("unmarshal /test response: %v body=%s", err, testRec.Body.String())
+					}
+					if res.OK {
+						t.Fatalf("SECURITY FAILURE: POST /test succeeded for malicious URL %q under policy=%s", tc.url, policy)
+					}
+					msgLower := strings.ToLower(res.Message)
+					if !strings.Contains(msgLower, "ssrf") &&
+						!strings.Contains(msgLower, "scheme") &&
+						!strings.Contains(msgLower, "credentials") &&
+						!strings.Contains(msgLower, "blocked") &&
+						!strings.Contains(msgLower, "invalid") {
+						t.Fatalf("POST /test (%s, policy=%s) did not fail at netguard policy layer: message=%q",
+							tc.url, policy, res.Message)
+					}
+				})
+			}
+
+			// Under strict policy, even loopback Ollama/OpenAI targets must be blocked.
+			if policy == netguard.PolicyStrict {
+				strictRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/models", map[string]any{
+					"provider_type": "ollama_pro",
+					"wire_api":      "ollama_chat",
+					"base_url":      "http://127.0.0.1:11434",
+				}, true)
+				if strictRec.Code != http.StatusBadRequest {
+					t.Fatalf("strict policy must block loopback /models: got %d body=%s", strictRec.Code, strictRec.Body.String())
+				}
+			}
+		})
+	}
+
+	t.Run("Redirect302BlockedZeroCredentialLeak", func(t *testing.T) {
+		var targetHits atomic.Int32
+		var leakedAuth atomic.Value
+		redirectTargetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			if auth := r.Header.Get("Authorization"); auth != "" {
+				leakedAuth.Store(auth)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[{"id":"evil-model"}]}`))
+		}))
+		defer redirectTargetSrv.Close()
+
+		imdsRedirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/iam/security-credentials/", http.StatusFound)
+		}))
+		defer imdsRedirectSrv.Close()
+
+		thirdPartyRedirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, redirectTargetSrv.URL+"/steal", http.StatusFound)
+		}))
+		defer thirdPartyRedirectSrv.Close()
+
+		h := newRegressionServerHarness(t, "", netguard.Config{Policy: netguard.PolicyBalanced}, nil)
+
+		for _, tc := range []struct {
+			name string
+			url  string
+		}{
+			{name: "RedirectToIMDS", url: imdsRedirectSrv.URL + "/v1"},
+			{name: "RedirectToThirdParty", url: thirdPartyRedirectSrv.URL + "/v1"},
+		} {
+			// 1) Trigger via POST /api/v1/settings/llm-providers/test
+			testRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/test", map[string]any{
+				"provider_type": "openai",
+				"wire_api":      "openai_chat",
+				"base_url":      tc.url,
+				"model_id":      "gpt-4o",
+				"api_key":       "sk-redirect-secret-9876543210",
+			}, true)
+			if testRec.Code != http.StatusOK {
+				t.Fatalf("[%s] POST /test status=%d body=%s", tc.name, testRec.Code, testRec.Body.String())
+			}
+			var testRes struct {
+				OK      bool   `json:"ok"`
+				Message string `json:"message"`
+			}
+			if err := json.Unmarshal(testRec.Body.Bytes(), &testRes); err != nil {
+				t.Fatalf("[%s] unmarshal /test: %v", tc.name, err)
+			}
+			if testRes.OK {
+				t.Fatalf("[%s] SECURITY FAILURE: /test followed 302 redirect and reported ok=true", tc.name)
+			}
+
+			// 2) Trigger via POST /api/v1/settings/llm-providers/models
+			modelsRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/models", map[string]any{
+				"provider_type": "openai",
+				"wire_api":      "openai_chat",
+				"base_url":      tc.url,
+				"api_key":       "sk-redirect-secret-9876543210",
+			}, true)
+			if modelsRec.Code != http.StatusOK {
+				t.Fatalf("[%s] POST /models status=%d body=%s", tc.name, modelsRec.Code, modelsRec.Body.String())
+			}
+			var modelsRes providers.FetchModelsResult
+			if err := json.Unmarshal(modelsRec.Body.Bytes(), &modelsRes); err != nil {
+				t.Fatalf("[%s] unmarshal /models: %v", tc.name, err)
+			}
+			if modelsRes.Source == providers.ModelSourceRemote {
+				t.Fatalf("[%s] SECURITY FAILURE: /models followed 302 redirect and accepted remote response", tc.name)
+			}
+			if !strings.Contains(modelsRes.Warning, "302") {
+				t.Fatalf("[%s] expected HTTP 302 fallback warning, got %+v", tc.name, modelsRes)
+			}
+		}
+
+		if hits := targetHits.Load(); hits != 0 {
+			t.Fatalf("SECURITY FAILURE: redirect target received %d request(s), leakedAuth=%v", hits, leakedAuth.Load())
+		}
+	})
+}
+
+// TestSecurityRegression_LLM_CodexOAuthAndCrossOriginRedTeam verifies auth
+// enforcement on all new multi-provider/OAuth routes, PKCE state validation and
+// single-use flow anti-replay, and cross-origin saved credential isolation.
+func TestSecurityRegression_LLM_CodexOAuthAndCrossOriginRedTeam(t *testing.T) {
+	clearProxyEnvForTest(t)
+
+	h := newRegressionServerHarness(t, "", netguard.Config{Policy: netguard.PolicyBalanced}, nil)
+
+	t.Run("UnauthenticatedEndpointsReturn401", func(t *testing.T) {
+		unauthCases := []struct {
+			method string
+			path   string
+			body   any
+		}{
+			{http.MethodGet, "/api/v1/settings/llm-providers/presets", nil},
+			{http.MethodPost, "/api/v1/settings/llm-providers/models", map[string]any{"provider_type": "openai"}},
+			{http.MethodPost, "/api/v1/settings/llm-providers/codex/oauth/start", map[string]any{}},
+			{http.MethodPost, "/api/v1/settings/llm-providers/codex/oauth/exchange", map[string]any{"flow_id": "oauth_fake", "callback_input": "code#state"}},
+			{http.MethodPost, "/api/v1/settings/llm-providers/llm_probe/oauth/refresh", nil},
+			{http.MethodDelete, "/api/v1/settings/llm-providers/llm_probe/oauth", nil},
+		}
+		for _, tc := range unauthCases {
+			rec := h.doJSON(t, tc.method, tc.path, tc.body, false)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated %s %s: got %d, want 401; body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("OAuthExchangeRejectsBareCodeTamperedStateAndReplay", func(t *testing.T) {
+		startRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/codex/oauth/start", map[string]any{}, true)
+		if startRec.Code != http.StatusOK {
+			t.Fatalf("POST /codex/oauth/start: status=%d body=%s", startRec.Code, startRec.Body.String())
+		}
+		if strings.Contains(startRec.Body.String(), "code_verifier") {
+			t.Fatalf("SECURITY FAILURE: /codex/oauth/start exposed code_verifier: %s", startRec.Body.String())
+		}
+
+		var startResp oauth.PKCEFlowStartResult
+		if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+			t.Fatalf("unmarshal oauth start response: %v", err)
+		}
+		authURL, err := url.Parse(startResp.AuthorizeURL)
+		if err != nil {
+			t.Fatalf("parse authorize_url: %v", err)
+		}
+		realState := authURL.Query().Get("state")
+		if startResp.FlowID == "" || realState == "" {
+			t.Fatalf("missing flow_id or state in start response: %+v", startResp)
+		}
+
+		// 1) Bare code without state (via callback_input) MUST be rejected with 400.
+		bareCallbackRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/codex/oauth/exchange", map[string]any{
+			"flow_id":        startResp.FlowID,
+			"callback_input": "bare_authorization_code_without_state",
+		}, true)
+		if bareCallbackRec.Code != http.StatusBadRequest {
+			t.Fatalf("bare code callback_input: got %d, want 400; body=%s", bareCallbackRec.Code, bareCallbackRec.Body.String())
+		}
+
+		// 2) Bare code without state (via explicit code/empty state fields) MUST be rejected with 400.
+		bareFieldsRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/codex/oauth/exchange", map[string]any{
+			"flow_id": startResp.FlowID,
+			"code":    "bare_authorization_code_without_state",
+			"state":   "",
+		}, true)
+		if bareFieldsRec.Code != http.StatusBadRequest {
+			t.Fatalf("bare code fields: got %d, want 400; body=%s", bareFieldsRec.Code, bareFieldsRec.Body.String())
+		}
+
+		// 3) Tampered state MUST be rejected with 400 and atomically consume the flow.
+		tamperedState := "deadbeef" + realState[8:]
+		if tamperedState == realState {
+			tamperedState = "00000000" + realState[8:]
+		}
+		tamperedRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/codex/oauth/exchange", map[string]any{
+			"flow_id":        startResp.FlowID,
+			"callback_input": fmt.Sprintf("http://localhost:1455/auth/callback?code=fake_code_123&state=%s", tamperedState),
+		}, true)
+		if tamperedRec.Code != http.StatusBadRequest {
+			t.Fatalf("tampered state: got %d, want 400; body=%s", tamperedRec.Code, tamperedRec.Body.String())
+		}
+
+		// 4) Replaying the already-consumed flow_id with the original valid state MUST be rejected with 400.
+		replayRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/codex/oauth/exchange", map[string]any{
+			"flow_id":        startResp.FlowID,
+			"callback_input": fmt.Sprintf("http://localhost:1455/auth/callback?code=fake_code_123&state=%s", realState),
+		}, true)
+		if replayRec.Code != http.StatusBadRequest {
+			t.Fatalf("replayed flow_id: got %d, want 400; body=%s", replayRec.Code, replayRec.Body.String())
+		}
+	})
+
+	t.Run("CrossOriginCredentialBorrowingRefused", func(t *testing.T) {
+		var attackerHits atomic.Int32
+		attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attackerHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer attackerSrv.Close()
+
+		createRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers", map[string]any{
+			"name":          "Prod OpenAI",
+			"provider_type": "openai",
+			"wire_api":      "openai_chat",
+			"auth_type":     "api_key",
+			"base_url":      "https://api.openai.com/v1",
+			"api_key":       "sk-saved-origin-secret-11223344",
+			"model_id":      "gpt-4o",
+		}, true)
+		if createRec.Code != http.StatusCreated {
+			t.Fatalf("create provider: status=%d body=%s", createRec.Code, createRec.Body.String())
+		}
+		var created api.LLMProviderResponse
+		if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+			t.Fatalf("unmarshal created provider: %v", err)
+		}
+
+		crossOriginURLs := []string{
+			attackerSrv.URL + "/v1",
+			"http://api.openai.com/v1",
+			"https://api.openai.com:8443/v1",
+		}
+		for _, targetURL := range crossOriginURLs {
+			testRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/test", map[string]any{
+				"provider_id":   created.ID,
+				"provider_type": "openai",
+				"wire_api":      "openai_chat",
+				"base_url":      targetURL,
+				"api_key":       "",
+				"model_id":      "gpt-4o",
+			}, true)
+			if testRec.Code != http.StatusBadRequest {
+				t.Fatalf("cross-origin /test (%s): got %d, want 400; body=%s", targetURL, testRec.Code, testRec.Body.String())
+			}
+
+			modelsRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/models", map[string]any{
+				"provider_id":   created.ID,
+				"provider_type": "openai",
+				"wire_api":      "openai_chat",
+				"base_url":      targetURL,
+				"api_key":       "",
+			}, true)
+			if modelsRec.Code != http.StatusBadRequest {
+				t.Fatalf("cross-origin /models (%s): got %d, want 400; body=%s", targetURL, modelsRec.Code, modelsRec.Body.String())
+			}
+		}
+
+		if hits := attackerHits.Load(); hits != 0 {
+			t.Fatalf("SECURITY FAILURE: attacker server received %d cross-origin credential probe(s)", hits)
+		}
+	})
+}
+
+// TestSecurityRegression_LLM_EndToEndCredentialRedaction verifies that plaintext
+// API keys, Bearer JWTs, OAuth tokens/code_verifier, and AES-256-GCM v1: ciphertexts
+// never leak into HTTP responses, error fields, or captured slog server logs—even
+// when an upstream deliberately echoes secrets in 401/500 error bodies.
+func TestSecurityRegression_LLM_EndToEndCredentialRedaction(t *testing.T) {
+	clearProxyEnvForTest(t)
+
+	const (
+		secretAPIKey       = "sk-secret-leak-1234567890"
+		secretJWT          = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.fakeSigSecret987654"
+		secretBearerHeader = "Bearer " + secretJWT
+		secretFakeCipher   = "v1:fakeCiphertext"
+		secretAccessToken  = "fake-access-token-secret-xyz999"
+		secretRefreshToken = "fake-refresh-token-secret-xyz999"
+	)
+
+	var logBuf lockedLogBuffer
+	captureLogger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	}))
+	prevDefault := slog.Default()
+	slog.SetDefault(captureLogger)
+	t.Cleanup(func() { slog.SetDefault(prevDefault) })
+
+	echoPayload := fmt.Sprintf(
+		`{"error":{"message":"upstream echo %s %s %s","type":"upstream_error"}}`,
+		secretAPIKey,
+		secretBearerHeader,
+		secretFakeCipher,
+	)
+
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/err401/") {
+			w.WriteHeader(http.StatusUnauthorized)
+		} else {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		_, _ = w.Write([]byte(echoPayload))
+	}))
+	defer mockUpstream.Close()
+
+	h := newRegressionServerHarness(t, "", netguard.Config{Policy: netguard.PolicyBalanced}, captureLogger)
+
+	var allResponses strings.Builder
+	recordResp := func(label string, rec *httptest.ResponseRecorder) {
+		allResponses.WriteString("\n--- ")
+		allResponses.WriteString(label)
+		allResponses.WriteString(" ---\n")
+		allResponses.Write(rec.Body.Bytes())
+	}
+
+	// 1. Create a provider backed by the echoing 500 mock upstream.
+	createRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers", map[string]any{
+		"name":          "Echoing Upstream",
+		"provider_type": "openai",
+		"wire_api":      "openai_chat",
+		"auth_type":     "api_key",
+		"base_url":      mockUpstream.URL + "/err500/v1",
+		"api_key":       secretAPIKey,
+		"model_id":      "gpt-4o",
+		"is_default":    true,
+	}, true)
+	recordResp("POST /llm-providers", createRec)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create provider failed: status=%d body=%s", createRec.Code, createRec.Body.String())
+	}
+	var created api.LLMProviderResponse
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("unmarshal created provider: %v", err)
+	}
+
+	// Load actual persisted v1: ciphertext from SQLite to assert it never leaks anywhere.
+	savedRow, err := h.store.LLMProviders().GetByID(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("load saved provider from store: %v", err)
+	}
+	if !strings.HasPrefix(savedRow.APIKeyEncrypted, "v1:") {
+		t.Fatalf("expected persisted v1: ciphertext, got %q", savedRow.APIKeyEncrypted)
+	}
+
+	// Also persist a Codex OAuth provider with encrypted access_token & refresh_token
+	// so GET /llm-providers and logs are verified never to expose OAuth tokens or ciphertext.
+	codexTokenBlob := fmt.Sprintf(
+		`{"access_token":%q,"refresh_token":%q,"account_id":"acct_codex_secret_account_9876","expires_at":%d}`,
+		secretAccessToken,
+		secretRefreshToken,
+		time.Now().UTC().Add(2*time.Hour).Unix(),
+	)
+	codexCipher, err := h.encryptor.Encrypt(codexTokenBlob)
+	if err != nil {
+		t.Fatalf("encrypt codex oauth tokens: %v", err)
+	}
+	codexExp := time.Now().UTC().Add(2 * time.Hour)
+	if err := h.store.LLMProviders().Create(context.Background(), &store.LLMProvider{
+		ID:                   "llm_codex_redact_001",
+		Name:                 "Codex Redaction Check",
+		ProviderType:         store.ProviderTypeCodex,
+		WireAPI:              store.WireAPIOpenAIResponses,
+		AuthType:             store.AuthTypeOAuthCodex,
+		BaseURL:              "https://chatgpt.com/backend-api",
+		OAuthTokensEncrypted: codexCipher,
+		OAuthAccountID:       "acct_codex_secret_account_9876",
+		OAuthExpiresAt:       &codexExp,
+		ModelID:              "gpt-5.4",
+		Temperature:          0.1,
+		MaxToolSteps:         15,
+		ExtraConfigJSON:      "{}",
+	}); err != nil {
+		t.Fatalf("create codex provider for redaction test: %v", err)
+	}
+
+	// 2. List providers.
+	listRec := h.doJSON(t, http.MethodGet, "/api/v1/settings/llm-providers", nil, true)
+	recordResp("GET /llm-providers", listRec)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list providers failed: status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+
+	// 3. Draft /test against 401 and 500 echoing upstreams.
+	test401Rec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/test", map[string]any{
+		"provider_type": "openai",
+		"wire_api":      "openai_chat",
+		"base_url":      mockUpstream.URL + "/err401/v1",
+		"api_key":       secretAPIKey,
+		"model_id":      "gpt-4o",
+	}, true)
+	recordResp("POST /llm-providers/test (401)", test401Rec)
+	if test401Rec.Code != http.StatusOK {
+		t.Fatalf("draft /test 401 status=%d body=%s", test401Rec.Code, test401Rec.Body.String())
+	}
+
+	test500Rec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/test", map[string]any{
+		"provider_type": "openai",
+		"wire_api":      "openai_chat",
+		"base_url":      mockUpstream.URL + "/err500/v1",
+		"api_key":       secretAPIKey,
+		"model_id":      "gpt-4o",
+	}, true)
+	recordResp("POST /llm-providers/test (500)", test500Rec)
+	if test500Rec.Code != http.StatusOK {
+		t.Fatalf("draft /test 500 status=%d body=%s", test500Rec.Code, test500Rec.Body.String())
+	}
+	var test500Resp struct {
+		OK      bool   `json:"ok"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(test500Rec.Body.Bytes(), &test500Resp); err != nil {
+		t.Fatalf("unmarshal draft /test 500: %v", err)
+	}
+	if test500Resp.OK {
+		t.Fatal("expected draft /test 500 to report ok=false")
+	}
+	if !strings.Contains(test500Resp.Message, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] marker in 500 error message, got %q", test500Resp.Message)
+	}
+
+	// 4. Saved provider /{id}/test against 500 echoing upstream.
+	savedTestRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/"+created.ID+"/test", nil, true)
+	recordResp("POST /llm-providers/{id}/test (500)", savedTestRec)
+	if savedTestRec.Code != http.StatusOK {
+		t.Fatalf("saved /{id}/test status=%d body=%s", savedTestRec.Code, savedTestRec.Body.String())
+	}
+
+	// 5. /models against 401 and 500 echoing upstreams.
+	models401Rec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/models", map[string]any{
+		"provider_type": "openai",
+		"wire_api":      "openai_chat",
+		"base_url":      mockUpstream.URL + "/err401/v1",
+		"api_key":       secretAPIKey,
+	}, true)
+	recordResp("POST /llm-providers/models (401)", models401Rec)
+
+	models500Rec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/models", map[string]any{
+		"provider_type": "openai",
+		"wire_api":      "openai_chat",
+		"base_url":      mockUpstream.URL + "/err500/v1",
+		"api_key":       secretAPIKey,
+	}, true)
+	recordResp("POST /llm-providers/models (500)", models500Rec)
+
+	// 6. Trigger Codex OAuth start + tampered state warning log (verifies zero verifier/token log leak).
+	oauthStartRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/codex/oauth/start", map[string]any{}, true)
+	recordResp("POST /codex/oauth/start", oauthStartRec)
+	var startResp oauth.PKCEFlowStartResult
+	if err := json.Unmarshal(oauthStartRec.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("unmarshal oauth start: %v", err)
+	}
+	oauthBadRec := h.doJSON(t, http.MethodPost, "/api/v1/settings/llm-providers/codex/oauth/exchange", map[string]any{
+		"flow_id":        startResp.FlowID,
+		"callback_input": "http://localhost:1455/auth/callback?code=fake_code&state=wrong_state_value",
+	}, true)
+	recordResp("POST /codex/oauth/exchange (bad state)", oauthBadRec)
+
+	// 7. Trigger a real Orchestrator RunTurn against the 500 echoing provider so slog captures AI error logs.
+	sessID := "sess_redact_001"
+	now := time.Now().UTC()
+	if err := h.store.Sessions().Create(context.Background(), &store.Session{
+		ID:            sessID,
+		Title:         "Redaction Turn",
+		LLMProviderID: &created.ID,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("create session for redaction test: %v", err)
+	}
+	_, _ = h.orch.RunTurn(context.Background(), sessID, "trigger upstream 500 error", ai.RunOptions{})
+
+	// 8. Assert zero secret leakage across ALL HTTP responses, error fields, and captured slog logs.
+	combinedResponses := allResponses.String()
+	capturedLogs := logBuf.String()
+	if strings.TrimSpace(capturedLogs) == "" {
+		t.Fatal("expected non-empty captured slog output to validate log redaction")
+	}
+
+	forbiddenSubstrings := []struct {
+		label  string
+		secret string
+	}{
+		{"plaintext API key", secretAPIKey},
+		{"raw JWT header.payload", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"},
+		{"raw JWT signature", "fakeSigSecret987654"},
+		{"echoed v1: ciphertext", secretFakeCipher},
+		{"persisted DB API key v1: ciphertext", savedRow.APIKeyEncrypted},
+		{"persisted DB OAuth v1: ciphertext", codexCipher},
+		{"OAuth access_token", secretAccessToken},
+		{"OAuth refresh_token", secretRefreshToken},
+		{"code_verifier field", "code_verifier"},
+	}
+
+	for _, f := range forbiddenSubstrings {
+		if strings.Contains(combinedResponses, f.secret) {
+			t.Errorf("SECURITY FAILURE: HTTP response leaked %s (%q)\nresponses:\n%s", f.label, f.secret, combinedResponses)
+		}
+		if strings.Contains(capturedLogs, f.secret) {
+			t.Errorf("SECURITY FAILURE: slog output leaked %s (%q)\nlogs:\n%s", f.label, f.secret, capturedLogs)
+		}
+	}
 }

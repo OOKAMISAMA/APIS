@@ -213,10 +213,24 @@ jobs:
             -sigfile "${VERIFY_SIG_BIN}" -in "${OUT_DIR}/SHA256SUMS"
           echo "Verified ${OUT_DIR}/SHA256SUMS.sig with Ed25519 public key (${DERIVED_PUB_B64})."
 
+      - name: Resolve release notes file
+        id: notes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          RAW_TAG: ${{ steps.ver.outputs.raw_tag }}
+        run: |
+          NOTES_FILE="docs/releases/${RAW_TAG}.md"
+          if [ -f "${NOTES_FILE}" ]; then
+            echo "body_path=${NOTES_FILE}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "body_path=" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Publish GitHub Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |

@@ -27,6 +27,9 @@ services:
       APIS_TRUST_PROXY_HEADERS: ${APIS_TRUST_PROXY_HEADERS:-true}
       # Optional 302 fallback base URL when Agent binaries are not placed in ./data/downloads.
       APIS_AGENT_RELEASE_BASE_URL: ${APIS_AGENT_RELEASE_BASE_URL:-}
+      # Outbound LLM SSRF policy (balanced | strict | allow_private) and private target allowlist.
+      APIS_LLM_SSRF_POLICY: ${APIS_LLM_SSRF_POLICY:-balanced}
+      APIS_LLM_ALLOWED_PRIVATE_HOSTS: ${APIS_LLM_ALLOWED_PRIVATE_HOSTS:-}
       APIS_LOG_LEVEL: ${APIS_LOG_LEVEL:-info}
     volumes:
       - ./data:/data

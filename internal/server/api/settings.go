@@ -1580,6 +1580,8 @@ func sanitizeLLMTestError(err error) string {
 		return msgDecryptCredentialsFailed
 	case isNetguardError(err):
 		return sanitizeProviderSpecError(err)
+	case errors.Is(err, wire.ErrInvalidEndpoint):
+		return "invalid base_url: only http and https URLs without embedded credentials are allowed"
 	}
 
 	var wireErr *wire.APIError
