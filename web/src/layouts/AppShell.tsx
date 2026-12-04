@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   LogOut,
   Menu,
+  Monitor,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -13,6 +14,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SSE_STATUS_META } from "@/lib/semantics";
+import { getThemeToggleMeta, type ThemeMode } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useAuthStore, useSSEStore, useUIStore } from "@/stores";
 import {
@@ -241,12 +243,30 @@ function SidebarNavItem({
   );
 }
 
+function ThemeModeIcon({
+  theme,
+  className = "h-4 w-4 shrink-0",
+}: {
+  theme: ThemeMode;
+  className?: string;
+}) {
+  if (theme === "system") {
+    return <Monitor className={className} aria-hidden="true" />;
+  }
+  if (theme === "light") {
+    return <Sun className={className} aria-hidden="true" />;
+  }
+  return <Moon className={className} aria-hidden="true" />;
+}
+
 export function AppShell() {
   const location = useLocation();
   const navigate = useNavigate();
 
   const theme = useUIStore((s) => s.theme);
+  const resolvedTheme = useUIStore((s) => s.resolvedTheme);
   const toggleTheme = useUIStore((s) => s.toggleTheme);
+  const themeMeta = getThemeToggleMeta(theme, resolvedTheme);
   const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
   const mobileDrawerOpen = useUIStore((s) => s.mobileDrawerOpen);
@@ -412,22 +432,17 @@ export function AppShell() {
               size={sidebarCollapsed ? "icon" : "sm"}
               onClick={toggleTheme}
               data-testid="theme-toggle"
-              title={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
-              aria-label={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
+              data-theme-mode={theme}
+              title={themeMeta.tooltip}
+              aria-label={themeMeta.ariaLabel}
               className={cn(
                 "text-muted-foreground hover:text-foreground",
                 !sidebarCollapsed && "flex-1 justify-start gap-2 px-2.5"
               )}
             >
-              {theme === "dark" ? (
-                <Sun className="h-4 w-4 shrink-0" />
-              ) : (
-                <Moon className="h-4 w-4 shrink-0" />
-              )}
+              <ThemeModeIcon theme={theme} />
               {!sidebarCollapsed && (
-                <span className="truncate text-xs">
-                  {theme === "dark" ? "浅色模式" : "深色模式"}
-                </span>
+                <span className="truncate text-xs">{themeMeta.label}</span>
               )}
             </Button>
 
@@ -520,14 +535,12 @@ export function AppShell() {
               type="button"
               onClick={toggleTheme}
               data-testid="mobile-theme-toggle"
-              aria-label={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
+              data-theme-mode={theme}
+              title={themeMeta.tooltip}
+              aria-label={themeMeta.ariaLabel}
               className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              {theme === "dark" ? (
-                <Sun className="h-4 w-4" />
-              ) : (
-                <Moon className="h-4 w-4" />
-              )}
+              <ThemeModeIcon theme={theme} className="h-4 w-4" />
             </button>
           </div>
         </header>
@@ -601,14 +614,13 @@ export function AppShell() {
                     type="button"
                     onClick={toggleTheme}
                     data-testid="mobile-drawer-theme-toggle"
+                    data-theme-mode={theme}
+                    title={themeMeta.tooltip}
+                    aria-label={themeMeta.ariaLabel}
                     className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent"
                   >
-                    {theme === "dark" ? (
-                      <Sun className="h-4 w-4 shrink-0" />
-                    ) : (
-                      <Moon className="h-4 w-4 shrink-0" />
-                    )}
-                    <span>{theme === "dark" ? "浅色" : "深色"}</span>
+                    <ThemeModeIcon theme={theme} />
+                    <span className="truncate">{themeMeta.shortLabel}</span>
                   </button>
 
                   <button

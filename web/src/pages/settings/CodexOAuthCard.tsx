@@ -234,7 +234,7 @@ export function CodexOAuthCard({
         <div
           role="alert"
           data-testid="codex-oauth-error"
-          className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+          className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
         >
           <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span className="break-words">{error}</span>
@@ -247,12 +247,12 @@ export function CodexOAuthCard({
           data-testid="codex-oauth-connected-panel"
           className="space-y-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3"
         >
-          <div className="flex items-start gap-2 text-xs text-emerald-300">
-            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+          <div className="flex items-start gap-2 text-xs text-emerald-700 dark:text-emerald-300">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
             <div className="min-w-0 space-y-1">
               <div className="font-medium text-foreground">
                 已绑定 ChatGPT 账号{" "}
-                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-emerald-300">
+                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-emerald-700 dark:text-emerald-300">
                   {state.accountMasked || "acct_***"}
                 </code>
               </div>
@@ -260,7 +260,7 @@ export function CodexOAuthCard({
                 令牌过期时间：{formatOAuthExpiry(state.expiresAt)}
               </div>
               {state.pendingOAuthId && (
-                <div className="text-[11px] text-blue-300">
+                <div className="text-[11px] text-blue-700 dark:text-blue-300">
                   临时草稿授权已就绪（仅驻留服务端加密内存），可多次点击底部「测试连通性与 Tool Calling」验证后再保存配置。
                 </div>
               )}
@@ -291,7 +291,7 @@ export function CodexOAuthCard({
               disabled={disabled || revoking}
               onClick={() => void handleDisconnect()}
               data-testid="codex-oauth-disconnect-btn"
-              className="min-h-[44px] gap-1.5 border-rose-500/40 text-xs text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 md:min-h-[34px]"
+              className="min-h-[44px] gap-1.5 border-rose-500/40 text-xs text-rose-700 hover:bg-rose-500/10 hover:text-rose-800 dark:text-rose-300 dark:hover:text-rose-200 md:min-h-[34px]"
             >
               {revoking ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -311,7 +311,7 @@ export function CodexOAuthCard({
           <div className="space-y-2 rounded-lg border border-border/80 bg-background/60 p-3">
             <div className="flex items-center justify-between gap-2">
               <div className="text-xs font-medium text-foreground">
-                <span className="mr-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-blue-500/20 font-mono text-[11px] text-blue-300">
+                <span className="mr-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-blue-500/20 font-mono text-[11px] text-blue-700 dark:text-blue-300">
                   1
                 </span>
                 发起授权并在浏览器登录 ChatGPT
@@ -390,7 +390,7 @@ export function CodexOAuthCard({
               htmlFor="codex-callback-input"
               className="block text-xs font-medium text-foreground"
             >
-              <span className="mr-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-blue-500/20 font-mono text-[11px] text-blue-300">
+              <span className="mr-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-blue-500/20 font-mono text-[11px] text-blue-700 dark:text-blue-300">
                 2
               </span>
               粘贴回调 URL（或 <code className="font-mono">code#state</code>）

@@ -210,8 +210,8 @@ export function SettingsPage() {
               </div>
             ) : overviewError && !overview ? (
               <div className="flex flex-col items-center gap-3 py-12 text-center">
-                <XCircle className="h-6 w-6 text-rose-400" />
-                <p className="text-sm text-rose-300">{overviewError}</p>
+                <XCircle className="h-6 w-6 text-rose-600 dark:text-rose-400" />
+                <p className="text-sm text-rose-700 dark:text-rose-300">{overviewError}</p>
                 <Button
                   type="button"
                   variant="outline"
@@ -251,8 +251,8 @@ export function SettingsPage() {
               </div>
             ) : overviewError && !overview ? (
               <div className="flex flex-col items-center gap-3 py-12 text-center">
-                <XCircle className="h-6 w-6 text-rose-400" />
-                <p className="text-sm text-rose-300">{overviewError}</p>
+                <XCircle className="h-6 w-6 text-rose-600 dark:text-rose-400" />
+                <p className="text-sm text-rose-700 dark:text-rose-300">{overviewError}</p>
                 <Button
                   type="button"
                   variant="outline"

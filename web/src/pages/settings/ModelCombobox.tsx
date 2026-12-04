@@ -199,7 +199,7 @@ export function ModelCombobox({
                     className={cn(
                       "flex min-h-[44px] w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left font-mono text-xs transition-colors md:min-h-[34px]",
                       selected
-                        ? "bg-primary/15 text-blue-300"
+                        ? "bg-primary/15 text-primary dark:text-blue-300"
                         : "text-foreground hover:bg-accent"
                     )}
                   >
@@ -240,7 +240,7 @@ export function ModelCombobox({
       {warning && (
         <div
           data-testid="llm-models-warning"
-          className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300"
+          className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
         >
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
           <span className="break-words">{warning}</span>
@@ -250,7 +250,7 @@ export function ModelCombobox({
       {fetchError && (
         <div
           data-testid="llm-models-error"
-          className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300"
+          className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300"
         >
           <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
           <span className="break-words">{fetchError}</span>

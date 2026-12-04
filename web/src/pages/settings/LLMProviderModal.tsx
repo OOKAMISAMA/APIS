@@ -920,7 +920,7 @@ export function LLMProviderModal({
             {submitError && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300"
+                className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
               >
                 <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span className="break-words">{submitError}</span>
@@ -966,7 +966,7 @@ export function LLMProviderModal({
                         <span
                           className={cn(
                             "truncate text-xs font-semibold",
-                            selected ? "text-blue-200" : "text-foreground"
+                            selected ? "text-blue-700 dark:text-blue-200" : "text-foreground"
                           )}
                         >
                           {meta.shortName}
@@ -985,7 +985,7 @@ export function LLMProviderModal({
 
               {/* Preset Config Hint */}
               {currentPreset.config_hint && (
-                <div className="flex items-start gap-2 rounded-lg border border-blue-500/25 bg-blue-500/5 px-3 py-2 text-[11px] text-blue-200/90">
+                <div className="flex items-start gap-2 rounded-lg border border-blue-500/25 bg-blue-500/5 px-3 py-2 text-[11px] text-blue-700 dark:text-blue-200/90">
                   <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-400" />
                   <span className="leading-relaxed">
                     {currentPreset.config_hint}
@@ -998,7 +998,7 @@ export function LLMProviderModal({
                 <div
                   role="alert"
                   data-testid="llm-edit-provider-switch-warning"
-                  className="flex flex-col gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 sm:flex-row sm:items-center sm:justify-between"
+                  className="flex flex-col gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 sm:flex-row sm:items-center sm:justify-between"
                 >
                   <div className="flex items-start gap-2">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
@@ -1013,7 +1013,7 @@ export function LLMProviderModal({
                     variant="outline"
                     size="sm"
                     onClick={handleApplyPresetDefaultsInEdit}
-                    className="min-h-[44px] shrink-0 border-amber-500/40 bg-amber-500/10 text-xs text-amber-200 hover:bg-amber-500/20 md:min-h-[32px]"
+                    className="min-h-[44px] shrink-0 border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 hover:bg-amber-500/20 dark:text-amber-200 md:min-h-[32px]"
                   >
                     填充新模式默认值
                   </Button>
@@ -1038,7 +1038,7 @@ export function LLMProviderModal({
                     className={cn(
                       "flex min-h-[44px] items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
                       !isOllamaSelfHosted
-                        ? "border-blue-500 bg-blue-500/15 text-blue-200"
+                        ? "border-blue-500 bg-blue-500/15 text-blue-700 dark:text-blue-200"
                         : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
                     )}
                   >
@@ -1058,7 +1058,7 @@ export function LLMProviderModal({
                     className={cn(
                       "flex min-h-[44px] items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
                       isOllamaSelfHosted
-                        ? "border-blue-500 bg-blue-500/15 text-blue-200"
+                        ? "border-blue-500 bg-blue-500/15 text-blue-700 dark:text-blue-200"
                         : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
                     )}
                   >
@@ -1075,7 +1075,7 @@ export function LLMProviderModal({
                 {isOllamaPlaintextHttp && (
                   <p
                     data-testid="ollama-http-hint"
-                    className="flex items-center gap-1.5 text-[11px] text-amber-300"
+                    className="flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-amber-300"
                   >
                     <Info className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                     <span>
@@ -1087,7 +1087,7 @@ export function LLMProviderModal({
                 {showOllamaCloudKeyHint && (
                   <p
                     data-testid="ollama-cloud-key-hint"
-                    className="flex items-center gap-1.5 text-[11px] text-amber-300"
+                    className="flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-amber-300"
                   >
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                     <span>
@@ -1147,15 +1147,15 @@ export function LLMProviderModal({
               {providerType === "opencode_go" && (
                 <div
                   data-testid="opencode-go-routing-hint"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/5 px-3 py-2 text-[11px] text-cyan-200"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/5 px-3 py-2 text-[11px] text-cyan-800 dark:text-cyan-200"
                 >
                   <div className="flex items-start gap-1.5">
-                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400" />
                     <span>
                       {manualOverride ? (
                         <>
                           已手动覆盖协议与接口地址（当前{" "}
-                          <code className="font-mono text-cyan-100">
+                          <code className="font-mono text-cyan-900 dark:text-cyan-100">
                             {wireApi}
                           </code>
                           ），不再随模型前缀自动修改。
@@ -1163,7 +1163,7 @@ export function LLMProviderModal({
                       ) : (
                         <>
                           已根据模型自动匹配协议（
-                          <code className="font-mono text-cyan-100">
+                          <code className="font-mono text-cyan-900 dark:text-cyan-100">
                             {wireApi}
                           </code>
                           ），可在高级设置中覆盖
@@ -1176,7 +1176,7 @@ export function LLMProviderModal({
                     <button
                       type="button"
                       onClick={handleRestoreOpenCodeAutoMatch}
-                      className="inline-flex min-h-[44px] items-center gap-1 rounded px-2 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/15 md:min-h-[28px]"
+                      className="inline-flex min-h-[44px] items-center gap-1 rounded px-2 text-[11px] font-medium text-cyan-700 hover:bg-cyan-500/15 dark:text-cyan-300 md:min-h-[28px]"
                     >
                       <RotateCcw className="h-3 w-3" />
                       恢复自动匹配
@@ -1218,7 +1218,7 @@ export function LLMProviderModal({
                   <div
                     role="alert"
                     data-testid="llm-cross-origin-oauth-warning"
-                    className="flex items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-300"
+                    className="flex items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
                   >
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                     <span>
@@ -1296,7 +1296,7 @@ export function LLMProviderModal({
                   <div
                     role="alert"
                     data-testid="llm-cross-origin-key-warning"
-                    className="flex items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-300"
+                    className="flex items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
                   >
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                     <span>
@@ -1712,9 +1712,9 @@ export function LLMProviderModal({
                   "flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs",
                   testResult.ok
                     ? testResult.tool_calling_supported
-                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                      : "border-amber-500/40 bg-amber-500/10 text-amber-300"
-                    : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                    : "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
                 )}
               >
                 {testResult.ok ? (
@@ -1748,7 +1748,7 @@ export function LLMProviderModal({
             {testError && (
               <div
                 data-testid="llm-test-feedback"
-                className="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300"
+                className="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
               >
                 <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
                 <span className="break-words">{testError}</span>

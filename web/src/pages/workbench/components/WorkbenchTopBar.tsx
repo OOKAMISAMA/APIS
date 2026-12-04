@@ -680,7 +680,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
                             </div>
 
                             {isCodexAuthIssue && (
-                              <div className="text-[10px] leading-snug text-amber-300">
+                              <div className="text-[10px] leading-snug text-amber-700 dark:text-amber-300">
                                 {provider.oauth_status === "expired"
                                   ? "Codex 授权已过期，请前往设置页刷新或重新授权"
                                   : "Codex 尚未完成 OAuth 授权，请前往设置页授权"}
@@ -735,14 +735,14 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
             className={cn(
               "inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors",
               isAutoModeActive
-                ? "border-rose-500/70 bg-rose-500/20 text-rose-300 hover:bg-rose-500/30"
+                ? "border-rose-500/70 bg-rose-500/20 text-rose-700 hover:bg-rose-500/30 dark:text-rose-300"
                 : "border-border bg-background text-muted-foreground hover:border-amber-500/50 hover:text-foreground"
             )}
           >
             <Zap
               className={cn(
                 "h-3.5 w-3.5",
-                isAutoModeActive ? "text-amber-300" : "text-muted-foreground"
+                isAutoModeActive ? "text-amber-600 dark:text-amber-300" : "text-muted-foreground"
               )}
               aria-hidden="true"
             />

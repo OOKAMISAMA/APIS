@@ -1,16 +1,17 @@
 ---
 trigger: glob
 globs: "web/src/**/*.ts, web/src/**/*.tsx, web/src/**/*.css"
-description: "APIS Web frontend rules: Dark Mode First, semantic risk colors, multi-node color capsules, mobile approval ergonomics, and SSE reconnection."
+description: "APIS Web frontend rules: system-default theme (light & dark parity), semantic risk colors, multi-node color capsules, mobile approval ergonomics, and SSE reconnection."
 ---
 
 # APIS Web 前端开发规范
 
 适用于 `web/src/` 下的所有 TypeScript、React 与样式代码（技术栈：React 18 + TypeScript + Vite + Tailwind CSS + shadcn/ui）。
 
-## 1. Dark Mode First 与极客视觉基调
+## 1. 主题模式（默认跟随系统）与极客视觉基调
 
-- 默认启用深色极客主题（Slate-950 / Zinc-900 基底，`<html class="dark">`），所有业务组件与 shadcn/ui 变量必须优先保证深色模式下的对比度与可读性，同时保留浅色变量兼容性。
+- 默认跟随操作系统颜色模式（`system`，即响应 `prefers-color-scheme`，严禁在 `<html>` 上硬编码 `class="dark"`），同时支持用户手动在「跟随系统 / 浅色 / 深色」三态间切换并持久化到 `localStorage`（`apis.theme`）。
+- **浅色与深色模式同等维护**：所有业务组件、状态提示、徽标与 shadcn/ui 变量必须同时保证浅色与深色模式下的高对比度与可读性，严禁写出仅适配深色模式的浅字配色（如在浅色背景下裸用 `text-rose-300` / `text-amber-300` 等无 `dark:` 前缀的浅色文本）。
 - 命令行、日志与终端回显区域必须使用高对比度等宽字体（`font-mono`：`JetBrains Mono` / `Fira Code` / monospace），保留原始缩进与换行格式，支持 ANSI 颜色安全渲染。
 
 ## 2. 四色安全语义体系（严禁混用）

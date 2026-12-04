@@ -293,7 +293,7 @@ export function AccountSecuritySection() {
             <div
               role="alert"
               data-testid="password-change-error"
-              className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
             >
               <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
               <span>{submitError}</span>
@@ -304,7 +304,7 @@ export function AccountSecuritySection() {
             <div
               role="status"
               data-testid="password-change-success"
-              className="flex items-start gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-300"
+              className="flex items-start gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300"
             >
               <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
               <span>{submitSuccess}</span>

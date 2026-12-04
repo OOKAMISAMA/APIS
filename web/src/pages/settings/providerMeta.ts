@@ -39,7 +39,7 @@ export const PROVIDER_BADGE_META: Record<ProviderType, ProviderBadgeMeta> = {
     badgeClass:
       "border border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
     compactBadgeClass:
-      "border border-emerald-500/30 bg-emerald-500/15 text-emerald-300",
+      "border border-emerald-500/30 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
   },
   claude: {
     type: "claude",
@@ -48,7 +48,7 @@ export const PROVIDER_BADGE_META: Record<ProviderType, ProviderBadgeMeta> = {
     badgeClass:
       "border border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300",
     compactBadgeClass:
-      "border border-amber-500/35 bg-amber-500/15 text-amber-300",
+      "border border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300",
   },
   gemini: {
     type: "gemini",
@@ -56,7 +56,8 @@ export const PROVIDER_BADGE_META: Record<ProviderType, ProviderBadgeMeta> = {
     tagline: "Google 原生协议",
     badgeClass:
       "border border-blue-500/35 bg-blue-500/15 text-blue-700 dark:text-blue-300",
-    compactBadgeClass: "border border-blue-500/35 bg-blue-500/15 text-blue-300",
+    compactBadgeClass:
+      "border border-blue-500/35 bg-blue-500/15 text-blue-700 dark:text-blue-300",
   },
   deepseek: {
     type: "deepseek",
@@ -65,7 +66,7 @@ export const PROVIDER_BADGE_META: Record<ProviderType, ProviderBadgeMeta> = {
     badgeClass:
       "border border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300",
     compactBadgeClass:
-      "border border-indigo-500/35 bg-indigo-500/15 text-indigo-300",
+      "border border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300",
   },
   opencode_go: {
     type: "opencode_go",
@@ -73,7 +74,8 @@ export const PROVIDER_BADGE_META: Record<ProviderType, ProviderBadgeMeta> = {
     tagline: "多协议前缀路由",
     badgeClass:
       "border border-cyan-500/35 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300",
-    compactBadgeClass: "border border-cyan-500/35 bg-cyan-500/15 text-cyan-300",
+    compactBadgeClass:
+      "border border-cyan-500/35 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300",
   },
   ollama_pro: {
     type: "ollama_pro",
@@ -82,7 +84,7 @@ export const PROVIDER_BADGE_META: Record<ProviderType, ProviderBadgeMeta> = {
     badgeClass:
       "border border-slate-500/35 bg-slate-500/15 text-slate-700 dark:text-slate-300",
     compactBadgeClass:
-      "border border-slate-500/35 bg-slate-500/15 text-slate-300",
+      "border border-slate-500/35 bg-slate-500/15 text-slate-700 dark:text-slate-300",
   },
   codex: {
     type: "codex",
@@ -91,7 +93,7 @@ export const PROVIDER_BADGE_META: Record<ProviderType, ProviderBadgeMeta> = {
     badgeClass:
       "border border-purple-500/35 bg-purple-500/15 text-purple-700 dark:text-purple-300",
     compactBadgeClass:
-      "border border-purple-500/35 bg-purple-500/15 text-purple-300",
+      "border border-purple-500/35 bg-purple-500/15 text-purple-700 dark:text-purple-300",
   },
 };
 

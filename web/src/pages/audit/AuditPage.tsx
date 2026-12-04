@@ -456,7 +456,7 @@ export function AuditPage() {
       {error && (
         <div
           role="alert"
-          className="flex flex-col items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-300 sm:flex-row sm:items-center"
+          className="flex flex-col items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-700 dark:text-rose-300 sm:flex-row sm:items-center"
         >
           <div className="flex items-center gap-2.5">
             <XCircle className="h-5 w-5 shrink-0" />
@@ -588,7 +588,7 @@ export function AuditPage() {
                           <div className="flex items-center gap-2">
                             <code
                               title={cmdSummary}
-                              className="block truncate rounded bg-slate-950/60 px-2 py-1 font-mono text-[12px] text-foreground dark:bg-slate-950/90 dark:text-slate-100"
+                              className="block truncate rounded bg-muted/80 px-2 py-1 font-mono text-[12px] text-foreground dark:bg-slate-950/90 dark:text-slate-100"
                             >
                               {cmdSummary || "(空命令)"}
                             </code>

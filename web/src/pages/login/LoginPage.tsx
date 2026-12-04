@@ -8,6 +8,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  Monitor,
   Moon,
   ShieldCheck,
   Sun,
@@ -16,6 +17,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { APIError } from "@/lib/api";
 import { SEMANTIC_STYLES } from "@/lib/semantics";
+import { getThemeToggleMeta } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useAuthStore, useUIStore } from "@/stores";
 
@@ -32,7 +34,9 @@ export function LoginPage() {
   const checkAuth = useAuthStore((s) => s.checkAuth);
 
   const theme = useUIStore((s) => s.theme);
+  const resolvedTheme = useUIStore((s) => s.resolvedTheme);
   const toggleTheme = useUIStore((s) => s.toggleTheme);
+  const themeMeta = getThemeToggleMeta(theme, resolvedTheme);
 
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -130,14 +134,19 @@ export function LoginPage() {
           type="button"
           onClick={toggleTheme}
           data-testid="login-theme-toggle"
-          aria-label={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border border-border bg-card/85 text-muted-foreground shadow-sm backdrop-blur transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-theme-mode={theme}
+          title={themeMeta.tooltip}
+          aria-label={themeMeta.ariaLabel}
+          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-lg border border-border bg-card/85 px-3 text-xs font-medium text-muted-foreground shadow-sm backdrop-blur transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          {theme === "dark" ? (
-            <Sun className="h-4 w-4" />
+          {theme === "system" ? (
+            <Monitor className="h-4 w-4 shrink-0" aria-hidden="true" />
+          ) : theme === "light" ? (
+            <Sun className="h-4 w-4 shrink-0" aria-hidden="true" />
           ) : (
-            <Moon className="h-4 w-4" />
+            <Moon className="h-4 w-4 shrink-0" aria-hidden="true" />
           )}
+          <span>{themeMeta.shortLabel}</span>
         </button>
       </div>
 

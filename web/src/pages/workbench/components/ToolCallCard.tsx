@@ -608,10 +608,8 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
               !(isSuccess && exceedsCollapseThreshold && !outputExpanded) && (
                 <div
                   className={cn(
-                    "overflow-hidden rounded-lg border",
-                    isFailed
-                      ? "border-rose-500/45 bg-rose-950/30 dark:bg-slate-950"
-                      : "border-border/80 bg-slate-950"
+                    "overflow-hidden rounded-lg border bg-slate-950",
+                    isFailed ? "border-rose-500/55" : "border-border/80"
                   )}
                 >
                   <div

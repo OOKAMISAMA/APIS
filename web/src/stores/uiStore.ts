@@ -1,7 +1,10 @@
 import { create } from "zustand";
 import {
   applyTheme,
+  getNextTheme,
   getStoredTheme,
+  resolveTheme,
+  type ResolvedTheme,
   type ThemeMode,
 } from "@/lib/theme";
 
@@ -25,13 +28,17 @@ function persistSidebarCollapsed(collapsed: boolean): void {
   }
 }
 
+const initialTheme = getStoredTheme();
+
 export interface UIState {
   theme: ThemeMode;
+  resolvedTheme: ResolvedTheme;
   sidebarCollapsed: boolean;
   mobileDrawerOpen: boolean;
 
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
+  syncSystemTheme: () => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   toggleSidebar: () => void;
   setMobileDrawerOpen: (open: boolean) => void;
@@ -40,19 +47,26 @@ export interface UIState {
 }
 
 export const useUIStore = create<UIState>((set, get) => ({
-  theme: getStoredTheme(),
+  theme: initialTheme,
+  resolvedTheme: resolveTheme(initialTheme),
   sidebarCollapsed: getStoredSidebarCollapsed(),
   mobileDrawerOpen: false,
 
   setTheme: (theme) => {
-    applyTheme(theme, true);
-    set({ theme });
+    const resolvedTheme = applyTheme(theme, true);
+    set({ theme, resolvedTheme });
   },
 
   toggleTheme: () => {
-    const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
-    applyTheme(next, true);
-    set({ theme: next });
+    const next = getNextTheme(get().theme);
+    const resolvedTheme = applyTheme(next, true);
+    set({ theme: next, resolvedTheme });
+  },
+
+  syncSystemTheme: () => {
+    if (get().theme !== "system") return;
+    const resolvedTheme = applyTheme("system", false);
+    set({ resolvedTheme });
   },
 
   setSidebarCollapsed: (collapsed) => {

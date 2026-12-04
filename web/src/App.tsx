@@ -7,15 +7,15 @@ import {
 } from "react-router-dom";
 import { Loader2, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/layouts/AppShell";
-import { initTheme } from "@/lib/theme";
+import { initTheme, subscribeSystemTheme } from "@/lib/theme";
 import { AuditPage } from "@/pages/audit/AuditPage";
 import { LoginPage } from "@/pages/login/LoginPage";
 import { NodesPage } from "@/pages/nodes/NodesPage";
 import { SettingsPage } from "@/pages/settings/SettingsPage";
 import { WorkbenchPage } from "@/pages/workbench/WorkbenchPage";
-import { useAuthStore, useSSEStore } from "@/stores";
+import { useAuthStore, useSSEStore, useUIStore } from "@/stores";
 
-// Synchronously enforce Dark Mode First (or persisted preference) before first paint.
+// Synchronously apply persisted theme preference (or follow OS color scheme by default) before first paint.
 initTheme();
 
 function BootScreen() {
@@ -63,10 +63,22 @@ function LoginRoute() {
 export function App() {
   const status = useAuthStore((s) => s.status);
   const checkAuth = useAuthStore((s) => s.checkAuth);
+  const theme = useUIStore((s) => s.theme);
+  const syncSystemTheme = useUIStore((s) => s.syncSystemTheme);
 
   useEffect(() => {
     void checkAuth();
   }, [checkAuth]);
+
+  useEffect(() => {
+    if (theme !== "system") {
+      return undefined;
+    }
+    syncSystemTheme();
+    return subscribeSystemTheme(() => {
+      syncSystemTheme();
+    });
+  }, [theme, syncSystemTheme]);
 
   useEffect(() => {
     if (status !== "authenticated") {

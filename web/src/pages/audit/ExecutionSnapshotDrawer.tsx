@@ -222,7 +222,7 @@ export function ExecutionSnapshotDrawer({
         {/* Body */}
         <div className="flex-1 space-y-5 overflow-y-auto px-4 py-4 sm:px-5">
           {error && (
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
               <div className="flex items-center gap-2">
                 <XCircle className="h-4 w-4 shrink-0" />
                 <span>{error}</span>
@@ -314,8 +314,8 @@ export function ExecutionSnapshotDrawer({
 
                 {record.reject_reason && (
                   <div className="mt-3 rounded-md border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs">
-                    <div className="font-medium text-rose-400">拒绝理由</div>
-                    <p className="mt-1 whitespace-pre-wrap text-rose-200/90">
+                    <div className="font-medium text-rose-700 dark:text-rose-400">拒绝理由</div>
+                    <p className="mt-1 whitespace-pre-wrap text-rose-800 dark:text-rose-200/90">
                       {record.reject_reason}
                     </p>
                   </div>
@@ -415,7 +415,7 @@ export function ExecutionSnapshotDrawer({
                 </div>
 
                 {record.truncated && (
-                  <div className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                  <div className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <span>
                       该命令产生的输出超过审计存储上限，系统已保留关键首尾片段并标记截断。

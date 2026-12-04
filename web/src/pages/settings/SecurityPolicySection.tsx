@@ -224,7 +224,7 @@ export function SecurityPolicySection({
         <div
           role="alert"
           data-testid="security-save-error"
-          className="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300"
+          className="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
         >
           <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <span>{saveError}</span>
@@ -235,7 +235,7 @@ export function SecurityPolicySection({
         <div
           role="status"
           data-testid="security-save-success"
-          className="flex items-center gap-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-300"
+          className="flex items-center gap-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0" />
           <span>{saveSuccess}</span>

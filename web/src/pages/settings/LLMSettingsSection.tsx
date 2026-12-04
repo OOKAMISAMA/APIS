@@ -239,7 +239,7 @@ export function LLMSettingsSection() {
       {error && (
         <div
           role="alert"
-          className="flex items-center gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300"
+          className="flex items-center gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
         >
           <XCircle className="h-4 w-4 shrink-0" />
           <span>{error}</span>
@@ -418,7 +418,7 @@ export function LLMSettingsSection() {
                       </span>
 
                       {provider.extra_config?.thinking_level && (
-                        <span className="font-mono text-[11px] text-blue-300">
+                        <span className="font-mono text-[11px] text-blue-700 dark:text-blue-300">
                           Think: {provider.extra_config.thinking_level}
                         </span>
                       )}
@@ -442,8 +442,8 @@ export function LLMSettingsSection() {
                       className={cn(
                         "mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs",
                         refreshState.error
-                          ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                          : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                          : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                       )}
                     >
                       {refreshState.error ? (
@@ -466,10 +466,10 @@ export function LLMSettingsSection() {
                       className={cn(
                         "mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs",
                         testState.error || !testState.result?.ok
-                          ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                          ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
                           : testState.result.tool_calling_supported
-                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                            : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                            : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
                       )}
                     >
                       {testState.error || !testState.result?.ok ? (
@@ -538,9 +538,9 @@ export function LLMSettingsSection() {
                       className={cn(
                         "min-h-[44px] gap-1.5 text-xs md:min-h-[32px]",
                         provider.oauth_status === "expired"
-                          ? "border-rose-500/45 text-rose-300 hover:bg-rose-500/10"
+                          ? "border-rose-500/45 text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
                           : provider.oauth_status === "expiring_soon"
-                            ? "border-amber-500/45 text-amber-300 hover:bg-amber-500/10"
+                            ? "border-amber-500/45 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
                             : ""
                       )}
                     >
