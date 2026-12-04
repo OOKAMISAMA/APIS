@@ -13,6 +13,7 @@ import (
 	"testing/fstest"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
 )
 
 func TestSPAHandler_StaticAssetsFallbackAndAPINotFound(t *testing.T) {
@@ -266,5 +267,61 @@ func TestResolveServerSigningKey_PersistenceRotationAndFailClosed(t *testing.T) 
 		if _, _, err := resolveServerSigningKey(nestedDBPath, "", ""); err == nil {
 			t.Fatal("expected error for 0644 signing key permissions on Unix")
 		}
+	}
+}
+
+func TestResolveLLMNetGuardConfig(t *testing.T) {
+	// 1. Unset env defaults to balanced with empty allowlist.
+	t.Setenv(netguard.EnvSSRFPolicy, "")
+	t.Setenv(netguard.EnvAllowedPrivateHosts, "")
+	cfg, err := resolveLLMNetGuardConfig()
+	if err != nil {
+		t.Fatalf("default resolveLLMNetGuardConfig: %v", err)
+	}
+	if cfg.Policy != netguard.PolicyBalanced || len(cfg.AllowedPrivateHosts) != 0 {
+		t.Fatalf("unexpected default config: %+v", cfg)
+	}
+
+	// 2. Valid strict policy with allowlist.
+	t.Setenv(netguard.EnvSSRFPolicy, "strict")
+	t.Setenv(netguard.EnvAllowedPrivateHosts, "10.0.0.0/8, ollama.internal:11434")
+	cfg, err = resolveLLMNetGuardConfig()
+	if err != nil {
+		t.Fatalf("strict resolveLLMNetGuardConfig: %v", err)
+	}
+	if cfg.Policy != netguard.PolicyStrict || len(cfg.AllowedPrivateHosts) != 2 {
+		t.Fatalf("unexpected strict config: %+v", cfg)
+	}
+
+	// 3. Valid allow_private policy.
+	t.Setenv(netguard.EnvSSRFPolicy, "allow_private")
+	t.Setenv(netguard.EnvAllowedPrivateHosts, "")
+	cfg, err = resolveLLMNetGuardConfig()
+	if err != nil {
+		t.Fatalf("allow_private resolveLLMNetGuardConfig: %v", err)
+	}
+	if cfg.Policy != netguard.PolicyAllowPrivate {
+		t.Fatalf("expected allow_private, got %q", cfg.Policy)
+	}
+
+	// 4. Invalid SSRF policy returns clear error listing valid enum values.
+	t.Setenv(netguard.EnvSSRFPolicy, "totally_invalid")
+	t.Setenv(netguard.EnvAllowedPrivateHosts, "")
+	_, err = resolveLLMNetGuardConfig()
+	if err == nil {
+		t.Fatal("expected error for invalid APIS_LLM_SSRF_POLICY")
+	}
+	for _, want := range []string{"APIS_LLM_SSRF_POLICY", "balanced", "strict", "allow_private"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected error %q to contain %q", err.Error(), want)
+		}
+	}
+
+	// 5. Invalid allowlist entry fails fast.
+	t.Setenv(netguard.EnvSSRFPolicy, "balanced")
+	t.Setenv(netguard.EnvAllowedPrivateHosts, "http://10.0.0.1")
+	_, err = resolveLLMNetGuardConfig()
+	if err == nil || !strings.Contains(err.Error(), "APIS_LLM_ALLOWED_PRIVATE_HOSTS") {
+		t.Fatalf("expected error mentioning APIS_LLM_ALLOWED_PRIVATE_HOSTS, got %v", err)
 	}
 }

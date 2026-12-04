@@ -1,10 +1,12 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -1226,5 +1229,602 @@ func TestOrchestrator_DecoupledGuardInterface(t *testing.T) {
 	}
 	if res.Status != RunStatusCompleted || len(disp.Dispatched()) != 1 {
 		t.Fatalf("expected custom L1 command to auto-dispatch, got res=%+v dispatched=%d", res, len(disp.Dispatched()))
+	}
+}
+
+// --- Phase 4 Unified Multi-Protocol Orchestrator Tests ---
+
+type unifiedStepFn func(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error)
+
+type mockUnifiedLLMClient struct {
+	mu       sync.Mutex
+	requests []wire.ChatRequest
+	steps    []unifiedStepFn
+	idx      int
+}
+
+func (m *mockUnifiedLLMClient) StreamChat(
+	ctx context.Context,
+	req wire.ChatRequest,
+	onEvent func(wire.StreamEvent),
+) (*wire.ChatResponse, error) {
+	m.mu.Lock()
+	m.requests = append(m.requests, req)
+	var fn unifiedStepFn
+	if m.idx < len(m.steps) {
+		fn = m.steps[m.idx]
+		m.idx++
+	}
+	m.mu.Unlock()
+	if fn == nil {
+		return &wire.ChatResponse{
+			Model:      req.Model,
+			StopReason: wire.StopReasonStop,
+			Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "done"}},
+		}, nil
+	}
+	return fn(ctx, req, onEvent)
+}
+
+func (m *mockUnifiedLLMClient) TestConnection(_ context.Context) (*wire.ConnectionTestResult, error) {
+	return &wire.ConnectionTestResult{OK: true, ToolCallingSupported: true, Model: "mock-unified"}, nil
+}
+
+func (m *mockUnifiedLLMClient) Requests() []wire.ChatRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]wire.ChatRequest, len(m.requests))
+	copy(out, m.requests)
+	return out
+}
+
+type funcProviderBuilder func(provider *store.LLMProvider) (wire.LLMClient, error)
+
+func (f funcProviderBuilder) BuildFromProvider(provider *store.LLMProvider) (wire.LLMClient, error) {
+	return f(provider)
+}
+
+func TestOrchestrator_UnifiedMultiTurn_DualWriteAndSameOriginReplay(t *testing.T) {
+	t.Parallel()
+
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+
+	ctx := context.Background()
+	geminiProv := &store.LLMProvider{
+		ID:              "llm_gemini_1",
+		Name:            "Gemini Pro",
+		ProviderType:    store.ProviderTypeGemini,
+		WireAPI:         store.WireAPIGeminiGenerate,
+		AuthType:        store.AuthTypeAPIKey,
+		BaseURL:         "https://generativelanguage.googleapis.com/v1beta",
+		APIKeyEncrypted: "v1:fake-encrypted-payload",
+		ModelID:         "gemini-2.5-pro",
+		Temperature:     0.2,
+		MaxToolSteps:    10,
+		ExtraConfigJSON: `{"thinking_level":"medium","max_tokens":4096}`,
+		IsDefault:       true,
+	}
+	if err := st.LLMProviders().Create(ctx, geminiProv); err != nil {
+		t.Fatalf("create gemini provider: %v", err)
+	}
+
+	sess, err := st.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	sess.LLMProviderID = &geminiProv.ID
+	if err := st.Sessions().Update(ctx, sess); err != nil {
+		t.Fatalf("bind provider to session: %v", err)
+	}
+
+	const (
+		wantThinkSig   = "dGhpbmtfc2lnXzE="
+		wantTextSig    = "dGV4dF9zaWdfMQ=="
+		wantThoughtSig = "dGhvdWdodF9zaWdfMQ=="
+		wantThinkText  = "Checking uptime on node_app before drawing conclusions."
+	)
+
+	toolArgs := `{"node_id":"node_app","command":"uptime","reason":"检查节点负载"}`
+	unifiedMock := &mockUnifiedLLMClient{
+		steps: []unifiedStepFn{
+			func(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if onEvent != nil {
+					onEvent(wire.StreamEvent{Type: wire.StreamEventThinkingDelta, ThinkDelta: wantThinkText})
+					onEvent(wire.StreamEvent{Type: wire.StreamEventTextDelta, TextDelta: "正在检查负载..."})
+					onEvent(wire.StreamEvent{Type: wire.StreamEventToolCallStart, BlockIndex: 2, ToolCallID: "call_gem_1", ToolName: ExecuteCommandToolName})
+					onEvent(wire.StreamEvent{Type: wire.StreamEventToolCallDelta, BlockIndex: 2, ToolCallID: "call_gem_1", ToolName: ExecuteCommandToolName, ArgsDelta: toolArgs})
+					onEvent(wire.StreamEvent{Type: wire.StreamEventDone, StopReason: wire.StopReasonToolUse})
+				}
+				return &wire.ChatResponse{
+					ID:         "resp_gem_step1",
+					Model:      "gemini-2.5-pro",
+					StopReason: wire.StopReasonToolUse,
+					Blocks: []wire.ContentBlock{
+						{Type: wire.BlockTypeThinking, Thinking: wantThinkText, ThinkingSignature: wantThinkSig},
+						{Type: wire.BlockTypeText, Text: "正在检查负载...", TextSignature: wantTextSig},
+						{Type: wire.BlockTypeToolCall, ToolCallID: "call_gem_1", ToolName: ExecuteCommandToolName, Arguments: toolArgs, ThoughtSignature: wantThoughtSig},
+					},
+					Usage: &wire.TokenUsage{
+						InputTokens:      120,
+						OutputTokens:     45,
+						CacheReadTokens:  30,
+						CacheWriteTokens: 10,
+						ReasoningTokens:  25,
+						TotalTokens:      165,
+					},
+					Origin: wire.MessageOrigin{
+						ProviderType: store.ProviderTypeGemini,
+						WireAPI:      store.WireAPIGeminiGenerate,
+						ModelID:      "gemini-2.5-pro",
+						ResponseID:   "resp_gem_step1",
+					},
+				}, nil
+			},
+			func(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if onEvent != nil {
+					onEvent(wire.StreamEvent{Type: wire.StreamEventTextDelta, TextDelta: "节点 app-01 负载正常。"})
+					onEvent(wire.StreamEvent{Type: wire.StreamEventDone, StopReason: wire.StopReasonStop})
+				}
+				return &wire.ChatResponse{
+					ID:         "resp_gem_step2",
+					Model:      "gemini-2.5-pro",
+					StopReason: wire.StopReasonStop,
+					Blocks: []wire.ContentBlock{
+						{Type: wire.BlockTypeText, Text: "节点 app-01 负载正常。"},
+					},
+					Usage: &wire.TokenUsage{
+						InputTokens:     200,
+						OutputTokens:    20,
+						CacheReadTokens: 80,
+						TotalTokens:     220,
+					},
+					Origin: wire.MessageOrigin{
+						ProviderType: store.ProviderTypeGemini,
+						WireAPI:      store.WireAPIGeminiGenerate,
+						ModelID:      "gemini-2.5-pro",
+						ResponseID:   "resp_gem_step2",
+					},
+				}, nil
+			},
+		},
+	}
+
+	var logBuf bytes.Buffer
+	testLogger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:      st,
+		Dispatcher: disp,
+		Guard:      guard.NewDefault(),
+		ProviderFactory: funcProviderBuilder(func(p *store.LLMProvider) (wire.LLMClient, error) {
+			if p.ID != geminiProv.ID {
+				return nil, fmt.Errorf("unexpected provider %s", p.ID)
+			}
+			return unifiedMock, nil
+		}),
+		Logger: testLogger,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	var events []Event
+	var evMu sync.Mutex
+	res, err := orch.RunTurn(ctx, sessionID, "检查 app-01 负载", RunOptions{
+		EventSink: func(ev Event) {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.Status != RunStatusCompleted || res.FinalContent != "节点 app-01 负载正常。" {
+		t.Fatalf("unexpected run result: %+v", res)
+	}
+
+	// 1. Verify SessionID & Thinking/Signature replay on Step 2.
+	reqs := unifiedMock.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 LLM requests, got %d", len(reqs))
+	}
+	for i, r := range reqs {
+		if r.SessionID != sessionID {
+			t.Fatalf("req[%d].SessionID = %q, want %q", i, r.SessionID, sessionID)
+		}
+		if r.ThinkingLevel != wire.ThinkingLevelMedium || r.MaxTokens != 4096 {
+			t.Fatalf("req[%d] missing extra config params: thinking=%q maxTokens=%d", i, r.ThinkingLevel, r.MaxTokens)
+		}
+	}
+
+	// Step 2 messages must preserve same-origin ThinkingSignature, TextSignature, ThoughtSignature, and Origin.
+	var foundAssistantReplay bool
+	for _, m := range reqs[1].Messages {
+		if m.Role != wire.RoleAssistant {
+			continue
+		}
+		foundAssistantReplay = true
+		if m.Origin == nil || m.Origin.ProviderType != store.ProviderTypeGemini || m.Origin.ModelID != "gemini-2.5-pro" {
+			t.Fatalf("replayed assistant message lost origin: %+v", m.Origin)
+		}
+		if len(m.Blocks) != 3 {
+			t.Fatalf("expected 3 replayed blocks, got %d: %+v", len(m.Blocks), m.Blocks)
+		}
+		if m.Blocks[0].Type != wire.BlockTypeThinking || m.Blocks[0].ThinkingSignature != wantThinkSig {
+			t.Fatalf("thinking signature lost on replay: %+v", m.Blocks[0])
+		}
+		if m.Blocks[1].Type != wire.BlockTypeText || m.Blocks[1].TextSignature != wantTextSig {
+			t.Fatalf("text signature lost on replay: %+v", m.Blocks[1])
+		}
+		if m.Blocks[2].Type != wire.BlockTypeToolCall || m.Blocks[2].ThoughtSignature != wantThoughtSig {
+			t.Fatalf("thought signature lost on replay: %+v", m.Blocks[2])
+		}
+	}
+	if !foundAssistantReplay {
+		t.Fatalf("expected replayed assistant message in step 2 request")
+	}
+
+	// 2. Verify SQLite dual-write for both assistant and tool messages.
+	dbMsgs, err := st.Messages().ListBySession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("ListBySession: %v", err)
+	}
+	var checkedAssistDualWrite, checkedToolDualWrite bool
+	for _, m := range dbMsgs {
+		if m.Role == store.RoleAssistant && strings.Contains(m.Content, "正在检查负载") {
+			if m.ToolCallsJSON == "" || m.ToolCallsJSON == "[]" {
+				t.Fatalf("assistant legacy ToolCallsJSON not populated: %q", m.ToolCallsJSON)
+			}
+			var env wire.MessageBlocksEnvelope
+			if err := json.Unmarshal([]byte(m.BlocksJSON), &env); err != nil {
+				t.Fatalf("assistant BlocksJSON unmarshal failed: %v (%s)", err, m.BlocksJSON)
+			}
+			if env.Origin == nil || env.Origin.ProviderType != store.ProviderTypeGemini || len(env.Blocks) != 3 {
+				t.Fatalf("unexpected assistant blocks envelope: %+v", env)
+			}
+			if env.Blocks[0].ThinkingSignature != wantThinkSig || env.Blocks[2].ThoughtSignature != wantThoughtSig {
+				t.Fatalf("assistant BlocksJSON missing signatures: %+v", env.Blocks)
+			}
+			checkedAssistDualWrite = true
+		}
+		if m.Role == store.RoleTool {
+			if !strings.Contains(m.ToolCallsJSON, "call_gem_1") {
+				t.Fatalf("tool legacy ToolCallsJSON missing tool_call_id: %q", m.ToolCallsJSON)
+			}
+			var env wire.MessageBlocksEnvelope
+			if err := json.Unmarshal([]byte(m.BlocksJSON), &env); err != nil || len(env.Blocks) != 1 {
+				t.Fatalf("tool BlocksJSON invalid: err=%v raw=%q", err, m.BlocksJSON)
+			}
+			if env.Blocks[0].Type != wire.BlockTypeToolResult || env.Blocks[0].ToolCallID != "call_gem_1" {
+				t.Fatalf("unexpected tool block: %+v", env.Blocks[0])
+			}
+			checkedToolDualWrite = true
+		}
+	}
+	if !checkedAssistDualWrite || !checkedToolDualWrite {
+		t.Fatalf("expected both assistant (%v) and tool (%v) dual-write records", checkedAssistDualWrite, checkedToolDualWrite)
+	}
+
+	// 3. Verify StreamEvent -> ai.Event compatibility mapping and Usage on SSE + slog.
+	var sawReasoning, sawContent, sawToolDelta, sawFinish, sawUsageEvent bool
+	for _, ev := range events {
+		if ev.Type == EventAssistantDelta && ev.Delta != nil {
+			if ev.Delta.ReasoningContent != "" {
+				sawReasoning = true
+			}
+			if ev.Delta.Content != "" {
+				sawContent = true
+			}
+			if len(ev.Delta.ToolCallDeltas) > 0 {
+				sawToolDelta = true
+			}
+			if ev.Delta.FinishReason != "" {
+				sawFinish = true
+			}
+		}
+		if ev.Type == EventAssistantMessage && ev.Usage != nil && ev.Usage.CacheReadTokens == 30 && ev.Usage.ReasoningTokens == 25 {
+			sawUsageEvent = true
+		}
+	}
+	if !sawReasoning || !sawContent || !sawToolDelta || !sawFinish || !sawUsageEvent {
+		t.Fatalf("missing mapped SSE fields: reasoning=%v content=%v toolDelta=%v finish=%v usage=%v",
+			sawReasoning, sawContent, sawToolDelta, sawFinish, sawUsageEvent)
+	}
+
+	logOut := logBuf.String()
+	if !strings.Contains(logOut, "cache_read_tokens=30") || !strings.Contains(logOut, "reasoning_tokens=25") {
+		t.Fatalf("expected extended token usage in slog output, got: %s", logOut)
+	}
+	if strings.Contains(logOut, wantThinkText) || strings.Contains(logOut, "v1:fake-encrypted-payload") {
+		t.Fatalf("slog output leaked message content or credential: %s", logOut)
+	}
+}
+
+func TestOrchestrator_MidSessionProviderSwitch_StripsForeignThinkingAndSignatures(t *testing.T) {
+	t.Parallel()
+
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+	ctx := context.Background()
+
+	geminiProv := &store.LLMProvider{
+		ID:              "llm_switch_gemini",
+		Name:            "Gemini",
+		ProviderType:    store.ProviderTypeGemini,
+		WireAPI:         store.WireAPIGeminiGenerate,
+		AuthType:        store.AuthTypeAPIKey,
+		BaseURL:         "https://generativelanguage.googleapis.com/v1beta",
+		APIKeyEncrypted: "v1:gem-key",
+		ModelID:         "gemini-2.5-pro",
+		Temperature:     0.1,
+		MaxToolSteps:    15,
+		ExtraConfigJSON: "{}",
+	}
+	claudeProv := &store.LLMProvider{
+		ID:              "llm_switch_claude",
+		Name:            "Claude",
+		ProviderType:    store.ProviderTypeClaude,
+		WireAPI:         store.WireAPIAnthropicMessages,
+		AuthType:        store.AuthTypeAPIKey,
+		BaseURL:         "https://api.anthropic.com",
+		APIKeyEncrypted: "v1:claude-key",
+		ModelID:         "claude-sonnet-4-6",
+		Temperature:     0.1,
+		MaxToolSteps:    15,
+		ExtraConfigJSON: "{}",
+	}
+	if err := st.LLMProviders().Create(ctx, geminiProv); err != nil {
+		t.Fatalf("create gemini: %v", err)
+	}
+	if err := st.LLMProviders().Create(ctx, claudeProv); err != nil {
+		t.Fatalf("create claude: %v", err)
+	}
+
+	sess, err := st.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	sess.LLMProviderID = &geminiProv.ID
+	if err := st.Sessions().Update(ctx, sess); err != nil {
+		t.Fatalf("bind gemini: %v", err)
+	}
+
+	geminiClient := &mockUnifiedLLMClient{
+		steps: []unifiedStepFn{
+			func(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				return &wire.ChatResponse{
+					ID:         "gem_1",
+					Model:      "gemini-2.5-pro",
+					StopReason: wire.StopReasonToolUse,
+					Blocks: []wire.ContentBlock{
+						{Type: wire.BlockTypeThinking, Thinking: "gemini private thought", ThinkingSignature: "Z2VtX3NpZw=="},
+						{Type: wire.BlockTypeText, Text: "检查磁盘空间", TextSignature: "Z2VtX3RleHRfc2ln"},
+						{Type: wire.BlockTypeToolCall, ToolCallID: "gem:call/1", ToolName: ExecuteCommandToolName, Arguments: `{"node_id":"node_app","command":"df -h","reason":"查磁盘"}`, ThoughtSignature: "Z2VtX3Rob3VnaHRfc2ln"},
+					},
+					Origin: wire.MessageOrigin{
+						ProviderType: store.ProviderTypeGemini,
+						WireAPI:      store.WireAPIGeminiGenerate,
+						ModelID:      "gemini-2.5-pro",
+					},
+				}, nil
+			},
+			func(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				return &wire.ChatResponse{
+					ID:         "gem_2",
+					Model:      "gemini-2.5-pro",
+					StopReason: wire.StopReasonStop,
+					Blocks: []wire.ContentBlock{
+						{Type: wire.BlockTypeThinking, Thinking: "gemini final thought", ThinkingSignature: "Z2VtX2ZpbmFs"},
+						{Type: wire.BlockTypeText, Text: "磁盘充足。", TextSignature: "Z2VtX2ZpbmFsX3RleHQ="},
+					},
+					Origin: wire.MessageOrigin{
+						ProviderType: store.ProviderTypeGemini,
+						WireAPI:      store.WireAPIGeminiGenerate,
+						ModelID:      "gemini-2.5-pro",
+					},
+				}, nil
+			},
+		},
+	}
+
+	claudeClient := &mockUnifiedLLMClient{
+		steps: []unifiedStepFn{
+			func(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				return &wire.ChatResponse{
+					ID:         "claude_1",
+					Model:      "claude-sonnet-4-6",
+					StopReason: wire.StopReasonStop,
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "Claude 接手分析完毕。"}},
+					Origin: wire.MessageOrigin{
+						ProviderType: store.ProviderTypeClaude,
+						WireAPI:      store.WireAPIAnthropicMessages,
+						ModelID:      "claude-sonnet-4-6",
+					},
+				}, nil
+			},
+		},
+	}
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:      st,
+		Dispatcher: disp,
+		Guard:      guard.NewDefault(),
+		ProviderFactory: funcProviderBuilder(func(p *store.LLMProvider) (wire.LLMClient, error) {
+			if p.ID == geminiProv.ID {
+				return geminiClient, nil
+			}
+			return claudeClient, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	// Turn 1 on Gemini.
+	if _, err := orch.RunTurn(ctx, sessionID, "查一下磁盘", RunOptions{}); err != nil {
+		t.Fatalf("Turn 1 (Gemini): %v", err)
+	}
+
+	// Switch session mid-conversation to Claude.
+	sess, _ = st.Sessions().GetByID(ctx, sessionID)
+	sess.LLMProviderID = &claudeProv.ID
+	if err := st.Sessions().Update(ctx, sess); err != nil {
+		t.Fatalf("switch session provider to claude: %v", err)
+	}
+
+	// Turn 2 on Claude.
+	if _, err := orch.RunTurn(ctx, sessionID, "继续分析内存情况", RunOptions{}); err != nil {
+		t.Fatalf("Turn 2 (Claude): %v", err)
+	}
+
+	claudeReqs := claudeClient.Requests()
+	if len(claudeReqs) != 1 {
+		t.Fatalf("expected 1 Claude request, got %d", len(claudeReqs))
+	}
+
+	var toolCallIDSeen, toolResultIDSeen string
+	for _, m := range claudeReqs[0].Messages {
+		if m.Role == wire.RoleAssistant && m.Origin != nil {
+			t.Fatalf("expected foreign origin cleared when switching to Claude, got %+v", m.Origin)
+		}
+		for _, b := range m.Blocks {
+			if b.Type == wire.BlockTypeThinking {
+				t.Fatalf("foreign thinking block leaked across provider switch: %+v", b)
+			}
+			if b.ThinkingSignature != "" || b.TextSignature != "" || b.ThoughtSignature != "" {
+				t.Fatalf("foreign signature leaked across provider switch: %+v", b)
+			}
+			if b.Type == wire.BlockTypeToolCall {
+				toolCallIDSeen = b.ToolCallID
+			}
+			if b.Type == wire.BlockTypeToolResult {
+				toolResultIDSeen = b.ToolCallID
+			}
+		}
+	}
+	if toolCallIDSeen == "" || toolCallIDSeen != toolResultIDSeen {
+		t.Fatalf("expected normalized matching tool_call_id/tool_result_id, got call=%q result=%q", toolCallIDSeen, toolResultIDSeen)
+	}
+	if strings.ContainsAny(toolCallIDSeen, ":/") {
+		t.Fatalf("expected Anthropic-safe normalized tool_call_id, got %q", toolCallIDSeen)
+	}
+}
+
+func TestOrchestrator_LegacyHistoryWithoutBlocksJSON_BackwardCompatible(t *testing.T) {
+	t.Parallel()
+
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+	ctx := context.Background()
+	base := time.Date(2026, 11, 27, 9, 0, 0, 0, time.UTC)
+
+	// Seed pre-migration legacy rows where BlocksJSON is completely empty "".
+	legacyToolCalls, _ := json.Marshal([]ToolCall{
+		toolCallJSON("call_legacy_1", "node_app", "uptime", "老会话检查负载"),
+	})
+	legacyRows := []*store.Message{
+		{
+			ID:            "msg_leg_1",
+			SessionID:     sessionID,
+			Role:          store.RoleUser,
+			Content:       "老会话问题：CPU 飙高",
+			ToolCallsJSON: "[]",
+			BlocksJSON:    "",
+			CreatedAt:     base,
+		},
+		{
+			ID:            "msg_leg_2",
+			SessionID:     sessionID,
+			Role:          store.RoleAssistant,
+			Content:       "先检查负载",
+			ToolCallsJSON: string(legacyToolCalls),
+			BlocksJSON:    "",
+			CreatedAt:     base.Add(time.Second),
+		},
+		{
+			ID:            "msg_leg_3",
+			SessionID:     sessionID,
+			Role:          store.RoleTool,
+			Content:       "load average: 8.10",
+			ToolCallsJSON: marshalToolMessageMeta("call_legacy_1", ExecuteCommandToolName),
+			BlocksJSON:    "",
+			CreatedAt:     base.Add(2 * time.Second),
+		},
+		{
+			ID:            "msg_leg_4",
+			SessionID:     sessionID,
+			Role:          store.RoleSystem,
+			Content:       "— 已将节点 db-01 加入本次排障 —",
+			ToolCallsJSON: "[]",
+			BlocksJSON:    "",
+			CreatedAt:     base.Add(3 * time.Second),
+		},
+	}
+	for _, m := range legacyRows {
+		if err := st.Messages().Create(ctx, m); err != nil {
+			t.Fatalf("seed legacy message %s: %v", m.ID, err)
+		}
+	}
+
+	unifiedMock := &mockUnifiedLLMClient{
+		steps: []unifiedStepFn{
+			func(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				return &wire.ChatResponse{
+					Model:      "gpt-4o",
+					StopReason: wire.StopReasonStop,
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "已基于历史记录继续分析。"}},
+				}, nil
+			},
+		},
+	}
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:            st,
+		Dispatcher:       disp,
+		Guard:            guard.NewDefault(),
+		UnifiedLLMClient: unifiedMock,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	res, err := orch.RunTurn(ctx, sessionID, "接着看看数据库", RunOptions{})
+	if err != nil {
+		t.Fatalf("RunTurn on legacy session: %v", err)
+	}
+	if res.Status != RunStatusCompleted || res.FinalContent != "已基于历史记录继续分析。" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	reqs := unifiedMock.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 request, got %d", len(reqs))
+	}
+	msgs := reqs[0].Messages
+	if len(msgs) != 5 {
+		t.Fatalf("expected 5 reconstructed unified messages (4 legacy + 1 new user), got %d: %+v", len(msgs), msgs)
+	}
+	if msgs[0].Role != wire.RoleUser || msgs[0].Blocks[0].Text != "老会话问题：CPU 飙高" {
+		t.Fatalf("unexpected msg[0]: %+v", msgs[0])
+	}
+	if msgs[1].Role != wire.RoleAssistant || len(msgs[1].Blocks) != 2 || msgs[1].Blocks[1].ToolCallID != "call_legacy_1" {
+		t.Fatalf("unexpected msg[1]: %+v", msgs[1])
+	}
+	if msgs[2].Role != wire.RoleToolResult || msgs[2].Blocks[0].ToolCallID != "call_legacy_1" || msgs[2].Blocks[0].ToolResultText != "load average: 8.10" {
+		t.Fatalf("unexpected msg[2]: %+v", msgs[2])
+	}
+	if msgs[3].Role != wire.RoleSystem || !strings.Contains(msgs[3].Blocks[0].Text, "db-01") {
+		t.Fatalf("unexpected msg[3]: %+v", msgs[3])
+	}
+	if msgs[4].Role != wire.RoleUser || msgs[4].Blocks[0].Text != "接着看看数据库" {
+		t.Fatalf("unexpected msg[4]: %+v", msgs[4])
 	}
 }

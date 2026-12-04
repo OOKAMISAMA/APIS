@@ -7,30 +7,41 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
-const cancelCommandTimeout = 3 * time.Second
+const (
+	cancelCommandTimeout = 3 * time.Second
+	blocksEnvelopeVer    = 1
+)
 
 // OrchestratorConfig configures the multi-node ReAct AI orchestration engine.
 type OrchestratorConfig struct {
-	Store           store.Store
-	Dispatcher      CommandDispatcher
-	Guard           guard.Evaluator
-	LLMClient       LLMClient
-	ClientFactory   LLMClientFactory
-	MasterKey       []byte
-	TruncateConfig  TruncateConfig
-	DefaultMaxSteps int
-	Now             func() time.Time
-	EventSink       func(Event)
+	Store            store.Store
+	Dispatcher       CommandDispatcher
+	Guard            guard.Evaluator
+	LLMClient        LLMClient
+	UnifiedLLMClient wire.LLMClient
+	ClientFactory    LLMClientFactory
+	ProviderFactory  ProviderClientBuilder
+	MasterKey        []byte
+	TruncateConfig   TruncateConfig
+	DefaultMaxSteps  int
+	Now              func() time.Time
+	EventSink        func(Event)
+	Logger           *slog.Logger
 }
 
 type activeSessionRun struct {
@@ -83,16 +94,19 @@ type autoTimerEntry struct {
 // Shell AST guard evaluation, human-in-the-loop approvals, temporary session
 // auto-mode expiry, step-limit circuit breaking, and one-click abort.
 type Orchestrator struct {
-	store           store.Store
-	dispatcher      CommandDispatcher
-	guard           guard.Evaluator
-	defaultClient   LLMClient
-	clientFactory   LLMClientFactory
-	masterKey       []byte
-	truncateCfg     TruncateConfig
-	defaultMaxSteps int
-	nowFn           func() time.Time
-	globalSink      func(Event)
+	store                store.Store
+	dispatcher           CommandDispatcher
+	guard                guard.Evaluator
+	defaultClient        LLMClient
+	defaultUnifiedClient wire.LLMClient
+	clientFactory        LLMClientFactory
+	providerFactory      ProviderClientBuilder
+	masterKey            []byte
+	truncateCfg          TruncateConfig
+	defaultMaxSteps      int
+	nowFn                func() time.Time
+	globalSink           func(Event)
+	logger               *slog.Logger
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -125,6 +139,10 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 
 	var keyCopy []byte
 	if len(cfg.MasterKey) > 0 {
@@ -135,24 +153,40 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		copy(keyCopy, cfg.MasterKey)
 	}
 
+	provFactory := cfg.ProviderFactory
+	if provFactory == nil && cfg.ClientFactory == nil && len(keyCopy) == 32 {
+		enc, err := store.NewEncryptor(keyCopy)
+		if err != nil {
+			return nil, fmt.Errorf("new orchestrator: init encryptor: %w", err)
+		}
+		defaultFactory, err := providers.NewClientFactory(netguard.Config{Policy: netguard.PolicyBalanced}, enc, nil)
+		if err != nil {
+			return nil, fmt.Errorf("new orchestrator: init default client factory: %w", err)
+		}
+		provFactory = defaultFactory
+	}
+
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 
 	return &Orchestrator{
-		store:           cfg.Store,
-		dispatcher:      cfg.Dispatcher,
-		guard:           cfg.Guard,
-		defaultClient:   cfg.LLMClient,
-		clientFactory:   cfg.ClientFactory,
-		masterKey:       keyCopy,
-		truncateCfg:     cfg.TruncateConfig.withDefaults(),
-		defaultMaxSteps: maxSteps,
-		nowFn:           nowFn,
-		globalSink:      cfg.EventSink,
-		baseCtx:         baseCtx,
-		baseCancel:      baseCancel,
-		activeRuns:      make(map[string]*activeSessionRun),
-		pending:         make(map[string]*pendingEntry),
-		autoTimers:      make(map[string]*autoTimerEntry),
+		store:                cfg.Store,
+		dispatcher:           cfg.Dispatcher,
+		guard:                cfg.Guard,
+		defaultClient:        cfg.LLMClient,
+		defaultUnifiedClient: cfg.UnifiedLLMClient,
+		clientFactory:        cfg.ClientFactory,
+		providerFactory:      provFactory,
+		masterKey:            keyCopy,
+		truncateCfg:          cfg.TruncateConfig.withDefaults(),
+		defaultMaxSteps:      maxSteps,
+		nowFn:                nowFn,
+		globalSink:           cfg.EventSink,
+		logger:               logger,
+		baseCtx:              baseCtx,
+		baseCancel:           baseCancel,
+		activeRuns:           make(map[string]*activeSessionRun),
+		pending:              make(map[string]*pendingEntry),
+		autoTimers:           make(map[string]*autoTimerEntry),
 	}, nil
 }
 
@@ -222,7 +256,7 @@ func (o *Orchestrator) RunTurn(
 		return nil, fmt.Errorf("run turn load session %q: %w", sessionID, err)
 	}
 
-	client, modelID, temp, err := o.resolveLLMClient(ctx, sess, opts)
+	resolved, err := o.resolveLLMClient(ctx, sess, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +286,7 @@ func (o *Orchestrator) RunTurn(
 	}
 
 	maxSteps := o.resolveMaxSteps(opts.MaxSteps, sess, runCtx)
-	return o.runLoop(runCtx, run, sessionID, client, modelID, temp, maxSteps, opts.EventSink)
+	return o.runLoop(runCtx, run, sessionID, resolved, maxSteps, opts.EventSink)
 }
 
 // ContinueTurn resumes a step-limit-paused session for extraSteps (default 10)
@@ -282,7 +316,7 @@ func (o *Orchestrator) ContinueTurn(
 		return nil, fmt.Errorf("continue turn load session %q: %w", sessionID, err)
 	}
 
-	client, modelID, temp, err := o.resolveLLMClient(ctx, sess, opts)
+	resolved, err := o.resolveLLMClient(ctx, sess, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +327,7 @@ func (o *Orchestrator) ContinueTurn(
 	}
 	defer o.releaseSessionRun(sessionID, run)
 
-	return o.runLoop(runCtx, run, sessionID, client, modelID, temp, extraSteps, opts.EventSink)
+	return o.runLoop(runCtx, run, sessionID, resolved, extraSteps, opts.EventSink)
 }
 
 // SummarizeTurn forces a single tool-free LLM completion over existing session
@@ -319,7 +353,7 @@ func (o *Orchestrator) SummarizeTurn(
 		return nil, fmt.Errorf("summarize turn load session %q: %w", sessionID, err)
 	}
 
-	client, modelID, temp, err := o.resolveLLMClient(ctx, sess, opts)
+	resolved, err := o.resolveLLMClient(ctx, sess, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -336,32 +370,46 @@ func (o *Orchestrator) SummarizeTurn(
 		Timestamp: o.now(),
 	})
 
-	msgs, err := o.buildPromptMessages(runCtx, sessionID)
+	sysPrompt, msgs, err := o.buildPromptMessages(runCtx, sessionID)
 	if err != nil {
 		o.emit(opts.EventSink, Event{
 			Type:      EventRunError,
 			SessionID: sessionID,
 			Timestamp: o.now(),
-			Error:     err.Error(),
+			Error:     netguard.RedactAndTruncate(err.Error(), netguard.DefaultMaxErrorMessageBytes),
 		})
 		return nil, err
 	}
-	msgs = append(msgs, ChatMessage{
-		Role:    "system",
-		Content: "已达到自动排查步数上限。请勿再调用任何工具，直接基于目前已经收集到的命令输出和证据，用清晰的结构总结当前根因判断、已确认事实及后续人工排查/修复建议。",
+	msgs = append(msgs, wire.UnifiedMessage{
+		Role: wire.RoleSystem,
+		Blocks: []wire.ContentBlock{
+			{
+				Type: wire.BlockTypeText,
+				Text: "已达到自动排查步数上限。请勿再调用任何工具，直接基于目前已经收集到的命令输出和证据，用清晰的结构总结当前根因判断、已确认事实及后续人工排查/修复建议。",
+			},
+		},
 	})
+	msgs = o.transformMessagesForResolved(msgs, resolved)
 
-	resp, err := client.StreamChat(runCtx, ChatRequest{
-		Model:       modelID,
-		Messages:    msgs,
-		Temperature: temp,
-	}, func(delta StreamDelta) {
-		o.emit(opts.EventSink, Event{
-			Type:      EventAssistantDelta,
-			SessionID: sessionID,
-			Timestamp: o.now(),
-			Delta:     &delta,
-		})
+	resp, err := resolved.client.StreamChat(runCtx, wire.ChatRequest{
+		SessionID:      sessionID,
+		Model:          resolved.modelID,
+		SystemPrompt:   sysPrompt,
+		Messages:       msgs,
+		Temperature:    resolved.temperature,
+		MaxTokens:      resolved.maxTokens,
+		ThinkingLevel:  resolved.thinkingLevel,
+		ThinkingBudget: resolved.thinkingBudget,
+	}, func(ev wire.StreamEvent) {
+		if delta, ok := mapStreamEventToDelta(ev); ok {
+			d := delta
+			o.emit(opts.EventSink, Event{
+				Type:      EventAssistantDelta,
+				SessionID: sessionID,
+				Timestamp: o.now(),
+				Delta:     &d,
+			})
+		}
 	})
 	if err != nil {
 		if runCtx.Err() != nil {
@@ -376,17 +424,26 @@ func (o *Orchestrator) SummarizeTurn(
 			Type:      EventRunError,
 			SessionID: sessionID,
 			Timestamp: o.now(),
-			Error:     err.Error(),
+			Error:     netguard.RedactAndTruncate(err.Error(), netguard.DefaultMaxErrorMessageBytes),
 		})
 		return nil, fmt.Errorf("summarize llm call: %w", err)
 	}
+
+	visibleContent := extractVisibleText(resp.Blocks)
+	origin := resolveAssistantOrigin(resp, resolved.provider, resolved.modelID)
+	blocksJSON, err := marshalMessageBlocks(resp.Blocks, origin)
+	if err != nil {
+		return nil, fmt.Errorf("marshal summary blocks: %w", err)
+	}
+	o.logTokenUsage(sessionID, resp, origin)
 
 	assistantMsg := &store.Message{
 		ID:            newID("msg"),
 		SessionID:     sessionID,
 		Role:          store.RoleAssistant,
-		Content:       resp.Content,
+		Content:       visibleContent,
 		ToolCallsJSON: "[]",
+		BlocksJSON:    blocksJSON,
 		CreatedAt:     o.now(),
 	}
 	if err := o.store.Messages().Create(runCtx, assistantMsg); err != nil {
@@ -398,21 +455,23 @@ func (o *Orchestrator) SummarizeTurn(
 		SessionID: sessionID,
 		MessageID: assistantMsg.ID,
 		Timestamp: o.now(),
-		Content:   resp.Content,
+		Content:   visibleContent,
+		Usage:     resp.Usage,
 	})
 	o.emit(opts.EventSink, Event{
 		Type:      EventRunCompleted,
 		SessionID: sessionID,
 		MessageID: assistantMsg.ID,
 		Timestamp: o.now(),
-		Content:   resp.Content,
+		Content:   visibleContent,
+		Usage:     resp.Usage,
 	})
 
 	return &RunResult{
 		SessionID:    sessionID,
 		Status:       RunStatusCompleted,
 		StepsUsed:    0,
-		FinalContent: resp.Content,
+		FinalContent: visibleContent,
 	}, nil
 }
 
@@ -679,13 +738,16 @@ func (o *Orchestrator) SubmitBatchApproval(
 	return applied, skippedL3, nil
 }
 
+type toolExecOutcome struct {
+	text    string
+	isError bool
+}
+
 func (o *Orchestrator) runLoop(
 	runCtx context.Context,
 	run *activeSessionRun,
 	sessionID string,
-	client LLMClient,
-	modelID string,
-	temperature *float64,
+	resolved resolvedLLM,
 	maxSteps int,
 	sink func(Event),
 ) (*RunResult, error) {
@@ -712,30 +774,39 @@ func (o *Orchestrator) runLoop(
 			}, ErrAborted
 		}
 
-		msgs, err := o.buildPromptMessages(runCtx, sessionID)
+		sysPrompt, msgs, err := o.buildPromptMessages(runCtx, sessionID)
 		if err != nil {
 			o.emit(sink, Event{
 				Type:      EventRunError,
 				SessionID: sessionID,
 				Timestamp: o.now(),
-				Error:     err.Error(),
+				Error:     netguard.RedactAndTruncate(err.Error(), netguard.DefaultMaxErrorMessageBytes),
 			})
 			return nil, err
 		}
+		msgs = o.transformMessagesForResolved(msgs, resolved)
 
-		resp, err := client.StreamChat(runCtx, ChatRequest{
-			Model:       modelID,
-			Messages:    msgs,
-			Tools:       []ToolDefinition{ExecuteCommandTool()},
-			ToolChoice:  "auto",
-			Temperature: temperature,
-		}, func(delta StreamDelta) {
-			o.emit(sink, Event{
-				Type:      EventAssistantDelta,
-				SessionID: sessionID,
-				Timestamp: o.now(),
-				Delta:     &delta,
-			})
+		resp, err := resolved.client.StreamChat(runCtx, wire.ChatRequest{
+			SessionID:      sessionID,
+			Model:          resolved.modelID,
+			SystemPrompt:   sysPrompt,
+			Messages:       msgs,
+			Tools:          []wire.ToolDefinition{ExecuteCommandToolUnified()},
+			ToolChoice:     "auto",
+			Temperature:    resolved.temperature,
+			MaxTokens:      resolved.maxTokens,
+			ThinkingLevel:  resolved.thinkingLevel,
+			ThinkingBudget: resolved.thinkingBudget,
+		}, func(ev wire.StreamEvent) {
+			if delta, ok := mapStreamEventToDelta(ev); ok {
+				d := delta
+				o.emit(sink, Event{
+					Type:      EventAssistantDelta,
+					SessionID: sessionID,
+					Timestamp: o.now(),
+					Delta:     &d,
+				})
+			}
 		})
 		if err != nil {
 			if runCtx.Err() != nil {
@@ -755,26 +826,36 @@ func (o *Orchestrator) runLoop(
 				Type:      EventRunError,
 				SessionID: sessionID,
 				Timestamp: o.now(),
-				Error:     err.Error(),
+				Error:     netguard.RedactAndTruncate(err.Error(), netguard.DefaultMaxErrorMessageBytes),
 			})
 			return nil, fmt.Errorf("llm stream chat step %d: %w", stepsUsed+1, err)
 		}
 
+		visibleContent := extractVisibleText(resp.Blocks)
+		toolCalls := extractToolCalls(resp.Blocks)
 		toolCallsJSON := "[]"
-		if len(resp.ToolCalls) > 0 {
-			rawTC, marshalErr := json.Marshal(resp.ToolCalls)
+		if len(toolCalls) > 0 {
+			rawTC, marshalErr := json.Marshal(toolCalls)
 			if marshalErr != nil {
 				return nil, fmt.Errorf("marshal assistant tool calls: %w", marshalErr)
 			}
 			toolCallsJSON = string(rawTC)
 		}
 
+		origin := resolveAssistantOrigin(resp, resolved.provider, resolved.modelID)
+		blocksJSON, err := marshalMessageBlocks(resp.Blocks, origin)
+		if err != nil {
+			return nil, fmt.Errorf("marshal assistant blocks: %w", err)
+		}
+		o.logTokenUsage(sessionID, resp, origin)
+
 		assistantMsg := &store.Message{
 			ID:            newID("msg"),
 			SessionID:     sessionID,
 			Role:          store.RoleAssistant,
-			Content:       resp.Content,
+			Content:       visibleContent,
 			ToolCallsJSON: toolCallsJSON,
+			BlocksJSON:    blocksJSON,
 			CreatedAt:     o.now(),
 		}
 		if err := o.store.Messages().Create(runCtx, assistantMsg); err != nil {
@@ -795,24 +876,26 @@ func (o *Orchestrator) runLoop(
 			SessionID: sessionID,
 			MessageID: assistantMsg.ID,
 			Timestamp: o.now(),
-			Content:   resp.Content,
+			Content:   visibleContent,
+			Usage:     resp.Usage,
 		})
 
 		// If the LLM produced no tool calls, the troubleshooting turn is complete.
-		if len(resp.ToolCalls) == 0 {
+		if len(toolCalls) == 0 {
 			o.emit(sink, Event{
 				Type:      EventRunCompleted,
 				SessionID: sessionID,
 				MessageID: assistantMsg.ID,
 				Timestamp: o.now(),
 				StepsUsed: stepsUsed,
-				Content:   resp.Content,
+				Content:   visibleContent,
+				Usage:     resp.Usage,
 			})
 			return &RunResult{
 				SessionID:    sessionID,
 				Status:       RunStatusCompleted,
 				StepsUsed:    stepsUsed,
-				FinalContent: resp.Content,
+				FinalContent: visibleContent,
 			}, nil
 		}
 
@@ -824,13 +907,14 @@ func (o *Orchestrator) runLoop(
 
 		// Execute all tool calls in this round concurrently and collect results
 		// in their original order.
-		results := make([]string, len(resp.ToolCalls))
+		results := make([]toolExecOutcome, len(toolCalls))
 		var wg sync.WaitGroup
-		for i, tc := range resp.ToolCalls {
+		for i, tc := range toolCalls {
 			wg.Add(1)
 			go func(idx int, call ToolCall) {
 				defer wg.Done()
-				results[idx] = o.executeSingleToolCall(runCtx, run, sessionID, assistantMsg.ID, call, scopedNodes, sink)
+				text, isErr := o.executeSingleToolCall(runCtx, run, sessionID, assistantMsg.ID, call, scopedNodes, sink)
+				results[idx] = toolExecOutcome{text: text, isError: isErr}
 			}(i, tc)
 		}
 		wg.Wait()
@@ -849,13 +933,27 @@ func (o *Orchestrator) runLoop(
 			}, ErrAborted
 		}
 
-		for i, tc := range resp.ToolCalls {
+		for i, tc := range toolCalls {
+			toolBlocksJSON, marshalErr := marshalMessageBlocks([]wire.ContentBlock{
+				{
+					Type:           wire.BlockTypeToolResult,
+					ToolCallID:     tc.ID,
+					ToolName:       tc.Function.Name,
+					ToolResultText: results[i].text,
+					IsError:        results[i].isError,
+				},
+			}, nil)
+			if marshalErr != nil {
+				return nil, fmt.Errorf("marshal tool result blocks for %q: %w", tc.ID, marshalErr)
+			}
+
 			toolMsg := &store.Message{
 				ID:            newID("msg"),
 				SessionID:     sessionID,
 				Role:          store.RoleTool,
-				Content:       results[i],
+				Content:       results[i].text,
 				ToolCallsJSON: marshalToolMessageMeta(tc.ID, tc.Function.Name),
+				BlocksJSON:    toolBlocksJSON,
 				CreatedAt:     o.now(),
 			}
 			if err := o.store.Messages().Create(runCtx, toolMsg); err != nil {
@@ -888,19 +986,19 @@ func (o *Orchestrator) executeSingleToolCall(
 	tc ToolCall,
 	scopedNodes map[string]*store.Node,
 	sink func(Event),
-) string {
+) (string, bool) {
 	if tc.Function.Name != ExecuteCommandToolName {
-		return fmt.Sprintf("错误: 不支持的工具 %q，仅允许调用 %s。", tc.Function.Name, ExecuteCommandToolName)
+		return fmt.Sprintf("错误: 不支持的工具 %q，仅允许调用 %s。", tc.Function.Name, ExecuteCommandToolName), true
 	}
 
 	args, err := ParseExecuteCommandArgs(tc.Function.Arguments)
 	if err != nil {
-		return fmt.Sprintf("错误: 工具参数解析失败: %v", err)
+		return fmt.Sprintf("错误: 工具参数解析失败: %v", err), true
 	}
 
 	node, inScope := scopedNodes[args.NodeID]
 	if !inScope {
-		return fmt.Sprintf("错误: 节点 %q 不在当前会话作用域内，请先在工作台将其加入会话或改选已绑定节点。", args.NodeID)
+		return fmt.Sprintf("错误: 节点 %q 不在当前会话作用域内，请先在工作台将其加入会话或改选已绑定节点。", args.NodeID), true
 	}
 
 	effectiveStatus := node.Status
@@ -916,12 +1014,12 @@ func (o *Orchestrator) executeSingleToolCall(
 	}
 	if effectiveStatus == store.NodeStatusRelayLost {
 		if viaRelay != "" {
-			return fmt.Sprintf("错误: 节点 %q 处于中继失联状态 (relay_lost，上游中继 %s 离线)，当前无法下发命令。", args.NodeID, viaRelay)
+			return fmt.Sprintf("错误: 节点 %q 处于中继失联状态 (relay_lost，上游中继 %s 离线)，当前无法下发命令。", args.NodeID, viaRelay), true
 		}
-		return fmt.Sprintf("错误: 节点 %q 处于中继失联状态 (relay_lost)，当前无法下发命令。", args.NodeID)
+		return fmt.Sprintf("错误: 节点 %q 处于中继失联状态 (relay_lost)，当前无法下发命令。", args.NodeID), true
 	}
 	if effectiveStatus != store.NodeStatusOnline {
-		return fmt.Sprintf("错误: 节点 %q 当前处于离线状态 (%s)，无法执行命令，请检查其他在线节点或调整排查策略。", args.NodeID, effectiveStatus)
+		return fmt.Sprintf("错误: 节点 %q 当前处于离线状态 (%s)，无法执行命令，请检查其他在线节点或调整排查策略。", args.NodeID, effectiveStatus), true
 	}
 
 	taskID := newID("task")
@@ -958,7 +1056,7 @@ func (o *Orchestrator) executeSingleToolCall(
 
 		outcome, waitErr := o.waitForApproval(runCtx, pendingInfo, sink)
 		if waitErr != nil {
-			return "命令审批已取消（会话中止）。"
+			return "命令审批已取消（会话中止）。", true
 		}
 
 		o.emit(sink, Event{
@@ -1003,9 +1101,9 @@ func (o *Orchestrator) executeSingleToolCall(
 				Status:    "rejected",
 			})
 			if rejectReason != "" {
-				return fmt.Sprintf("命令已被用户拒绝执行（原因：%s）。请根据用户的拒绝理由调整方案，不要原样重试被拒绝的命令。", rejectReason)
+				return fmt.Sprintf("命令已被用户拒绝执行（原因：%s）。请根据用户的拒绝理由调整方案，不要原样重试被拒绝的命令。", rejectReason), true
 			}
-			return "命令已被用户拒绝执行。请调整方案或向用户确认下一步操作。"
+			return "命令已被用户拒绝执行。请调整方案或向用户确认下一步操作。", true
 
 		case ApprovalActionModify:
 			finalCmd = outcome.decision.ModifiedCommand
@@ -1041,7 +1139,7 @@ func (o *Orchestrator) executeSingleToolCall(
 		CreatedAt:       o.now(),
 	}
 	if err := o.store.CommandExecutions().Create(runCtx, execRec); err != nil {
-		return fmt.Sprintf("错误: 持久化命令审计记录失败: %v", err)
+		return fmt.Sprintf("错误: 持久化命令审计记录失败: %v", err), true
 	}
 
 	o.emit(sink, Event{
@@ -1093,7 +1191,7 @@ func (o *Orchestrator) executeSingleToolCall(
 			Status:    "error",
 			Error:     errOut,
 		})
-		return fmt.Sprintf("命令下发至节点 %s 失败: %v", args.NodeID, err)
+		return fmt.Sprintf("命令下发至节点 %s 失败: %v", args.NodeID, err), true
 	}
 
 	res, waitErr := taskHandle.Wait(runCtx)
@@ -1125,7 +1223,7 @@ func (o *Orchestrator) executeSingleToolCall(
 			Status:    execRec.Status,
 			Truncated: execRec.Truncated,
 		})
-		return "命令执行已被人工中止。"
+		return "命令执行已被人工中止。", true
 	}
 
 	pair := SanitizeAndTruncate(acc.String(), o.truncateCfg)
@@ -1161,7 +1259,8 @@ func (o *Orchestrator) executeSingleToolCall(
 		Error:      res.ErrorMsg,
 	})
 
-	return formatToolOutputForLLM(args.NodeID, originalCmd, finalCmd, trigger, res, pair.LLMText)
+	isErr := res.Status == protocol.TaskStatusConnectionLost || res.Status == "error"
+	return formatToolOutputForLLM(args.NodeID, originalCmd, finalCmd, trigger, res, pair.LLMText), isErr
 }
 
 func formatToolOutputForLLM(
@@ -1377,75 +1476,90 @@ func (o *Orchestrator) releaseSessionRun(sessionID string, run *activeSessionRun
 	o.mu.Unlock()
 }
 
+type resolvedLLM struct {
+	client         wire.LLMClient
+	provider       *store.LLMProvider
+	modelID        string
+	temperature    *float64
+	maxTokens      int
+	thinkingLevel  wire.ThinkingLevel
+	thinkingBudget int
+}
+
 func (o *Orchestrator) resolveLLMClient(
 	ctx context.Context,
 	sess *store.Session,
 	opts RunOptions,
-) (LLMClient, string, *float64, error) {
+) (resolvedLLM, error) {
 	var provider *store.LLMProvider
 	if sess.LLMProviderID != nil && *sess.LLMProviderID != "" {
 		p, err := o.store.LLMProviders().GetByID(ctx, *sess.LLMProviderID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, "", nil, fmt.Errorf("load session llm provider %q: %w", *sess.LLMProviderID, err)
+			return resolvedLLM{}, fmt.Errorf("load session llm provider %q: %w", *sess.LLMProviderID, err)
 		}
 		provider = p
 	}
 	if provider == nil {
 		p, err := o.store.LLMProviders().GetDefault(ctx)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, "", nil, fmt.Errorf("load default llm provider: %w", err)
+			return resolvedLLM{}, fmt.Errorf("load default llm provider: %w", err)
 		}
 		provider = p
 	}
 
-	var modelID string
-	var temp *float64
+	out := resolvedLLM{}
 	if provider != nil {
-		modelID = provider.ModelID
-		t := provider.Temperature
-		temp = &t
+		cp := *provider
+		cp.ApplyDefaults()
+		out.provider = &cp
+		out.modelID = strings.TrimSpace(cp.ModelID)
+		t := cp.Temperature
+		out.temperature = &t
+		if extra, err := providers.ParseExtraConfig(cp.ExtraConfigJSON); err == nil {
+			out.maxTokens = extra.MaxTokens
+			out.thinkingLevel = extra.ThinkingLevel
+			out.thinkingBudget = extra.ThinkingBudget
+		}
 	}
 
-	if opts.LLMClient != nil {
-		return opts.LLMClient, modelID, temp, nil
+	if opts.UnifiedLLMClient != nil {
+		out.client = opts.UnifiedLLMClient
+		return out, nil
 	}
-	if provider != nil {
+	if opts.LLMClient != nil {
+		out.client = adaptLegacyLLMClient(opts.LLMClient)
+		return out, nil
+	}
+	if out.provider != nil {
+		if out.provider.AuthType == store.AuthTypeOAuthCodex && strings.TrimSpace(out.provider.OAuthTokensEncrypted) == "" {
+			return resolvedLLM{}, fmt.Errorf("Codex OAuth 尚未授权，请先前往设置页完成登录: %w", oauth.ErrOAuthNotConnected)
+		}
+		if o.providerFactory != nil {
+			client, err := o.providerFactory.BuildFromProvider(out.provider)
+			if err != nil {
+				return resolvedLLM{}, fmt.Errorf("build unified llm client: %w", err)
+			}
+			out.client = client
+			return out, nil
+		}
 		if o.clientFactory != nil {
-			client, err := o.clientFactory(ctx, provider)
+			client, err := o.clientFactory(ctx, out.provider)
 			if err != nil {
-				return nil, "", nil, fmt.Errorf("build llm client via factory: %w", err)
+				return resolvedLLM{}, fmt.Errorf("build llm client via factory: %w", err)
 			}
-			return client, modelID, temp, nil
+			out.client = adaptLegacyLLMClient(client)
+			return out, nil
 		}
-		if len(o.masterKey) == 32 {
-			var apiKey string
-			if provider.APIKeyEncrypted != "" {
-				enc, err := store.NewEncryptor(o.masterKey)
-				if err != nil {
-					return nil, "", nil, fmt.Errorf("init secret encryptor: %w", err)
-				}
-				decrypted, err := enc.Decrypt(provider.APIKeyEncrypted)
-				if err != nil {
-					return nil, "", nil, fmt.Errorf("decrypt provider api key: %w", err)
-				}
-				apiKey = decrypted
-			}
-			client, err := NewOpenAIClient(ClientConfig{
-				BaseURL:     provider.BaseURL,
-				APIKey:      apiKey,
-				ModelID:     provider.ModelID,
-				Temperature: temp,
-			})
-			if err != nil {
-				return nil, "", nil, err
-			}
-			return client, modelID, temp, nil
-		}
+	}
+	if o.defaultUnifiedClient != nil {
+		out.client = o.defaultUnifiedClient
+		return out, nil
 	}
 	if o.defaultClient != nil {
-		return o.defaultClient, modelID, temp, nil
+		out.client = adaptLegacyLLMClient(o.defaultClient)
+		return out, nil
 	}
-	return nil, "", nil, ErrNoLLMClient
+	return resolvedLLM{}, ErrNoLLMClient
 }
 
 func (o *Orchestrator) resolveMaxSteps(override int, sess *store.Session, ctx context.Context) int {
@@ -1463,65 +1577,261 @@ func (o *Orchestrator) resolveMaxSteps(override int, sess *store.Session, ctx co
 	return o.defaultMaxSteps
 }
 
-func (o *Orchestrator) buildPromptMessages(ctx context.Context, sessionID string) ([]ChatMessage, error) {
+func (o *Orchestrator) buildPromptMessages(ctx context.Context, sessionID string) (string, []wire.UnifiedMessage, error) {
 	globalCtx, err := LoadGlobalContext(ctx, o.store)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	nodeCtxs, err := LoadSessionNodeContexts(ctx, o.store, o.dispatcher, sessionID)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	sysPrompt := BuildSystemPrompt(globalCtx, nodeCtxs)
 
 	history, err := o.store.Messages().ListBySession(ctx, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("load session messages %q: %w", sessionID, err)
+		return "", nil, fmt.Errorf("load session messages %q: %w", sessionID, err)
 	}
 
-	msgs := make([]ChatMessage, 0, len(history)+1)
-	msgs = append(msgs, ChatMessage{
-		Role:    "system",
-		Content: sysPrompt,
-	})
-
+	msgs := make([]wire.UnifiedMessage, 0, len(history))
 	for _, m := range history {
-		switch m.Role {
-		case store.RoleUser:
-			msgs = append(msgs, ChatMessage{
-				Role:    "user",
-				Content: m.Content,
-			})
-		case store.RoleSystem:
-			msgs = append(msgs, ChatMessage{
-				Role:    "system",
-				Content: m.Content,
-			})
-		case store.RoleAssistant:
-			var tcs []ToolCall
-			if strings.TrimSpace(m.ToolCallsJSON) != "" && strings.TrimSpace(m.ToolCallsJSON) != "[]" {
-				_ = json.Unmarshal([]byte(m.ToolCallsJSON), &tcs)
-			}
-			msgs = append(msgs, ChatMessage{
-				Role:      "assistant",
-				Content:   m.Content,
-				ToolCalls: tcs,
-			})
-		case store.RoleTool:
-			var meta toolMessageMeta
-			if strings.TrimSpace(m.ToolCallsJSON) != "" {
-				_ = json.Unmarshal([]byte(m.ToolCallsJSON), &meta)
-			}
-			msgs = append(msgs, ChatMessage{
-				Role:       "tool",
-				ToolCallID: meta.ToolCallID,
-				Name:       meta.Name,
-				Content:    m.Content,
-			})
+		if m == nil {
+			continue
+		}
+		if msg, ok := reconstructUnifiedMessageFromBlocks(m); ok {
+			msgs = append(msgs, msg)
+			continue
+		}
+		// Backwards-compatible fallback for historical rows where blocks_json == "".
+		if msg, ok := reconstructLegacyMessage(m); ok {
+			msgs = append(msgs, msg)
 		}
 	}
 
-	return msgs, nil
+	return sysPrompt, msgs, nil
+}
+
+func reconstructUnifiedMessageFromBlocks(m *store.Message) (wire.UnifiedMessage, bool) {
+	raw := strings.TrimSpace(m.BlocksJSON)
+	if raw == "" {
+		return wire.UnifiedMessage{}, false
+	}
+	var env wire.MessageBlocksEnvelope
+	if err := json.Unmarshal([]byte(raw), &env); err != nil || len(env.Blocks) == 0 {
+		return wire.UnifiedMessage{}, false
+	}
+
+	switch m.Role {
+	case store.RoleUser:
+		return wire.UnifiedMessage{
+			Role:   wire.RoleUser,
+			Blocks: env.Blocks,
+		}, true
+	case store.RoleSystem:
+		return wire.UnifiedMessage{
+			Role:   wire.RoleSystem,
+			Blocks: env.Blocks,
+		}, true
+	case store.RoleAssistant:
+		return wire.UnifiedMessage{
+			Role:   wire.RoleAssistant,
+			Blocks: env.Blocks,
+			Origin: env.Origin,
+		}, true
+	case store.RoleTool:
+		return wire.UnifiedMessage{
+			Role:   wire.RoleToolResult,
+			Blocks: env.Blocks,
+		}, true
+	default:
+		return wire.UnifiedMessage{}, false
+	}
+}
+
+func reconstructLegacyMessage(m *store.Message) (wire.UnifiedMessage, bool) {
+	switch m.Role {
+	case store.RoleUser:
+		return wire.UnifiedMessage{
+			Role: wire.RoleUser,
+			Blocks: []wire.ContentBlock{
+				{Type: wire.BlockTypeText, Text: m.Content},
+			},
+		}, true
+	case store.RoleSystem:
+		return wire.UnifiedMessage{
+			Role: wire.RoleSystem,
+			Blocks: []wire.ContentBlock{
+				{Type: wire.BlockTypeText, Text: m.Content},
+			},
+		}, true
+	case store.RoleAssistant:
+		var tcs []ToolCall
+		if trimmed := strings.TrimSpace(m.ToolCallsJSON); trimmed != "" && trimmed != "[]" {
+			_ = json.Unmarshal([]byte(trimmed), &tcs)
+		}
+		blocks := make([]wire.ContentBlock, 0, 1+len(tcs))
+		if m.Content != "" || len(tcs) == 0 {
+			blocks = append(blocks, wire.ContentBlock{
+				Type: wire.BlockTypeText,
+				Text: m.Content,
+			})
+		}
+		for _, tc := range tcs {
+			blocks = append(blocks, wire.ContentBlock{
+				Type:       wire.BlockTypeToolCall,
+				ToolCallID: tc.ID,
+				ToolName:   tc.Function.Name,
+				Arguments:  tc.Function.Arguments,
+			})
+		}
+		return wire.UnifiedMessage{
+			Role:   wire.RoleAssistant,
+			Blocks: blocks,
+		}, true
+	case store.RoleTool:
+		var meta toolMessageMeta
+		if strings.TrimSpace(m.ToolCallsJSON) != "" {
+			_ = json.Unmarshal([]byte(m.ToolCallsJSON), &meta)
+		}
+		return wire.UnifiedMessage{
+			Role: wire.RoleToolResult,
+			Blocks: []wire.ContentBlock{
+				{
+					Type:           wire.BlockTypeToolResult,
+					ToolCallID:     meta.ToolCallID,
+					ToolName:       meta.Name,
+					ToolResultText: m.Content,
+				},
+			},
+		}, true
+	default:
+		return wire.UnifiedMessage{}, false
+	}
+}
+
+func (o *Orchestrator) transformMessagesForResolved(msgs []wire.UnifiedMessage, resolved resolvedLLM) []wire.UnifiedMessage {
+	if resolved.provider == nil || len(msgs) == 0 {
+		return msgs
+	}
+	extra, _ := providers.ParseExtraConfig(resolved.provider.ExtraConfigJSON)
+	cfg := providers.BuildDriverConfig(
+		resolved.provider.ProviderType,
+		resolved.provider.WireAPI,
+		resolved.provider.AuthType,
+		resolved.provider.BaseURL,
+		resolved.modelID,
+		resolved.temperature,
+		extra,
+		nil,
+	)
+	return wire.TransformMessages(msgs, wire.TransformTarget{
+		ProviderType:                          resolved.provider.ProviderType,
+		WireAPI:                               resolved.provider.WireAPI,
+		ModelID:                               resolved.modelID,
+		RequiresReasoningContentOnCurrentTurn: cfg.Compat.RequiresReasoningContentOnCurrentTurn,
+		StripReasoningOnHistoricalTurns:       cfg.Compat.StripReasoningOnHistoricalTurns,
+	})
+}
+
+func extractVisibleText(blocks []wire.ContentBlock) string {
+	var b strings.Builder
+	for _, blk := range blocks {
+		if blk.Type == wire.BlockTypeText && blk.Text != "" {
+			b.WriteString(blk.Text)
+		}
+	}
+	return b.String()
+}
+
+func extractToolCalls(blocks []wire.ContentBlock) []ToolCall {
+	var out []ToolCall
+	for i, blk := range blocks {
+		if blk.Type != wire.BlockTypeToolCall {
+			continue
+		}
+		id := strings.TrimSpace(blk.ToolCallID)
+		if id == "" {
+			id = fmt.Sprintf("call_%d", i)
+		}
+		out = append(out, ToolCall{
+			ID:   id,
+			Type: "function",
+			Function: FunctionCall{
+				Name:      blk.ToolName,
+				Arguments: blk.Arguments,
+			},
+		})
+	}
+	return out
+}
+
+func resolveAssistantOrigin(resp *wire.ChatResponse, provider *store.LLMProvider, modelID string) *wire.MessageOrigin {
+	origin := wire.MessageOrigin{}
+	if resp != nil {
+		origin = resp.Origin
+		if origin.ModelID == "" {
+			origin.ModelID = strings.TrimSpace(resp.Model)
+		}
+		if origin.ResponseID == "" {
+			origin.ResponseID = strings.TrimSpace(resp.ID)
+		}
+	}
+	if provider != nil {
+		if origin.ProviderType == "" {
+			origin.ProviderType = provider.ProviderType
+		}
+		if origin.WireAPI == "" {
+			origin.WireAPI = provider.WireAPI
+		}
+		if origin.ModelID == "" {
+			origin.ModelID = strings.TrimSpace(modelID)
+		}
+	}
+	if origin.ProviderType == "" && origin.WireAPI == "" && origin.ModelID == "" && origin.ResponseID == "" {
+		return nil
+	}
+	return &origin
+}
+
+func marshalMessageBlocks(blocks []wire.ContentBlock, origin *wire.MessageOrigin) (string, error) {
+	if len(blocks) == 0 && origin == nil {
+		return "", nil
+	}
+	env := wire.MessageBlocksEnvelope{
+		Version: blocksEnvelopeVer,
+		Origin:  origin,
+		Blocks:  blocks,
+	}
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func (o *Orchestrator) logTokenUsage(sessionID string, resp *wire.ChatResponse, origin *wire.MessageOrigin) {
+	if resp == nil || resp.Usage == nil || o.logger == nil {
+		return
+	}
+	var providerType store.ProviderType
+	var wireAPI store.WireAPI
+	if origin != nil {
+		providerType = origin.ProviderType
+		wireAPI = origin.WireAPI
+	}
+	o.logger.Info("llm usage recorded",
+		slog.String("session_id", sessionID),
+		slog.String("provider_type", string(providerType)),
+		slog.String("wire_api", string(wireAPI)),
+		slog.String("model", resp.Model),
+		slog.String("stop_reason", string(resp.StopReason)),
+		slog.Int("input_tokens", resp.Usage.InputTokens),
+		slog.Int("output_tokens", resp.Usage.OutputTokens),
+		slog.Int("cache_read_tokens", resp.Usage.CacheReadTokens),
+		slog.Int("cache_write_tokens", resp.Usage.CacheWriteTokens),
+		slog.Int("reasoning_tokens", resp.Usage.ReasoningTokens),
+		slog.Int("total_tokens", resp.Usage.TotalTokens),
+	)
 }
 
 func (o *Orchestrator) loadScopedNodeSet(ctx context.Context, sessionID string) (map[string]*store.Node, error) {

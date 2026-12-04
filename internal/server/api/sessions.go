@@ -11,6 +11,8 @@ import (
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -340,12 +342,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	var providerID *string
 	if pid := strings.TrimSpace(req.LLMProviderID); pid != "" {
-		if _, err := s.store.LLMProviders().GetByID(r.Context(), pid); err != nil {
+		provider, err := s.store.LLMProviders().GetByID(r.Context(), pid)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeAPIError(w, http.StatusNotFound, "referenced llm provider not found")
 				return
 			}
 			writeAPIError(w, http.StatusInternalServerError, "failed to validate llm provider")
+			return
+		}
+		if err := validateProviderReadyForSession(provider); err != nil {
+			writeAPIError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		providerID = &pid
@@ -489,12 +496,17 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 		if pid == "" {
 			sess.LLMProviderID = nil
 		} else {
-			if _, err := s.store.LLMProviders().GetByID(r.Context(), pid); err != nil {
+			provider, err := s.store.LLMProviders().GetByID(r.Context(), pid)
+			if err != nil {
 				if errors.Is(err, store.ErrNotFound) {
 					writeAPIError(w, http.StatusNotFound, "referenced llm provider not found")
 					return
 				}
 				writeAPIError(w, http.StatusInternalServerError, "failed to validate llm provider")
+				return
+			}
+			if err := validateProviderReadyForSession(provider); err != nil {
+				writeAPIError(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			sess.LLMProviderID = &pid
@@ -936,7 +948,8 @@ func (s *Server) handlePostSessionMessage(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if _, err := s.store.Sessions().GetByID(r.Context(), id); err != nil {
+	sess, err := s.store.Sessions().GetByID(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "session not found")
 			return
@@ -944,23 +957,17 @@ func (s *Server) handlePostSessionMessage(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusInternalServerError, "failed to load session")
 		return
 	}
+	if err := s.validateSessionProviderReady(r.Context(), sess); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
-	err := s.tryStartAsyncSessionRun(id, func(runCtx context.Context) {
+	err = s.tryStartAsyncSessionRun(id, func(runCtx context.Context) {
 		_, runErr := s.orchestrator.RunTurn(runCtx, id, content, ai.RunOptions{
 			MaxSteps:  req.MaxSteps,
 			EventSink: s.turnEventSink(),
 		})
-		if runErr != nil && !errors.Is(runErr, ai.ErrAborted) && !errors.Is(runErr, context.Canceled) {
-			// Ensure pre-loop failures (e.g., ErrNoLLMClient) are visible to SSE subscribers.
-			if errors.Is(runErr, ai.ErrNoLLMClient) {
-				s.sse.PublishAIEvent(ai.Event{
-					Type:      ai.EventRunError,
-					SessionID: id,
-					Timestamp: s.now(),
-					Error:     "no LLM provider configured",
-				})
-			}
-		}
+		s.publishPreLoopRunError(id, runErr)
 	})
 	if err != nil {
 		if errors.Is(err, ai.ErrSessionBusy) {
@@ -997,7 +1004,8 @@ func (s *Server) handleContinueSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.store.Sessions().GetByID(r.Context(), id); err != nil {
+	sess, err := s.store.Sessions().GetByID(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "session not found")
 			return
@@ -1005,11 +1013,16 @@ func (s *Server) handleContinueSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "failed to load session")
 		return
 	}
+	if err := s.validateSessionProviderReady(r.Context(), sess); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
-	err := s.tryStartAsyncSessionRun(id, func(runCtx context.Context) {
-		_, _ = s.orchestrator.ContinueTurn(runCtx, id, req.ExtraSteps, ai.RunOptions{
+	err = s.tryStartAsyncSessionRun(id, func(runCtx context.Context) {
+		_, runErr := s.orchestrator.ContinueTurn(runCtx, id, req.ExtraSteps, ai.RunOptions{
 			EventSink: s.turnEventSink(),
 		})
+		s.publishPreLoopRunError(id, runErr)
 	})
 	if err != nil {
 		if errors.Is(err, ai.ErrSessionBusy) {
@@ -1040,7 +1053,8 @@ func (s *Server) handleSummarizeSession(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if _, err := s.store.Sessions().GetByID(r.Context(), id); err != nil {
+	sess, err := s.store.Sessions().GetByID(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "session not found")
 			return
@@ -1048,11 +1062,16 @@ func (s *Server) handleSummarizeSession(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusInternalServerError, "failed to load session")
 		return
 	}
+	if err := s.validateSessionProviderReady(r.Context(), sess); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
-	err := s.tryStartAsyncSessionRun(id, func(runCtx context.Context) {
-		_, _ = s.orchestrator.SummarizeTurn(runCtx, id, ai.RunOptions{
+	err = s.tryStartAsyncSessionRun(id, func(runCtx context.Context) {
+		_, runErr := s.orchestrator.SummarizeTurn(runCtx, id, ai.RunOptions{
 			EventSink: s.turnEventSink(),
 		})
+		s.publishPreLoopRunError(id, runErr)
 	})
 	if err != nil {
 		if errors.Is(err, ai.ErrSessionBusy) {
@@ -1497,6 +1516,60 @@ func (s *Server) handleBatchApproval(w http.ResponseWriter, r *http.Request) {
 		"ok":         true,
 		"applied":    applied,
 		"skipped_l3": skippedL3,
+	})
+}
+
+func validateProviderReadyForSession(provider *store.LLMProvider) error {
+	if provider == nil {
+		return nil
+	}
+	cp := *provider
+	cp.ApplyDefaults()
+	if cp.AuthType == store.AuthTypeOAuthCodex && strings.TrimSpace(cp.OAuthTokensEncrypted) == "" {
+		return errors.New(msgCodexOAuthNotConnected)
+	}
+	return nil
+}
+
+func (s *Server) validateSessionProviderReady(ctx context.Context, sess *store.Session) error {
+	if sess == nil {
+		return nil
+	}
+	var provider *store.LLMProvider
+	if sess.LLMProviderID != nil && strings.TrimSpace(*sess.LLMProviderID) != "" {
+		p, err := s.store.LLMProviders().GetByID(ctx, strings.TrimSpace(*sess.LLMProviderID))
+		if err == nil {
+			provider = p
+		}
+	}
+	if provider == nil {
+		if p, err := s.store.LLMProviders().GetDefault(ctx); err == nil {
+			provider = p
+		}
+	}
+	return validateProviderReadyForSession(provider)
+}
+
+func (s *Server) publishPreLoopRunError(sessionID string, runErr error) {
+	if runErr == nil || errors.Is(runErr, ai.ErrAborted) || errors.Is(runErr, context.Canceled) {
+		return
+	}
+	var msg string
+	switch {
+	case errors.Is(runErr, ai.ErrNoLLMClient):
+		msg = "no LLM provider configured"
+	case errors.Is(runErr, oauth.ErrOAuthNotConnected):
+		msg = msgCodexOAuthNotConnected
+	case errors.Is(runErr, providers.ErrCredentialDecrypt), errors.Is(runErr, oauth.ErrCredentialCrypto):
+		msg = msgDecryptCredentialsFailed
+	default:
+		return
+	}
+	s.sse.PublishAIEvent(ai.Event{
+		Type:      ai.EventRunError,
+		SessionID: sessionID,
+		Timestamp: s.now(),
+		Error:     msg,
 	})
 }
 

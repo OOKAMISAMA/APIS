@@ -5,15 +5,35 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
+
+// CodexOAuthService defines the OAuth lifecycle operations required by the API
+// server and providers.ClientFactory. *oauth.CodexOAuthManager satisfies this
+// interface directly.
+type CodexOAuthService interface {
+	providers.CodexTokenProvider
+	StartPKCEFlow(providerID string) (*oauth.PKCEFlowStartResult, error)
+	ExchangeCallback(ctx context.Context, flowID, callbackInput string) (*oauth.ExchangeResult, error)
+	ExchangeCode(ctx context.Context, flowID, code, state string) (*oauth.ExchangeResult, error)
+	ConsumePendingOAuth(id string) (*oauth.PendingOAuthCredentials, error)
+	ManualRefresh(ctx context.Context, providerID string) (*oauth.ExchangeResult, error)
+	RevokeProvider(ctx context.Context, providerID string) error
+	CleanupProvider(providerID string)
+}
+
+var _ CodexOAuthService = (*oauth.CodexOAuthManager)(nil)
 
 // ServerConfig configures the APIS HTTP REST API and unified SSE gateway.
 type ServerConfig struct {
@@ -45,6 +65,12 @@ type ServerConfig struct {
 	SSEPingInterval       time.Duration
 	HeartbeatPollInterval time.Duration
 
+	// Multi-protocol LLM components (optional; sensible defaults constructed when nil).
+	NetGuardConfig    netguard.Config
+	LLMClientFactory  *providers.ClientFactory
+	LLMModelFetcher   *providers.ModelFetcher
+	CodexOAuthManager CodexOAuthService
+
 	// Optional HTTP client used for LLM provider connectivity testing.
 	LLMTestHTTPClient *http.Client
 	// Optional override for LLM provider connectivity testing in tests.
@@ -57,17 +83,20 @@ type ServerConfig struct {
 // Server serves all APIS REST APIs, admin JWT auth, node registration/management,
 // AI session orchestration, audit queries, settings, and the unified SSE stream.
 type Server struct {
-	cfg          ServerConfig
-	store        store.Store
-	hub          *hub.Hub
-	guard        *guard.Engine
-	orchestrator *ai.Orchestrator
-	registration *RegistrationService
-	encryptor    *store.Encryptor
-	auth         *authManager
-	sse          *SSEBroker
-	ownsSSE      bool
-	nowFn        func() time.Time
+	cfg           ServerConfig
+	store         store.Store
+	hub           *hub.Hub
+	guard         *guard.Engine
+	orchestrator  *ai.Orchestrator
+	registration  *RegistrationService
+	encryptor     *store.Encryptor
+	clientFactory *providers.ClientFactory
+	modelFetcher  *providers.ModelFetcher
+	oauthMgr      CodexOAuthService
+	auth          *authManager
+	sse           *SSEBroker
+	ownsSSE       bool
+	nowFn         func() time.Time
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -143,6 +172,59 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 
+	netCfg := cfg.NetGuardConfig
+	if netCfg.Policy == "" {
+		netCfg.Policy = netguard.PolicyBalanced
+	}
+
+	cleanupOnErr := func() {
+		baseCancel()
+		if ownsSSE {
+			broker.Close()
+		}
+	}
+
+	oauthMgr := cfg.CodexOAuthManager
+	if oauthMgr == nil && enc != nil {
+		oauthMgr, err = oauth.NewCodexOAuthManager(baseCtx, cfg.Store.LLMProviders(), enc, netCfg, slog.Default())
+		if err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("new api server init codex oauth manager: %w", err)
+		}
+	}
+
+	clientFactory := cfg.LLMClientFactory
+	if clientFactory == nil {
+		var factoryOpts []providers.FactoryOption
+		if cfg.LLMTestHTTPClient != nil {
+			testHTTP := cfg.LLMTestHTTPClient
+			factoryOpts = append(factoryOpts, providers.WithHTTPClientBuilder(func(store.ProviderType) (*http.Client, error) {
+				return testHTTP, nil
+			}))
+		}
+		clientFactory, err = providers.NewClientFactory(netCfg, enc, oauthMgr, factoryOpts...)
+		if err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("new api server init llm client factory: %w", err)
+		}
+	}
+
+	modelFetcher := cfg.LLMModelFetcher
+	if modelFetcher == nil {
+		var fetcherOpts []providers.ModelFetcherOption
+		if cfg.LLMTestHTTPClient != nil {
+			testHTTP := cfg.LLMTestHTTPClient
+			fetcherOpts = append(fetcherOpts, providers.WithModelFetcherHTTPClientBuilder(func(store.ProviderType) (*http.Client, error) {
+				return testHTTP, nil
+			}))
+		}
+		modelFetcher, err = providers.NewModelFetcher(netCfg, fetcherOpts...)
+		if err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("new api server init llm model fetcher: %w", err)
+		}
+	}
+
 	s := &Server{
 		cfg:            cfg,
 		store:          cfg.Store,
@@ -151,6 +233,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		orchestrator:   cfg.Orchestrator,
 		registration:   regSvc,
 		encryptor:      enc,
+		clientFactory:  clientFactory,
+		modelFetcher:   modelFetcher,
+		oauthMgr:       oauthMgr,
 		auth:           authMgr,
 		sse:            broker,
 		ownsSSE:        ownsSSE,
@@ -291,6 +376,10 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/v1/settings/global-context", s.handlePutGlobalContext)
 	mux.HandleFunc("PUT /api/v1/settings/security", s.handlePutSecurityPolicy)
+	mux.HandleFunc("GET /api/v1/settings/llm-providers/presets", s.handleGetLLMProviderPresets)
+	mux.HandleFunc("POST /api/v1/settings/llm-providers/models", s.handleFetchLLMProviderModels)
+	mux.HandleFunc("POST /api/v1/settings/llm-providers/codex/oauth/start", s.handleCodexOAuthStart)
+	mux.HandleFunc("POST /api/v1/settings/llm-providers/codex/oauth/exchange", s.handleCodexOAuthExchange)
 	mux.HandleFunc("GET /api/v1/settings/llm-providers", s.handleListLLMProviders)
 	mux.HandleFunc("POST /api/v1/settings/llm-providers", s.handleCreateLLMProvider)
 	mux.HandleFunc("POST /api/v1/settings/llm-providers/test", s.handleTestRawLLMProvider)
@@ -298,6 +387,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/settings/llm-providers/{id}/default", s.handleSetDefaultLLMProvider)
 	mux.HandleFunc("DELETE /api/v1/settings/llm-providers/{id}", s.handleDeleteLLMProvider)
 	mux.HandleFunc("POST /api/v1/settings/llm-providers/{id}/test", s.handleTestSavedLLMProvider)
+	mux.HandleFunc("POST /api/v1/settings/llm-providers/{id}/oauth/refresh", s.handleRefreshLLMProviderOAuth)
+	mux.HandleFunc("DELETE /api/v1/settings/llm-providers/{id}/oauth", s.handleRevokeLLMProviderOAuth)
 
 	// 8. Unified SSE event stream
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)

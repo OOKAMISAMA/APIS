@@ -250,9 +250,10 @@ type RunResult struct {
 
 // RunOptions overrides per-turn execution settings.
 type RunOptions struct {
-	MaxSteps  int
-	EventSink func(Event)
-	LLMClient LLMClient
+	MaxSteps         int
+	EventSink        func(Event)
+	LLMClient        LLMClient
+	UnifiedLLMClient UnifiedLLMClient
 }
 
 // EventType identifies real-time orchestration events suitable for SSE streaming.
@@ -297,9 +298,10 @@ type Event struct {
 	DurationMS int64           `json:"duration_ms,omitempty"`
 	StepsUsed  int             `json:"steps_used,omitempty"`
 	MaxSteps   int             `json:"max_steps,omitempty"`
-	AutoUntil  *time.Time      `json:"auto_mode_until,omitempty"`
-	Content    string          `json:"content,omitempty"`
-	Error      string          `json:"error,omitempty"`
+	AutoUntil  *time.Time         `json:"auto_mode_until,omitempty"`
+	Content    string             `json:"content,omitempty"`
+	Usage      *UnifiedTokenUsage `json:"usage,omitempty"`
+	Error      string             `json:"error,omitempty"`
 }
 
 type toolMessageMeta struct {

@@ -4,12 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
@@ -18,6 +24,11 @@ const (
 	defaultLLMTemperature = 0.1
 	defaultLLMMaxSteps    = 15
 	maxGlobalContextRunes = 16000
+
+	msgDecryptCredentialsFailed = "failed to decrypt provider credentials"
+	msgCodexOAuthNotConnected   = "Codex OAuth 尚未授权，请先前往设置页完成登录"
+	msgCrossOriginKeyRefused    = "修改 base_url 后不可复用旧 API Key，请重新输入 API Key"
+	msgCrossOriginOAuthRefused  = "修改 base_url 后不可复用已绑定的 OAuth 凭证，请重新授权"
 )
 
 // SettingsOverviewResponse is returned by GET /api/v1/settings.
@@ -32,17 +43,36 @@ type SettingsOverviewResponse struct {
 }
 
 // LLMProviderResponse is the strictly redacted HTTP representation of an LLMProvider.
-// It never exposes plaintext or encrypted API keys.
+// It never exposes plaintext or encrypted API keys, OAuth tokens, or code verifiers.
 type LLMProviderResponse struct {
-	ID           string  `json:"id"`
-	Name         string  `json:"name"`
-	BaseURL      string  `json:"base_url"`
-	ModelID      string  `json:"model_id"`
-	Temperature  float64 `json:"temperature"`
-	MaxToolSteps int     `json:"max_tool_steps"`
-	IsDefault    bool    `json:"is_default"`
-	APIKeySet    bool    `json:"api_key_set"`
-	APIKeyMasked string  `json:"api_key_masked"`
+	ID                 string                        `json:"id"`
+	Name               string                        `json:"name"`
+	ProviderType       store.ProviderType            `json:"provider_type"`
+	WireAPI            store.WireAPI                 `json:"wire_api"`
+	AuthType           store.AuthType                `json:"auth_type"`
+	BaseURL            string                        `json:"base_url"`
+	ModelID            string                        `json:"model_id"`
+	Temperature        float64                       `json:"temperature"`
+	MaxToolSteps       int                           `json:"max_tool_steps"`
+	IsDefault          bool                          `json:"is_default"`
+	APIKeySet          bool                          `json:"api_key_set"`
+	APIKeyMasked       string                        `json:"api_key_masked"`
+	OAuthConnected     bool                          `json:"oauth_connected"`
+	OAuthAccountMasked string                        `json:"oauth_account_masked"`
+	OAuthExpiresAt     *time.Time                    `json:"oauth_expires_at,omitempty"`
+	OAuthStatus        oauth.OAuthStatus             `json:"oauth_status"`
+	ExtraConfig        providers.ProviderExtraConfig `json:"extra_config"`
+}
+
+// CodexOAuthExchangeResponse is the strictly redacted HTTP response for OAuth exchange & refresh.
+type CodexOAuthExchangeResponse struct {
+	OK                 bool              `json:"ok"`
+	ProviderID         string            `json:"provider_id,omitempty"`
+	PendingOAuthID     string            `json:"pending_oauth_id,omitempty"`
+	OAuthConnected     bool              `json:"oauth_connected"`
+	OAuthAccountMasked string            `json:"oauth_account_masked"`
+	OAuthExpiresAt     time.Time         `json:"oauth_expires_at"`
+	OAuthStatus        oauth.OAuthStatus `json:"oauth_status"`
 }
 
 type putGlobalContextRequest struct {
@@ -58,32 +88,61 @@ type putSecurityPolicyRequest struct {
 }
 
 type createLLMProviderRequest struct {
-	Name         string   `json:"name"`
-	BaseURL      string   `json:"base_url"`
-	APIKey       string   `json:"api_key,omitempty"`
-	ModelID      string   `json:"model_id"`
-	Temperature  *float64 `json:"temperature,omitempty"`
-	MaxToolSteps int      `json:"max_tool_steps,omitempty"`
-	IsDefault    bool     `json:"is_default,omitempty"`
+	Name            string                         `json:"name"`
+	ProviderType    store.ProviderType             `json:"provider_type,omitempty"`
+	WireAPI         store.WireAPI                  `json:"wire_api,omitempty"`
+	AuthType        store.AuthType                 `json:"auth_type,omitempty"`
+	BaseURL         string                         `json:"base_url,omitempty"`
+	APIKey          string                         `json:"api_key,omitempty"`
+	PendingOAuthID  string                         `json:"pending_oauth_id,omitempty"`
+	ModelID         string                         `json:"model_id"`
+	Temperature     *float64                       `json:"temperature,omitempty"`
+	MaxToolSteps    int                            `json:"max_tool_steps,omitempty"`
+	IsDefault       bool                           `json:"is_default,omitempty"`
+	ExtraConfig     *providers.ProviderExtraConfig `json:"extra_config,omitempty"`
+	ExtraConfigJSON string                         `json:"extra_config_json,omitempty"`
 }
 
 type updateLLMProviderRequest struct {
-	Name         *string  `json:"name,omitempty"`
-	BaseURL      *string  `json:"base_url,omitempty"`
-	APIKey       *string  `json:"api_key,omitempty"`
-	ClearAPIKey  bool     `json:"clear_api_key,omitempty"`
-	ModelID      *string  `json:"model_id,omitempty"`
-	Temperature  *float64 `json:"temperature,omitempty"`
-	MaxToolSteps *int     `json:"max_tool_steps,omitempty"`
-	IsDefault    *bool    `json:"is_default,omitempty"`
+	Name            *string                        `json:"name,omitempty"`
+	ProviderType    *store.ProviderType            `json:"provider_type,omitempty"`
+	WireAPI         *store.WireAPI                 `json:"wire_api,omitempty"`
+	AuthType        *store.AuthType                `json:"auth_type,omitempty"`
+	BaseURL         *string                        `json:"base_url,omitempty"`
+	APIKey          *string                        `json:"api_key,omitempty"`
+	ClearAPIKey     bool                           `json:"clear_api_key,omitempty"`
+	PendingOAuthID  *string                        `json:"pending_oauth_id,omitempty"`
+	ModelID         *string                        `json:"model_id,omitempty"`
+	Temperature     *float64                       `json:"temperature,omitempty"`
+	MaxToolSteps    *int                           `json:"max_tool_steps,omitempty"`
+	IsDefault       *bool                          `json:"is_default,omitempty"`
+	ExtraConfig     *providers.ProviderExtraConfig `json:"extra_config,omitempty"`
+	ExtraConfigJSON *string                        `json:"extra_config_json,omitempty"`
 }
 
 type testRawLLMProviderRequest struct {
-	ProviderID  string   `json:"provider_id,omitempty"`
-	BaseURL     string   `json:"base_url"`
-	APIKey      string   `json:"api_key,omitempty"`
-	ModelID     string   `json:"model_id"`
-	Temperature *float64 `json:"temperature,omitempty"`
+	ProviderID      string                         `json:"provider_id,omitempty"`
+	ProviderType    store.ProviderType             `json:"provider_type,omitempty"`
+	WireAPI         store.WireAPI                  `json:"wire_api,omitempty"`
+	AuthType        store.AuthType                 `json:"auth_type,omitempty"`
+	BaseURL         string                         `json:"base_url,omitempty"`
+	APIKey          string                         `json:"api_key,omitempty"`
+	PendingOAuthID  string                         `json:"pending_oauth_id,omitempty"`
+	ModelID         string                         `json:"model_id,omitempty"`
+	Temperature     *float64                       `json:"temperature,omitempty"`
+	ExtraConfig     *providers.ProviderExtraConfig `json:"extra_config,omitempty"`
+	ExtraConfigJSON string                         `json:"extra_config_json,omitempty"`
+}
+
+type codexOAuthStartRequest struct {
+	ProviderID string `json:"provider_id,omitempty"`
+}
+
+type codexOAuthExchangeRequest struct {
+	FlowID        string `json:"flow_id"`
+	CallbackInput string `json:"callback_input,omitempty"`
+	Code          string `json:"code,omitempty"`
+	State         string `json:"state,omitempty"`
 }
 
 func (s *Server) loadGuardPolicyConfig(ctx context.Context) (guard.Config, error) {
@@ -126,7 +185,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	providers, err := s.store.LLMProviders().List(r.Context())
+	providerList, err := s.store.LLMProviders().List(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to load llm providers")
 		return
@@ -147,8 +206,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		DisabledBuiltins:  guardCfg.DisabledBuiltin,
 		BuiltinL1Rules:    l1Rules,
 		BuiltinL3Rules:    l3Rules,
-		LLMProvidersCount: len(providers),
-		HasLLMProvider:    len(providers) > 0,
+		LLMProvidersCount: len(providerList),
+		HasLLMProvider:    len(providerList) > 0,
 	})
 }
 
@@ -258,30 +317,349 @@ func (s *Server) handlePutSecurityPolicy(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// --- LLM Providers ---
+// --- LLM Providers: Presets, Model Discovery & Codex OAuth ---
+
+func (s *Server) handleGetLLMProviderPresets(w http.ResponseWriter, _ *http.Request) {
+	writeAPIJSON(w, http.StatusOK, providers.Catalog())
+}
+
+func (s *Server) handleFetchLLMProviderModels(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+
+	if s.modelFetcher == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "model fetcher is not configured")
+		return
+	}
+
+	var req providers.FetchModelsRequest
+	if err := decodeOptionalJSONBody(r.Body, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	req.ProviderID = strings.TrimSpace(req.ProviderID)
+	req.BaseURL = strings.TrimSpace(req.BaseURL)
+	req.APIKey = strings.TrimSpace(req.APIKey)
+	req.ModelID = strings.TrimSpace(req.ModelID)
+
+	if req.ProviderID != "" {
+		saved, err := s.store.LLMProviders().GetByID(r.Context(), req.ProviderID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeAPIError(w, http.StatusNotFound, "llm provider not found")
+				return
+			}
+			writeAPIError(w, http.StatusInternalServerError, "failed to load llm provider")
+			return
+		}
+		saved.ApplyDefaults()
+
+		if strings.TrimSpace(string(req.ProviderType)) == "" {
+			req.ProviderType = saved.ProviderType
+		}
+		if strings.TrimSpace(string(req.WireAPI)) == "" {
+			req.WireAPI = saved.WireAPI
+		}
+		if strings.TrimSpace(string(req.AuthType)) == "" {
+			req.AuthType = saved.AuthType
+		}
+		if req.BaseURL == "" {
+			req.BaseURL = strings.TrimSpace(saved.BaseURL)
+		}
+		if req.ModelID == "" {
+			req.ModelID = strings.TrimSpace(saved.ModelID)
+		}
+
+		// Anti-exfiltration rule: only borrow the saved encrypted API key when the
+		// requested base_url shares the exact same origin (scheme + normalized host + port)
+		// as the persisted provider's base_url.
+		if req.APIKey == "" && strings.TrimSpace(saved.APIKeyEncrypted) != "" && req.AuthType != store.AuthTypeNone {
+			if !isSameOriginBaseURL(req.BaseURL, saved.BaseURL) {
+				writeAPIError(w, http.StatusBadRequest, msgCrossOriginKeyRefused)
+				return
+			}
+			decrypted, decErr := s.decryptAPIKey(saved.APIKeyEncrypted)
+			if decErr != nil {
+				writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
+				return
+			}
+			req.APIKey = decrypted
+		}
+
+		// Clear ProviderID before invoking ModelFetcher so all credential resolution
+		// stays governed by our same-origin check above.
+		req.ProviderID = ""
+	}
+
+	res, err := s.modelFetcher.FetchModels(r.Context(), req)
+	if err != nil {
+		switch {
+		case errors.Is(err, providers.ErrCredentialDecrypt):
+			writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
+		case errors.Is(err, providers.ErrUnsupportedProvider),
+			errors.Is(err, providers.ErrInvalidProviderSpec),
+			isNetguardError(err):
+			writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(err))
+		default:
+			writeAPIError(w, http.StatusBadGateway, sanitizeLLMTestError(err))
+		}
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCodexOAuthStart(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+
+	if s.oauthMgr == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "codex oauth manager is not configured")
+		return
+	}
+
+	var req codexOAuthStartRequest
+	if err := decodeOptionalJSONBody(r.Body, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	providerID := strings.TrimSpace(req.ProviderID)
+	if providerID != "" {
+		if _, err := s.store.LLMProviders().GetByID(r.Context(), providerID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeAPIError(w, http.StatusNotFound, "llm provider not found")
+				return
+			}
+			writeAPIError(w, http.StatusInternalServerError, "failed to load llm provider")
+			return
+		}
+	}
+
+	res, err := s.oauthMgr.StartPKCEFlow(providerID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to initialize codex oauth flow")
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCodexOAuthExchange(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+
+	if s.oauthMgr == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "codex oauth manager is not configured")
+		return
+	}
+
+	var req codexOAuthExchangeRequest
+	if err := decodeJSONBody(r.Body, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	var (
+		res *oauth.ExchangeResult
+		err error
+	)
+	if strings.TrimSpace(req.CallbackInput) != "" {
+		res, err = s.oauthMgr.ExchangeCallback(r.Context(), req.FlowID, req.CallbackInput)
+	} else {
+		res, err = s.oauthMgr.ExchangeCode(r.Context(), req.FlowID, req.Code, req.State)
+	}
+	if err != nil {
+		s.writeCodexOAuthError(w, err)
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, CodexOAuthExchangeResponse{
+		OK:                 true,
+		ProviderID:         res.ProviderID,
+		PendingOAuthID:     res.PendingOAuthID,
+		OAuthConnected:     res.Connected,
+		OAuthAccountMasked: res.AccountIDMasked,
+		OAuthExpiresAt:     res.ExpiresAt,
+		OAuthStatus:        res.Status,
+	})
+}
+
+func (s *Server) handleRefreshLLMProviderOAuth(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeAPIError(w, http.StatusBadRequest, "provider id is required")
+		return
+	}
+	if s.oauthMgr == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "codex oauth manager is not configured")
+		return
+	}
+
+	provider, err := s.store.LLMProviders().GetByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "llm provider not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to load llm provider")
+		return
+	}
+	provider.ApplyDefaults()
+	if provider.AuthType != store.AuthTypeOAuthCodex {
+		writeAPIError(w, http.StatusBadRequest, "provider does not use codex oauth authentication")
+		return
+	}
+
+	res, err := s.oauthMgr.ManualRefresh(r.Context(), id)
+	if err != nil {
+		s.writeCodexOAuthError(w, err)
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, CodexOAuthExchangeResponse{
+		OK:                 true,
+		ProviderID:         res.ProviderID,
+		OAuthConnected:     res.Connected,
+		OAuthAccountMasked: res.AccountIDMasked,
+		OAuthExpiresAt:     res.ExpiresAt,
+		OAuthStatus:        res.Status,
+	})
+}
+
+func (s *Server) handleRevokeLLMProviderOAuth(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeAPIError(w, http.StatusBadRequest, "provider id is required")
+		return
+	}
+
+	if _, err := s.store.LLMProviders().GetByID(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "llm provider not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to load llm provider")
+		return
+	}
+
+	if s.oauthMgr != nil {
+		if err := s.oauthMgr.RevokeProvider(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeAPIError(w, http.StatusNotFound, "llm provider not found")
+				return
+			}
+			writeAPIError(w, http.StatusInternalServerError, "failed to revoke oauth credentials")
+			return
+		}
+	} else {
+		if err := s.store.LLMProviders().UpdateOAuthTokens(r.Context(), id, "", "", nil); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeAPIError(w, http.StatusNotFound, "llm provider not found")
+				return
+			}
+			writeAPIError(w, http.StatusInternalServerError, "failed to revoke oauth credentials")
+			return
+		}
+	}
+
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"id":              id,
+		"oauth_connected": false,
+		"oauth_status":    oauth.OAuthStatusDisconnected,
+	})
+}
+
+func (s *Server) writeCodexOAuthError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeAPIError(w, http.StatusNotFound, "llm provider not found")
+	case errors.Is(err, oauth.ErrInvalidCallbackInput):
+		writeAPIError(w, http.StatusBadRequest, netguard.RedactAndTruncate(err.Error(), netguard.DefaultMaxErrorMessageBytes))
+	case errors.Is(err, oauth.ErrStateMismatch):
+		writeAPIError(w, http.StatusBadRequest, "OAuth state 校验失败，请重新发起登录授权")
+	case errors.Is(err, oauth.ErrFlowNotFound), errors.Is(err, oauth.ErrFlowExpired):
+		writeAPIError(w, http.StatusBadRequest, "OAuth 登录会话不存在或已过期，请重新发起登录授权")
+	case errors.Is(err, oauth.ErrPendingNotFound), errors.Is(err, oauth.ErrPendingExpired):
+		writeAPIError(w, http.StatusBadRequest, "OAuth 临时授权凭证不存在或已过期，请重新完成登录")
+	case errors.Is(err, oauth.ErrOAuthNotConnected):
+		writeAPIError(w, http.StatusBadRequest, msgCodexOAuthNotConnected)
+	case errors.Is(err, oauth.ErrCredentialCrypto):
+		writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
+	case errors.Is(err, oauth.ErrTokenExchange):
+		writeAPIError(w, http.StatusBadGateway, "Codex OAuth 授权码换取令牌失败，请重新发起登录授权")
+	case errors.Is(err, oauth.ErrTokenRefresh):
+		writeAPIError(w, http.StatusBadGateway, "Codex OAuth 令牌刷新失败，请前往设置页重新授权")
+	case errors.Is(err, oauth.ErrInvalidJWT):
+		writeAPIError(w, http.StatusBadGateway, "Codex OAuth 返回的令牌格式无效")
+	default:
+		writeAPIError(w, http.StatusBadGateway, "Codex OAuth 处理失败，请稍后重试")
+	}
+}
+
+// --- LLM Providers CRUD ---
 
 func (s *Server) toLLMProviderResponse(p *store.LLMProvider) LLMProviderResponse {
-	apiKeySet := strings.TrimSpace(p.APIKeyEncrypted) != ""
+	cp := *p
+	cp.ApplyDefaults()
+
+	apiKeySet := strings.TrimSpace(cp.APIKeyEncrypted) != ""
 	masked := ""
 	if apiKeySet {
 		masked = "********"
 		if s.encryptor != nil {
-			if plain, err := s.encryptor.Decrypt(p.APIKeyEncrypted); err == nil {
+			if plain, err := s.encryptor.Decrypt(cp.APIKeyEncrypted); err == nil {
 				masked = maskSecret(plain)
 			}
 		}
 	}
-	return LLMProviderResponse{
-		ID:           p.ID,
-		Name:         p.Name,
-		BaseURL:      p.BaseURL,
-		ModelID:      p.ModelID,
-		Temperature:  p.Temperature,
-		MaxToolSteps: p.MaxToolSteps,
-		IsDefault:    p.IsDefault,
-		APIKeySet:    apiKeySet,
-		APIKeyMasked: masked,
+
+	oauthConnected := strings.TrimSpace(cp.OAuthTokensEncrypted) != ""
+	var oauthExpiresAt *time.Time
+	oauthAccountMasked := ""
+	if oauthConnected {
+		oauthAccountMasked = oauth.MaskAccountID(cp.OAuthAccountID)
+		if cp.OAuthExpiresAt != nil && !cp.OAuthExpiresAt.IsZero() {
+			t := cp.OAuthExpiresAt.UTC()
+			oauthExpiresAt = &t
+		}
 	}
+	oauthStatus := computeOAuthStatusAt(s.now(), oauthExpiresAt, oauthConnected)
+
+	extraCfg, _ := providers.ParseExtraConfig(cp.ExtraConfigJSON)
+
+	return LLMProviderResponse{
+		ID:                 cp.ID,
+		Name:               cp.Name,
+		ProviderType:       cp.ProviderType,
+		WireAPI:            cp.WireAPI,
+		AuthType:           cp.AuthType,
+		BaseURL:            cp.BaseURL,
+		ModelID:            cp.ModelID,
+		Temperature:        cp.Temperature,
+		MaxToolSteps:       cp.MaxToolSteps,
+		IsDefault:          cp.IsDefault,
+		APIKeySet:          apiKeySet,
+		APIKeyMasked:       masked,
+		OAuthConnected:     oauthConnected,
+		OAuthAccountMasked: oauthAccountMasked,
+		OAuthExpiresAt:     oauthExpiresAt,
+		OAuthStatus:        oauthStatus,
+		ExtraConfig:        extraCfg,
+	}
+}
+
+func computeOAuthStatusAt(now time.Time, expiresAt *time.Time, connected bool) oauth.OAuthStatus {
+	if !connected || expiresAt == nil || expiresAt.IsZero() {
+		return oauth.OAuthStatusDisconnected
+	}
+	remaining := expiresAt.Sub(now)
+	if remaining <= 0 {
+		return oauth.OAuthStatusExpired
+	}
+	if remaining < oauth.DefaultExpiringMargin {
+		return oauth.OAuthStatusExpiringSoon
+	}
+	return oauth.OAuthStatusValid
 }
 
 func maskSecret(plain string) string {
@@ -318,15 +696,30 @@ func (s *Server) decryptAPIKey(encrypted string) (string, error) {
 	return s.encryptor.Decrypt(encrypted)
 }
 
+func encodeExtraConfigInput(cfg *providers.ProviderExtraConfig, rawJSON string) (string, error) {
+	if cfg != nil {
+		encoded, err := json.Marshal(cfg)
+		if err != nil {
+			return "", fmt.Errorf("encode extra_config: %w", providers.ErrInvalidProviderSpec)
+		}
+		return string(encoded), nil
+	}
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return "{}", nil
+	}
+	return trimmed, nil
+}
+
 func (s *Server) handleListLLMProviders(w http.ResponseWriter, r *http.Request) {
-	providers, err := s.store.LLMProviders().List(r.Context())
+	providerList, err := s.store.LLMProviders().List(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to list llm providers")
 		return
 	}
 
-	out := make([]LLMProviderResponse, 0, len(providers))
-	for _, p := range providers {
+	out := make([]LLMProviderResponse, 0, len(providerList))
+	for _, p := range providerList {
 		if p == nil {
 			continue
 		}
@@ -347,11 +740,66 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	explicitProviderType := strings.TrimSpace(string(req.ProviderType))
+	providerType := store.ProviderType(explicitProviderType)
+	if providerType == "" {
+		providerType = store.ProviderTypeOpenAI
+	}
+	preset, ok := providers.GetPreset(providerType)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("unsupported provider_type %q", providerType))
+		return
+	}
+
 	name := strings.TrimSpace(req.Name)
-	baseURL := strings.TrimSpace(req.BaseURL)
 	modelID := strings.TrimSpace(req.ModelID)
+	baseURL := strings.TrimSpace(req.BaseURL)
+	wireAPI := store.WireAPI(strings.TrimSpace(string(req.WireAPI)))
+
+	if providerType == store.ProviderTypeOpenCodeGo {
+		resolvedWire, resolvedBase := providers.ResolveOpenCodeGoDefaults(modelID)
+		if wireAPI == "" {
+			wireAPI = resolvedWire
+		}
+		if baseURL == "" {
+			baseURL = resolvedBase
+		}
+	}
+	if wireAPI == "" {
+		wireAPI = preset.DefaultWireAPI
+	}
+	if baseURL == "" && explicitProviderType != "" {
+		baseURL = preset.DefaultBaseURL
+	}
+
 	if name == "" || baseURL == "" || modelID == "" {
 		writeAPIError(w, http.StatusBadRequest, "name, base_url, and model_id are required")
+		return
+	}
+
+	authType := store.AuthType(strings.TrimSpace(string(req.AuthType)))
+	if authType == "" {
+		switch providerType {
+		case store.ProviderTypeCodex:
+			authType = store.AuthTypeOAuthCodex
+		case store.ProviderTypeOpenAI, store.ProviderTypeOllamaPro:
+			if strings.TrimSpace(req.APIKey) == "" {
+				authType = store.AuthTypeNone
+			} else {
+				authType = store.AuthTypeAPIKey
+			}
+		default:
+			authType = preset.DefaultAuthType
+		}
+	}
+
+	extraConfigJSON, err := encodeExtraConfigInput(req.ExtraConfig, req.ExtraConfigJSON)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(err))
+		return
+	}
+	if err := providers.ValidateProviderSpec(providerType, wireAPI, authType, extraConfigJSON); err != nil {
+		writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(err))
 		return
 	}
 
@@ -373,20 +821,53 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	encryptedKey, err := s.encryptAPIKey(req.APIKey)
-	if err != nil {
-		if errors.Is(err, store.ErrInvalidKey) {
-			writeAPIError(w, http.StatusInternalServerError, "server encryption key is not configured")
+	var (
+		encryptedKey     string
+		oauthEncrypted   string
+		oauthAccountID   string
+		oauthExpiresAt   *time.Time
+		pendingToConsume string
+	)
+
+	switch authType {
+	case store.AuthTypeAPIKey:
+		encryptedKey, err = s.encryptAPIKey(req.APIKey)
+		if err != nil {
+			if errors.Is(err, store.ErrInvalidKey) {
+				writeAPIError(w, http.StatusInternalServerError, "server encryption key is not configured")
+				return
+			}
+			writeAPIError(w, http.StatusInternalServerError, "failed to encrypt api key")
 			return
 		}
-		writeAPIError(w, http.StatusInternalServerError, "failed to encrypt api key")
-		return
+
+	case store.AuthTypeNone:
+		encryptedKey = ""
+
+	case store.AuthTypeOAuthCodex:
+		if pendingID := strings.TrimSpace(req.PendingOAuthID); pendingID != "" {
+			if s.oauthMgr == nil {
+				writeAPIError(w, http.StatusServiceUnavailable, "codex oauth manager is not configured")
+				return
+			}
+			// Peek first (do NOT consume yet) so validation or DB errors do not destroy draft credentials.
+			creds, peekErr := s.oauthMgr.PeekPendingOAuth(pendingID)
+			if peekErr != nil {
+				s.writeCodexOAuthError(w, peekErr)
+				return
+			}
+			oauthEncrypted = creds.TokensEncrypted
+			oauthAccountID = creds.AccountID
+			exp := creds.ExpiresAt.UTC()
+			oauthExpiresAt = &exp
+			pendingToConsume = pendingID
+		}
 	}
 
 	// Automatically promote the first configured provider to default.
 	isDefault := req.IsDefault
 	if !isDefault {
-		if existing, err := s.store.LLMProviders().List(r.Context()); err == nil && len(existing) == 0 {
+		if existing, listErr := s.store.LLMProviders().List(r.Context()); listErr == nil && len(existing) == 0 {
 			isDefault = true
 		}
 	}
@@ -398,18 +879,30 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request)
 	}
 
 	provider := &store.LLMProvider{
-		ID:              id,
-		Name:            name,
-		BaseURL:         baseURL,
-		APIKeyEncrypted: encryptedKey,
-		ModelID:         modelID,
-		Temperature:     temp,
-		MaxToolSteps:    maxSteps,
-		IsDefault:       isDefault,
+		ID:                   id,
+		Name:                 name,
+		ProviderType:         providerType,
+		WireAPI:              wireAPI,
+		AuthType:             authType,
+		BaseURL:              baseURL,
+		APIKeyEncrypted:      encryptedKey,
+		OAuthTokensEncrypted: oauthEncrypted,
+		OAuthAccountID:       oauthAccountID,
+		OAuthExpiresAt:       oauthExpiresAt,
+		ModelID:              modelID,
+		Temperature:          temp,
+		MaxToolSteps:         maxSteps,
+		ExtraConfigJSON:      extraConfigJSON,
+		IsDefault:            isDefault,
 	}
 	if err := s.store.LLMProviders().Create(r.Context(), provider); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to create llm provider")
 		return
+	}
+
+	// Only consume draft pending_oauth_id AFTER SQLite persistence succeeded.
+	if pendingToConsume != "" && s.oauthMgr != nil {
+		_, _ = s.oauthMgr.ConsumePendingOAuth(pendingToConsume)
 	}
 
 	writeAPIJSON(w, http.StatusCreated, s.toLLMProviderResponse(provider))
@@ -439,6 +932,9 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 		writeAPIError(w, http.StatusInternalServerError, "failed to load llm provider")
 		return
 	}
+	existing.ApplyDefaults()
+	prevProviderType := existing.ProviderType
+	prevAuthType := existing.AuthType
 
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)
@@ -482,19 +978,138 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 		existing.IsDefault = *req.IsDefault
 	}
 
-	if req.ClearAPIKey {
-		existing.APIKeyEncrypted = ""
-	} else if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" {
-		encryptedKey, err := s.encryptAPIKey(*req.APIKey)
-		if err != nil {
-			if errors.Is(err, store.ErrInvalidKey) {
-				writeAPIError(w, http.StatusInternalServerError, "server encryption key is not configured")
-				return
-			}
-			writeAPIError(w, http.StatusInternalServerError, "failed to encrypt api key")
+	if req.ProviderType != nil {
+		pt := store.ProviderType(strings.TrimSpace(string(*req.ProviderType)))
+		preset, ok := providers.GetPreset(pt)
+		if !ok {
+			writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("unsupported provider_type %q", pt))
 			return
 		}
-		existing.APIKeyEncrypted = encryptedKey
+		existing.ProviderType = pt
+		if pt != prevProviderType {
+			if req.WireAPI == nil && !pt.SupportsWireAPI(existing.WireAPI) {
+				if pt == store.ProviderTypeOpenCodeGo {
+					resolvedWire, _ := providers.ResolveOpenCodeGoDefaults(existing.ModelID)
+					existing.WireAPI = resolvedWire
+				} else {
+					existing.WireAPI = preset.DefaultWireAPI
+				}
+			}
+			if req.AuthType == nil && !pt.SupportsAuthType(existing.AuthType) {
+				existing.AuthType = preset.DefaultAuthType
+			}
+		}
+	}
+
+	if req.WireAPI != nil {
+		wa := store.WireAPI(strings.TrimSpace(string(*req.WireAPI)))
+		if wa == "" {
+			if existing.ProviderType == store.ProviderTypeOpenCodeGo {
+				wa, _ = providers.ResolveOpenCodeGoDefaults(existing.ModelID)
+			} else if preset, ok := providers.GetPreset(existing.ProviderType); ok {
+				wa = preset.DefaultWireAPI
+			}
+		}
+		existing.WireAPI = wa
+	}
+
+	if req.AuthType != nil {
+		at := store.AuthType(strings.TrimSpace(string(*req.AuthType)))
+		if at == "" {
+			writeAPIError(w, http.StatusBadRequest, "auth_type cannot be empty")
+			return
+		}
+		existing.AuthType = at
+	} else {
+		// Convenience for legacy callers updating api_key / clear_api_key without sending auth_type.
+		if req.ClearAPIKey && existing.AuthType == store.AuthTypeAPIKey && existing.ProviderType.SupportsAuthType(store.AuthTypeNone) {
+			existing.AuthType = store.AuthTypeNone
+		} else if !req.ClearAPIKey && req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" &&
+			existing.AuthType == store.AuthTypeNone && existing.ProviderType.SupportsAuthType(store.AuthTypeAPIKey) {
+			existing.AuthType = store.AuthTypeAPIKey
+		}
+	}
+
+	if req.ExtraConfig != nil {
+		encoded, encErr := encodeExtraConfigInput(req.ExtraConfig, "")
+		if encErr != nil {
+			writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(encErr))
+			return
+		}
+		existing.ExtraConfigJSON = encoded
+	} else if req.ExtraConfigJSON != nil {
+		trimmed := strings.TrimSpace(*req.ExtraConfigJSON)
+		if trimmed == "" {
+			trimmed = "{}"
+		}
+		existing.ExtraConfigJSON = trimmed
+	}
+
+	if err := providers.ValidateProviderSpec(existing.ProviderType, existing.WireAPI, existing.AuthType, existing.ExtraConfigJSON); err != nil {
+		writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(err))
+		return
+	}
+
+	// Clean up residual encrypted credentials whenever auth_type changes.
+	if existing.AuthType != prevAuthType {
+		if prevAuthType == store.AuthTypeAPIKey {
+			existing.APIKeyEncrypted = ""
+		}
+		if prevAuthType == store.AuthTypeOAuthCodex {
+			existing.OAuthTokensEncrypted = ""
+			existing.OAuthAccountID = ""
+			existing.OAuthExpiresAt = nil
+		}
+	}
+
+	var pendingToConsume string
+	switch existing.AuthType {
+	case store.AuthTypeAPIKey:
+		existing.OAuthTokensEncrypted = ""
+		existing.OAuthAccountID = ""
+		existing.OAuthExpiresAt = nil
+
+		if req.ClearAPIKey {
+			existing.APIKeyEncrypted = ""
+		} else if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" {
+			encryptedKey, encErr := s.encryptAPIKey(*req.APIKey)
+			if encErr != nil {
+				if errors.Is(encErr, store.ErrInvalidKey) {
+					writeAPIError(w, http.StatusInternalServerError, "server encryption key is not configured")
+					return
+				}
+				writeAPIError(w, http.StatusInternalServerError, "failed to encrypt api key")
+				return
+			}
+			existing.APIKeyEncrypted = encryptedKey
+		}
+
+	case store.AuthTypeNone:
+		existing.APIKeyEncrypted = ""
+		existing.OAuthTokensEncrypted = ""
+		existing.OAuthAccountID = ""
+		existing.OAuthExpiresAt = nil
+
+	case store.AuthTypeOAuthCodex:
+		existing.APIKeyEncrypted = ""
+		if req.PendingOAuthID != nil && strings.TrimSpace(*req.PendingOAuthID) != "" {
+			pendingID := strings.TrimSpace(*req.PendingOAuthID)
+			if s.oauthMgr == nil {
+				writeAPIError(w, http.StatusServiceUnavailable, "codex oauth manager is not configured")
+				return
+			}
+			// Peek first; only Consume after DB persistence succeeds.
+			creds, peekErr := s.oauthMgr.PeekPendingOAuth(pendingID)
+			if peekErr != nil {
+				s.writeCodexOAuthError(w, peekErr)
+				return
+			}
+			existing.OAuthTokensEncrypted = creds.TokensEncrypted
+			existing.OAuthAccountID = creds.AccountID
+			exp := creds.ExpiresAt.UTC()
+			existing.OAuthExpiresAt = &exp
+			pendingToConsume = pendingID
+		}
 	}
 
 	if err := s.store.LLMProviders().Update(r.Context(), existing); err != nil {
@@ -504,6 +1119,13 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 		}
 		writeAPIError(w, http.StatusInternalServerError, "failed to update llm provider")
 		return
+	}
+
+	if pendingToConsume != "" && s.oauthMgr != nil {
+		_, _ = s.oauthMgr.ConsumePendingOAuth(pendingToConsume)
+	}
+	if prevAuthType == store.AuthTypeOAuthCodex && existing.AuthType != store.AuthTypeOAuthCodex && s.oauthMgr != nil {
+		s.oauthMgr.CleanupProvider(existing.ID)
 	}
 
 	writeAPIJSON(w, http.StatusOK, s.toLLMProviderResponse(existing))
@@ -547,25 +1169,17 @@ func (s *Server) handleDeleteLLMProvider(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if s.oauthMgr != nil {
+		s.oauthMgr.CleanupProvider(id)
+	}
+
 	writeAPIJSON(w, http.StatusOK, map[string]any{
 		"ok": true,
 		"id": id,
 	})
 }
 
-func (s *Server) runLLMConnectionTest(ctx context.Context, clientCfg ai.ClientConfig) (*ai.ConnectionTestResult, error) {
-	if s.cfg.LLMTestFunc != nil {
-		return s.cfg.LLMTestFunc(ctx, clientCfg)
-	}
-	if clientCfg.HTTPClient == nil && s.cfg.LLMTestHTTPClient != nil {
-		clientCfg.HTTPClient = s.cfg.LLMTestHTTPClient
-	}
-	client, err := ai.NewOpenAIClient(clientCfg)
-	if err != nil {
-		return nil, err
-	}
-	return client.TestConnection(ctx)
-}
+// --- LLM Provider Connectivity Testing ---
 
 func (s *Server) handleTestSavedLLMProvider(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -583,23 +1197,66 @@ func (s *Server) handleTestSavedLLMProvider(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusInternalServerError, "failed to load llm provider")
 		return
 	}
+	provider.ApplyDefaults()
 
-	apiKey, err := s.decryptAPIKey(provider.APIKeyEncrypted)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to decrypt provider credentials")
+	start := time.Now()
+
+	// Preserve legacy test hook override when explicitly injected in tests.
+	if s.cfg.LLMTestFunc != nil {
+		apiKey, decErr := s.decryptAPIKey(provider.APIKeyEncrypted)
+		if decErr != nil {
+			writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
+			return
+		}
+		temp := provider.Temperature
+		res, testErr := s.cfg.LLMTestFunc(r.Context(), ai.ClientConfig{
+			BaseURL:     provider.BaseURL,
+			APIKey:      apiKey,
+			ModelID:     provider.ModelID,
+			Temperature: &temp,
+		})
+		if testErr != nil {
+			writeAPIJSON(w, http.StatusOK, wire.ConnectionTestResult{
+				OK:                   false,
+				LatencyMS:            time.Since(start).Milliseconds(),
+				Model:                provider.ModelID,
+				ToolCallingSupported: false,
+				Message:              sanitizeLLMTestError(testErr),
+			})
+			return
+		}
+		writeAPIJSON(w, http.StatusOK, res)
 		return
 	}
 
-	temp := provider.Temperature
-	start := time.Now()
-	res, err := s.runLLMConnectionTest(r.Context(), ai.ClientConfig{
-		BaseURL:     provider.BaseURL,
-		APIKey:      apiKey,
-		ModelID:     provider.ModelID,
-		Temperature: &temp,
-	})
+	if s.clientFactory == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "llm client factory is not configured")
+		return
+	}
+
+	client, err := s.clientFactory.BuildFromProvider(provider)
 	if err != nil {
-		writeAPIJSON(w, http.StatusOK, ai.ConnectionTestResult{
+		if errors.Is(err, providers.ErrCredentialDecrypt) || errors.Is(err, oauth.ErrCredentialCrypto) {
+			writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
+			return
+		}
+		writeAPIJSON(w, http.StatusOK, wire.ConnectionTestResult{
+			OK:                   false,
+			LatencyMS:            time.Since(start).Milliseconds(),
+			Model:                provider.ModelID,
+			ToolCallingSupported: false,
+			Message:              sanitizeLLMTestError(err),
+		})
+		return
+	}
+
+	res, err := client.TestConnection(r.Context())
+	if err != nil {
+		if errors.Is(err, providers.ErrCredentialDecrypt) || errors.Is(err, oauth.ErrCredentialCrypto) {
+			writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
+			return
+		}
+		writeAPIJSON(w, http.StatusOK, wire.ConnectionTestResult{
 			OK:                   false,
 			LatencyMS:            time.Since(start).Milliseconds(),
 			Model:                provider.ModelID,
@@ -621,12 +1278,30 @@ func (s *Server) handleTestRawLLMProvider(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	providerID := strings.TrimSpace(req.ProviderID)
+	explicitProviderType := strings.TrimSpace(string(req.ProviderType))
+	providerType := store.ProviderType(explicitProviderType)
+	wireAPI := store.WireAPI(strings.TrimSpace(string(req.WireAPI)))
+	authType := store.AuthType(strings.TrimSpace(string(req.AuthType)))
 	baseURL := strings.TrimSpace(req.BaseURL)
 	modelID := strings.TrimSpace(req.ModelID)
 	apiKey := strings.TrimSpace(req.APIKey)
+	pendingOAuthID := strings.TrimSpace(req.PendingOAuthID)
+	temp := req.Temperature
 
-	if pid := strings.TrimSpace(req.ProviderID); pid != "" {
-		provider, err := s.store.LLMProviders().GetByID(r.Context(), pid)
+	extraConfigJSON := ""
+	hasExplicitExtra := req.ExtraConfig != nil || strings.TrimSpace(req.ExtraConfigJSON) != ""
+	if hasExplicitExtra {
+		var encErr error
+		extraConfigJSON, encErr = encodeExtraConfigInput(req.ExtraConfig, req.ExtraConfigJSON)
+		if encErr != nil {
+			writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(encErr))
+			return
+		}
+	}
+
+	if providerID != "" {
+		saved, err := s.store.LLMProviders().GetByID(r.Context(), providerID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeAPIError(w, http.StatusNotFound, "llm provider not found")
@@ -635,36 +1310,183 @@ func (s *Server) handleTestRawLLMProvider(w http.ResponseWriter, r *http.Request
 			writeAPIError(w, http.StatusInternalServerError, "failed to load llm provider")
 			return
 		}
+		saved.ApplyDefaults()
+
+		if providerType == "" {
+			providerType = saved.ProviderType
+			explicitProviderType = string(saved.ProviderType)
+		}
+		if wireAPI == "" {
+			wireAPI = saved.WireAPI
+		}
+		if authType == "" {
+			authType = saved.AuthType
+		}
 		if baseURL == "" {
-			baseURL = provider.BaseURL
+			baseURL = strings.TrimSpace(saved.BaseURL)
 		}
 		if modelID == "" {
-			modelID = provider.ModelID
+			modelID = strings.TrimSpace(saved.ModelID)
 		}
-		if apiKey == "" && provider.APIKeyEncrypted != "" {
-			decrypted, err := s.decryptAPIKey(provider.APIKeyEncrypted)
-			if err != nil {
-				writeAPIError(w, http.StatusInternalServerError, "failed to decrypt provider credentials")
+		if temp == nil {
+			t := saved.Temperature
+			temp = &t
+		}
+		if !hasExplicitExtra {
+			extraConfigJSON = saved.ExtraConfigJSON
+		}
+
+		sameOrigin := isSameOriginBaseURL(baseURL, saved.BaseURL)
+
+		// Anti-exfiltration rule: only reuse stored credentials when the draft base_url
+		// has the exact same origin (scheme + normalized host + port) as the saved provider.
+		if apiKey == "" && strings.TrimSpace(saved.APIKeyEncrypted) != "" &&
+			authType != store.AuthTypeNone && authType != store.AuthTypeOAuthCodex {
+			if !sameOrigin {
+				writeAPIError(w, http.StatusBadRequest, msgCrossOriginKeyRefused)
+				return
+			}
+			decrypted, decErr := s.decryptAPIKey(saved.APIKeyEncrypted)
+			if decErr != nil {
+				writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
 				return
 			}
 			apiKey = decrypted
 		}
+
+		if authType == store.AuthTypeOAuthCodex && pendingOAuthID == "" && strings.TrimSpace(saved.OAuthTokensEncrypted) != "" {
+			if !sameOrigin {
+				writeAPIError(w, http.StatusBadRequest, msgCrossOriginOAuthRefused)
+				return
+			}
+		}
+
+		if !sameOrigin {
+			providerID = ""
+		}
 	}
 
+	if providerType == "" {
+		providerType = store.ProviderTypeOpenAI
+	}
+	preset, ok := providers.GetPreset(providerType)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("unsupported provider_type %q", providerType))
+		return
+	}
+
+	if providerType == store.ProviderTypeOpenCodeGo {
+		resolvedWire, resolvedBase := providers.ResolveOpenCodeGoDefaults(modelID)
+		if wireAPI == "" {
+			wireAPI = resolvedWire
+		}
+		if baseURL == "" {
+			baseURL = resolvedBase
+		}
+	}
+	if wireAPI == "" {
+		wireAPI = preset.DefaultWireAPI
+	}
+	if baseURL == "" && explicitProviderType != "" {
+		baseURL = preset.DefaultBaseURL
+	}
 	if baseURL == "" || modelID == "" {
 		writeAPIError(w, http.StatusBadRequest, "base_url and model_id are required")
 		return
 	}
 
+	if authType == "" {
+		switch providerType {
+		case store.ProviderTypeCodex:
+			authType = store.AuthTypeOAuthCodex
+		case store.ProviderTypeOpenAI, store.ProviderTypeOllamaPro:
+			if apiKey == "" {
+				authType = store.AuthTypeNone
+			} else {
+				authType = store.AuthTypeAPIKey
+			}
+		default:
+			authType = preset.DefaultAuthType
+		}
+	}
+
+	if strings.TrimSpace(extraConfigJSON) == "" {
+		extraConfigJSON = "{}"
+	}
+	if err := providers.ValidateProviderSpec(providerType, wireAPI, authType, extraConfigJSON); err != nil {
+		writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(err))
+		return
+	}
+
 	start := time.Now()
-	res, err := s.runLLMConnectionTest(r.Context(), ai.ClientConfig{
-		BaseURL:     baseURL,
-		APIKey:      apiKey,
-		ModelID:     modelID,
-		Temperature: req.Temperature,
+
+	// Preserve legacy test hook override when explicitly injected in tests.
+	if s.cfg.LLMTestFunc != nil {
+		res, err := s.cfg.LLMTestFunc(r.Context(), ai.ClientConfig{
+			BaseURL:     baseURL,
+			APIKey:      apiKey,
+			ModelID:     modelID,
+			Temperature: temp,
+		})
+		if err != nil {
+			writeAPIJSON(w, http.StatusOK, wire.ConnectionTestResult{
+				OK:                   false,
+				LatencyMS:            time.Since(start).Milliseconds(),
+				Model:                modelID,
+				ToolCallingSupported: false,
+				Message:              sanitizeLLMTestError(err),
+			})
+			return
+		}
+		writeAPIJSON(w, http.StatusOK, res)
+		return
+	}
+
+	if s.clientFactory == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "llm client factory is not configured")
+		return
+	}
+
+	// BuildFromDraft uses PeekPendingOAuth (read-only) so repeated draft tests never consume pending_oauth_id.
+	client, err := s.clientFactory.BuildFromDraft(providers.DraftProviderConfig{
+		ProviderID:      providerID,
+		ProviderType:    providerType,
+		WireAPI:         wireAPI,
+		AuthType:        authType,
+		BaseURL:         baseURL,
+		APIKey:          apiKey,
+		PendingOAuthID:  pendingOAuthID,
+		ModelID:         modelID,
+		Temperature:     temp,
+		ExtraConfigJSON: extraConfigJSON,
 	})
 	if err != nil {
-		writeAPIJSON(w, http.StatusOK, ai.ConnectionTestResult{
+		switch {
+		case errors.Is(err, providers.ErrCredentialDecrypt), errors.Is(err, oauth.ErrCredentialCrypto):
+			writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
+		case errors.Is(err, providers.ErrInvalidProviderSpec),
+			errors.Is(err, providers.ErrReservedHeader),
+			errors.Is(err, providers.ErrUnsupportedProvider):
+			writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(err))
+		default:
+			writeAPIJSON(w, http.StatusOK, wire.ConnectionTestResult{
+				OK:                   false,
+				LatencyMS:            time.Since(start).Milliseconds(),
+				Model:                modelID,
+				ToolCallingSupported: false,
+				Message:              sanitizeLLMTestError(err),
+			})
+		}
+		return
+	}
+
+	res, err := client.TestConnection(r.Context())
+	if err != nil {
+		if errors.Is(err, providers.ErrCredentialDecrypt) || errors.Is(err, oauth.ErrCredentialCrypto) {
+			writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
+			return
+		}
+		writeAPIJSON(w, http.StatusOK, wire.ConnectionTestResult{
 			OK:                   false,
 			LatencyMS:            time.Since(start).Milliseconds(),
 			Model:                modelID,
@@ -677,17 +1499,124 @@ func (s *Server) handleTestRawLLMProvider(w http.ResponseWriter, r *http.Request
 	writeAPIJSON(w, http.StatusOK, res)
 }
 
+// isSameOriginBaseURL reports whether two HTTP(S) base URLs have the exact same
+// scheme, normalized lowercase host (without trailing dot), and effective port.
+func isSameOriginBaseURL(rawA, rawB string) bool {
+	uA, errA := url.Parse(strings.TrimSpace(rawA))
+	uB, errB := url.Parse(strings.TrimSpace(rawB))
+	if errA != nil || errB != nil || uA == nil || uB == nil {
+		return false
+	}
+	schemeA := strings.ToLower(strings.TrimSpace(uA.Scheme))
+	schemeB := strings.ToLower(strings.TrimSpace(uB.Scheme))
+	if (schemeA != "http" && schemeA != "https") || schemeA != schemeB {
+		return false
+	}
+	hostA := strings.ToLower(strings.TrimRight(strings.TrimSpace(uA.Hostname()), "."))
+	hostB := strings.ToLower(strings.TrimRight(strings.TrimSpace(uB.Hostname()), "."))
+	if hostA == "" || hostA != hostB {
+		return false
+	}
+	return effectiveOriginPort(schemeA, uA.Port()) == effectiveOriginPort(schemeB, uB.Port())
+}
+
+func effectiveOriginPort(scheme, rawPort string) string {
+	if rawPort != "" {
+		return rawPort
+	}
+	if scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+func isNetguardError(err error) bool {
+	return errors.Is(err, netguard.ErrBlockedIP) ||
+		errors.Is(err, netguard.ErrBlockedHost) ||
+		errors.Is(err, netguard.ErrBlockedScheme) ||
+		errors.Is(err, netguard.ErrUserinfoNotAllowed) ||
+		errors.Is(err, netguard.ErrPrivateNetworkNotAllowed) ||
+		errors.Is(err, netguard.ErrHTTPSRequired) ||
+		errors.Is(err, netguard.ErrBlockedProxy) ||
+		errors.Is(err, netguard.ErrInvalidTargetURL)
+}
+
+func sanitizeProviderSpecError(err error) string {
+	if err == nil {
+		return "invalid provider configuration"
+	}
+	switch {
+	case errors.Is(err, providers.ErrReservedHeader):
+		return "custom_headers contains a reserved security header name"
+	case errors.Is(err, netguard.ErrBlockedIP), errors.Is(err, netguard.ErrBlockedHost):
+		return "target base_url is blocked by server SSRF security policy"
+	case errors.Is(err, netguard.ErrPrivateNetworkNotAllowed):
+		return "private network target is not allowed by current SSRF policy"
+	case errors.Is(err, netguard.ErrHTTPSRequired):
+		return "https scheme is required for this provider"
+	case errors.Is(err, netguard.ErrBlockedScheme):
+		return "only http and https schemes are allowed for base_url"
+	case errors.Is(err, netguard.ErrUserinfoNotAllowed):
+		return "base_url must not contain embedded credentials"
+	case errors.Is(err, netguard.ErrBlockedProxy):
+		return "configured proxy address is blocked by security policy"
+	default:
+		return netguard.RedactAndTruncate(err.Error(), netguard.DefaultMaxErrorMessageBytes)
+	}
+}
+
 func sanitizeLLMTestError(err error) string {
-	var apiErr *ai.APIError
-	if errors.As(err, &apiErr) {
-		if apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden {
+	if err == nil {
+		return "failed to connect to upstream LLM provider"
+	}
+	switch {
+	case errors.Is(err, oauth.ErrOAuthNotConnected):
+		return msgCodexOAuthNotConnected
+	case errors.Is(err, oauth.ErrPendingNotFound), errors.Is(err, oauth.ErrPendingExpired):
+		return "OAuth 临时授权凭证不存在或已过期，请重新完成登录"
+	case errors.Is(err, oauth.ErrTokenRefresh):
+		return "Codex OAuth 令牌刷新失败，请前往设置页重新登录"
+	case errors.Is(err, providers.ErrCredentialDecrypt), errors.Is(err, oauth.ErrCredentialCrypto):
+		return msgDecryptCredentialsFailed
+	case isNetguardError(err):
+		return sanitizeProviderSpecError(err)
+	}
+
+	var wireErr *wire.APIError
+	if errors.As(err, &wireErr) {
+		if wireErr.StatusCode == http.StatusUnauthorized || wireErr.StatusCode == http.StatusForbidden {
 			return "authentication failed with upstream LLM provider"
 		}
-		if apiErr.Message != "" {
-			return apiErr.Message
+		if wireErr.StatusCode == http.StatusTooManyRequests && wireErr.PlanType != "" {
+			if wireErr.ResetsAt > 0 {
+				resetTime := time.Unix(wireErr.ResetsAt, 0).UTC().Format(time.RFC3339)
+				return netguard.RedactAndTruncate(
+					fmt.Sprintf("Codex 配额已达上限（plan=%s，重置时间 %s）", wireErr.PlanType, resetTime),
+					netguard.DefaultMaxErrorMessageBytes,
+				)
+			}
+			return netguard.RedactAndTruncate(
+				fmt.Sprintf("Codex 配额已达上限（plan=%s）", wireErr.PlanType),
+				netguard.DefaultMaxErrorMessageBytes,
+			)
 		}
-		return http.StatusText(apiErr.StatusCode)
+		if wireErr.Message != "" {
+			return netguard.RedactAndTruncate(wireErr.Message, netguard.DefaultMaxErrorMessageBytes)
+		}
+		return http.StatusText(wireErr.StatusCode)
 	}
+
+	var legacyErr *ai.APIError
+	if errors.As(err, &legacyErr) {
+		if legacyErr.StatusCode == http.StatusUnauthorized || legacyErr.StatusCode == http.StatusForbidden {
+			return "authentication failed with upstream LLM provider"
+		}
+		if legacyErr.Message != "" {
+			return netguard.RedactAndTruncate(legacyErr.Message, netguard.DefaultMaxErrorMessageBytes)
+		}
+		return http.StatusText(legacyErr.StatusCode)
+	}
+
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "connection to upstream LLM provider timed out"
 	}

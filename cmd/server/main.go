@@ -28,6 +28,9 @@ import (
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/api"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
@@ -109,9 +112,22 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		}
 	}
 
+	llmNetCfg, err := resolveLLMNetGuardConfig()
+	if err != nil {
+		return err
+	}
+	logger.Info("llm outbound SSRF policy ready",
+		"policy", string(llmNetCfg.Policy),
+		"allowed_private_hosts_count", len(llmNetCfg.AllowedPrivateHosts),
+	)
+
 	masterKey, err := resolveMasterKey(opts.DBPath)
 	if err != nil {
 		return err
+	}
+	encryptor, err := store.NewEncryptor(masterKey)
+	if err != nil {
+		return fmt.Errorf("init secret encryptor: %w", err)
 	}
 
 	signingPrivKey, serverPubKeys, err := resolveServerSigningKey(opts.DBPath, opts.SigningKeyPath, opts.ExtraPublicKey)
@@ -165,12 +181,35 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 
 	guardEngine := guard.NewDefault()
 
+	codexOAuthMgr, err := oauth.NewCodexOAuthManager(
+		ctx,
+		st.LLMProviders(),
+		encryptor,
+		llmNetCfg,
+		logger.With("component", "codex-oauth"),
+	)
+	if err != nil {
+		return fmt.Errorf("init codex oauth manager: %w", err)
+	}
+
+	llmClientFactory, err := providers.NewClientFactory(llmNetCfg, encryptor, codexOAuthMgr)
+	if err != nil {
+		return fmt.Errorf("init llm client factory: %w", err)
+	}
+
+	llmModelFetcher, err := providers.NewModelFetcher(llmNetCfg)
+	if err != nil {
+		return fmt.Errorf("init llm model fetcher: %w", err)
+	}
+
 	orch, err := ai.NewOrchestrator(ai.OrchestratorConfig{
-		Store:      st,
-		Dispatcher: ai.NewHubDispatcher(h),
-		Guard:      guardEngine,
-		MasterKey:  masterKey,
-		EventSink:  broker.PublishAIEvent,
+		Store:           st,
+		Dispatcher:      ai.NewHubDispatcher(h),
+		Guard:           guardEngine,
+		ProviderFactory: llmClientFactory,
+		MasterKey:       masterKey,
+		EventSink:       broker.PublishAIEvent,
+		Logger:          logger.With("component", "ai"),
 	})
 	if err != nil {
 		return fmt.Errorf("init ai orchestrator: %w", err)
@@ -200,6 +239,11 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 			ServerPublicKeys:  serverPubKeys,
 		},
 		MasterKey:             masterKey,
+		Encryptor:             encryptor,
+		NetGuardConfig:        llmNetCfg,
+		LLMClientFactory:      llmClientFactory,
+		LLMModelFetcher:       llmModelFetcher,
+		CodexOAuthManager:     codexOAuthMgr,
 		JWTSecret:             jwtSecret,
 		InitialAdminPassword:  os.Getenv("APIS_INITIAL_ADMIN_PASSWORD"),
 		CookieSecure:          parseBoolEnv("APIS_COOKIE_SECURE", false),
@@ -415,6 +459,32 @@ func runHealthcheck(targetURL string) error {
 		return fmt.Errorf("probe %s returned HTTP %d", targetURL, resp.StatusCode)
 	}
 	return nil
+}
+
+func resolveLLMNetGuardConfig() (netguard.Config, error) {
+	cfg, err := netguard.ConfigFromEnv()
+	if err != nil {
+		if errors.Is(err, netguard.ErrInvalidPolicy) {
+			return netguard.Config{}, fmt.Errorf(
+				"invalid %s=%q: valid values are %q, %q, %q: %w",
+				netguard.EnvSSRFPolicy,
+				strings.TrimSpace(os.Getenv(netguard.EnvSSRFPolicy)),
+				netguard.PolicyBalanced,
+				netguard.PolicyStrict,
+				netguard.PolicyAllowPrivate,
+				err,
+			)
+		}
+		if errors.Is(err, netguard.ErrInvalidAllowlistEntry) {
+			return netguard.Config{}, fmt.Errorf(
+				"invalid %s: %w",
+				netguard.EnvAllowedPrivateHosts,
+				err,
+			)
+		}
+		return netguard.Config{}, fmt.Errorf("resolve llm netguard config: %w", err)
+	}
+	return cfg, nil
 }
 
 func resolveMasterKey(dbPath string) ([]byte, error) {
