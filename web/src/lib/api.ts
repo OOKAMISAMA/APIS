@@ -418,26 +418,206 @@ export interface ListAuditResponse {
   offset: number;
 }
 
+export type ProviderType =
+  | "openai"
+  | "claude"
+  | "gemini"
+  | "deepseek"
+  | "opencode_go"
+  | "ollama_pro"
+  | "codex";
+
+export type WireAPI =
+  | "openai_chat"
+  | "openai_responses"
+  | "anthropic_messages"
+  | "gemini_generate"
+  | "ollama_chat";
+
+export type AuthType = "api_key" | "oauth_codex" | "none";
+
+export type OAuthStatus =
+  | "disconnected"
+  | "valid"
+  | "expiring_soon"
+  | "expired";
+
+export type ThinkingLevel =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "max";
+
+export type ReasoningSummaryLevel = "auto" | "concise" | "detailed";
+
+export type ModelSource = "remote" | "preset" | "preset_fallback";
+
+export interface ProviderExtraConfig {
+  max_tokens?: number;
+  thinking_level?: ThinkingLevel | "";
+  thinking_budget?: number;
+  num_ctx?: number;
+  prompt_caching?: boolean;
+  reasoning_summary?: ReasoningSummaryLevel | "";
+  custom_headers?: Record<string, string>;
+}
+
+export interface RecommendedModelDTO {
+  id: string;
+  label: string;
+}
+
+export interface OpenCodeGoPrefixRuleDTO {
+  prefixes: string[];
+  wire_api: WireAPI;
+  base_url: string;
+  note?: string;
+}
+
+export interface ProviderPresetDTO {
+  provider_type: ProviderType;
+  display_name: string;
+  description: string;
+  default_base_url: string;
+  default_wire_api: WireAPI;
+  allowed_wire_apis: WireAPI[];
+  default_auth_type: AuthType;
+  allowed_auth_types: AuthType[];
+  default_model_id: string;
+  recommended_models: RecommendedModelDTO[];
+  default_temperature: number;
+  default_max_tool_steps: number;
+  default_extra_config: ProviderExtraConfig;
+  config_hint: string;
+  model_prefix_rules?: OpenCodeGoPrefixRuleDTO[];
+}
+
+export interface ProviderCatalogDTO {
+  presets: ProviderPresetDTO[];
+  opencode_go_rules: OpenCodeGoPrefixRuleDTO[];
+}
+
 export interface LLMProviderDTO {
   id: string;
   name: string;
+  provider_type: ProviderType;
+  wire_api: WireAPI;
+  auth_type: AuthType;
   base_url: string;
   model_id: string;
   temperature: number;
   max_tool_steps: number;
   is_default: boolean;
-  api_key_set?: boolean;
-  api_key_masked?: string;
+  api_key_set: boolean;
+  api_key_masked: string;
+  oauth_connected: boolean;
+  oauth_account_masked: string;
+  oauth_expires_at?: string | null;
+  oauth_status: OAuthStatus;
+  extra_config: ProviderExtraConfig;
 }
 
-export interface UpsertLLMProviderRequest {
+export interface CreateLLMProviderRequest {
   name: string;
-  base_url: string;
+  provider_type?: ProviderType;
+  wire_api?: WireAPI;
+  auth_type?: AuthType;
+  base_url?: string;
   api_key?: string;
+  pending_oauth_id?: string;
   model_id: string;
   temperature?: number;
   max_tool_steps?: number;
   is_default?: boolean;
+  extra_config?: ProviderExtraConfig;
+  extra_config_json?: string;
+}
+
+export interface UpdateLLMProviderRequest {
+  name?: string;
+  provider_type?: ProviderType;
+  wire_api?: WireAPI;
+  auth_type?: AuthType;
+  base_url?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  pending_oauth_id?: string;
+  model_id?: string;
+  temperature?: number;
+  max_tool_steps?: number;
+  is_default?: boolean;
+  extra_config?: ProviderExtraConfig;
+  extra_config_json?: string;
+}
+
+export type UpsertLLMProviderRequest = CreateLLMProviderRequest &
+  UpdateLLMProviderRequest;
+
+export interface TestLLMConfigPayload {
+  provider_id?: string;
+  provider_type?: ProviderType;
+  wire_api?: WireAPI;
+  auth_type?: AuthType;
+  base_url?: string;
+  api_key?: string;
+  pending_oauth_id?: string;
+  model_id?: string;
+  temperature?: number;
+  extra_config?: ProviderExtraConfig;
+  extra_config_json?: string;
+}
+
+export interface FetchModelsRequest {
+  provider_id?: string;
+  provider_type?: ProviderType;
+  wire_api?: WireAPI;
+  auth_type?: AuthType;
+  base_url?: string;
+  api_key?: string;
+  pending_oauth_id?: string;
+  model_id?: string;
+}
+
+export interface FetchModelsResponse {
+  source: ModelSource;
+  models: RecommendedModelDTO[];
+  warning?: string;
+}
+
+export interface CodexOAuthStartRequest {
+  provider_id?: string;
+}
+
+export interface CodexOAuthStartResponse {
+  flow_id: string;
+  authorize_url: string;
+  expires_at: string;
+}
+
+export interface CodexOAuthExchangeRequest {
+  flow_id: string;
+  callback_input?: string;
+  code?: string;
+  state?: string;
+}
+
+export interface CodexOAuthExchangeResponse {
+  ok: boolean;
+  provider_id?: string;
+  pending_oauth_id?: string;
+  oauth_connected: boolean;
+  oauth_account_masked: string;
+  oauth_expires_at: string;
+  oauth_status: OAuthStatus;
+}
+
+export interface CodexOAuthRevokeResponse {
+  ok: boolean;
+  id: string;
+  oauth_connected: boolean;
+  oauth_status: OAuthStatus;
 }
 
 export interface LLMConnectionTestResult {
@@ -715,19 +895,68 @@ export const api = {
         body: payload,
       }),
 
+    getLLMProviderPresets: (signal?: AbortSignal) =>
+      request<ProviderCatalogDTO>("/api/v1/settings/llm-providers/presets", {
+        signal,
+      }),
+
+    fetchLLMProviderModels: (
+      payload: FetchModelsRequest,
+      signal?: AbortSignal
+    ) =>
+      request<FetchModelsResponse>("/api/v1/settings/llm-providers/models", {
+        method: "POST",
+        body: payload,
+        signal,
+      }),
+
+    startCodexOAuth: (providerId?: string) =>
+      request<CodexOAuthStartResponse>(
+        "/api/v1/settings/llm-providers/codex/oauth/start",
+        {
+          method: "POST",
+          body: providerId ? { provider_id: providerId } : {},
+        }
+      ),
+
+    exchangeCodexOAuth: (payload: CodexOAuthExchangeRequest) =>
+      request<CodexOAuthExchangeResponse>(
+        "/api/v1/settings/llm-providers/codex/oauth/exchange",
+        {
+          method: "POST",
+          body: payload,
+        }
+      ),
+
+    refreshProviderOAuth: (id: string) =>
+      request<CodexOAuthExchangeResponse>(
+        `/api/v1/settings/llm-providers/${encodeURIComponent(id)}/oauth/refresh`,
+        {
+          method: "POST",
+        }
+      ),
+
+    revokeProviderOAuth: (id: string) =>
+      request<CodexOAuthRevokeResponse>(
+        `/api/v1/settings/llm-providers/${encodeURIComponent(id)}/oauth`,
+        {
+          method: "DELETE",
+        }
+      ),
+
     listLLMProviders: (signal?: AbortSignal) =>
       request<{ providers: LLMProviderDTO[] }>(
         "/api/v1/settings/llm-providers",
         { signal }
       ),
 
-    createLLMProvider: (payload: UpsertLLMProviderRequest) =>
+    createLLMProvider: (payload: CreateLLMProviderRequest) =>
       request<LLMProviderDTO>("/api/v1/settings/llm-providers", {
         method: "POST",
         body: payload,
       }),
 
-    updateLLMProvider: (id: string, payload: UpsertLLMProviderRequest) =>
+    updateLLMProvider: (id: string, payload: UpdateLLMProviderRequest) =>
       request<LLMProviderDTO>(
         `/api/v1/settings/llm-providers/${encodeURIComponent(id)}`,
         {
@@ -760,7 +989,7 @@ export const api = {
         }
       ),
 
-    testLLMProvider: (payload: UpsertLLMProviderRequest) =>
+    testLLMProvider: (payload: TestLLMConfigPayload) =>
       request<LLMConnectionTestResult>("/api/v1/settings/llm-providers/test", {
         method: "POST",
         body: payload,

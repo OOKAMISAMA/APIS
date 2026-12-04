@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertTriangle,
   Check,
@@ -10,6 +11,7 @@ import {
   Plus,
   Search,
   Server,
+  Settings,
   ShieldAlert,
   Tag,
   WifiOff,
@@ -22,6 +24,10 @@ import {
   getNodeStatusMeta,
 } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
+import {
+  getOAuthStatusMeta,
+  getProviderBadgeMeta,
+} from "@/pages/settings/providerMeta";
 import type { WorkbenchNode } from "@/pages/workbench/types";
 
 const MAX_SESSION_NODES = 10;
@@ -206,6 +212,16 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
       null
     );
   }, [providers, selectedProviderId]);
+
+  const activeProviderMeta = activeProvider
+    ? getProviderBadgeMeta(activeProvider.provider_type)
+    : null;
+  const activeCodexNeedsAuth = Boolean(
+    activeProvider &&
+      activeProvider.provider_type === "codex" &&
+      (activeProvider.oauth_status === "disconnected" ||
+        activeProvider.oauth_status === "expired")
+  );
 
   const commitTitle = () => {
     setEditingTitle(false);
@@ -544,58 +560,158 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
               setAutoPopoverOpen(false);
             }}
             data-testid="model-switcher-btn"
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+            className={cn(
+              "inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent",
+              activeCodexNeedsAuth
+                ? "border-amber-500/60"
+                : "border-border"
+            )}
           >
-            <Cpu className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
-            <span className="hidden text-muted-foreground sm:inline">
-              模型:
-            </span>
-            <span className="max-w-[110px] truncate font-mono">
+            {activeCodexNeedsAuth ? (
+              <AlertTriangle
+                className="h-3.5 w-3.5 shrink-0 text-amber-400"
+                aria-hidden="true"
+              />
+            ) : (
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-blue-400" aria-hidden="true" />
+            )}
+            {activeProviderMeta && (
+              <span
+                className={cn(
+                  "hidden rounded px-1.5 py-0.5 text-[10px] font-medium sm:inline-flex",
+                  activeProviderMeta.compactBadgeClass
+                )}
+              >
+                {activeProviderMeta.shortName}
+              </span>
+            )}
+            <span className="max-w-[115px] truncate font-mono">
               {activeProvider?.name || "未配置模型"}
             </span>
-            <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           </button>
 
           {modelOpen && (
             <div
               data-testid="model-switcher-menu"
-              className="absolute right-0 top-full z-50 mt-1.5 w-56 rounded-xl border border-border bg-popover p-1.5 shadow-xl"
+              className="absolute right-0 top-full z-50 mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl border border-border bg-popover p-1.5 shadow-xl"
             >
               {providers.length === 0 ? (
-                <div className="px-2.5 py-3 text-xs text-muted-foreground">
-                  暂无可用模型，请前往系统设置配置 LLM Provider。
+                <div className="space-y-2 px-2.5 py-3 text-xs text-muted-foreground">
+                  <p>暂无可用模型，请前往系统设置配置 LLM Provider。</p>
+                  <Link
+                    to="/settings?tab=llm"
+                    onClick={() => setModelOpen(false)}
+                    className="inline-flex items-center gap-1 text-blue-400 hover:underline"
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                    前往系统设置
+                  </Link>
                 </div>
               ) : (
-                providers.map((provider) => {
-                  const isSelected = activeProvider?.id === provider.id;
-                  return (
-                    <button
-                      key={provider.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectProvider(provider.id);
-                        setModelOpen(false);
-                      }}
-                      data-testid={`model-option-${provider.id}`}
-                      className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
-                        isSelected
-                          ? "bg-primary/15 text-primary dark:text-blue-300"
-                          : "text-foreground hover:bg-accent"
-                      )}
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate font-medium">
-                          {provider.name}
-                        </div>
-                        <div className="truncate font-mono text-[10px] text-muted-foreground">
-                          {provider.model_id}
-                        </div>
+                <div className="space-y-1">
+                  {providers.map((provider) => {
+                    const isSelected = activeProvider?.id === provider.id;
+                    const pMeta = getProviderBadgeMeta(provider.provider_type);
+                    const isCodexAuthIssue =
+                      provider.provider_type === "codex" &&
+                      (provider.oauth_status === "disconnected" ||
+                        provider.oauth_status === "expired");
+                    const isCodexExpiring =
+                      provider.provider_type === "codex" &&
+                      provider.oauth_status === "expiring_soon";
+                    const oauthMeta = getOAuthStatusMeta(provider.oauth_status);
+
+                    return (
+                      <div
+                        key={provider.id}
+                        className={cn(
+                          "rounded-lg transition-colors",
+                          isSelected
+                            ? "bg-primary/15"
+                            : "hover:bg-accent"
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectProvider(provider.id);
+                            setModelOpen(false);
+                          }}
+                          data-testid={`model-option-${provider.id}`}
+                          className={cn(
+                            "flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs",
+                            isSelected
+                              ? "text-primary dark:text-blue-300"
+                              : "text-foreground"
+                          )}
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  "inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                                  pMeta.compactBadgeClass
+                                )}
+                              >
+                                {pMeta.shortName}
+                              </span>
+                              <span className="truncate font-medium">
+                                {provider.name}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate font-mono text-[10px] text-muted-foreground">
+                                {provider.model_id}
+                              </span>
+                              {(isCodexAuthIssue || isCodexExpiring) && (
+                                <span
+                                  data-testid={`model-option-oauth-warn-${provider.id}`}
+                                  className={cn(
+                                    "inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                                    oauthMeta.badgeClass
+                                  )}
+                                >
+                                  <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                                  {oauthMeta.shortLabel}
+                                </span>
+                              )}
+                            </div>
+
+                            {isCodexAuthIssue && (
+                              <div className="text-[10px] leading-snug text-amber-300">
+                                {provider.oauth_status === "expired"
+                                  ? "Codex 授权已过期，请前往设置页刷新或重新授权"
+                                  : "Codex 尚未完成 OAuth 授权，请前往设置页授权"}
+                              </div>
+                            )}
+                          </div>
+                          {isSelected && (
+                            <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          )}
+                        </button>
                       </div>
-                      {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
-                    </button>
-                  );
-                })
+                    );
+                  })}
+
+                  <div className="mt-1 border-t border-border/70 pt-1">
+                    <Link
+                      to="/settings?tab=llm"
+                      onClick={() => setModelOpen(false)}
+                      data-testid="model-switcher-settings-link"
+                      className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Settings className="h-3.5 w-3.5" />
+                        前往设置页管理 / 授权模型
+                      </span>
+                      <span className="font-mono text-[10px] text-blue-400">
+                        设置 &rarr;
+                      </span>
+                    </Link>
+                  </div>
+                </div>
               )}
             </div>
           )}

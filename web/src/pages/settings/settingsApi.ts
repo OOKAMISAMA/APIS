@@ -1,9 +1,40 @@
 import {
-  APIError,
-  getAuthToken,
+  api,
+  type CodexOAuthExchangeRequest,
+  type CodexOAuthExchangeResponse,
+  type CodexOAuthRevokeResponse,
+  type CodexOAuthStartResponse,
+  type FetchModelsRequest,
+  type FetchModelsResponse,
   type LLMConnectionTestResult,
+  type ProviderCatalogDTO,
+  type TestLLMConfigPayload,
 } from "@/lib/api";
 import type { RiskLevel } from "@/lib/semantics";
+
+export type {
+  AuthType,
+  CodexOAuthExchangeRequest,
+  CodexOAuthExchangeResponse,
+  CodexOAuthRevokeResponse,
+  CodexOAuthStartResponse,
+  CreateLLMProviderRequest,
+  FetchModelsRequest,
+  FetchModelsResponse,
+  ModelSource,
+  OAuthStatus,
+  OpenCodeGoPrefixRuleDTO,
+  ProviderCatalogDTO,
+  ProviderExtraConfig,
+  ProviderPresetDTO,
+  ProviderType,
+  ReasoningSummaryLevel,
+  RecommendedModelDTO,
+  TestLLMConfigPayload,
+  ThinkingLevel,
+  UpdateLLMProviderRequest,
+  WireAPI,
+} from "@/lib/api";
 
 // ============================================================================
 // Guard Rule Metadata (aligned with internal/server/guard/types.go)
@@ -52,76 +83,72 @@ export function normalizeRuleMetas(
 }
 
 // ============================================================================
-// LLM Raw Connection Test Helper (supports provider_id for blank-key edits)
+// LLM Provider Presets, Model Discovery, OAuth & Raw Connection Test Helpers
 // ============================================================================
 
-export interface TestLLMConfigPayload {
-  provider_id?: string;
-  base_url: string;
-  api_key?: string;
-  model_id: string;
-  temperature?: number;
+export function getLLMProviderPresets(
+  signal?: AbortSignal
+): Promise<ProviderCatalogDTO> {
+  return api.settings.getLLMProviderPresets(signal);
 }
 
-export async function testLLMProviderConfig(
+export function fetchLLMProviderModels(
+  payload: FetchModelsRequest,
+  signal?: AbortSignal
+): Promise<FetchModelsResponse> {
+  return api.settings.fetchLLMProviderModels(payload, signal);
+}
+
+export function startCodexOAuth(
+  providerId?: string
+): Promise<CodexOAuthStartResponse> {
+  return api.settings.startCodexOAuth(providerId);
+}
+
+export function exchangeCodexOAuth(
+  payload: CodexOAuthExchangeRequest
+): Promise<CodexOAuthExchangeResponse> {
+  return api.settings.exchangeCodexOAuth(payload);
+}
+
+export function refreshProviderOAuth(
+  id: string
+): Promise<CodexOAuthExchangeResponse> {
+  return api.settings.refreshProviderOAuth(id);
+}
+
+export function revokeProviderOAuth(
+  id: string
+): Promise<CodexOAuthRevokeResponse> {
+  return api.settings.revokeProviderOAuth(id);
+}
+
+export function testLLMProviderConfig(
   payload: TestLLMConfigPayload
 ): Promise<LLMConnectionTestResult> {
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-    "Content-Type": "application/json",
-  };
-  const token = getAuthToken();
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
+  return api.settings.testLLMProvider(payload);
+}
 
-  let response: Response;
+export function isSameOriginBaseURL(rawA: string, rawB: string): boolean {
   try {
-    response = await fetch("/api/v1/settings/llm-providers/test", {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      credentials: "include",
-    });
-  } catch (err) {
-    throw new APIError("无法连接到 APIS 服务端，请检查服务是否已启动", 0, {
-      code: "network_error",
-      details: err,
-    });
-  }
-
-  const contentType = response.headers.get("content-type") || "";
-  let parsedBody: unknown = undefined;
-  if (response.status !== 204) {
-    if (contentType.includes("application/json")) {
-      try {
-        parsedBody = await response.json();
-      } catch {
-        parsedBody = undefined;
-      }
-    } else {
-      try {
-        parsedBody = (await response.text()) || undefined;
-      } catch {
-        parsedBody = undefined;
-      }
+    const uA = new URL(rawA.trim());
+    const uB = new URL(rawB.trim());
+    const schemeA = uA.protocol.toLowerCase();
+    const schemeB = uB.protocol.toLowerCase();
+    if ((schemeA !== "http:" && schemeA !== "https:") || schemeA !== schemeB) {
+      return false;
     }
+    const hostA = uA.hostname.toLowerCase().replace(/\.+$/, "");
+    const hostB = uB.hostname.toLowerCase().replace(/\.+$/, "");
+    if (!hostA || hostA !== hostB) {
+      return false;
+    }
+    const portA = uA.port || (schemeA === "https:" ? "443" : "80");
+    const portB = uB.port || (schemeB === "https:" ? "443" : "80");
+    return portA === portB;
+  } catch {
+    return false;
   }
-
-  if (!response.ok) {
-    const obj =
-      parsedBody && typeof parsedBody === "object"
-        ? (parsedBody as Record<string, unknown>)
-        : null;
-    const message =
-      (typeof obj?.message === "string" && obj.message) ||
-      (typeof obj?.error === "string" && obj.error) ||
-      (typeof parsedBody === "string" && parsedBody.trim()) ||
-      `测试请求失败 (${response.status})`;
-    throw new APIError(message, response.status, { details: parsedBody });
-  }
-
-  return parsedBody as LLMConnectionTestResult;
 }
 
 // ============================================================================

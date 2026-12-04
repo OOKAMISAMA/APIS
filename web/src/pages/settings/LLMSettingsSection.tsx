@@ -2,12 +2,16 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   Cpu,
   KeyRound,
   Loader2,
   Pencil,
   PlugZap,
   Plus,
+  RefreshCw,
+  ShieldCheck,
+  ShieldOff,
   Star,
   Trash2,
   XCircle,
@@ -23,10 +27,22 @@ import { SEMANTIC_STYLES } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { useSSEStore } from "@/stores/sseStore";
 import { LLMProviderModal } from "./LLMProviderModal";
+import {
+  formatOAuthExpiry,
+  getOAuthStatusMeta,
+  getProviderBadgeMeta,
+} from "./providerMeta";
+import { refreshProviderOAuth } from "./settingsApi";
 
 interface CardTestState {
   loading: boolean;
   result?: LLMConnectionTestResult;
+  error?: string;
+}
+
+interface CardRefreshState {
+  loading: boolean;
+  message?: string;
   error?: string;
 }
 
@@ -46,6 +62,9 @@ export function LLMSettingsSection() {
   const [testStates, setTestStates] = useState<Record<string, CardTestState>>(
     {}
   );
+  const [refreshStates, setRefreshStates] = useState<
+    Record<string, CardRefreshState>
+  >({});
 
   const syncBadge = useCallback((list: LLMProviderDTO[]) => {
     useSSEStore.getState().setNavigationBadges({
@@ -140,6 +159,45 @@ export function LLMSettingsSection() {
     }
   };
 
+  const handleRefreshOAuth = async (provider: LLMProviderDTO) => {
+    setRefreshStates((prev) => ({
+      ...prev,
+      [provider.id]: { loading: true },
+    }));
+    try {
+      const res = await refreshProviderOAuth(provider.id);
+      setProviders((prev) =>
+        prev.map((p) =>
+          p.id === provider.id
+            ? {
+                ...p,
+                oauth_connected: res.oauth_connected,
+                oauth_account_masked: res.oauth_account_masked,
+                oauth_expires_at: res.oauth_expires_at,
+                oauth_status: res.oauth_status,
+              }
+            : p
+        )
+      );
+      setRefreshStates((prev) => ({
+        ...prev,
+        [provider.id]: {
+          loading: false,
+          message: `OAuth 令牌刷新成功，有效期至 ${formatOAuthExpiry(res.oauth_expires_at)}`,
+        },
+      }));
+    } catch (err) {
+      setRefreshStates((prev) => ({
+        ...prev,
+        [provider.id]: {
+          loading: false,
+          error:
+            err instanceof APIError ? err.message : "刷新 Codex OAuth 令牌失败",
+        },
+      }));
+    }
+  };
+
   const handleDelete = async (provider: LLMProviderDTO) => {
     setBusyDeleteId(provider.id);
     setError(null);
@@ -156,16 +214,6 @@ export function LLMSettingsSection() {
     }
   };
 
-  const formatMaskedKey = (p: LLMProviderDTO): string => {
-    if (p.api_key_masked && p.api_key_masked.trim()) {
-      return p.api_key_masked;
-    }
-    if (p.api_key_set) {
-      return "已加密存储 (********)";
-    }
-    return "未设置";
-  };
-
   return (
     <div data-testid="settings-section-llm" className="space-y-5">
       {/* Section Header */}
@@ -173,7 +221,7 @@ export function LLMSettingsSection() {
         <div>
           <h2 className="text-lg font-semibold text-foreground">LLM 模型配置</h2>
           <p className="mt-1 text-xs text-muted-foreground">
-            管理 OpenAI 兼容大语言模型接入点，密钥采用服务端 AES-GCM 加密落盘，绝不明文回显
+            管理多供应商（OpenAI / Claude / Gemini / DeepSeek / OpenCode Go / Ollama / Codex OAuth）接入点，凭证采用服务端 AES-256-GCM 加密落盘，绝不明文回显
           </p>
         </div>
 
@@ -212,7 +260,7 @@ export function LLMSettingsSection() {
             尚未配置任何 LLM 模型
           </h3>
           <p className="mx-auto mt-1 max-w-md text-xs text-muted-foreground">
-            添加至少一个支持 Tool Calling 的 OpenAI 兼容模型（如 GPT-4o、DeepSeek、Claude 中转或本地 Ollama）后，即可在 AI 排障工作台启动自动化诊断。
+            支持 OpenAI、Claude、Gemini、DeepSeek、OpenCode Go、Ollama Pro / 自托管 Ollama 及 ChatGPT Codex OAuth。配置任意支持 Tool Calling 的模型后即可启动 AI 运维排障。
           </p>
           <Button
             type="button"
@@ -227,9 +275,26 @@ export function LLMSettingsSection() {
         <div className="grid grid-cols-1 gap-4">
           {providers.map((provider) => {
             const testState = testStates[provider.id];
+            const refreshState = refreshStates[provider.id];
             const isDeleting = busyDeleteId === provider.id;
             const isSettingDefault = busyDefaultId === provider.id;
             const awaitingConfirm = confirmDeleteId === provider.id;
+
+            const providerMeta = getProviderBadgeMeta(provider.provider_type);
+            const wireApi = provider.wire_api || "openai_chat";
+            const isCodexOAuth =
+              provider.auth_type === "oauth_codex" ||
+              provider.provider_type === "codex";
+            const oauthMeta = getOAuthStatusMeta(provider.oauth_status);
+            const canRefreshOAuth =
+              isCodexOAuth &&
+              (provider.oauth_connected ||
+                provider.oauth_status === "valid" ||
+                provider.oauth_status === "expiring_soon" ||
+                provider.oauth_status === "expired");
+            const isNoKeyMode =
+              !isCodexOAuth &&
+              (provider.auth_type === "none" || !provider.api_key_set);
 
             return (
               <article
@@ -243,11 +308,30 @@ export function LLMSettingsSection() {
                 )}
               >
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="min-w-0 space-y-1.5">
+                  <div className="min-w-0 flex-1 space-y-2">
+                    {/* Title + Provider Type Badge + Wire API Tag + Default Badge */}
                     <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-sm font-semibold text-foreground">
                         {provider.name}
                       </h3>
+
+                      <span
+                        data-testid={`llm-provider-type-${provider.id}`}
+                        className={cn(
+                          "inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium",
+                          providerMeta.badgeClass
+                        )}
+                      >
+                        {providerMeta.shortName}
+                      </span>
+
+                      <code
+                        data-testid={`llm-wire-api-${provider.id}`}
+                        className="rounded border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                      >
+                        {wireApi}
+                      </code>
+
                       {provider.is_default && (
                         <span
                           data-testid={`llm-default-badge-${provider.id}`}
@@ -262,6 +346,7 @@ export function LLMSettingsSection() {
                       )}
                     </div>
 
+                    {/* Metadata Row: Model ID + Auth Status + Temp + Max Steps */}
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
                       <span className="inline-flex items-center gap-1.5">
                         <Cpu className="h-3.5 w-3.5 shrink-0 text-primary" />
@@ -270,12 +355,59 @@ export function LLMSettingsSection() {
                         </code>
                       </span>
 
-                      <span className="inline-flex items-center gap-1.5 font-mono">
-                        <KeyRound className="h-3.5 w-3.5 shrink-0" />
-                        <span data-testid={`llm-masked-key-${provider.id}`}>
-                          {formatMaskedKey(provider)}
+                      {isCodexOAuth ? (
+                        <div
+                          data-testid={`llm-oauth-status-${provider.id}`}
+                          className="flex flex-wrap items-center gap-2"
+                        >
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium",
+                              oauthMeta.badgeClass
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                "h-1.5 w-1.5 rounded-full",
+                                oauthMeta.dotClass
+                              )}
+                            />
+                            {oauthMeta.label}
+                          </span>
+                          {provider.oauth_connected && (
+                            <>
+                              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-foreground">
+                                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                                {provider.oauth_account_masked || "acct_***"}
+                              </span>
+                              {provider.oauth_expires_at && (
+                                <span className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground">
+                                  <Clock className="h-3 w-3 shrink-0" />
+                                  {formatOAuthExpiry(provider.oauth_expires_at)}
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      ) : isNoKeyMode ? (
+                        <span
+                          data-testid={`llm-masked-key-${provider.id}`}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium",
+                            SEMANTIC_STYLES.slate.badge
+                          )}
+                        >
+                          <ShieldOff className="h-3 w-3 shrink-0" />
+                          无密钥
                         </span>
-                      </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 font-mono">
+                          <KeyRound className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                          <span data-testid={`llm-masked-key-${provider.id}`}>
+                            {provider.api_key_masked?.trim() || "********"}
+                          </span>
+                        </span>
+                      )}
 
                       <span className="font-mono">
                         Temp: {Number(provider.temperature ?? 0.1).toFixed(1)}
@@ -284,8 +416,15 @@ export function LLMSettingsSection() {
                       <span className="font-mono">
                         Max Steps: {provider.max_tool_steps || 15}
                       </span>
+
+                      {provider.extra_config?.thinking_level && (
+                        <span className="font-mono text-[11px] text-blue-300">
+                          Think: {provider.extra_config.thinking_level}
+                        </span>
+                      )}
                     </div>
 
+                    {/* Base URL (horizontal scrollable to avoid overflow) */}
                     <div className="apis-terminal-scroll overflow-x-auto pt-0.5">
                       <code className="whitespace-nowrap font-mono text-[11px] text-muted-foreground">
                         {provider.base_url}
@@ -294,52 +433,78 @@ export function LLMSettingsSection() {
                   </div>
                 </div>
 
-                {/* Inline Test Result Badge */}
-                {testState && !testState.loading && (testState.result || testState.error) && (
-                  <div
-                    data-testid={`llm-card-test-result-${provider.id}`}
-                    className={cn(
-                      "mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs",
-                      testState.error || !testState.result?.ok
-                        ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                        : testState.result.tool_calling_supported
-                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                          : "border-amber-500/40 bg-amber-500/10 text-amber-300"
-                    )}
-                  >
-                    {testState.error || !testState.result?.ok ? (
-                      <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    ) : testState.result.tool_calling_supported ? (
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    ) : (
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    )}
-                    <div className="min-w-0">
-                      {testState.error ? (
-                        <span>{testState.error}</span>
-                      ) : testState.result?.ok ? (
-                        <span>
-                          连通成功 · 延迟{" "}
-                          <strong className="font-mono">
-                            {testState.result.latency_ms} ms
-                          </strong>{" "}
-                          ·{" "}
-                          {testState.result.tool_calling_supported
-                            ? "支持 Tool Calling"
-                            : "不支持 Tool Calling"}
-                          {testState.result.message
-                            ? `（${testState.result.message}）`
-                            : ""}
-                        </span>
-                      ) : (
-                        <span>
-                          连通失败（{testState.result?.latency_ms ?? 0} ms）：
-                          {testState.result?.message || "上游接口未正常响应"}
-                        </span>
+                {/* Inline OAuth Refresh Feedback */}
+                {refreshState &&
+                  !refreshState.loading &&
+                  (refreshState.message || refreshState.error) && (
+                    <div
+                      data-testid={`llm-card-oauth-refresh-result-${provider.id}`}
+                      className={cn(
+                        "mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs",
+                        refreshState.error
+                          ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                          : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
                       )}
+                    >
+                      {refreshState.error ? (
+                        <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span className="break-words">
+                        {refreshState.error || refreshState.message}
+                      </span>
                     </div>
-                  </div>
-                )}
+                  )}
+
+                {/* Inline Test Result Badge */}
+                {testState &&
+                  !testState.loading &&
+                  (testState.result || testState.error) && (
+                    <div
+                      data-testid={`llm-card-test-result-${provider.id}`}
+                      className={cn(
+                        "mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs",
+                        testState.error || !testState.result?.ok
+                          ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                          : testState.result.tool_calling_supported
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                            : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                      )}
+                    >
+                      {testState.error || !testState.result?.ok ? (
+                        <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      ) : testState.result.tool_calling_supported ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        {testState.error ? (
+                          <span className="break-words">{testState.error}</span>
+                        ) : testState.result?.ok ? (
+                          <span>
+                            连通成功 · 延迟{" "}
+                            <strong className="font-mono">
+                              {testState.result.latency_ms} ms
+                            </strong>{" "}
+                            ·{" "}
+                            {testState.result.tool_calling_supported
+                              ? "支持 Tool Calling"
+                              : "不支持 Tool Calling"}
+                            {testState.result.message
+                              ? `（${testState.result.message}）`
+                              : ""}
+                          </span>
+                        ) : (
+                          <span className="break-words">
+                            连通失败（{testState.result?.latency_ms ?? 0} ms）：
+                            {testState.result?.message || "上游接口未正常响应"}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                 {/* Per-Card Actions */}
                 <div className="mt-3.5 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
@@ -359,6 +524,32 @@ export function LLMSettingsSection() {
                         <Star className="h-3.5 w-3.5" />
                       )}
                       <span>设为默认</span>
+                    </Button>
+                  )}
+
+                  {canRefreshOAuth && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={Boolean(refreshState?.loading)}
+                      onClick={() => void handleRefreshOAuth(provider)}
+                      data-testid={`llm-refresh-oauth-${provider.id}`}
+                      className={cn(
+                        "min-h-[44px] gap-1.5 text-xs md:min-h-[32px]",
+                        provider.oauth_status === "expired"
+                          ? "border-rose-500/45 text-rose-300 hover:bg-rose-500/10"
+                          : provider.oauth_status === "expiring_soon"
+                            ? "border-amber-500/45 text-amber-300 hover:bg-amber-500/10"
+                            : ""
+                      )}
+                    >
+                      {refreshState?.loading ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      <span>刷新 OAuth</span>
                     </Button>
                   )}
 
@@ -447,6 +638,7 @@ export function LLMSettingsSection() {
           setEditingProvider(null);
         }}
         onSaved={handleSaved}
+        onOAuthChanged={() => void loadProviders()}
       />
     </div>
   );

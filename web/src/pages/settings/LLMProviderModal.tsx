@@ -1,12 +1,19 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  Cloud,
   Eye,
   EyeOff,
+  Info,
   Loader2,
   PlugZap,
+  RotateCcw,
+  Server,
   ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
   X,
   XCircle,
 } from "lucide-react";
@@ -14,18 +21,52 @@ import { Button } from "@/components/ui/button";
 import {
   api,
   APIError,
+  type AuthType,
+  type CreateLLMProviderRequest,
   type LLMConnectionTestResult,
   type LLMProviderDTO,
-  type UpsertLLMProviderRequest,
+  type ModelSource,
+  type ProviderCatalogDTO,
+  type ProviderExtraConfig,
+  type ProviderType,
+  type ReasoningSummaryLevel,
+  type RecommendedModelDTO,
+  type ThinkingLevel,
+  type UpdateLLMProviderRequest,
+  type WireAPI,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { isValidHttpUrl, testLLMProviderConfig } from "./settingsApi";
+import { CodexOAuthCard, type CodexOAuthState } from "./CodexOAuthCard";
+import { ModelCombobox } from "./ModelCombobox";
+import {
+  FALLBACK_PRESET_CATALOG,
+  findPreset,
+  isOllamaCloudUrl,
+  isPlaintextHttpUrl,
+  OLLAMA_CLOUD_BASE_URL,
+  OLLAMA_SELF_HOSTED_BASE_URL,
+  PROVIDER_BADGE_META,
+  PROVIDER_ORDER,
+  REASONING_SUMMARY_OPTIONS,
+  resolveOpenCodeGoRule,
+  THINKING_LEVEL_OPTIONS,
+  WIRE_API_META,
+} from "./providerMeta";
+import {
+  fetchLLMProviderModels,
+  getLLMProviderPresets,
+  isSameOriginBaseURL,
+  isValidHttpUrl,
+  testLLMProviderConfig,
+} from "./settingsApi";
 
 interface LLMProviderModalProps {
   open: boolean;
   editingProvider: LLMProviderDTO | null;
   onClose: () => void;
   onSaved: (saved: LLMProviderDTO) => void;
+  /** Called when an in-place OAuth bind/revoke mutates a persisted provider immediately. */
+  onOAuthChanged?: () => void;
 }
 
 interface FormErrors {
@@ -34,6 +75,30 @@ interface FormErrors {
   model_id?: string;
   temperature?: string;
   max_tool_steps?: string;
+  max_tokens?: string;
+  thinking_budget?: string;
+  num_ctx?: string;
+}
+
+const EMPTY_OAUTH_STATE: CodexOAuthState = {
+  connected: false,
+  accountMasked: "",
+  expiresAt: null,
+  status: "disconnected",
+  pendingOAuthId: null,
+  isPersisted: false,
+};
+
+function parseOptionalNonNegInt(
+  raw: string
+): { valid: boolean; value?: number } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { valid: true, value: undefined };
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 0) {
+    return { valid: false };
+  }
+  return { valid: true, value: n };
 }
 
 export function LLMProviderModal({
@@ -41,18 +106,65 @@ export function LLMProviderModal({
   editingProvider,
   onClose,
   onSaved,
+  onOAuthChanged,
 }: LLMProviderModalProps) {
   const isEditing = Boolean(editingProvider);
 
+  const [catalog, setCatalog] = useState<ProviderCatalogDTO>(
+    FALLBACK_PRESET_CATALOG
+  );
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
+
+  // Core provider spec fields
+  const [providerType, setProviderType] = useState<ProviderType>("openai");
+  const [wireApi, setWireApi] = useState<WireAPI>("openai_chat");
+  const [authType, setAuthType] = useState<AuthType>("api_key");
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
+  const [modelId, setModelId] = useState("");
+
+  // Credentials (strictly held in memory; cleared on close/unmount)
   const [apiKey, setApiKey] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
-  const [modelId, setModelId] = useState("");
+  const [clearApiKey, setClearApiKey] = useState(false);
+  const [oauthState, setOAuthState] =
+    useState<CodexOAuthState>(EMPTY_OAUTH_STATE);
+
+  // OpenCode Go auto-match state
+  const [manualOverride, setManualOverride] = useState(false);
+  const [openCodeMatchNote, setOpenCodeMatchNote] = useState<string | null>(
+    null
+  );
+
+  // Advanced protocol & inference settings
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [temperature, setTemperature] = useState(0.1);
   const [maxToolSteps, setMaxToolSteps] = useState("15");
   const [isDefault, setIsDefault] = useState(false);
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | "">("");
+  const [thinkingBudget, setThinkingBudget] = useState("");
+  const [maxTokens, setMaxTokens] = useState("");
+  const [numCtx, setNumCtx] = useState("");
+  const [promptCaching, setPromptCaching] = useState<boolean | undefined>(
+    undefined
+  );
+  const [reasoningSummary, setReasoningSummary] = useState<
+    ReasoningSummaryLevel | ""
+  >("");
+  const [preservedCustomHeaders, setPreservedCustomHeaders] = useState<
+    Record<string, string> | undefined
+  >(undefined);
 
+  // Model discovery state
+  const [fetchedModels, setFetchedModels] = useState<
+    RecommendedModelDTO[] | null
+  >(null);
+  const [modelSource, setModelSource] = useState<ModelSource | null>(null);
+  const [modelWarning, setModelWarning] = useState<string | null>(null);
+  const [modelFetchError, setModelFetchError] = useState<string | null>(null);
+  const [fetchingModels, setFetchingModels] = useState(false);
+
+  // Form / test submission state
   const [errors, setErrors] = useState<FormErrors>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -63,14 +175,133 @@ export function LLMProviderModal({
   );
   const [testError, setTestError] = useState<string | null>(null);
 
+  const currentPreset = useMemo(
+    () => findPreset(catalog, providerType),
+    [catalog, providerType]
+  );
+
+  const openCodeRules = useMemo(() => {
+    if (catalog.opencode_go_rules && catalog.opencode_go_rules.length > 0) {
+      return catalog.opencode_go_rules;
+    }
+    return FALLBACK_PRESET_CATALOG.opencode_go_rules;
+  }, [catalog.opencode_go_rules]);
+
+  // Fetch authoritative presets catalog once when modal opens.
   useEffect(() => {
-    if (!open) return;
+    if (!open || catalogLoaded) return;
+    const controller = new AbortController();
+    void getLLMProviderPresets(controller.signal)
+      .then((res) => {
+        if (res && Array.isArray(res.presets) && res.presets.length > 0) {
+          setCatalog(res);
+          setCatalogLoaded(true);
+        }
+      })
+      .catch(() => {
+        // Silently retain FALLBACK_PRESET_CATALOG on transient error.
+      });
+    return () => controller.abort();
+  }, [open, catalogLoaded]);
+
+  const applyExtraConfigToForm = useCallback((cfg?: ProviderExtraConfig) => {
+    setThinkingLevel((cfg?.thinking_level as ThinkingLevel | "") || "");
+    setThinkingBudget(
+      cfg?.thinking_budget && cfg.thinking_budget > 0
+        ? String(cfg.thinking_budget)
+        : ""
+    );
+    setMaxTokens(
+      cfg?.max_tokens && cfg.max_tokens > 0 ? String(cfg.max_tokens) : ""
+    );
+    setNumCtx(cfg?.num_ctx && cfg.num_ctx > 0 ? String(cfg.num_ctx) : "");
+    setPromptCaching(
+      typeof cfg?.prompt_caching === "boolean" ? cfg.prompt_caching : undefined
+    );
+    setReasoningSummary(
+      (cfg?.reasoning_summary as ReasoningSummaryLevel | "") || ""
+    );
+    setPreservedCustomHeaders(cfg?.custom_headers);
+  }, []);
+
+  const applyPresetDefaultsForCreate = useCallback(
+    (targetType: ProviderType, targetCatalog: ProviderCatalogDTO) => {
+      const preset = findPreset(targetCatalog, targetType);
+      setProviderType(preset.provider_type);
+      setWireApi(preset.default_wire_api);
+      setAuthType(preset.default_auth_type);
+      setBaseUrl(preset.default_base_url);
+      setModelId(preset.default_model_id);
+      setTemperature(
+        typeof preset.default_temperature === "number"
+          ? preset.default_temperature
+          : 0.1
+      );
+      setMaxToolSteps(String(preset.default_max_tool_steps || 15));
+      applyExtraConfigToForm(preset.default_extra_config);
+
+      setManualOverride(false);
+      if (targetType === "opencode_go") {
+        const rules =
+          targetCatalog.opencode_go_rules?.length > 0
+            ? targetCatalog.opencode_go_rules
+            : FALLBACK_PRESET_CATALOG.opencode_go_rules;
+        const matched = resolveOpenCodeGoRule(preset.default_model_id, rules);
+        if (matched) {
+          setWireApi(matched.wire_api);
+          setBaseUrl(matched.base_url);
+          setOpenCodeMatchNote(matched.note || null);
+        } else {
+          setOpenCodeMatchNote(null);
+        }
+      } else {
+        setOpenCodeMatchNote(null);
+      }
+
+      setClearApiKey(false);
+      setFetchedModels(null);
+      setModelSource(null);
+      setModelWarning(null);
+      setModelFetchError(null);
+      setTestResult(null);
+      setTestError(null);
+      setErrors({});
+      setSubmitError(null);
+    },
+    [applyExtraConfigToForm]
+  );
+
+  const clearSensitiveDraftMemory = useCallback(() => {
+    setApiKey("");
+    setShowApiKey(false);
+    setClearApiKey(false);
+    setOAuthState(EMPTY_OAUTH_STATE);
+  }, []);
+
+  // Initialize form on open, and immediately wipe sensitive draft states when closed/unmounted.
+  useEffect(() => {
+    if (!open) {
+      clearSensitiveDraftMemory();
+      return;
+    }
+
     if (editingProvider) {
+      const pt: ProviderType = editingProvider.provider_type || "openai";
+      const preset = findPreset(catalog, pt);
+      const wa: WireAPI = editingProvider.wire_api || preset.default_wire_api;
+      const at: AuthType =
+        editingProvider.auth_type ||
+        (editingProvider.api_key_set ? "api_key" : preset.default_auth_type);
+
+      setProviderType(pt);
+      setWireApi(wa);
+      setAuthType(at);
       setName(editingProvider.name);
       setBaseUrl(editingProvider.base_url);
-      // NEVER prefill existing API key; start blank to keep encrypted key untouched unless replaced.
+      // NEVER prefill existing API key; start blank to preserve encrypted key unless replaced.
       setApiKey("");
       setShowApiKey(false);
+      setClearApiKey(false);
       setModelId(editingProvider.model_id);
       setTemperature(
         typeof editingProvider.temperature === "number"
@@ -79,22 +310,64 @@ export function LLMProviderModal({
       );
       setMaxToolSteps(String(editingProvider.max_tool_steps || 15));
       setIsDefault(Boolean(editingProvider.is_default));
+      applyExtraConfigToForm(editingProvider.extra_config);
+
+      setOAuthState({
+        connected: Boolean(editingProvider.oauth_connected),
+        accountMasked: editingProvider.oauth_account_masked || "",
+        expiresAt: editingProvider.oauth_expires_at ?? null,
+        status: editingProvider.oauth_status || "disconnected",
+        pendingOAuthId: null,
+        isPersisted: Boolean(editingProvider.oauth_connected),
+      });
+
+      if (pt === "opencode_go") {
+        const matched = resolveOpenCodeGoRule(
+          editingProvider.model_id,
+          openCodeRules
+        );
+        const matchesAuto =
+          matched !== null &&
+          matched.wire_api === wa &&
+          matched.base_url.replace(/\/+$/, "") ===
+            editingProvider.base_url.trim().replace(/\/+$/, "");
+        setManualOverride(!matchesAuto);
+        setOpenCodeMatchNote(matchesAuto ? matched?.note || null : null);
+      } else {
+        setManualOverride(false);
+        setOpenCodeMatchNote(null);
+      }
+
+      setAdvancedOpen(false);
+      setFetchedModels(null);
+      setModelSource(null);
+      setModelWarning(null);
+      setModelFetchError(null);
+      setErrors({});
+      setSubmitError(null);
+      setTestResult(null);
+      setTestError(null);
     } else {
       setName("");
-      setBaseUrl("");
       setApiKey("");
       setShowApiKey(false);
-      setModelId("");
-      setTemperature(0.1);
-      setMaxToolSteps("15");
+      setClearApiKey(false);
+      setOAuthState(EMPTY_OAUTH_STATE);
       setIsDefault(false);
+      setAdvancedOpen(false);
+      applyPresetDefaultsForCreate("openai", catalog);
     }
-    setErrors({});
-    setSubmitError(null);
-    setTestResult(null);
-    setTestError(null);
+    // Intentionally depend on [open, editingProvider] so catalog reload doesn't wipe in-progress edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, editingProvider]);
 
+  useEffect(() => {
+    return () => {
+      clearSensitiveDraftMemory();
+    };
+  }, [clearSensitiveDraftMemory]);
+
+  // Escape key & scroll lock
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -113,18 +386,332 @@ export function LLMProviderModal({
 
   if (!open) return null;
 
-  const validateForSave = (): { ok: boolean; parsedSteps: number } => {
+  const handleSelectProviderType = (nextType: ProviderType) => {
+    if (nextType === providerType) return;
+
+    if (!isEditing) {
+      applyPresetDefaultsForCreate(nextType, catalog);
+      return;
+    }
+
+    // Edit mode: preserve user's fields; only adapt incompatible wire_api / auth_type.
+    const nextPreset = findPreset(catalog, nextType);
+    setProviderType(nextType);
+
+    if (!nextPreset.allowed_wire_apis.includes(wireApi)) {
+      if (nextType === "opencode_go") {
+        const matched = resolveOpenCodeGoRule(modelId, openCodeRules);
+        setWireApi(matched?.wire_api ?? nextPreset.default_wire_api);
+      } else {
+        setWireApi(nextPreset.default_wire_api);
+      }
+    }
+
+    if (!nextPreset.allowed_auth_types.includes(authType)) {
+      setAuthType(nextPreset.default_auth_type);
+      setClearApiKey(false);
+    }
+
+    // Keep manualOverride true in edit mode when switching into opencode_go so existing base_url isn't clobbered.
+    setManualOverride(nextType === "opencode_go");
+    setOpenCodeMatchNote(null);
+    setFetchedModels(null);
+    setModelSource(null);
+    setModelWarning(null);
+    setModelFetchError(null);
+    setTestResult(null);
+    setTestError(null);
+  };
+
+  const handleApplyPresetDefaultsInEdit = () => {
+    const preset = currentPreset;
+    setBaseUrl(preset.default_base_url);
+    setWireApi(preset.default_wire_api);
+    setAuthType(preset.default_auth_type);
+    setModelId(preset.default_model_id);
+    applyExtraConfigToForm(preset.default_extra_config);
+    setManualOverride(false);
+    if (preset.provider_type === "opencode_go") {
+      const matched = resolveOpenCodeGoRule(
+        preset.default_model_id,
+        openCodeRules
+      );
+      if (matched) {
+        setWireApi(matched.wire_api);
+        setBaseUrl(matched.base_url);
+        setOpenCodeMatchNote(matched.note || null);
+      }
+    } else {
+      setOpenCodeMatchNote(null);
+    }
+    setTestResult(null);
+    setTestError(null);
+  };
+
+  const handleModelIdChange = (nextModel: string) => {
+    setModelId(nextModel);
+    if (errors.model_id) {
+      setErrors((p) => ({ ...p, model_id: undefined }));
+    }
+    if (providerType === "opencode_go" && !manualOverride) {
+      const matched = resolveOpenCodeGoRule(nextModel, openCodeRules);
+      if (matched) {
+        setWireApi(matched.wire_api);
+        setBaseUrl(matched.base_url);
+        setOpenCodeMatchNote(matched.note || null);
+      }
+    }
+  };
+
+  const handleBaseUrlChange = (nextUrl: string) => {
+    setBaseUrl(nextUrl);
+    if (errors.base_url) {
+      setErrors((p) => ({ ...p, base_url: undefined }));
+    }
+    if (providerType === "opencode_go") {
+      setManualOverride(true);
+      setOpenCodeMatchNote(null);
+    }
+  };
+
+  const handleWireApiChange = (nextWire: WireAPI) => {
+    setWireApi(nextWire);
+    if (providerType === "opencode_go") {
+      setManualOverride(true);
+      setOpenCodeMatchNote(null);
+    }
+  };
+
+  const handleRestoreOpenCodeAutoMatch = () => {
+    setManualOverride(false);
+    const matched = resolveOpenCodeGoRule(modelId, openCodeRules);
+    if (matched) {
+      setWireApi(matched.wire_api);
+      setBaseUrl(matched.base_url);
+      setOpenCodeMatchNote(matched.note || null);
+    }
+  };
+
+  const handleOllamaModeSwitch = (mode: "cloud" | "self_hosted") => {
+    if (mode === "cloud") {
+      setBaseUrl(OLLAMA_CLOUD_BASE_URL);
+      setAuthType("api_key");
+      setClearApiKey(false);
+    } else {
+      setBaseUrl(OLLAMA_SELF_HOSTED_BASE_URL);
+      // Self-hosted allows optional/no API key.
+      if (!apiKey.trim() && !(isEditing && editingProvider?.api_key_set && !clearApiKey)) {
+        setAuthType("none");
+      }
+    }
+    if (errors.base_url) {
+      setErrors((p) => ({ ...p, base_url: undefined }));
+    }
+    setFetchedModels(null);
+    setModelSource(null);
+    setModelWarning(null);
+    setModelFetchError(null);
+  };
+
+  // Compute effective auth_type to submit (handles optional api_key for openai & ollama_pro)
+  const resolveEffectiveAuthType = (): AuthType => {
+    if (providerType === "codex" || authType === "oauth_codex") {
+      return "oauth_codex";
+    }
+    if (currentPreset.allowed_auth_types.includes("none")) {
+      if (clearApiKey) {
+        return "none";
+      }
+      if (apiKey.trim()) {
+        return "api_key";
+      }
+      if (
+        isEditing &&
+        editingProvider &&
+        editingProvider.api_key_set &&
+        editingProvider.auth_type === "api_key"
+      ) {
+        return "api_key";
+      }
+      return "none";
+    }
+    return "api_key";
+  };
+
+  const buildExtraConfig = (): {
+    ok: boolean;
+    extraConfig?: ProviderExtraConfig;
+    extraErrors: FormErrors;
+  } => {
+    const extraErrors: FormErrors = {};
+    const parsedMaxTokens = parseOptionalNonNegInt(maxTokens);
+    if (!parsedMaxTokens.valid) {
+      extraErrors.max_tokens = "Max Tokens 必须为非负整数";
+    }
+    const parsedThinkingBudget = parseOptionalNonNegInt(thinkingBudget);
+    if (!parsedThinkingBudget.valid) {
+      extraErrors.thinking_budget = "Thinking Budget 必须为非负整数";
+    }
+    const parsedNumCtx = parseOptionalNonNegInt(numCtx);
+    if (!parsedNumCtx.valid) {
+      extraErrors.num_ctx = "Num Ctx 必须为非负整数";
+    }
+
+    if (Object.keys(extraErrors).length > 0) {
+      return { ok: false, extraErrors };
+    }
+
+    const cfg: ProviderExtraConfig = {};
+    if (parsedMaxTokens.value && parsedMaxTokens.value > 0) {
+      cfg.max_tokens = parsedMaxTokens.value;
+    }
+    if (thinkingLevel) {
+      cfg.thinking_level = thinkingLevel;
+    }
+    if (parsedThinkingBudget.value && parsedThinkingBudget.value > 0) {
+      cfg.thinking_budget = parsedThinkingBudget.value;
+    }
+    if (parsedNumCtx.value && parsedNumCtx.value > 0) {
+      cfg.num_ctx = parsedNumCtx.value;
+    }
+    if (typeof promptCaching === "boolean") {
+      cfg.prompt_caching = promptCaching;
+    }
+    if (reasoningSummary) {
+      cfg.reasoning_summary = reasoningSummary;
+    }
+    if (
+      preservedCustomHeaders &&
+      Object.keys(preservedCustomHeaders).length > 0
+    ) {
+      cfg.custom_headers = preservedCustomHeaders;
+    }
+
+    return { ok: true, extraConfig: cfg, extraErrors: {} };
+  };
+
+  const isCrossOriginEdit = Boolean(
+    isEditing &&
+      editingProvider &&
+      baseUrl.trim() &&
+      isValidHttpUrl(baseUrl) &&
+      !isSameOriginBaseURL(baseUrl, editingProvider.base_url)
+  );
+
+  const showCrossOriginKeyWarning = Boolean(
+    isCrossOriginEdit &&
+      editingProvider?.api_key_set &&
+      authType !== "oauth_codex" &&
+      !clearApiKey &&
+      !apiKey.trim()
+  );
+
+  const showCrossOriginOAuthWarning = Boolean(
+    isCrossOriginEdit &&
+      editingProvider?.oauth_connected &&
+      authType === "oauth_codex" &&
+      !oauthState.pendingOAuthId
+  );
+
+  const effectiveAuthType = resolveEffectiveAuthType();
+
+  const editProviderOrAuthChanged = Boolean(
+    isEditing &&
+      editingProvider &&
+      (providerType !== editingProvider.provider_type ||
+        effectiveAuthType !== editingProvider.auth_type)
+  );
+
+  const editAuthChanged = Boolean(
+    isEditing &&
+      editingProvider &&
+      effectiveAuthType !== editingProvider.auth_type
+  );
+
+  const isOllamaSelfHosted =
+    providerType === "ollama_pro" && !isOllamaCloudUrl(baseUrl);
+  const isOllamaPlaintextHttp =
+    providerType === "ollama_pro" && isPlaintextHttpUrl(baseUrl);
+  const showOllamaCloudKeyHint = Boolean(
+    providerType === "ollama_pro" &&
+      isOllamaCloudUrl(baseUrl) &&
+      !apiKey.trim() &&
+      !(isEditing && editingProvider?.api_key_set && !clearApiKey)
+  );
+
+  const allowClearApiKey = Boolean(
+    isEditing &&
+      editingProvider?.api_key_set &&
+      authType !== "oauth_codex" &&
+      currentPreset.allowed_auth_types.includes("none")
+  );
+
+  const showThinkingBudget =
+    providerType === "claude" ||
+    providerType === "gemini" ||
+    wireApi === "anthropic_messages" ||
+    wireApi === "gemini_generate";
+  const showNumCtx =
+    providerType === "ollama_pro" || wireApi === "ollama_chat";
+  const showPromptCaching =
+    providerType === "claude" ||
+    providerType === "openai" ||
+    wireApi === "anthropic_messages" ||
+    wireApi === "openai_responses";
+  const showReasoningSummary =
+    wireApi === "openai_responses" || providerType === "codex";
+
+  const persistedCodexProviderId =
+    isEditing &&
+    editingProvider &&
+    editingProvider.auth_type === "oauth_codex" &&
+    !isCrossOriginEdit
+      ? editingProvider.id
+      : undefined;
+
+  const handleFetchModels = async () => {
+    setFetchingModels(true);
+    setModelFetchError(null);
+    setModelWarning(null);
+    try {
+      const res = await fetchLLMProviderModels({
+        provider_id: editingProvider?.id,
+        provider_type: providerType,
+        wire_api: wireApi,
+        auth_type: effectiveAuthType,
+        base_url: baseUrl.trim() || undefined,
+        api_key: !clearApiKey && apiKey.trim() ? apiKey.trim() : undefined,
+        pending_oauth_id: oauthState.pendingOAuthId || undefined,
+        model_id: modelId.trim() || undefined,
+      });
+      setFetchedModels(res.models ?? []);
+      setModelSource(res.source);
+      setModelWarning(res.warning?.trim() || null);
+    } catch (err) {
+      setModelFetchError(
+        err instanceof APIError ? err.message : "拉取模型列表失败，请稍后重试"
+      );
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const validateForSave = (): {
+    ok: boolean;
+    parsedSteps: number;
+    extraConfig?: ProviderExtraConfig;
+  } => {
     const nextErrors: FormErrors = {};
     if (!name.trim()) {
       nextErrors.name = "请输入模型配置名称";
     }
     if (!baseUrl.trim()) {
-      nextErrors.base_url = "请输入 OpenAI 兼容 API Base URL";
+      nextErrors.base_url = "请输入接口 Base URL";
     } else if (!isValidHttpUrl(baseUrl)) {
       nextErrors.base_url = "Base URL 必须是有效的 http:// 或 https:// 地址";
     }
     if (!modelId.trim()) {
-      nextErrors.model_id = "请输入 Model ID（如 gpt-4o、deepseek-chat）";
+      nextErrors.model_id = "请输入或选择 Model ID";
     }
     if (!Number.isFinite(temperature) || temperature < 0 || temperature > 2) {
       nextErrors.temperature = "Temperature 必须在 0.0 到 2.0 之间";
@@ -138,10 +725,17 @@ export function LLMProviderModal({
       nextErrors.max_tool_steps = "单轮最大工具调用步数必须为 1–100 的整数";
     }
 
+    const extraRes = buildExtraConfig();
+    Object.assign(nextErrors, extraRes.extraErrors);
+    if (!extraRes.ok) {
+      setAdvancedOpen(true);
+    }
+
     setErrors(nextErrors);
     return {
       ok: Object.keys(nextErrors).length === 0,
       parsedSteps,
+      extraConfig: extraRes.extraConfig,
     };
   };
 
@@ -155,8 +749,11 @@ export function LLMProviderModal({
     if (!modelId.trim()) {
       nextErrors.model_id = "请先填写 Model ID 再测试连通性";
     }
+    const extraRes = buildExtraConfig();
+    Object.assign(nextErrors, extraRes.extraErrors);
     if (Object.keys(nextErrors).length > 0) {
       setErrors((prev) => ({ ...prev, ...nextErrors }));
+      if (!extraRes.ok) setAdvancedOpen(true);
       return;
     }
 
@@ -166,10 +763,18 @@ export function LLMProviderModal({
     try {
       const res = await testLLMProviderConfig({
         provider_id: editingProvider?.id,
+        provider_type: providerType,
+        wire_api: wireApi,
+        auth_type: effectiveAuthType,
         base_url: baseUrl.trim(),
-        api_key: apiKey.trim() || undefined,
+        api_key: !clearApiKey && apiKey.trim() ? apiKey.trim() : undefined,
+        pending_oauth_id:
+          effectiveAuthType === "oauth_codex"
+            ? oauthState.pendingOAuthId || undefined
+            : undefined,
         model_id: modelId.trim(),
-        temperature,
+        temperature: Number(temperature.toFixed(1)),
+        extra_config: extraRes.extraConfig,
       });
       setTestResult(res);
     } catch (err) {
@@ -184,27 +789,66 @@ export function LLMProviderModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError(null);
-    const { ok, parsedSteps } = validateForSave();
+    const { ok, parsedSteps, extraConfig } = validateForSave();
     if (!ok) return;
-
-    const payload: UpsertLLMProviderRequest = {
-      name: name.trim(),
-      base_url: baseUrl.trim(),
-      model_id: modelId.trim(),
-      temperature: Number(temperature.toFixed(1)),
-      max_tool_steps: parsedSteps,
-      is_default: isDefault,
-    };
-
-    if (apiKey.trim()) {
-      payload.api_key = apiKey.trim();
-    }
 
     setSaving(true);
     try {
-      const saved = editingProvider
-        ? await api.settings.updateLLMProvider(editingProvider.id, payload)
-        : await api.settings.createLLMProvider(payload);
+      let saved: LLMProviderDTO;
+      if (editingProvider) {
+        const payload: UpdateLLMProviderRequest = {
+          name: name.trim(),
+          provider_type: providerType,
+          wire_api: wireApi,
+          auth_type: effectiveAuthType,
+          base_url: baseUrl.trim(),
+          model_id: modelId.trim(),
+          temperature: Number(temperature.toFixed(1)),
+          max_tool_steps: parsedSteps,
+          is_default: isDefault,
+          extra_config: extraConfig ?? {},
+        };
+
+        if (effectiveAuthType === "oauth_codex") {
+          if (oauthState.pendingOAuthId) {
+            payload.pending_oauth_id = oauthState.pendingOAuthId;
+          }
+        } else if (clearApiKey) {
+          payload.clear_api_key = true;
+        } else if (apiKey.trim()) {
+          payload.api_key = apiKey.trim();
+        }
+
+        saved = await api.settings.updateLLMProvider(
+          editingProvider.id,
+          payload
+        );
+      } else {
+        const payload: CreateLLMProviderRequest = {
+          name: name.trim(),
+          provider_type: providerType,
+          wire_api: wireApi,
+          auth_type: effectiveAuthType,
+          base_url: baseUrl.trim(),
+          model_id: modelId.trim(),
+          temperature: Number(temperature.toFixed(1)),
+          max_tool_steps: parsedSteps,
+          is_default: isDefault,
+          extra_config: extraConfig ?? {},
+        };
+
+        if (effectiveAuthType === "oauth_codex") {
+          if (oauthState.pendingOAuthId) {
+            payload.pending_oauth_id = oauthState.pendingOAuthId;
+          }
+        } else if (apiKey.trim()) {
+          payload.api_key = apiKey.trim();
+        }
+
+        saved = await api.settings.createLLMProvider(payload);
+      }
+
+      clearSensitiveDraftMemory();
       onSaved(saved);
     } catch (err) {
       setSubmitError(
@@ -219,13 +863,19 @@ export function LLMProviderModal({
     ? editingProvider.api_key_masked
       ? editingProvider.api_key_masked
       : editingProvider.api_key_set
-        ? "已加密存储 (********)"
+        ? "********"
         : "未设置"
     : null;
 
+  const advancedSummaryChips: string[] = [wireApi];
+  if (thinkingLevel) advancedSummaryChips.push(`think:${thinkingLevel}`);
+  if (maxTokens.trim()) advancedSummaryChips.push(`max:${maxTokens.trim()}`);
+  if (showNumCtx && numCtx.trim())
+    advancedSummaryChips.push(`ctx:${numCtx.trim()}`);
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={isEditing ? "编辑 LLM 模型配置" : "新增 LLM 模型配置"}
@@ -235,18 +885,18 @@ export function LLMProviderModal({
         onClick={() => {
           if (!saving) onClose();
         }}
-        className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm"
+        className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm"
       />
 
-      <div className="relative z-10 flex max-h-[92vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl">
+      <div className="relative z-10 flex max-h-[94vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-border px-4 py-3.5 sm:px-5">
-          <div>
+        <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3.5 sm:px-5">
+          <div className="min-w-0">
             <h2 className="text-base font-semibold text-foreground">
               {isEditing ? "编辑 LLM 模型配置" : "新增 LLM 模型配置"}
             </h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              支持所有 OpenAI Chat Completions &amp; Tool Calling 兼容接口
+            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+              支持 7 种主流供应商模式与 5 套纯 Go 原生协议驱动（AES-256-GCM 凭证加密）
             </p>
           </div>
           <button
@@ -254,7 +904,7 @@ export function LLMProviderModal({
             onClick={onClose}
             disabled={saving}
             aria-label="关闭弹窗"
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground md:min-h-[36px] md:min-w-[36px]"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground md:min-h-[36px] md:min-w-[36px]"
           >
             <X className="h-5 w-5" />
           </button>
@@ -266,18 +916,189 @@ export function LLMProviderModal({
           className="flex flex-1 flex-col overflow-hidden"
           noValidate
         >
-          <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5">
+          <div className="flex-1 space-y-4 overflow-y-auto overflow-x-hidden px-4 py-4 sm:px-5">
             {submitError && (
               <div
                 role="alert"
                 className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300"
               >
                 <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{submitError}</span>
+                <span className="break-words">{submitError}</span>
               </div>
             )}
 
-            {/* Name */}
+            {/* 1. 7-Provider Mode Grid */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">
+                  供应商模式
+                </span>
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {wireApi}
+                </span>
+              </div>
+
+              <div
+                role="radiogroup"
+                aria-label="选择 LLM 供应商模式"
+                data-testid="llm-provider-grid"
+                className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4"
+              >
+                {PROVIDER_ORDER.map((typeKey) => {
+                  const meta = PROVIDER_BADGE_META[typeKey];
+                  const selected = providerType === typeKey;
+                  return (
+                    <button
+                      key={typeKey}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => handleSelectProviderType(typeKey)}
+                      data-testid={`llm-provider-card-${typeKey}`}
+                      className={cn(
+                        "flex min-h-[54px] flex-col items-start justify-center rounded-lg border px-2.5 py-2 text-left transition-all",
+                        selected
+                          ? "border-blue-500 bg-blue-500/15 ring-1 ring-blue-500/40"
+                          : "border-border bg-background/70 hover:border-slate-600 hover:bg-accent/50"
+                      )}
+                    >
+                      <div className="flex w-full items-center justify-between gap-1">
+                        <span
+                          className={cn(
+                            "truncate text-xs font-semibold",
+                            selected ? "text-blue-200" : "text-foreground"
+                          )}
+                        >
+                          {meta.shortName}
+                        </span>
+                        {selected && (
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-blue-400" />
+                        )}
+                      </div>
+                      <span className="mt-0.5 line-clamp-1 text-[10px] text-muted-foreground">
+                        {meta.tagline}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Preset Config Hint */}
+              {currentPreset.config_hint && (
+                <div className="flex items-start gap-2 rounded-lg border border-blue-500/25 bg-blue-500/5 px-3 py-2 text-[11px] text-blue-200/90">
+                  <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-400" />
+                  <span className="leading-relaxed">
+                    {currentPreset.config_hint}
+                  </span>
+                </div>
+              )}
+
+              {/* Edit mode: Provider or Auth switch warning */}
+              {editProviderOrAuthChanged && (
+                <div
+                  role="alert"
+                  data-testid="llm-edit-provider-switch-warning"
+                  className="flex flex-col gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    <span className="leading-relaxed">
+                      {editAuthChanged
+                        ? "认证方式已变更：保存后将自动清空原认证方式的凭证（API Key / OAuth 令牌）。表单中的自定义字段未被自动覆盖。"
+                        : "已切换供应商模式：未改动字段已为你保留；如同时导致认证方式变化，保存后将清空旧凭证。"}
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleApplyPresetDefaultsInEdit}
+                    className="min-h-[44px] shrink-0 border-amber-500/40 bg-amber-500/10 text-xs text-amber-200 hover:bg-amber-500/20 md:min-h-[32px]"
+                  >
+                    填充新模式默认值
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {/* 2. Ollama Pro Cloud / Self-hosted quick toggle */}
+            {providerType === "ollama_pro" && (
+              <div
+                data-testid="ollama-mode-switcher"
+                className="space-y-2 rounded-lg border border-border bg-background/60 p-3"
+              >
+                <div className="text-xs font-medium text-foreground">
+                  Ollama 接入形态快捷切换
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => handleOllamaModeSwitch("cloud")}
+                    data-testid="ollama-mode-cloud-btn"
+                    className={cn(
+                      "flex min-h-[44px] items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
+                      !isOllamaSelfHosted
+                        ? "border-blue-500 bg-blue-500/15 text-blue-200"
+                        : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                    )}
+                  >
+                    <Cloud className="h-4 w-4 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium">Ollama Pro 云端</div>
+                      <div className="truncate font-mono text-[10px] opacity-80">
+                        {OLLAMA_CLOUD_BASE_URL}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleOllamaModeSwitch("self_hosted")}
+                    data-testid="ollama-mode-self-hosted-btn"
+                    className={cn(
+                      "flex min-h-[44px] items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
+                      isOllamaSelfHosted
+                        ? "border-blue-500 bg-blue-500/15 text-blue-200"
+                        : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                    )}
+                  >
+                    <Server className="h-4 w-4 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium">自托管本地 / 内网 Ollama</div>
+                      <div className="truncate font-mono text-[10px] opacity-80">
+                        {OLLAMA_SELF_HOSTED_BASE_URL}
+                      </div>
+                    </div>
+                  </button>
+                </div>
+
+                {isOllamaPlaintextHttp && (
+                  <p
+                    data-testid="ollama-http-hint"
+                    className="flex items-center gap-1.5 text-[11px] text-amber-300"
+                  >
+                    <Info className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    <span>
+                      当前使用明文内网 HTTP 连接（本地/内网无鉴权模式可留空 API Key）
+                    </span>
+                  </p>
+                )}
+
+                {showOllamaCloudKeyHint && (
+                  <p
+                    data-testid="ollama-cloud-key-hint"
+                    className="flex items-center gap-1.5 text-[11px] text-amber-300"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    <span>
+                      Ollama Pro 云端（https://ollama.com）需要填写 Ollama API Key
+                    </span>
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* 3. Name */}
             <div className="space-y-1.5">
               <label
                 htmlFor="llm-name"
@@ -291,12 +1112,13 @@ export function LLMProviderModal({
                 value={name}
                 onChange={(e) => {
                   setName(e.target.value);
-                  if (errors.name) setErrors((p) => ({ ...p, name: undefined }));
+                  if (errors.name)
+                    setErrors((p) => ({ ...p, name: undefined }));
                 }}
-                placeholder="例如：DeepSeek 生产排障 / OpenAI GPT-4o"
+                placeholder={`例如：${PROVIDER_BADGE_META[providerType].shortName} 生产排障`}
                 data-testid="llm-input-name"
                 className={cn(
-                  "h-11 w-full rounded-lg border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9 md:text-xs",
+                  "min-h-[44px] w-full rounded-lg border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px] md:text-xs",
                   errors.name ? "border-rose-500" : "border-input"
                 )}
               />
@@ -305,7 +1127,66 @@ export function LLMProviderModal({
               )}
             </div>
 
-            {/* Base URL */}
+            {/* 4. Model ID Combobox + OpenCode Go prefix auto-match hint */}
+            <div className="space-y-1.5">
+              <ModelCombobox
+                value={modelId}
+                onChange={handleModelIdChange}
+                presetModels={currentPreset.recommended_models}
+                fetchedModels={fetchedModels}
+                source={modelSource}
+                warning={modelWarning}
+                fetchError={modelFetchError}
+                fetching={fetchingModels}
+                onFetchModels={() => void handleFetchModels()}
+                error={errors.model_id}
+                placeholder={`例如：${currentPreset.default_model_id}`}
+                disabled={saving}
+              />
+
+              {providerType === "opencode_go" && (
+                <div
+                  data-testid="opencode-go-routing-hint"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/5 px-3 py-2 text-[11px] text-cyan-200"
+                >
+                  <div className="flex items-start gap-1.5">
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                    <span>
+                      {manualOverride ? (
+                        <>
+                          已手动覆盖协议与接口地址（当前{" "}
+                          <code className="font-mono text-cyan-100">
+                            {wireApi}
+                          </code>
+                          ），不再随模型前缀自动修改。
+                        </>
+                      ) : (
+                        <>
+                          已根据模型自动匹配协议（
+                          <code className="font-mono text-cyan-100">
+                            {wireApi}
+                          </code>
+                          ），可在高级设置中覆盖
+                          {openCodeMatchNote ? ` · ${openCodeMatchNote}` : ""}
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  {manualOverride && (
+                    <button
+                      type="button"
+                      onClick={handleRestoreOpenCodeAutoMatch}
+                      className="inline-flex min-h-[44px] items-center gap-1 rounded px-2 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/15 md:min-h-[28px]"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      恢复自动匹配
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 5. Base URL */}
             <div className="space-y-1.5">
               <label
                 htmlFor="llm-base-url"
@@ -317,15 +1198,11 @@ export function LLMProviderModal({
                 id="llm-base-url"
                 type="url"
                 value={baseUrl}
-                onChange={(e) => {
-                  setBaseUrl(e.target.value);
-                  if (errors.base_url)
-                    setErrors((p) => ({ ...p, base_url: undefined }));
-                }}
-                placeholder="https://api.openai.com/v1"
+                onChange={(e) => handleBaseUrlChange(e.target.value)}
+                placeholder={currentPreset.default_base_url}
                 data-testid="llm-input-base-url"
                 className={cn(
-                  "h-11 w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9",
+                  "min-h-[44px] w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]",
                   errors.base_url ? "border-rose-500" : "border-input"
                 )}
               />
@@ -334,161 +1211,481 @@ export function LLMProviderModal({
               )}
             </div>
 
-            {/* Model ID */}
-            <div className="space-y-1.5">
-              <label
-                htmlFor="llm-model-id"
-                className="block text-xs font-medium text-foreground"
-              >
-                Model ID <span className="text-rose-400">*</span>
-              </label>
-              <input
-                id="llm-model-id"
-                type="text"
-                value={modelId}
-                onChange={(e) => {
-                  setModelId(e.target.value);
-                  if (errors.model_id)
-                    setErrors((p) => ({ ...p, model_id: undefined }));
-                }}
-                placeholder="例如：gpt-4o / deepseek-chat / claude-sonnet-4-5"
-                data-testid="llm-input-model-id"
-                className={cn(
-                  "h-11 w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9",
-                  errors.model_id ? "border-rose-500" : "border-input"
-                )}
-              />
-              {errors.model_id && (
-                <p className="text-xs text-rose-400">{errors.model_id}</p>
-              )}
-            </div>
-
-            {/* API Key */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="llm-api-key"
-                  className="block text-xs font-medium text-foreground"
-                >
-                  API Key（AES-GCM 加密存储）
-                </label>
-                {isEditing && existingKeyDisplay && (
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    当前：{existingKeyDisplay}
-                  </span>
-                )}
-              </div>
-              <div className="relative">
-                <input
-                  id="llm-api-key"
-                  type={showApiKey ? "text" : "password"}
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  autoComplete="new-password"
-                  placeholder={
-                    isEditing
-                      ? "留空则保持当前已加密存储的 API Key 不变"
-                      : "输入 API Key（本地 Ollama 等无需密钥可留空）"
-                  }
-                  data-testid="llm-input-api-key"
-                  className="h-11 w-full rounded-lg border border-input bg-background pl-3 pr-11 font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowApiKey((v) => !v)}
-                  aria-label={showApiKey ? "隐藏当前输入密钥" : "显示当前输入密钥"}
-                  className="absolute right-0 top-1/2 inline-flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground md:right-1 md:h-7 md:w-7"
-                >
-                  {showApiKey ? (
-                    <EyeOff className="h-4 w-4" />
-                  ) : (
-                    <Eye className="h-4 w-4" />
-                  )}
-                </button>
-              </div>
-              {isEditing && (
-                <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                  <span>
-                    已保存密钥（
-                    <code className="font-mono text-foreground">
-                      {existingKeyDisplay}
-                    </code>
-                    ）不会明文回显；留空则保持当前已加密存储的 API Key 不变。
-                  </span>
-                </p>
-              )}
-            </div>
-
-            {/* Temperature & Max Tool Steps */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {/* 6. Dynamic Credential Section */}
+            {authType === "oauth_codex" ? (
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label
-                    htmlFor="llm-temperature"
-                    className="text-xs font-medium text-foreground"
+                {showCrossOriginOAuthWarning && (
+                  <div
+                    role="alert"
+                    data-testid="llm-cross-origin-oauth-warning"
+                    className="flex items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-300"
                   >
-                    Temperature
-                  </label>
-                  <span className="rounded bg-muted px-2 py-0.5 font-mono text-xs font-semibold text-foreground">
-                    {temperature.toFixed(1)}
-                  </span>
-                </div>
-                <input
-                  id="llm-temperature"
-                  type="range"
-                  min={0}
-                  max={2}
-                  step={0.1}
-                  value={temperature}
-                  onChange={(e) => setTemperature(Number(e.target.value))}
-                  data-testid="llm-input-temperature"
-                  className="h-2 w-full cursor-pointer accent-primary"
-                />
-                <div className="flex justify-between font-mono text-[10px] text-muted-foreground">
-                  <span>0.0 确定性</span>
-                  <span>0.1 推荐</span>
-                  <span>2.0 发散</span>
-                </div>
-                {errors.temperature && (
-                  <p className="text-xs text-rose-400">{errors.temperature}</p>
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    <span>
+                      已变更接口地址，测试连接前需在下方重新完成 OAuth 授权绑定。
+                    </span>
+                  </div>
                 )}
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="llm-max-steps"
-                  className="block text-xs font-medium text-foreground"
-                >
-                  单轮最大工具调用步数（1–100）
-                </label>
-                <input
-                  id="llm-max-steps"
-                  type="number"
-                  min={1}
-                  max={100}
-                  step={1}
-                  value={maxToolSteps}
-                  onChange={(e) => {
-                    setMaxToolSteps(e.target.value);
-                    if (errors.max_tool_steps)
-                      setErrors((p) => ({ ...p, max_tool_steps: undefined }));
-                  }}
-                  data-testid="llm-input-max-steps"
-                  className={cn(
-                    "h-11 w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9",
-                    errors.max_tool_steps ? "border-rose-500" : "border-input"
-                  )}
+                <CodexOAuthCard
+                  persistedProviderId={persistedCodexProviderId}
+                  state={oauthState}
+                  onChange={setOAuthState}
+                  onPersistedOAuthChanged={onOAuthChanged}
+                  disabled={saving}
                 />
-                {errors.max_tool_steps && (
-                  <p className="text-xs text-rose-400">
-                    {errors.max_tool_steps}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="llm-api-key"
+                    className="block text-xs font-medium text-foreground"
+                  >
+                    API Key（AES-256-GCM 加密存储）
+                    {currentPreset.allowed_auth_types.includes("none") && (
+                      <span className="ml-1.5 font-normal text-muted-foreground">
+                        可选
+                      </span>
+                    )}
+                  </label>
+                  {isEditing && existingKeyDisplay && (
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      当前：{clearApiKey ? "保存后将清除" : existingKeyDisplay}
+                    </span>
+                  )}
+                </div>
+
+                <div className="relative">
+                  <input
+                    id="llm-api-key"
+                    type={showApiKey ? "text" : "password"}
+                    value={apiKey}
+                    disabled={saving || clearApiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    autoComplete="new-password"
+                    placeholder={
+                      clearApiKey
+                        ? "已勾选清除已保存 API Key"
+                        : isEditing && editingProvider?.api_key_set
+                          ? `已配置（${existingKeyDisplay}），留空保持不变`
+                          : currentPreset.allowed_auth_types.includes("none")
+                            ? "输入 API Key（本地自托管 / 无鉴权网关可留空）"
+                            : "输入供应商 API Key"
+                    }
+                    data-testid="llm-input-api-key"
+                    className="min-h-[44px] w-full rounded-lg border border-input bg-background pl-3 pr-11 font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60 md:min-h-[36px]"
+                  />
+                  <button
+                    type="button"
+                    disabled={clearApiKey}
+                    onClick={() => setShowApiKey((v) => !v)}
+                    aria-label={
+                      showApiKey ? "隐藏当前输入密钥" : "显示当前输入密钥"
+                    }
+                    className="absolute right-0 top-1/2 inline-flex h-[44px] w-[44px] -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40 md:right-1 md:h-7 md:w-7"
+                  >
+                    {showApiKey ? (
+                      <EyeOff className="h-4 w-4" />
+                    ) : (
+                      <Eye className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+
+                {showCrossOriginKeyWarning && (
+                  <div
+                    role="alert"
+                    data-testid="llm-cross-origin-key-warning"
+                    className="flex items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-300"
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    <span>
+                      已变更接口地址，测试连接或拉取模型前请重新输入 API Key（防凭证跨源泄露）。
+                    </span>
+                  </div>
+                )}
+
+                {isEditing && editingProvider?.api_key_set && !clearApiKey && (
+                  <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    <span>
+                      已配置（
+                      <code className="font-mono text-foreground">
+                        {existingKeyDisplay}
+                      </code>
+                      ），留空保持不变，绝不明文回显。
+                    </span>
                   </p>
                 )}
+
+                {allowClearApiKey && (
+                  <label
+                    data-testid="llm-clear-api-key-toggle"
+                    className="flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/80 bg-background/50 px-3 py-2 md:min-h-[38px]"
+                  >
+                    <span className="text-xs text-muted-foreground">
+                      清除已保存 API Key（切换为无鉴权模式）
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={clearApiKey}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setClearApiKey(checked);
+                        if (checked) {
+                          setApiKey("");
+                          setAuthType("none");
+                        } else {
+                          setAuthType("api_key");
+                        }
+                      }}
+                      className="h-4 w-4 rounded border-input accent-primary"
+                    />
+                  </label>
+                )}
               </div>
+            )}
+
+            {/* 7. Collapsible Advanced Protocol & Inference Settings */}
+            <div className="overflow-hidden rounded-xl border border-border bg-background/50">
+              <button
+                type="button"
+                onClick={() => setAdvancedOpen((v) => !v)}
+                aria-expanded={advancedOpen}
+                data-testid="llm-advanced-toggle"
+                className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-accent/50 md:min-h-[40px]"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <SlidersHorizontal className="h-4 w-4 shrink-0 text-blue-400" />
+                  <span className="text-xs font-medium text-foreground">
+                    高级协议与推理参数
+                  </span>
+                  <div className="hidden flex-wrap items-center gap-1 sm:flex">
+                    {advancedSummaryChips.map((chip) => (
+                      <span
+                        key={chip}
+                        className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                      >
+                        {chip}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <ChevronDown
+                  className={cn(
+                    "h-4 w-4 shrink-0 text-muted-foreground transition-transform",
+                    advancedOpen && "rotate-180"
+                  )}
+                />
+              </button>
+
+              {advancedOpen && (
+                <div
+                  data-testid="llm-advanced-panel"
+                  className="space-y-4 border-t border-border px-3.5 py-3.5"
+                >
+                  {/* Wire API + Thinking Level */}
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="llm-wire-api"
+                        className="block text-xs font-medium text-foreground"
+                      >
+                        底层通信协议（Wire API）
+                      </label>
+                      <select
+                        id="llm-wire-api"
+                        value={wireApi}
+                        disabled={
+                          saving || currentPreset.allowed_wire_apis.length <= 1
+                        }
+                        onChange={(e) =>
+                          handleWireApiChange(e.target.value as WireAPI)
+                        }
+                        data-testid="llm-select-wire-api"
+                        className="min-h-[44px] w-full rounded-lg border border-input bg-background px-2.5 font-mono text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-70 md:min-h-[36px]"
+                      >
+                        {currentPreset.allowed_wire_apis.map((w) => (
+                          <option key={w} value={w}>
+                            {WIRE_API_META[w]?.label ?? w}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="font-mono text-[10px] text-muted-foreground">
+                        {WIRE_API_META[wireApi]?.description}
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="llm-thinking-level"
+                        className="block text-xs font-medium text-foreground"
+                      >
+                        推理思考强度（thinking_level）
+                      </label>
+                      <select
+                        id="llm-thinking-level"
+                        value={thinkingLevel}
+                        disabled={saving}
+                        onChange={(e) =>
+                          setThinkingLevel(
+                            e.target.value as ThinkingLevel | ""
+                          )
+                        }
+                        data-testid="llm-select-thinking-level"
+                        className="min-h-[44px] w-full rounded-lg border border-input bg-background px-2.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]"
+                      >
+                        {THINKING_LEVEL_OPTIONS.map((opt) => (
+                          <option key={opt.value || "default"} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Max Tokens / Thinking Budget / Num Ctx / Reasoning Summary */}
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="llm-max-tokens"
+                        className="block text-xs font-medium text-foreground"
+                      >
+                        Max Tokens（可选）
+                      </label>
+                      <input
+                        id="llm-max-tokens"
+                        type="number"
+                        min={0}
+                        step={256}
+                        value={maxTokens}
+                        onChange={(e) => {
+                          setMaxTokens(e.target.value);
+                          if (errors.max_tokens)
+                            setErrors((p) => ({ ...p, max_tokens: undefined }));
+                        }}
+                        placeholder={
+                          providerType === "claude" ? "8192" : "留空使用默认"
+                        }
+                        data-testid="llm-input-max-tokens"
+                        className={cn(
+                          "min-h-[44px] w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]",
+                          errors.max_tokens ? "border-rose-500" : "border-input"
+                        )}
+                      />
+                      {errors.max_tokens && (
+                        <p className="text-xs text-rose-400">
+                          {errors.max_tokens}
+                        </p>
+                      )}
+                    </div>
+
+                    {showThinkingBudget && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="llm-thinking-budget"
+                          className="block text-xs font-medium text-foreground"
+                        >
+                          Thinking Budget（Token 预算）
+                        </label>
+                        <input
+                          id="llm-thinking-budget"
+                          type="number"
+                          min={0}
+                          step={1024}
+                          value={thinkingBudget}
+                          onChange={(e) => {
+                            setThinkingBudget(e.target.value);
+                            if (errors.thinking_budget)
+                              setErrors((p) => ({
+                                ...p,
+                                thinking_budget: undefined,
+                              }));
+                          }}
+                          placeholder="例如：4096（留空自动）"
+                          data-testid="llm-input-thinking-budget"
+                          className={cn(
+                            "min-h-[44px] w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]",
+                            errors.thinking_budget
+                              ? "border-rose-500"
+                              : "border-input"
+                          )}
+                        />
+                        {errors.thinking_budget && (
+                          <p className="text-xs text-rose-400">
+                            {errors.thinking_budget}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {showNumCtx && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="llm-num-ctx"
+                          className="block text-xs font-medium text-foreground"
+                        >
+                          Ollama 上下文窗口（num_ctx）
+                        </label>
+                        <input
+                          id="llm-num-ctx"
+                          type="number"
+                          min={0}
+                          step={4096}
+                          value={numCtx}
+                          onChange={(e) => {
+                            setNumCtx(e.target.value);
+                            if (errors.num_ctx)
+                              setErrors((p) => ({ ...p, num_ctx: undefined }));
+                          }}
+                          placeholder="推荐 32768"
+                          data-testid="llm-input-num-ctx"
+                          className={cn(
+                            "min-h-[44px] w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]",
+                            errors.num_ctx ? "border-rose-500" : "border-input"
+                          )}
+                        />
+                        {errors.num_ctx && (
+                          <p className="text-xs text-rose-400">
+                            {errors.num_ctx}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {showReasoningSummary && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="llm-reasoning-summary"
+                          className="block text-xs font-medium text-foreground"
+                        >
+                          推理摘要模式（reasoning_summary）
+                        </label>
+                        <select
+                          id="llm-reasoning-summary"
+                          value={reasoningSummary}
+                          disabled={saving}
+                          onChange={(e) =>
+                            setReasoningSummary(
+                              e.target.value as ReasoningSummaryLevel | ""
+                            )
+                          }
+                          data-testid="llm-select-reasoning-summary"
+                          className="min-h-[44px] w-full rounded-lg border border-input bg-background px-2.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]"
+                        >
+                          {REASONING_SUMMARY_OPTIONS.map((opt) => (
+                            <option
+                              key={opt.value || "default"}
+                              value={opt.value}
+                            >
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Prompt Caching Switch */}
+                  {showPromptCaching && (
+                    <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-lg border border-border bg-card/50 px-3 py-2">
+                      <div>
+                        <div className="text-xs font-medium text-foreground">
+                          启用 Prompt Caching
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">
+                          缓存系统提示词与工具定义以降低多轮排障延迟与 Token 成本
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={promptCaching ?? providerType === "claude"}
+                        onChange={(e) => setPromptCaching(e.target.checked)}
+                        data-testid="llm-input-prompt-caching"
+                        className="h-4 w-4 rounded border-input accent-primary"
+                      />
+                    </label>
+                  )}
+
+                  {/* Temperature & Max Tool Steps */}
+                  <div className="grid grid-cols-1 gap-4 border-t border-border/60 pt-3 sm:grid-cols-2">
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="llm-temperature"
+                          className="text-xs font-medium text-foreground"
+                        >
+                          Temperature
+                        </label>
+                        <span className="rounded bg-muted px-2 py-0.5 font-mono text-xs font-semibold text-foreground">
+                          {temperature.toFixed(1)}
+                        </span>
+                      </div>
+                      <input
+                        id="llm-temperature"
+                        type="range"
+                        min={0}
+                        max={2}
+                        step={0.1}
+                        value={temperature}
+                        onChange={(e) => setTemperature(Number(e.target.value))}
+                        data-testid="llm-input-temperature"
+                        className="h-2 w-full cursor-pointer accent-primary"
+                      />
+                      <div className="flex justify-between font-mono text-[10px] text-muted-foreground">
+                        <span>0.0 确定性</span>
+                        <span>0.1 推荐</span>
+                        <span>2.0 发散</span>
+                      </div>
+                      {errors.temperature && (
+                        <p className="text-xs text-rose-400">
+                          {errors.temperature}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="llm-max-steps"
+                        className="block text-xs font-medium text-foreground"
+                      >
+                        单轮最大工具调用步数（1–100）
+                      </label>
+                      <input
+                        id="llm-max-steps"
+                        type="number"
+                        min={1}
+                        max={100}
+                        step={1}
+                        value={maxToolSteps}
+                        onChange={(e) => {
+                          setMaxToolSteps(e.target.value);
+                          if (errors.max_tool_steps)
+                            setErrors((p) => ({
+                              ...p,
+                              max_tool_steps: undefined,
+                            }));
+                        }}
+                        data-testid="llm-input-max-steps"
+                        className={cn(
+                          "min-h-[44px] w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]",
+                          errors.max_tool_steps
+                            ? "border-rose-500"
+                            : "border-input"
+                        )}
+                      />
+                      {errors.max_tool_steps && (
+                        <p className="text-xs text-rose-400">
+                          {errors.max_tool_steps}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
-            {/* Default Toggle */}
+            {/* 8. Default Toggle */}
             <label className="flex min-h-[44px] cursor-pointer items-center justify-between rounded-lg border border-border bg-background/60 px-3.5 py-2.5">
               <div>
                 <div className="text-xs font-medium text-foreground">
@@ -554,7 +1751,7 @@ export function LLMProviderModal({
                 className="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300"
               >
                 <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-                <span>{testError}</span>
+                <span className="break-words">{testError}</span>
               </div>
             )}
           </div>
