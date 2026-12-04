@@ -34,3 +34,6 @@ dist/
 data/
 downloads/
 
+# pi agent only read
+pi/
+
