@@ -240,6 +240,21 @@ type CodexOAuthManager struct {
 	providerLocks map[string]*providerCoordinator
 }
 
+// CodexManagerOption configures production CodexOAuthManager construction.
+type CodexManagerOption func(*codexManagerBuildCfg)
+
+type codexManagerBuildCfg struct {
+	transportPool *netguard.TransportPool
+}
+
+// WithTransportPool injects a shared SSRF-isolated netguard.TransportPool so OAuth token
+// requests reuse pooled connections while still unconditionally enforcing HTTPS.
+func WithTransportPool(pool *netguard.TransportPool) CodexManagerOption {
+	return func(c *codexManagerBuildCfg) {
+		c.transportPool = pool
+	}
+}
+
 // NewCodexOAuthManager constructs a production CodexOAuthManager locked to the official
 // OpenAI Codex OAuth endpoints and protected by netguard.SafeHTTPClient (HTTPS enforced,
 // redirects disabled, SSRF checked).
@@ -249,6 +264,7 @@ func NewCodexOAuthManager(
 	encryptor *store.Encryptor,
 	netCfg netguard.Config,
 	logger *slog.Logger,
+	opts ...CodexManagerOption,
 ) (*CodexOAuthManager, error) {
 	if encryptor == nil {
 		return nil, fmt.Errorf("new codex oauth manager: nil encryptor: %w", ErrInvalidConfig)
@@ -260,13 +276,28 @@ func NewCodexOAuthManager(
 		logger = slog.Default()
 	}
 
-	httpClient, err := netguard.NewSafeHTTPClient(netguard.ClientOptions{
-		Policy:              netCfg.Policy,
-		ProviderType:        store.ProviderTypeCodex,
-		AllowedPrivateHosts: netCfg.AllowedPrivateHosts,
-		RequireHTTPS:        true,
-		Timeout:             DefaultRefreshTimeout,
-	})
+	var buildCfg codexManagerBuildCfg
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&buildCfg)
+		}
+	}
+
+	var (
+		httpClient *http.Client
+		err        error
+	)
+	if buildCfg.transportPool != nil {
+		httpClient, err = buildCfg.transportPool.HTTPClientForHTTPS(store.ProviderTypeCodex, DefaultRefreshTimeout)
+	} else {
+		httpClient, err = netguard.NewSafeHTTPClient(netguard.ClientOptions{
+			Policy:              netCfg.Policy,
+			ProviderType:        store.ProviderTypeCodex,
+			AllowedPrivateHosts: netCfg.AllowedPrivateHosts,
+			RequireHTTPS:        true,
+			Timeout:             DefaultRefreshTimeout,
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("new codex oauth manager: build safe http client: %w", err)
 	}

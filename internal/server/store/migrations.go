@@ -115,6 +115,18 @@ var schemaMigrations = []migration{
 			`ALTER TABLE messages ADD COLUMN blocks_json TEXT NOT NULL DEFAULT '';`,
 		},
 	},
+	{
+		version: 3,
+		name:    "003_session_cache_affinity",
+		stmts: []string{
+			`ALTER TABLE sessions ADD COLUMN system_prompt_snapshot TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE sessions ADD COLUMN prompt_snapshot_meta_json TEXT NOT NULL DEFAULT '{}';`,
+			`ALTER TABLE sessions ADD COLUMN affinity_epoch INTEGER NOT NULL DEFAULT 0 CHECK (affinity_epoch >= 0);`,
+			`ALTER TABLE sessions ADD COLUMN cache_stats_json TEXT NOT NULL DEFAULT '{}';`,
+			`ALTER TABLE sessions ADD COLUMN rollup_anchor_message_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE sessions ADD COLUMN rollup_summary_text TEXT NOT NULL DEFAULT '';`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

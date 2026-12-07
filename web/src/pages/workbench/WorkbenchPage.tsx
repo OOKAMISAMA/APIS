@@ -113,6 +113,22 @@ export const WorkbenchPage: React.FC = () => {
         providers={ctrl.providers}
         selectedProviderId={ctrl.activeSession?.llmProviderId ?? null}
         onSelectProvider={(pid) => void ctrl.setSessionModel(pid)}
+        affinityEpoch={ctrl.activeSession?.affinityEpoch ?? 0}
+        affinityKey={ctrl.activeSession?.affinityKey ?? ""}
+        supportsAffinityRouting={
+          ctrl.activeSession?.supportsAffinityRouting ?? false
+        }
+        promptFrozen={ctrl.activeSession?.promptFrozen ?? false}
+        cacheStats={ctrl.activeSession?.cacheStats ?? null}
+        contextBudget={ctrl.activeSession?.contextBudget ?? null}
+        rollupState={ctrl.activeSession?.rollupState ?? null}
+        isRunning={ctrl.isRunning}
+        rotatingAffinity={ctrl.rotatingAffinity}
+        onRotateAffinity={() => void ctrl.rotateSessionAffinity()}
+        compactingSession={ctrl.compactingSession}
+        canCompact={ctrl.canCompactSession}
+        compactFeedback={ctrl.compactFeedback}
+        onCompactSession={() => void ctrl.compactSession()}
         isAutoModeActive={ctrl.isAutoModeActive}
         autoModeRemainingSec={ctrl.autoModeRemainingSec}
         onEnableAutoMode={(mins) => void ctrl.enableAutoMode(mins)}
@@ -181,6 +197,7 @@ export const WorkbenchPage: React.FC = () => {
               isRunning={ctrl.isRunning}
               stepLimit={ctrl.stepLimit}
               highlightedTaskId={highlightedTaskId}
+              rollupState={ctrl.activeSession?.rollupState ?? null}
               onSubmitApproval={ctrl.submitApproval}
               onSubmitBatchL2={ctrl.submitBatchL2}
               onCancelTask={ctrl.cancelTask}

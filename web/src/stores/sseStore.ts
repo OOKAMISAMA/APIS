@@ -116,6 +116,21 @@ function summarizeEvent(envelope: APISSEEventEnvelope): {
         taskId,
         summary: `命令完成 (exit=${String(raw.exit_code ?? "?")})`,
       };
+    case "session_cache_updated":
+      return {
+        sessionId,
+        summary: "会话缓存统计已更新",
+      };
+    case "session_affinity_changed":
+      return {
+        sessionId,
+        summary: `会话亲和通道切换至 e${String(raw.affinity_epoch ?? "?")}`,
+      };
+    case "session_rollup_completed":
+      return {
+        sessionId,
+        summary: `上下文已归档为运维检查点（第 ${String(raw.rollup_count ?? "?")} 次）`,
+      };
     default:
       return {
         sessionId,

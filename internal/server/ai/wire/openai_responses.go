@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -378,12 +377,10 @@ func (d *OpenAIResponsesDriver) TestConnection(ctx context.Context, cfg DriverCo
 }
 
 func oaiRespResolveHTTPClient(cfg DriverConfig) (*http.Client, error) {
-	if cfg.HTTPClient != nil {
-		return cfg.HTTPClient, nil
+	if cfg.HTTPClient == nil {
+		return nil, fmt.Errorf("http client is required: %w", ErrInvalidRequest)
 	}
-	return netguard.NewSafeHTTPClient(netguard.ClientOptions{
-		ProviderType: cfg.ProviderType,
-	})
+	return cfg.HTTPClient, nil
 }
 
 func oaiRespApplyHeaders(
@@ -409,10 +406,12 @@ func oaiRespApplyHeaders(
 		headers.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	if cfg.Compat.InjectOpenCodeSessionHeader {
-		if sid := strings.TrimSpace(req.SessionID); sid != "" {
-			headers.Set("x-opencode-session", sid)
-		}
+	affinityKey := req.EffectiveAffinityKey()
+	if cfg.Compat.InjectOpenCodeSessionHeader && affinityKey != "" {
+		headers.Set("x-opencode-session", affinityKey)
+	}
+	if customHeader := strings.TrimSpace(cfg.Compat.SessionAffinityHeader); customHeader != "" && affinityKey != "" {
+		headers.Set(customHeader, affinityKey)
 	}
 
 	if codexMode {
@@ -561,6 +560,38 @@ func oaiRespBuildRequest(
 		}
 	}
 
+	// Attach EphemeralTail strictly AFTER TransformMessages without inventing a trailing user message
+	// after function_call_output items.
+	if ephem := strings.TrimSpace(req.EphemeralTail); ephem != "" {
+		if len(input) > 0 {
+			switch last := input[len(input)-1].(type) {
+			case oaiRespUserMessage:
+				last.Content = append(last.Content, oaiRespInputText{
+					Type: "input_text",
+					Text: ephem,
+				})
+				input[len(input)-1] = last
+			case oaiRespFunctionCallOutputItem:
+				if last.Output != "" {
+					last.Output = last.Output + "\n\n" + ephem
+				} else {
+					last.Output = ephem
+				}
+				input[len(input)-1] = last
+			default:
+				input = append(input, oaiRespSystemMessage{
+					Role:    sysRole,
+					Content: ephem,
+				})
+			}
+		} else {
+			input = append(input, oaiRespSystemMessage{
+				Role:    sysRole,
+				Content: ephem,
+			})
+		}
+	}
+
 	thinkingLevel := req.ThinkingLevel
 	if thinkingLevel == "" {
 		thinkingLevel = cfg.ThinkingLevel
@@ -568,7 +599,10 @@ func oaiRespBuildRequest(
 	thinkingEnabled := thinkingLevel != "" && thinkingLevel != ThinkingLevelOff
 
 	promptCachingEnabled := cfg.PromptCaching == nil || *cfg.PromptCaching
-	clampedSessionID := oaiRespClampRunes(strings.TrimSpace(req.SessionID), oaiRespPromptCacheKeyMax)
+	if req.PromptCaching != nil {
+		promptCachingEnabled = *req.PromptCaching
+	}
+	clampedSessionID := ClampAffinityKey(req.EffectiveAffinityKey(), oaiRespPromptCacheKeyMax)
 
 	payload := oaiRespRequest{
 		Model:  model,
@@ -1235,14 +1269,23 @@ func oaiRespConsumeSSEStream(
 				if payload.Response.Usage != nil {
 					u := payload.Response.Usage
 					cached := u.InputTokensDetails.CachedTokens
+					if cached < 0 {
+						cached = 0
+					}
 					inputTokens := u.InputTokens - cached
 					if inputTokens < 0 {
 						inputTokens = 0
 					}
 					outputTokens := u.OutputTokens
+					if outputTokens < 0 {
+						outputTokens = 0
+					}
 					reasoningTokens := u.OutputTokensDetails.ReasoningTokens
+					if reasoningTokens < 0 {
+						reasoningTokens = 0
+					}
 					totalTokens := u.TotalTokens
-					if totalTokens == 0 {
+					if totalTokens <= 0 {
 						totalTokens = inputTokens + outputTokens + cached
 					}
 					usage = &TokenUsage{
@@ -1450,23 +1493,6 @@ func oaiRespStringifyCode(code any) string {
 	default:
 		return strings.TrimSpace(fmt.Sprint(v))
 	}
-}
-
-func oaiRespClampRunes(s string, maxRunes int) string {
-	if maxRunes <= 0 || s == "" {
-		return ""
-	}
-	if utf8.RuneCountInString(s) <= maxRunes {
-		return s
-	}
-	count := 0
-	for i := range s {
-		if count == maxRunes {
-			return s[:i]
-		}
-		count++
-	}
-	return s
 }
 
 func oaiRespMapReasoningEffort(level ThinkingLevel) string {

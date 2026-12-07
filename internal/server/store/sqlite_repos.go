@@ -331,9 +331,18 @@ type sqliteSessionRepo struct {
 	store *SQLiteStore
 }
 
+const sessionSelectColumns = `
+	id, title, llm_provider_id, auto_mode_until,
+	system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
+	cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
+	created_at, updated_at`
+
 func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error {
 	if session == nil || session.ID == "" {
 		return fmt.Errorf("create session: %w", ErrInvalidInput)
+	}
+	if session.AffinityEpoch < 0 {
+		return fmt.Errorf("create session: negative affinity_epoch: %w", ErrInvalidInput)
 	}
 	now := time.Now().UTC()
 	createdAt := timeOrNowMillis(session.CreatedAt)
@@ -346,12 +355,22 @@ func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error 
 
 	_, err := r.store.db.ExecContext(
 		ctx,
-		`INSERT INTO sessions (id, title, llm_provider_id, auto_mode_until, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO sessions (
+			id, title, llm_provider_id, auto_mode_until,
+			system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
+			cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID,
 		session.Title,
 		nullableStringToSQL(session.LLMProviderID),
 		nullableTimeToSQL(session.AutoModeUntil),
+		session.SystemPromptSnapshot,
+		defaultIfEmpty(session.PromptSnapshotMetaJSON, "{}"),
+		session.AffinityEpoch,
+		defaultIfEmpty(session.CacheStatsJSON, "{}"),
+		session.RollupAnchorMessageID,
+		session.RollupSummaryText,
 		createdAt,
 		updatedAt,
 	)
@@ -369,12 +388,27 @@ func scanSession(scanner rowScanner) (*Session, error) {
 		createdAt     int64
 		updatedAt     int64
 	)
-	err := scanner.Scan(&s.ID, &s.Title, &llmProviderID, &autoModeUntil, &createdAt, &updatedAt)
+	err := scanner.Scan(
+		&s.ID,
+		&s.Title,
+		&llmProviderID,
+		&autoModeUntil,
+		&s.SystemPromptSnapshot,
+		&s.PromptSnapshotMetaJSON,
+		&s.AffinityEpoch,
+		&s.CacheStatsJSON,
+		&s.RollupAnchorMessageID,
+		&s.RollupSummaryText,
+		&createdAt,
+		&updatedAt,
+	)
 	if err != nil {
 		return nil, err
 	}
 	s.LLMProviderID = nullableStringFromSQL(llmProviderID)
 	s.AutoModeUntil = nullableTimeFromSQL(autoModeUntil)
+	s.PromptSnapshotMetaJSON = defaultIfEmpty(s.PromptSnapshotMetaJSON, "{}")
+	s.CacheStatsJSON = defaultIfEmpty(s.CacheStatsJSON, "{}")
 	s.CreatedAt = time.UnixMilli(createdAt).UTC()
 	s.UpdatedAt = time.UnixMilli(updatedAt).UTC()
 	return &s, nil
@@ -383,7 +417,7 @@ func scanSession(scanner rowScanner) (*Session, error) {
 func (r *sqliteSessionRepo) GetByID(ctx context.Context, id string) (*Session, error) {
 	row := r.store.db.QueryRowContext(
 		ctx,
-		`SELECT id, title, llm_provider_id, auto_mode_until, created_at, updated_at FROM sessions WHERE id = ?`,
+		`SELECT `+sessionSelectColumns+` FROM sessions WHERE id = ?`,
 		id,
 	)
 	s, err := scanSession(row)
@@ -396,7 +430,7 @@ func (r *sqliteSessionRepo) GetByID(ctx context.Context, id string) (*Session, e
 func (r *sqliteSessionRepo) List(ctx context.Context) ([]*Session, error) {
 	rows, err := r.store.db.QueryContext(
 		ctx,
-		`SELECT id, title, llm_provider_id, auto_mode_until, created_at, updated_at
+		`SELECT `+sessionSelectColumns+`
 		FROM sessions ORDER BY updated_at DESC, id ASC`,
 	)
 	if err != nil {
@@ -418,6 +452,9 @@ func (r *sqliteSessionRepo) List(ctx context.Context) ([]*Session, error) {
 	return result, nil
 }
 
+// Update updates only interactive user-facing session metadata (title, llm_provider_id,
+// auto_mode_until, updated_at) and never clobbers prompt snapshot, affinity_epoch,
+// cache_stats_json, or rollup columns managed by atomic column-level methods.
 func (r *sqliteSessionRepo) Update(ctx context.Context, session *Session) error {
 	if session == nil || session.ID == "" {
 		return fmt.Errorf("update session: %w", ErrInvalidInput)
@@ -436,6 +473,189 @@ func (r *sqliteSessionRepo) Update(ctx context.Context, session *Session) error 
 		return mapSQLiteErr("update session", err)
 	}
 	return ensureRowsAffected(res, "update session")
+}
+
+func (r *sqliteSessionRepo) FreezePromptSnapshot(ctx context.Context, id, snapshot, metaJSON string, updatedAt time.Time) error {
+	if id == "" {
+		return fmt.Errorf("freeze prompt snapshot: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE sessions SET system_prompt_snapshot = ?, prompt_snapshot_meta_json = ?, updated_at = ? WHERE id = ?`,
+		snapshot,
+		defaultIfEmpty(metaJSON, "{}"),
+		timeOrNowMillis(updatedAt),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("freeze prompt snapshot", err)
+	}
+	return ensureRowsAffected(res, "freeze prompt snapshot")
+}
+
+func (r *sqliteSessionRepo) UpdatePromptSnapshotMeta(ctx context.Context, id, metaJSON string, updatedAt time.Time) error {
+	if id == "" {
+		return fmt.Errorf("update prompt snapshot meta: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE sessions SET prompt_snapshot_meta_json = ?, updated_at = ? WHERE id = ?`,
+		defaultIfEmpty(metaJSON, "{}"),
+		timeOrNowMillis(updatedAt),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("update prompt snapshot meta", err)
+	}
+	return ensureRowsAffected(res, "update prompt snapshot meta")
+}
+
+func (r *sqliteSessionRepo) BumpAffinityEpoch(ctx context.Context, id, cacheStatsJSON string, updatedAt time.Time) (int, error) {
+	if id == "" {
+		return 0, fmt.Errorf("bump affinity epoch: %w", ErrInvalidInput)
+	}
+	var newEpoch int
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var (
+			res sql.Result
+			err error
+		)
+		if strings.TrimSpace(cacheStatsJSON) != "" {
+			res, err = tx.ExecContext(
+				ctx,
+				`UPDATE sessions SET affinity_epoch = affinity_epoch + 1, cache_stats_json = ?, updated_at = ? WHERE id = ?`,
+				cacheStatsJSON,
+				timeOrNowMillis(updatedAt),
+				id,
+			)
+		} else {
+			res, err = tx.ExecContext(
+				ctx,
+				`UPDATE sessions SET affinity_epoch = affinity_epoch + 1, updated_at = ? WHERE id = ?`,
+				timeOrNowMillis(updatedAt),
+				id,
+			)
+		}
+		if err != nil {
+			return mapSQLiteErr("bump affinity epoch", err)
+		}
+		if err := ensureRowsAffected(res, "bump affinity epoch"); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT affinity_epoch FROM sessions WHERE id = ?`, id).Scan(&newEpoch); err != nil {
+			return mapSQLiteErr("select bumped affinity epoch", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return newEpoch, nil
+}
+
+func (r *sqliteSessionRepo) UpdateCacheStats(ctx context.Context, id, cacheStatsJSON string, updatedAt time.Time) error {
+	if id == "" {
+		return fmt.Errorf("update cache stats: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE sessions SET cache_stats_json = ?, updated_at = ? WHERE id = ?`,
+		defaultIfEmpty(cacheStatsJSON, "{}"),
+		timeOrNowMillis(updatedAt),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("update cache stats", err)
+	}
+	return ensureRowsAffected(res, "update cache stats")
+}
+
+func (r *sqliteSessionRepo) UpdateRollupState(ctx context.Context, params RollupStateUpdate) (int, error) {
+	if strings.TrimSpace(params.SessionID) == "" {
+		return 0, fmt.Errorf("update rollup state: %w", ErrInvalidInput)
+	}
+	updatedMS := timeOrNowMillis(params.UpdatedAt)
+	updatedUTC := time.UnixMilli(updatedMS).UTC()
+	var newEpoch int
+
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		cacheStatsJSON := strings.TrimSpace(params.CacheStatsJSON)
+		if cacheStatsJSON == "" {
+			var existingStats string
+			if err := tx.QueryRowContext(ctx, `SELECT cache_stats_json FROM sessions WHERE id = ?`, params.SessionID).Scan(&existingStats); err != nil {
+				return mapSQLiteErr("select session for rollup state", err)
+			}
+			cacheStatsJSON = existingStats
+		}
+		if params.BumpAffinityEpoch {
+			stats := ParseSessionCacheStats(cacheStatsJSON)
+			stats.LastEpochBumpReason = "rollup_reset"
+			if stats.LastEpochBumpedAt == nil {
+				bumpedAt := updatedUTC
+				stats.LastEpochBumpedAt = &bumpedAt
+			}
+			cacheStatsJSON = MarshalSessionCacheStats(stats)
+		}
+
+		var (
+			res sql.Result
+			err error
+		)
+		if params.BumpAffinityEpoch {
+			res, err = tx.ExecContext(
+				ctx,
+				`UPDATE sessions
+				SET rollup_anchor_message_id = ?,
+					rollup_summary_text = ?,
+					system_prompt_snapshot = ?,
+					prompt_snapshot_meta_json = ?,
+					cache_stats_json = ?,
+					affinity_epoch = affinity_epoch + 1,
+					updated_at = ?
+				WHERE id = ?`,
+				params.RollupAnchorMessageID,
+				params.RollupSummaryText,
+				params.SystemPromptSnapshot,
+				defaultIfEmpty(params.PromptSnapshotMetaJSON, "{}"),
+				defaultIfEmpty(cacheStatsJSON, "{}"),
+				updatedMS,
+				params.SessionID,
+			)
+		} else {
+			res, err = tx.ExecContext(
+				ctx,
+				`UPDATE sessions
+				SET rollup_anchor_message_id = ?,
+					rollup_summary_text = ?,
+					system_prompt_snapshot = ?,
+					prompt_snapshot_meta_json = ?,
+					cache_stats_json = ?,
+					updated_at = ?
+				WHERE id = ?`,
+				params.RollupAnchorMessageID,
+				params.RollupSummaryText,
+				params.SystemPromptSnapshot,
+				defaultIfEmpty(params.PromptSnapshotMetaJSON, "{}"),
+				defaultIfEmpty(cacheStatsJSON, "{}"),
+				updatedMS,
+				params.SessionID,
+			)
+		}
+		if err != nil {
+			return mapSQLiteErr("update rollup state", err)
+		}
+		if err := ensureRowsAffected(res, "update rollup state"); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT affinity_epoch FROM sessions WHERE id = ?`, params.SessionID).Scan(&newEpoch); err != nil {
+			return mapSQLiteErr("select rollup affinity epoch", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return newEpoch, nil
 }
 
 func (r *sqliteSessionRepo) Delete(ctx context.Context, id string) error {

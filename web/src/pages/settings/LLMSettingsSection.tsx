@@ -15,6 +15,7 @@ import {
   Star,
   Trash2,
   XCircle,
+  Zap,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -65,6 +66,11 @@ export function LLMSettingsSection() {
   const [refreshStates, setRefreshStates] = useState<
     Record<string, CardRefreshState>
   >({});
+  const [warmingEnabled, setWarmingEnabled] = useState(false);
+  const [warmingLoading, setWarmingLoading] = useState(true);
+  const [warmingSaving, setWarmingSaving] = useState(false);
+  const [warmingMessage, setWarmingMessage] = useState<string | null>(null);
+  const [warmingError, setWarmingError] = useState<string | null>(null);
 
   const syncBadge = useCallback((list: LLMProviderDTO[]) => {
     useSSEStore.getState().setNavigationBadges({
@@ -100,8 +106,47 @@ export function LLMSettingsSection() {
   useEffect(() => {
     const controller = new AbortController();
     void loadProviders(controller.signal);
+    setWarmingLoading(true);
+    api.settings
+      .get(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setWarmingEnabled(Boolean(res.approval_cache_warming_enabled));
+        }
+      })
+      .catch(() => {
+        // Keep default false on transient failure.
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setWarmingLoading(false);
+        }
+      });
     return () => controller.abort();
   }, [loadProviders]);
+
+  const handleToggleWarming = async () => {
+    if (warmingSaving) return;
+    const next = !warmingEnabled;
+    setWarmingSaving(true);
+    setWarmingError(null);
+    setWarmingMessage(null);
+    try {
+      const res = await api.settings.updateCacheWarming(next);
+      setWarmingEnabled(Boolean(res.approval_cache_warming_enabled));
+      setWarmingMessage(
+        res.approval_cache_warming_enabled
+          ? "已开启审批期缓存保活（仅在 L2/L3 人工审批等待期生效）"
+          : "已关闭审批期缓存保活"
+      );
+    } catch (err) {
+      setWarmingError(
+        err instanceof APIError ? err.message : "保存审批期缓存保活设置失败"
+      );
+    } finally {
+      setWarmingSaving(false);
+    }
+  };
 
   const handleOpenCreate = () => {
     setEditingProvider(null);
@@ -629,6 +674,79 @@ export function LLMSettingsSection() {
           })}
         </div>
       )}
+
+      {/* Approval-Scoped Cache Warming Toggle Card (Experimental, Default OFF) */}
+      <div
+        data-testid="approval-cache-warming-card"
+        className="rounded-xl border border-border bg-card/60 p-4"
+      >
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Zap className="h-4 w-4 text-amber-500" />
+              <h3 className="text-sm font-semibold text-foreground">
+                审批期缓存保活（实验性）
+              </h3>
+              <span className="rounded-md border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                默认关闭
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              仅在等待 L2/L3 人工审批且当前上下文 ≥ 16K tokens 时，按 4.5
+              分钟间隔最多保活 3 次（覆盖约 15
+              分钟审批窗口），复用完全一致前缀并仅输出 1 token
+              刷新上游缓存；自动跳过已配置 1h TTL 的 Claude、本地 Ollama
+              及预算型思考模型，绝不在会话空闲期后台消耗额度。
+            </p>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={warmingEnabled}
+              disabled={warmingLoading || warmingSaving}
+              onClick={() => void handleToggleWarming()}
+              data-testid="approval-cache-warming-toggle"
+              className={cn(
+                "inline-flex min-h-[44px] min-w-[96px] items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors sm:min-h-[36px]",
+                warmingEnabled
+                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                  : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
+                (warmingLoading || warmingSaving) && "cursor-not-allowed opacity-60"
+              )}
+            >
+              {warmingSaving || warmingLoading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <span
+                  className={cn(
+                    "h-2 w-2 rounded-full",
+                    warmingEnabled ? "bg-emerald-500" : "bg-muted-foreground/50"
+                  )}
+                />
+              )}
+              <span>{warmingEnabled ? "已开启" : "已关闭"}</span>
+            </button>
+          </div>
+        </div>
+
+        {warmingMessage && (
+          <div className="mt-2.5 flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-700 dark:text-emerald-300">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>{warmingMessage}</span>
+          </div>
+        )}
+        {warmingError && (
+          <div
+            role="alert"
+            className="mt-2.5 flex items-center gap-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <XCircle className="h-3.5 w-3.5 shrink-0" />
+            <span>{warmingError}</span>
+          </div>
+        )}
+      </div>
 
       <LLMProviderModal
         open={modalOpen}

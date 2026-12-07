@@ -54,13 +54,123 @@ var reservedCustomHeaders = map[string]struct{}{
 
 // ProviderExtraConfig is the structured schema persisted inside llm_providers.extra_config_json.
 type ProviderExtraConfig struct {
-	MaxTokens        int                `json:"max_tokens,omitempty"`
-	ThinkingLevel    wire.ThinkingLevel `json:"thinking_level,omitempty"`
-	ThinkingBudget   int                `json:"thinking_budget,omitempty"`
-	NumCtx           int                `json:"num_ctx,omitempty"`
-	PromptCaching    *bool              `json:"prompt_caching,omitempty"`
-	ReasoningSummary string             `json:"reasoning_summary,omitempty"`
-	CustomHeaders    map[string]string  `json:"custom_headers,omitempty"`
+	MaxTokens             int                     `json:"max_tokens,omitempty"`
+	ThinkingLevel         wire.ThinkingLevel      `json:"thinking_level,omitempty"`
+	ThinkingBudget        int                     `json:"thinking_budget,omitempty"`
+	NumCtx                int                     `json:"num_ctx,omitempty"`
+	PromptCaching         *bool                   `json:"prompt_caching,omitempty"`
+	CacheTTL              wire.CacheTTL           `json:"cache_ttl,omitempty"`
+	PromptCacheKeyMode    wire.PromptCacheKeyMode `json:"prompt_cache_key_mode,omitempty"`
+	SessionAffinityHeader string                  `json:"session_affinity_header,omitempty"`
+	ContextWindow         int                     `json:"context_window,omitempty"`
+	ReasoningSummary      string                  `json:"reasoning_summary,omitempty"`
+	CustomHeaders         map[string]string       `json:"custom_headers,omitempty"`
+}
+
+// ContextBudget reports the estimated token consumption and adaptive dual-watermark thresholds
+// for a session's active model (for observability in SessionResponse & SSE).
+type ContextBudget struct {
+	EstimatedTokens     int     `json:"estimated_tokens"`
+	ContextWindow       int     `json:"context_window"`
+	HighWatermarkTokens int     `json:"high_watermark_tokens"`
+	KeepRecentTokens    int     `json:"keep_recent_tokens"`
+	UsageRatio          float64 `json:"usage_ratio"`
+	HasRollup           bool    `json:"has_rollup"`
+	AutoRollupEligible  bool    `json:"auto_rollup_eligible"`
+}
+
+// ResolveContextWindow returns the effective context window for a provider+model,
+// honoring explicit extra.ContextWindow (or Ollama extra.NumCtx) before falling back
+// to conservative built-in model defaults (128,000 for unknown models).
+func ResolveContextWindow(providerType store.ProviderType, modelID string, extra ProviderExtraConfig) int {
+	if extra.ContextWindow > 0 {
+		return extra.ContextWindow
+	}
+	if providerType == store.ProviderTypeOllamaPro {
+		if extra.NumCtx > 0 {
+			return extra.NumCtx
+		}
+		return DefaultOllamaNumCtx
+	}
+
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	switch {
+	case strings.Contains(lower, "gemini"):
+		return 1_000_000
+	case strings.Contains(lower, "claude"):
+		return 200_000
+	case strings.Contains(lower, "gpt-5"), strings.Contains(lower, "gpt-6"):
+		return 400_000
+	case strings.Contains(lower, "gpt-4.1"):
+		return 1_000_000
+	case strings.Contains(lower, "o3"), strings.Contains(lower, "o4"):
+		return 200_000
+	case strings.Contains(lower, "gpt-4o"):
+		return 128_000
+	case strings.Contains(lower, "deepseek"):
+		return 128_000
+	case strings.Contains(lower, "qwen"):
+		return 128_000
+	default:
+		return 128_000
+	}
+}
+
+// ComputeContextBudget calculates adaptive dual-watermark thresholds preserving the hard invariant:
+// for any ContextWindow >= 8192, 0 < KeepRecentTokens < HighWatermarkTokens < ContextWindow.
+func ComputeContextBudget(estimatedTokens, contextWindow, maxTokens int, hasRollup bool) ContextBudget {
+	if contextWindow <= 0 {
+		contextWindow = 128_000
+	}
+	if estimatedTokens < 0 {
+		estimatedTokens = 0
+	}
+	if maxTokens < 0 {
+		maxTokens = 0
+	}
+
+	budget := ContextBudget{
+		EstimatedTokens:    estimatedTokens,
+		ContextWindow:      contextWindow,
+		HasRollup:          hasRollup,
+		AutoRollupEligible: contextWindow >= 8192,
+	}
+
+	if contextWindow >= 8192 {
+		reserve := maxTokens + 2048
+		if reserve < 4096 {
+			reserve = 4096
+		}
+		if capReserve := contextWindow / 4; reserve > capReserve {
+			reserve = capReserve
+		}
+
+		hw := contextWindow * 75 / 100
+		if maxHW := contextWindow - reserve; hw > maxHW {
+			hw = maxHW
+		}
+
+		keep := contextWindow * 35 / 100
+		if keep < 4096 {
+			keep = 4096
+		}
+		if keep > 48000 {
+			keep = 48000
+		}
+		if halfHW := hw / 2; keep > halfHW {
+			keep = halfHW
+		}
+
+		budget.HighWatermarkTokens = hw
+		budget.KeepRecentTokens = keep
+	} else {
+		budget.HighWatermarkTokens = contextWindow * 75 / 100
+	}
+
+	if contextWindow > 0 {
+		budget.UsageRatio = float64(estimatedTokens) / float64(contextWindow)
+	}
+	return budget
 }
 
 // RecommendedModel describes a suggested or remotely discovered model option.
@@ -404,6 +514,23 @@ func validateExtraConfig(cfg ProviderExtraConfig) error {
 	}
 	if cfg.NumCtx < 0 {
 		return fmt.Errorf("num_ctx must be >= 0: %w", ErrInvalidProviderSpec)
+	}
+	if cfg.ContextWindow < 0 {
+		return fmt.Errorf("context_window must be >= 0: %w", ErrInvalidProviderSpec)
+	}
+	if !cfg.CacheTTL.IsValid() {
+		return fmt.Errorf("unsupported cache_ttl %q: %w", cfg.CacheTTL, ErrInvalidProviderSpec)
+	}
+	if !cfg.PromptCacheKeyMode.IsValid() {
+		return fmt.Errorf("unsupported prompt_cache_key_mode %q: %w", cfg.PromptCacheKeyMode, ErrInvalidProviderSpec)
+	}
+	if affHeader := strings.TrimSpace(cfg.SessionAffinityHeader); affHeader != "" {
+		if strings.ContainsAny(affHeader, " \t\r\n:") {
+			return fmt.Errorf("session_affinity_header contains invalid characters %q: %w", affHeader, ErrInvalidProviderSpec)
+		}
+		if IsReservedCustomHeader(affHeader) {
+			return fmt.Errorf("session_affinity_header %q is reserved and cannot be used: %w", affHeader, ErrReservedHeader)
+		}
 	}
 	if summary := strings.ToLower(strings.TrimSpace(cfg.ReasoningSummary)); summary != "" {
 		switch summary {

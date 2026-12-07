@@ -56,6 +56,17 @@ func WithHTTPClientBuilder(fn func(store.ProviderType) (*http.Client, error)) Fa
 	}
 }
 
+// WithTransportPool injects a shared SSRF-isolated netguard.TransportPool so ClientFactory,
+// ModelFetcher, and CodexOAuthManager reuse the same bounded connection pools.
+func WithTransportPool(pool *netguard.TransportPool) FactoryOption {
+	return func(f *ClientFactory) {
+		if pool != nil {
+			f.pool = pool
+			f.ownsPool = false
+		}
+	}
+}
+
 // WithDriver overrides the wire.Driver registered for wireAPI (useful for unit testing).
 func WithDriver(wireAPI store.WireAPI, driver wire.Driver) FactoryOption {
 	return func(f *ClientFactory) {
@@ -73,6 +84,9 @@ type ClientFactory struct {
 	encryptor *store.Encryptor
 	oauthMgr  CodexTokenProvider
 	drivers   map[store.WireAPI]wire.Driver
+
+	pool     *netguard.TransportPool
+	ownsPool bool
 
 	httpClientBuilder func(store.ProviderType) (*http.Client, error)
 
@@ -118,7 +132,27 @@ func NewClientFactory(
 			opt(f)
 		}
 	}
+	if f.pool == nil && f.httpClientBuilder == nil {
+		pool, err := netguard.NewTransportPool(netCfg)
+		if err != nil {
+			return nil, fmt.Errorf("new client factory: init transport pool: %w", err)
+		}
+		f.pool = pool
+		f.ownsPool = true
+	}
 	return f, nil
+}
+
+// Close closes idle HTTP connections when ClientFactory owns its internal TransportPool.
+// When a shared TransportPool was injected via WithTransportPool, Close is a no-op so the
+// pool owner manages its lifecycle.
+func (f *ClientFactory) Close() {
+	if f == nil {
+		return
+	}
+	if f.ownsPool && f.pool != nil {
+		f.pool.Close()
+	}
 }
 
 // BuildFromProvider builds a wire.LLMClient from a persisted store.LLMProvider record.
@@ -345,6 +379,37 @@ func BuildDriverConfig(
 	return buildDriverConfig(providerType, wireAPI, authType, baseURL, modelID, temperature, extra, httpClient)
 }
 
+// SupportsAffinityRoutingForProvider reports whether provider's resolved configuration
+// actually transmits an affinity key/header upstream without decrypting secrets or building clients.
+func SupportsAffinityRoutingForProvider(provider *store.LLMProvider) bool {
+	if provider == nil {
+		return false
+	}
+	cp := *provider
+	cp.ApplyDefaults()
+	extra, err := ParseExtraConfig(cp.ExtraConfigJSON)
+	if err != nil {
+		return false
+	}
+	baseURL := strings.TrimSpace(cp.BaseURL)
+	if baseURL == "" {
+		if preset, ok := GetPreset(cp.ProviderType); ok {
+			baseURL = preset.DefaultBaseURL
+		}
+	}
+	cfg := buildDriverConfig(
+		cp.ProviderType,
+		cp.WireAPI,
+		cp.AuthType,
+		baseURL,
+		strings.TrimSpace(cp.ModelID),
+		nil,
+		extra,
+		nil,
+	)
+	return cfg.SupportsAffinityRouting()
+}
+
 func (f *ClientFactory) httpClientFor(providerType store.ProviderType) (*http.Client, error) {
 	if f.httpClientBuilder != nil {
 		return f.httpClientBuilder(providerType)
@@ -357,11 +422,22 @@ func (f *ClientFactory) httpClientFor(providerType store.ProviderType) (*http.Cl
 	}
 	f.clientsMu.Unlock()
 
-	client, err := netguard.NewSafeHTTPClient(netguard.ClientOptions{
-		Policy:              f.netCfg.Policy,
-		ProviderType:        providerType,
-		AllowedPrivateHosts: f.netCfg.AllowedPrivateHosts,
-	})
+	if f.pool == nil {
+		pool, err := netguard.NewTransportPool(f.netCfg)
+		if err != nil {
+			return nil, fmt.Errorf("create transport pool for %q: %w", providerType, err)
+		}
+		f.clientsMu.Lock()
+		if f.pool == nil {
+			f.pool = pool
+			f.ownsPool = true
+		} else {
+			pool.Close()
+		}
+		f.clientsMu.Unlock()
+	}
+
+	client, err := f.pool.HTTPClientFor(providerType, 0)
 	if err != nil {
 		return nil, fmt.Errorf("create safe http client for %q: %w", providerType, err)
 	}
@@ -423,6 +499,9 @@ func buildDriverConfig(
 		ExtraHeaders:     headersCopy,
 		HTTPClient:       httpClient,
 	}
+	cfg.Compat.CacheTTL = extra.CacheTTL
+	cfg.Compat.PromptCacheKeyMode = extra.PromptCacheKeyMode
+	cfg.Compat.SessionAffinityHeader = strings.TrimSpace(extra.SessionAffinityHeader)
 
 	switch providerType {
 	case store.ProviderTypeOpenAI:
@@ -541,7 +620,14 @@ type driverLLMClient struct {
 	cfg    wire.DriverConfig
 }
 
-var _ wire.LLMClient = (*driverLLMClient)(nil)
+var (
+	_ wire.LLMClient       = (*driverLLMClient)(nil)
+	_ wire.AffinityCapable = (*driverLLMClient)(nil)
+)
+
+func (c *driverLLMClient) SupportsAffinityRouting() bool {
+	return c.cfg.SupportsAffinityRouting()
+}
 
 func (c *driverLLMClient) StreamChat(
 	ctx context.Context,
@@ -564,7 +650,14 @@ type codexLLMClient struct {
 	oauthMgr   CodexTokenProvider
 }
 
-var _ wire.LLMClient = (*codexLLMClient)(nil)
+var (
+	_ wire.LLMClient       = (*codexLLMClient)(nil)
+	_ wire.AffinityCapable = (*codexLLMClient)(nil)
+)
+
+func (c *codexLLMClient) SupportsAffinityRouting() bool {
+	return c.baseCfg.SupportsAffinityRouting()
+}
 
 func (c *codexLLMClient) StreamChat(
 	ctx context.Context,

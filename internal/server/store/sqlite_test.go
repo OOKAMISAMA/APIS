@@ -1143,3 +1143,361 @@ func TestMessageBlocksJSONReadWriteAndLegacyCompat(t *testing.T) {
 		t.Fatalf("unexpected ListBySession BlocksJSON: [0]=%q [1]=%q", list[0].BlocksJSON, list[1].BlocksJSON)
 	}
 }
+
+func TestMigration003UpgradeAndConcurrentSessionUpdates(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v1-to-v3.db")
+
+	// 1. Seed a genuine v1+v2 database (before 003_session_cache_affinity).
+	rawDB, err := sql.Open("sqlite", buildSQLiteDSN(dbPath))
+	if err != nil {
+		t.Fatalf("sql.Open legacy db: %v", err)
+	}
+	rawDB.SetMaxOpenConns(1)
+
+	if _, err := rawDB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			name       TEXT NOT NULL,
+			applied_at INTEGER NOT NULL
+		);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+
+	nowMS := time.Now().UTC().UnixMilli()
+	for _, m := range schemaMigrations[:2] {
+		for i, stmt := range m.stmts {
+			if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("exec v%d stmt %d: %v", m.version, i, err)
+			}
+		}
+		if _, err := rawDB.ExecContext(
+			ctx,
+			`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+			m.version, m.name, nowMS,
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("record v%d migration: %v", m.version, err)
+		}
+	}
+
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO sessions (id, title, llm_provider_id, auto_mode_until, created_at, updated_at)
+		VALUES ('sess_legacy_v2', 'Legacy v2 Session', NULL, NULL, ?, ?);
+	`, nowMS, nowMS); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy v2 session: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw legacy db: %v", err)
+	}
+
+	// 2. Open with OpenSQLite, upgrading 001->002->003 transactionally.
+	s, err := OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite upgrade to 003 failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("Close() error: %v", err)
+		}
+	})
+
+	// Re-running Migrate must be idempotent.
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("idempotent Migrate() failed: %v", err)
+	}
+
+	var migCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM schema_migrations WHERE version IN (1, 2, 3)`).Scan(&migCount); err != nil {
+		t.Fatalf("query schema_migrations: %v", err)
+	}
+	if migCount != 3 {
+		t.Fatalf("schema_migrations count = %d, want 3", migCount)
+	}
+
+	// 3. Verify legacy session has safe zero defaults.
+	legacy, err := s.Sessions().GetByID(ctx, "sess_legacy_v2")
+	if err != nil {
+		t.Fatalf("GetByID(sess_legacy_v2): %v", err)
+	}
+	if legacy.SystemPromptSnapshot != "" ||
+		legacy.PromptSnapshotMetaJSON != "{}" ||
+		legacy.AffinityEpoch != 0 ||
+		legacy.CacheStatsJSON != "{}" ||
+		legacy.RollupAnchorMessageID != "" ||
+		legacy.RollupSummaryText != "" {
+		t.Fatalf("unexpected legacy v2 session defaults after 003 migration: %+v", legacy)
+	}
+	parsedZero := ParseSessionCacheStats(legacy.CacheStatsJSON)
+	if parsedZero.Version != 1 || parsedZero.Requests != 0 || parsedZero.LastHitRate != 0 {
+		t.Fatalf("unexpected ParseSessionCacheStats on empty JSON: %+v", parsedZero)
+	}
+	if parsedBad := ParseSessionCacheStats("not-json"); parsedBad.Version != 1 || parsedBad.Requests != 0 {
+		t.Fatalf("unexpected ParseSessionCacheStats on malformed JSON: %+v", parsedBad)
+	}
+
+	// 4. Freeze snapshot, update meta, and verify foreground Update does NOT clobber cache/affinity/snapshot columns.
+	if err := s.Sessions().FreezePromptSnapshot(ctx, legacy.ID, "FROZEN_SYS_PROMPT", `{"v":1,"global_hash":"abc"}`, time.Now().UTC()); err != nil {
+		t.Fatalf("FreezePromptSnapshot: %v", err)
+	}
+	if err := s.Sessions().UpdatePromptSnapshotMeta(ctx, legacy.ID, `{"v":1,"global_hash":"def"}`, time.Now().UTC()); err != nil {
+		t.Fatalf("UpdatePromptSnapshotMeta: %v", err)
+	}
+
+	stats := SessionCacheStats{
+		Version:              1,
+		Requests:             3,
+		CacheHitRequests:     2,
+		TotalInputTokens:     1200,
+		TotalCacheReadTokens: 9000,
+		LastContextTokens:    3400,
+		LastHitRate:          0.88,
+		AvgHitRate:           0.882,
+	}
+	if err := s.Sessions().UpdateCacheStats(ctx, legacy.ID, MarshalSessionCacheStats(stats), time.Now().UTC()); err != nil {
+		t.Fatalf("UpdateCacheStats: %v", err)
+	}
+
+	// 5. Concurrent foreground Update (title/auto_mode_until) + background BumpAffinityEpoch & UpdateCacheStats.
+	const bumpWorkers = 8
+	const titleWorkers = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, bumpWorkers+titleWorkers)
+
+	for i := 0; i < bumpWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := s.Sessions().BumpAffinityEpoch(ctx, legacy.ID, "", time.Now().UTC()); err != nil {
+				errCh <- fmt.Errorf("BumpAffinityEpoch: %w", err)
+			}
+		}()
+	}
+
+	for i := 0; i < titleWorkers; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			autoUntil := time.Now().UTC().Add(time.Duration(i+1) * time.Minute).Truncate(time.Millisecond)
+			if err := s.Sessions().Update(ctx, &Session{
+				ID:            legacy.ID,
+				Title:         fmt.Sprintf("Title-%d", i),
+				AutoModeUntil: &autoUntil,
+				UpdatedAt:     time.Now().UTC(),
+			}); err != nil {
+				errCh <- fmt.Errorf("Update: %w", err)
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	after, err := s.Sessions().GetByID(ctx, legacy.ID)
+	if err != nil {
+		t.Fatalf("GetByID after concurrent updates: %v", err)
+	}
+	if after.AffinityEpoch != bumpWorkers {
+		t.Fatalf("AffinityEpoch = %d, want %d (lost atomic increment under concurrent Update)", after.AffinityEpoch, bumpWorkers)
+	}
+	if after.SystemPromptSnapshot != "FROZEN_SYS_PROMPT" {
+		t.Fatalf("SystemPromptSnapshot clobbered: got %q", after.SystemPromptSnapshot)
+	}
+	if after.PromptSnapshotMetaJSON != `{"v":1,"global_hash":"def"}` {
+		t.Fatalf("PromptSnapshotMetaJSON clobbered: got %q", after.PromptSnapshotMetaJSON)
+	}
+	afterStats := ParseSessionCacheStats(after.CacheStatsJSON)
+	if afterStats.TotalCacheReadTokens != 9000 || afterStats.Requests != 3 {
+		t.Fatalf("CacheStatsJSON clobbered by Update: got %+v", afterStats)
+	}
+
+	// Verify BumpAffinityEpoch with explicit cacheStatsJSON updates both atomically.
+	bumpedAt := time.Now().UTC().Truncate(time.Millisecond)
+	afterStats.LastEpochBumpReason = "manual_rotate"
+	afterStats.LastEpochBumpedAt = &bumpedAt
+	newEpoch, err := s.Sessions().BumpAffinityEpoch(ctx, legacy.ID, MarshalSessionCacheStats(afterStats), bumpedAt)
+	if err != nil {
+		t.Fatalf("BumpAffinityEpoch with stats: %v", err)
+	}
+	if newEpoch != bumpWorkers+1 {
+		t.Fatalf("newEpoch = %d, want %d", newEpoch, bumpWorkers+1)
+	}
+	finalSess, err := s.Sessions().GetByID(ctx, legacy.ID)
+	if err != nil {
+		t.Fatalf("GetByID final: %v", err)
+	}
+	finalStats := ParseSessionCacheStats(finalSess.CacheStatsJSON)
+	if finalSess.AffinityEpoch != bumpWorkers+1 || finalStats.LastEpochBumpReason != "manual_rotate" {
+		t.Fatalf("unexpected final session state: epoch=%d stats=%+v", finalSess.AffinityEpoch, finalStats)
+	}
+
+	// Verify CHECK (affinity_epoch >= 0) rejects negative inserts.
+	if _, err := s.db.ExecContext(ctx, `UPDATE sessions SET affinity_epoch = -1 WHERE id = ?`, legacy.ID); err == nil {
+		t.Fatalf("expected CHECK constraint error for negative affinity_epoch")
+	}
+}
+
+func TestUpdateRollupStateAtomicAndNonDestructive(t *testing.T) {
+	ctx := context.Background()
+	s := openTestSQLite(t)
+
+	sess := &Session{
+		ID:    "sess_rollup_store",
+		Title: "Rollup Store Test",
+	}
+	if err := s.Sessions().Create(ctx, sess); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	// Seed historical messages that MUST remain untouched after UpdateRollupState.
+	base := time.Now().UTC().Truncate(time.Millisecond)
+	origMsgs := []*Message{
+		{ID: "msg_r1", SessionID: sess.ID, Role: RoleUser, Content: "check disk", CreatedAt: base},
+		{ID: "msg_r2", SessionID: sess.ID, Role: RoleAssistant, Content: "checking", CreatedAt: base.Add(time.Second)},
+		{ID: "msg_r3", SessionID: sess.ID, Role: RoleUser, Content: "check mem", CreatedAt: base.Add(2 * time.Second)},
+	}
+	for _, m := range origMsgs {
+		if err := s.Messages().Create(ctx, m); err != nil {
+			t.Fatalf("seed message %s: %v", m.ID, err)
+		}
+	}
+
+	// 1. Direct channel (BumpAffinityEpoch == false): updates anchor/summary/snapshot without bumping epoch.
+	t1 := base.Add(10 * time.Second)
+	stats1 := SessionCacheStats{
+		Version:      1,
+		Requests:     5,
+		RollupCount:  1,
+		LastRollupAt: &t1,
+	}
+	epoch1, err := s.Sessions().UpdateRollupState(ctx, RollupStateUpdate{
+		SessionID:              sess.ID,
+		RollupAnchorMessageID:  "msg_r3",
+		RollupSummaryText:      "## 1. 排查目标\n磁盘排查",
+		SystemPromptSnapshot:   "NEW_STATIC_SNAPSHOT_1",
+		PromptSnapshotMetaJSON: `{"v":1,"global_context_hash":"h1","known_nodes":{}}`,
+		CacheStatsJSON:         MarshalSessionCacheStats(stats1),
+		BumpAffinityEpoch:      false,
+		UpdatedAt:              t1,
+	})
+	if err != nil {
+		t.Fatalf("UpdateRollupState (no bump): %v", err)
+	}
+	if epoch1 != 0 {
+		t.Fatalf("expected affinity_epoch=0 for BumpAffinityEpoch=false, got %d", epoch1)
+	}
+
+	got1, err := s.Sessions().GetByID(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetByID after rollup 1: %v", err)
+	}
+	if got1.RollupAnchorMessageID != "msg_r3" || got1.RollupSummaryText != "## 1. 排查目标\n磁盘排查" {
+		t.Fatalf("unexpected rollup columns: anchor=%q summary=%q", got1.RollupAnchorMessageID, got1.RollupSummaryText)
+	}
+	if got1.SystemPromptSnapshot != "NEW_STATIC_SNAPSHOT_1" || got1.AffinityEpoch != 0 {
+		t.Fatalf("unexpected snapshot/epoch: snap=%q epoch=%d", got1.SystemPromptSnapshot, got1.AffinityEpoch)
+	}
+	parsed1 := ParseSessionCacheStats(got1.CacheStatsJSON)
+	if parsed1.RollupCount != 1 || parsed1.LastEpochBumpReason != "" {
+		t.Fatalf("unexpected cache stats after no-bump rollup: %+v", parsed1)
+	}
+
+	// 2. Affinity-capable channel (BumpAffinityEpoch == true): atomically increments affinity_epoch and records rollup_reset.
+	t2 := base.Add(20 * time.Second)
+	stats2 := parsed1
+	stats2.RollupCount = 2
+	stats2.LastRollupAt = &t2
+	epoch2, err := s.Sessions().UpdateRollupState(ctx, RollupStateUpdate{
+		SessionID:              sess.ID,
+		RollupAnchorMessageID:  "msg_r3",
+		RollupSummaryText:      "## 1. 排查目标\n磁盘+内存排查",
+		SystemPromptSnapshot:   "NEW_STATIC_SNAPSHOT_2",
+		PromptSnapshotMetaJSON: `{"v":1,"global_context_hash":"h2","known_nodes":{}}`,
+		CacheStatsJSON:         MarshalSessionCacheStats(stats2),
+		BumpAffinityEpoch:      true,
+		UpdatedAt:              t2,
+	})
+	if err != nil {
+		t.Fatalf("UpdateRollupState (with bump): %v", err)
+	}
+	if epoch2 != 1 {
+		t.Fatalf("expected affinity_epoch=1 for BumpAffinityEpoch=true, got %d", epoch2)
+	}
+
+	got2, err := s.Sessions().GetByID(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetByID after rollup 2: %v", err)
+	}
+	if got2.AffinityEpoch != 1 || got2.SystemPromptSnapshot != "NEW_STATIC_SNAPSHOT_2" {
+		t.Fatalf("unexpected post-bump state: epoch=%d snap=%q", got2.AffinityEpoch, got2.SystemPromptSnapshot)
+	}
+	parsed2 := ParseSessionCacheStats(got2.CacheStatsJSON)
+	if parsed2.RollupCount != 2 || parsed2.LastEpochBumpReason != "rollup_reset" || parsed2.LastEpochBumpedAt == nil {
+		t.Fatalf("expected rollup_reset metadata in cache_stats_json, got %+v", parsed2)
+	}
+
+	// 3. Concurrent readers + non-destructive verification of messages table.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 12)
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := s.Sessions().GetByID(ctx, sess.ID); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, err := s.Sessions().UpdateRollupState(ctx, RollupStateUpdate{
+				SessionID:              sess.ID,
+				RollupAnchorMessageID:  "msg_r3",
+				RollupSummaryText:      fmt.Sprintf("summary-%d", idx),
+				SystemPromptSnapshot:   "NEW_STATIC_SNAPSHOT_CONCURRENT",
+				PromptSnapshotMetaJSON: `{"v":1}`,
+				BumpAffinityEpoch:      true,
+				UpdatedAt:              time.Now().UTC(),
+			})
+			if err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	afterConc, err := s.Sessions().GetByID(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetByID after concurrent rollup: %v", err)
+	}
+	if afterConc.AffinityEpoch != 1+6 {
+		t.Fatalf("expected atomic affinity_epoch=%d, got %d", 7, afterConc.AffinityEpoch)
+	}
+
+	// Verify messages table is 100% untouched.
+	msgsAfter, err := s.Messages().ListBySession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("ListBySession after rollup: %v", err)
+	}
+	if len(msgsAfter) != len(origMsgs) {
+		t.Fatalf("messages count changed: got %d, want %d", len(msgsAfter), len(origMsgs))
+	}
+	for i := range origMsgs {
+		if msgsAfter[i].ID != origMsgs[i].ID || msgsAfter[i].Content != origMsgs[i].Content {
+			t.Fatalf("message[%d] modified: got %+v, want %+v", i, msgsAfter[i], origMsgs[i])
+		}
+	}
+}

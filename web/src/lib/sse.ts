@@ -1,7 +1,10 @@
 import type {
+  ContextBudgetDTO,
   NodeMetrics,
   NodeStatus,
   PendingApprovalDTO,
+  SessionCacheStatsDTO,
+  TokenUsageDTO,
   TriggerType,
 } from "@/lib/api";
 import type { RiskLevel, SSEConnectionStatus } from "@/lib/semantics";
@@ -22,6 +25,9 @@ export const AI_SSE_EVENT_TYPES = [
   "auto_mode_changed",
   "auto_mode_expired",
   "step_limit_reached",
+  "session_cache_updated",
+  "session_affinity_changed",
+  "session_rollup_completed",
   "run_completed",
   "run_aborted",
   "run_error",
@@ -91,6 +97,16 @@ export interface SSEAIEventPayload {
   max_steps?: number;
   auto_mode_until?: string | null;
   content?: string;
+  usage?: TokenUsageDTO;
+  affinity_epoch?: number;
+  affinity_key?: string;
+  supports_affinity_routing?: boolean;
+  reason?: string;
+  cache_stats?: SessionCacheStatsDTO;
+  context_budget?: ContextBudgetDTO;
+  rollup_count?: number;
+  anchor_message_id?: string;
+  saved_tokens?: number;
   error?: string;
 }
 

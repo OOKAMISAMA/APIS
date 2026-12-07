@@ -176,7 +176,7 @@ func (d *OllamaChatDriver) StreamChat(
 
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		return nil, fmt.Errorf("ollama_chat: http client is required: %w", ErrInvalidRequest)
 	}
 
 	resp, err := httpClient.Do(httpReq)
@@ -667,6 +667,21 @@ func ollamaSerializeMessages(cfg DriverConfig, req ChatRequest, model string) []
 			out = append(out, ollamaMessage{
 				Role:    msg.Role,
 				Content: text,
+			})
+		}
+	}
+
+	if ephem := strings.TrimSpace(req.EphemeralTail); ephem != "" {
+		if n := len(out); n > 0 && (out[n-1].Role == "user" || out[n-1].Role == "tool") {
+			if out[n-1].Content != "" {
+				out[n-1].Content = out[n-1].Content + "\n\n" + ephem
+			} else {
+				out[n-1].Content = ephem
+			}
+		} else {
+			out = append(out, ollamaMessage{
+				Role:    "system",
+				Content: ephem,
 			})
 		}
 	}

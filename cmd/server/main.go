@@ -181,23 +181,38 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 
 	guardEngine := guard.NewDefault()
 
+	llmTransportPool, err := netguard.NewTransportPool(llmNetCfg)
+	if err != nil {
+		return fmt.Errorf("init llm transport pool: %w", err)
+	}
+	defer llmTransportPool.Close()
+
 	codexOAuthMgr, err := oauth.NewCodexOAuthManager(
 		ctx,
 		st.LLMProviders(),
 		encryptor,
 		llmNetCfg,
 		logger.With("component", "codex-oauth"),
+		oauth.WithTransportPool(llmTransportPool),
 	)
 	if err != nil {
 		return fmt.Errorf("init codex oauth manager: %w", err)
 	}
 
-	llmClientFactory, err := providers.NewClientFactory(llmNetCfg, encryptor, codexOAuthMgr)
+	llmClientFactory, err := providers.NewClientFactory(
+		llmNetCfg,
+		encryptor,
+		codexOAuthMgr,
+		providers.WithTransportPool(llmTransportPool),
+	)
 	if err != nil {
 		return fmt.Errorf("init llm client factory: %w", err)
 	}
 
-	llmModelFetcher, err := providers.NewModelFetcher(llmNetCfg)
+	llmModelFetcher, err := providers.NewModelFetcher(
+		llmNetCfg,
+		providers.WithModelFetcherTransportPool(llmTransportPool),
+	)
 	if err != nil {
 		return fmt.Errorf("init llm model fetcher: %w", err)
 	}

@@ -21,8 +21,11 @@ APIS 将大语言模型的推理与多机联查能力，装进一套**极简部�
   - 审计与前端保留完整输出（硬上限 1 MiB + 安全 ANSI 渲染）；喂给 LLM 的管道自动剥离 ANSI 与不可打印字符并做 8 KiB / 首尾 80 行截断。
 - **多协议原生 LLM 供应商引擎（纯 Go 零 Node/TS 运行时）**
   - 原生支持 **7 种 LLM 供应商模式**：**OpenAI**（Chat Completions / Responses）、**Claude**（Anthropic Messages + Prompt Caching）、**Gemini**（Google GenerateContent + `thoughtSignature`）、**DeepSeek**（多轮推理思维链边界规整）、**OpenCode Go**（按模型系列自动联动多协议子端点）、**Ollama Pro / 自托管 Ollama**（原生 `/api/chat` NDJSON 或 OpenAI 兼容）以及 **OpenAI Codex**（ChatGPT Plus/Pro OAuth 2.0 PKCE 两步手动粘贴回调授权与自动刷新）。
-  - 所有 API Key 与 OAuth Token 均采用 `AES-256-GCM` 加密落盘，内置分层 SSRF 防护（`APIS_LLM_SSRF_POLICY`）与系统代理（`HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`）兼容。
-- **Dark Mode First 响应式双端工作台**
+  - 所有 API Key 与 OAuth Token 均采用 `AES-256-GCM` 加密落盘，内置分层 SSRF 防护（`APIS_LLM_SSRF_POLICY`）、信任域分池 HTTP 连接复用与系统代理（`HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`）兼容。
+- **高命中会话缓存、弹性渠道亲和与长会话非破坏归档**
+  - 静态前缀字节级冻结 + 后置瞬时遥测 Delta，杜绝节点心跳与中途增删节点击穿上游 Prompt Cache；支持版本化亲和键（`<session_id>-e<epoch>`）、上游 5xx 粘性熔断自动换路与工作台手动换路。
+  - 支持自适应双水位批量 Rollup 非破坏性上下文归档（零删除原始消息与审计记录）、Anthropic `1h` 缓存 TTL 与可选的审批期轻量 Cache Warming，并在工作台顶栏实时展示缓存命中率与上下文水位。
+- **响应式双端工作台（默认跟随系统主题 · 三态切换）**
   - 桌面三栏多机并发联查（多节点色标胶囊、实时心跳与 Node Context 备忘）与移动端应急审批（`< 768px` 审批按钮 `>= 44px`、命令行独立横向滚动）。
 
 ---

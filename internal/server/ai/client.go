@@ -29,6 +29,10 @@ type ExecuteCommandArgs struct {
 	TimeoutSec int    `json:"timeout_sec,omitempty"`
 }
 
+// executeCommandSchemaBytes is a pre-encoded immutable JSON Schema for execute_command
+// so every Wire driver serializes the exact same byte sequence with zero map-iteration drift.
+var executeCommandSchemaBytes = json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string","description":"目标节点的 ID，必须属于当前会话作用域"},"command":{"type":"string","description":"要执行的单行非交互式 Linux 命令"},"reason":{"type":"string","description":"向运维人员解释执行此命令的目的（简短中文）"},"timeout_sec":{"type":"integer","description":"可选超时秒数，默认 60，最大 300"}},"required":["node_id","command","reason"]}`)
+
 // ExecuteCommandTool returns the canonical OpenAI function tool schema defined in
 // docs/APIS-tech-spec-v1.0.md Section 6.1.
 func ExecuteCommandTool() ToolDefinition {
@@ -37,28 +41,7 @@ func ExecuteCommandTool() ToolDefinition {
 		Function: FunctionDefinition{
 			Name:        ExecuteCommandToolName,
 			Description: "在指定的在线 Linux 节点上执行一条非交互式 Shell 命令并获取输出。",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"node_id": map[string]any{
-						"type":        "string",
-						"description": "目标节点的 ID，必须属于当前会话作用域",
-					},
-					"command": map[string]any{
-						"type":        "string",
-						"description": "要执行的单行非交互式 Linux 命令",
-					},
-					"reason": map[string]any{
-						"type":        "string",
-						"description": "向运维人员解释执行此命令的目的（简短中文）",
-					},
-					"timeout_sec": map[string]any{
-						"type":        "integer",
-						"description": "可选超时秒数，默认 60，最大 300",
-					},
-				},
-				"required": []string{"node_id", "command", "reason"},
-			},
+			Parameters:  executeCommandSchemaBytes,
 		},
 	}
 }

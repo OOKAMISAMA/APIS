@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -51,6 +52,9 @@ var (
 	ErrL3ConfirmationRequired = errors.New("ai: L3 red-line command requires explicit high-risk confirmation")
 	ErrNoLLMClient            = errors.New("ai: no LLM client or provider configured")
 	ErrAborted                = errors.New("ai: orchestration run aborted")
+	ErrAffinityNotSupported   = errors.New("ai: active provider does not support affinity routing")
+	ErrNoSafeRollupCut        = errors.New("ai: no safe rollup cut point found")
+	ErrRollupNotEligible      = errors.New("ai: context window too small or insufficient history for rollup")
 )
 
 // ChatMessage represents a message in the OpenAI Chat Completions protocol.
@@ -270,10 +274,13 @@ const (
 	EventCommandDone      EventType = "command_done"
 	EventAutoModeChanged  EventType = "auto_mode_changed"
 	EventAutoModeExpired  EventType = "auto_mode_expired"
-	EventStepLimitReached EventType = "step_limit_reached"
-	EventRunCompleted     EventType = "run_completed"
-	EventRunAborted       EventType = "run_aborted"
-	EventRunError         EventType = "run_error"
+	EventStepLimitReached       EventType = "step_limit_reached"
+	EventRunCompleted           EventType = "run_completed"
+	EventRunAborted             EventType = "run_aborted"
+	EventRunError               EventType = "run_error"
+	EventSessionCacheUpdated    EventType = "session_cache_updated"
+	EventSessionAffinityChanged EventType = "session_affinity_changed"
+	EventSessionRollupCompleted EventType = "session_rollup_completed"
 )
 
 // Event represents a structured real-time update emitted by the Orchestrator.
@@ -299,9 +306,18 @@ type Event struct {
 	StepsUsed  int             `json:"steps_used,omitempty"`
 	MaxSteps   int             `json:"max_steps,omitempty"`
 	AutoUntil  *time.Time         `json:"auto_mode_until,omitempty"`
-	Content    string             `json:"content,omitempty"`
-	Usage      *UnifiedTokenUsage `json:"usage,omitempty"`
-	Error      string             `json:"error,omitempty"`
+	Content                 string                   `json:"content,omitempty"`
+	Usage                   *UnifiedTokenUsage       `json:"usage,omitempty"`
+	AffinityEpoch           *int                     `json:"affinity_epoch,omitempty"`
+	AffinityKey             string                   `json:"affinity_key,omitempty"`
+	SupportsAffinityRouting *bool                    `json:"supports_affinity_routing,omitempty"`
+	Reason                  string                   `json:"reason,omitempty"`
+	CacheStats              *store.SessionCacheStats `json:"cache_stats,omitempty"`
+	ContextBudget           *providers.ContextBudget `json:"context_budget,omitempty"`
+	RollupCount             int                      `json:"rollup_count,omitempty"`
+	RollupAnchorMessageID   string                   `json:"anchor_message_id,omitempty"`
+	SavedTokens             int                      `json:"saved_tokens,omitempty"`
+	Error                   string                   `json:"error,omitempty"`
 }
 
 type toolMessageMeta struct {

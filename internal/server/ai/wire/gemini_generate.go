@@ -209,15 +209,17 @@ func (d *GeminiGenerateDriver) StreamChat(
 	if apiKey := strings.TrimSpace(cfg.APIKey); apiKey != "" {
 		httpReq.Header.Set("x-goog-api-key", apiKey)
 	}
-	if cfg.Compat.InjectOpenCodeSessionHeader {
-		if sessionID := strings.TrimSpace(req.SessionID); sessionID != "" {
-			httpReq.Header.Set("x-opencode-session", sessionID)
-		}
+	affinityKey := req.EffectiveAffinityKey()
+	if cfg.Compat.InjectOpenCodeSessionHeader && affinityKey != "" {
+		httpReq.Header.Set("x-opencode-session", affinityKey)
+	}
+	if customHeader := strings.TrimSpace(cfg.Compat.SessionAffinityHeader); customHeader != "" && affinityKey != "" {
+		httpReq.Header.Set(customHeader, affinityKey)
 	}
 
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		return nil, fmt.Errorf("gemini generate: http client is required: %w", ErrInvalidRequest)
 	}
 
 	resp, err := httpClient.Do(httpReq)
@@ -443,6 +445,18 @@ func geminiBuildRequest(model string, cfg DriverConfig, req ChatRequest) geminiR
 			payload.Contents = append(payload.Contents, geminiReqContent{
 				Role:  role,
 				Parts: parts,
+			})
+		}
+	}
+
+	if ephem := strings.TrimSpace(req.EphemeralTail); ephem != "" {
+		ephemPart := geminiReqPart{Text: geminiStringPtr(ephem)}
+		if n := len(payload.Contents); n > 0 && payload.Contents[n-1].Role == "user" {
+			payload.Contents[n-1].Parts = append(payload.Contents[n-1].Parts, ephemPart)
+		} else {
+			payload.Contents = append(payload.Contents, geminiReqContent{
+				Role:  "user",
+				Parts: []geminiReqPart{ephemPart},
 			})
 		}
 	}

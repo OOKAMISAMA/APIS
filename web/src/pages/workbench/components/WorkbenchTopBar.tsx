@@ -18,7 +18,13 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import type { LLMProviderDTO, NodeDTO } from "@/lib/api";
+import type {
+  ContextBudgetDTO,
+  LLMProviderDTO,
+  NodeDTO,
+  SessionCacheStatsDTO,
+  SessionRollupStateDTO,
+} from "@/lib/api";
 import {
   getNodeColorCapsule,
   getNodeStatusMeta,
@@ -28,6 +34,7 @@ import {
   getOAuthStatusMeta,
   getProviderBadgeMeta,
 } from "@/pages/settings/providerMeta";
+import { CacheAffinityBadge } from "@/pages/workbench/components/CacheAffinityBadge";
 import type { WorkbenchNode } from "@/pages/workbench/types";
 
 const MAX_SESSION_NODES = 10;
@@ -49,6 +56,20 @@ interface WorkbenchTopBarProps {
   providers: LLMProviderDTO[];
   selectedProviderId: string | null;
   onSelectProvider: (providerId: string) => void;
+  affinityEpoch: number;
+  affinityKey: string;
+  supportsAffinityRouting: boolean;
+  promptFrozen: boolean;
+  cacheStats: SessionCacheStatsDTO | null;
+  contextBudget: ContextBudgetDTO | null;
+  rollupState: SessionRollupStateDTO | null;
+  isRunning: boolean;
+  rotatingAffinity: boolean;
+  onRotateAffinity: () => void;
+  compactingSession: boolean;
+  canCompact: boolean;
+  compactFeedback: { type: "success" | "error"; message: string } | null;
+  onCompactSession: () => void;
   isAutoModeActive: boolean;
   autoModeRemainingSec: number;
   onEnableAutoMode: (minutes: 15 | 30 | 60) => void;
@@ -69,6 +90,20 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   providers,
   selectedProviderId,
   onSelectProvider,
+  affinityEpoch,
+  affinityKey,
+  supportsAffinityRouting,
+  promptFrozen,
+  cacheStats,
+  contextBudget,
+  rollupState,
+  isRunning,
+  rotatingAffinity,
+  onRotateAffinity,
+  compactingSession,
+  canCompact,
+  compactFeedback,
+  onCompactSession,
   isAutoModeActive,
   autoModeRemainingSec,
   onEnableAutoMode,
@@ -90,6 +125,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   const [selectedDuration, setSelectedDuration] = useState<15 | 30 | 60>(15);
 
   const [modelOpen, setModelOpen] = useState(false);
+  const [cacheCloseSignal, setCacheCloseSignal] = useState(0);
 
   const scopeRef = useRef<HTMLDivElement | null>(null);
   const autoRef = useRef<HTMLDivElement | null>(null);
@@ -139,6 +175,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
     setScopeOpen((prev) => !prev);
     setAutoPopoverOpen(false);
     setModelOpen(false);
+    setCacheCloseSignal((n) => n + 1);
   };
 
   const allTags = useMemo(() => {
@@ -548,8 +585,34 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
         </div>
       </div>
 
-      {/* Right Controls: Model Switcher + Auto Mode Toggle + Right Panel Toggle */}
+      {/* Right Controls: Cache Affinity Badge + Model Switcher + Auto Mode Toggle + Right Panel Toggle */}
       <div className="flex shrink-0 items-center justify-between gap-2 lg:justify-end">
+        {/* Session Cache & Channel Affinity Badge */}
+        <CacheAffinityBadge
+          affinityEpoch={affinityEpoch}
+          affinityKey={affinityKey}
+          supportsAffinityRouting={supportsAffinityRouting}
+          promptFrozen={promptFrozen}
+          cacheStats={cacheStats}
+          contextBudget={contextBudget}
+          rollupState={rollupState}
+          isRunning={isRunning}
+          rotatingAffinity={rotatingAffinity}
+          onRotateAffinity={onRotateAffinity}
+          compactingSession={compactingSession}
+          canCompact={canCompact}
+          compactFeedback={compactFeedback}
+          onCompactSession={onCompactSession}
+          externalCloseSignal={cacheCloseSignal}
+          onOpenChange={(isOpen) => {
+            if (isOpen) {
+              setScopeOpen(false);
+              setModelOpen(false);
+              setAutoPopoverOpen(false);
+            }
+          }}
+        />
+
         {/* Model Switcher */}
         <div className="relative" ref={modelRef}>
           <button
@@ -558,6 +621,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
               setModelOpen((prev) => !prev);
               setScopeOpen(false);
               setAutoPopoverOpen(false);
+              setCacheCloseSignal((n) => n + 1);
             }}
             data-testid="model-switcher-btn"
             className={cn(

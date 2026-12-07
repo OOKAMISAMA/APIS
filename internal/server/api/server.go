@@ -93,6 +93,7 @@ type Server struct {
 	clientFactory *providers.ClientFactory
 	modelFetcher  *providers.ModelFetcher
 	oauthMgr      CodexOAuthService
+	ownedPool     *netguard.TransportPool
 	auth          *authManager
 	sse           *SSEBroker
 	ownsSSE       bool
@@ -184,11 +185,33 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 
-	oauthMgr := cfg.CodexOAuthManager
-	if oauthMgr == nil && enc != nil {
-		oauthMgr, err = oauth.NewCodexOAuthManager(baseCtx, cfg.Store.LLMProviders(), enc, netCfg, slog.Default())
+	var ownedPool *netguard.TransportPool
+	needPool := cfg.LLMTestHTTPClient == nil &&
+		((cfg.CodexOAuthManager == nil && enc != nil) || cfg.LLMClientFactory == nil || cfg.LLMModelFetcher == nil)
+	if needPool {
+		ownedPool, err = netguard.NewTransportPool(netCfg)
 		if err != nil {
 			cleanupOnErr()
+			return nil, fmt.Errorf("new api server init transport pool: %w", err)
+		}
+	}
+
+	cleanupOnErrFull := func() {
+		if ownedPool != nil {
+			ownedPool.Close()
+		}
+		cleanupOnErr()
+	}
+
+	oauthMgr := cfg.CodexOAuthManager
+	if oauthMgr == nil && enc != nil {
+		var oauthOpts []oauth.CodexManagerOption
+		if ownedPool != nil {
+			oauthOpts = append(oauthOpts, oauth.WithTransportPool(ownedPool))
+		}
+		oauthMgr, err = oauth.NewCodexOAuthManager(baseCtx, cfg.Store.LLMProviders(), enc, netCfg, slog.Default(), oauthOpts...)
+		if err != nil {
+			cleanupOnErrFull()
 			return nil, fmt.Errorf("new api server init codex oauth manager: %w", err)
 		}
 	}
@@ -201,10 +224,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			factoryOpts = append(factoryOpts, providers.WithHTTPClientBuilder(func(store.ProviderType) (*http.Client, error) {
 				return testHTTP, nil
 			}))
+		} else if ownedPool != nil {
+			factoryOpts = append(factoryOpts, providers.WithTransportPool(ownedPool))
 		}
 		clientFactory, err = providers.NewClientFactory(netCfg, enc, oauthMgr, factoryOpts...)
 		if err != nil {
-			cleanupOnErr()
+			cleanupOnErrFull()
 			return nil, fmt.Errorf("new api server init llm client factory: %w", err)
 		}
 	}
@@ -217,10 +242,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			fetcherOpts = append(fetcherOpts, providers.WithModelFetcherHTTPClientBuilder(func(store.ProviderType) (*http.Client, error) {
 				return testHTTP, nil
 			}))
+		} else if ownedPool != nil {
+			fetcherOpts = append(fetcherOpts, providers.WithModelFetcherTransportPool(ownedPool))
 		}
 		modelFetcher, err = providers.NewModelFetcher(netCfg, fetcherOpts...)
 		if err != nil {
-			cleanupOnErr()
+			cleanupOnErrFull()
 			return nil, fmt.Errorf("new api server init llm model fetcher: %w", err)
 		}
 	}
@@ -236,6 +263,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		clientFactory:  clientFactory,
 		modelFetcher:   modelFetcher,
 		oauthMgr:       oauthMgr,
+		ownedPool:      ownedPool,
 		auth:           authMgr,
 		sse:            broker,
 		ownsSSE:        ownsSSE,
@@ -362,6 +390,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sessions/{id}/abort", s.handleAbortSession)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/tasks/{taskId}/cancel", s.handleCancelSessionTask)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/auto-mode", s.handleSessionAutoMode)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/affinity/rotate", s.handleRotateSessionAffinity)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/compact", s.handleCompactSession)
 
 	// 5. Approvals
 	mux.HandleFunc("GET /api/v1/approvals", s.handleListApprovals)
@@ -374,6 +404,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 
 	// 7. System settings & LLM providers
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
+	mux.HandleFunc("PUT /api/v1/settings", s.handlePutSettings)
+	mux.HandleFunc("PUT /api/v1/settings/cache-warming", s.handlePutSettings)
 	mux.HandleFunc("PUT /api/v1/settings/global-context", s.handlePutGlobalContext)
 	mux.HandleFunc("PUT /api/v1/settings/security", s.handlePutSecurityPolicy)
 	mux.HandleFunc("GET /api/v1/settings/llm-providers/presets", s.handleGetLLMProviderPresets)
@@ -420,6 +452,9 @@ func (s *Server) Close() error {
 	s.baseCancel()
 	if s.ownsSSE {
 		s.sse.Close()
+	}
+	if s.ownedPool != nil {
+		s.ownedPool.Close()
 	}
 	s.bgWG.Wait()
 	return nil

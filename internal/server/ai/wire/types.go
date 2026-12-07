@@ -10,6 +10,8 @@ package wire
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
@@ -173,6 +175,16 @@ type StreamEvent struct {
 }
 
 // TokenUsage reports normalized token consumption across all 5 wire protocols.
+//
+// Unified semantic contract (strictly enforced by every Wire driver):
+//   - InputTokens: UNCAChed prompt input tokens ONLY (excludes CacheReadTokens and CacheWriteTokens).
+//     Drivers whose upstream API reports total prompt tokens including cached tokens
+//     (OpenAI Chat, OpenAI Responses, DeepSeek, Gemini) MUST subtract CacheReadTokens
+//     before assigning InputTokens.
+//   - CacheReadTokens: prompt input tokens served from upstream cache.
+//   - CacheWriteTokens: prompt input tokens written to upstream cache (Anthropic cache creation).
+//   - OutputTokens: generated output tokens (includes Gemini thoughtsTokenCount).
+//   - TotalInputTokens() = max(0, InputTokens) + max(0, CacheReadTokens) + max(0, CacheWriteTokens).
 type TokenUsage struct {
 	InputTokens      int `json:"input_tokens"`
 	OutputTokens     int `json:"output_tokens"`
@@ -180,6 +192,37 @@ type TokenUsage struct {
 	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
 	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
 	TotalTokens      int `json:"total_tokens"`
+}
+
+// TotalInputTokens returns the total input context size (uncached + cache_read + cache_write),
+// clamping any negative component to zero so CacheReadTokens is never double-counted.
+func (u TokenUsage) TotalInputTokens() int {
+	in := u.InputTokens
+	if in < 0 {
+		in = 0
+	}
+	cr := u.CacheReadTokens
+	if cr < 0 {
+		cr = 0
+	}
+	cw := u.CacheWriteTokens
+	if cw < 0 {
+		cw = 0
+	}
+	return in + cr + cw
+}
+
+// CacheHitRate returns CacheReadTokens / TotalInputTokens(), or 0 when TotalInputTokens() == 0.
+func (u TokenUsage) CacheHitRate() float64 {
+	totalIn := u.TotalInputTokens()
+	if totalIn <= 0 {
+		return 0
+	}
+	cr := u.CacheReadTokens
+	if cr < 0 {
+		cr = 0
+	}
+	return float64(cr) / float64(totalIn)
 }
 
 // ToolDefinition describes a protocol-agnostic callable function tool schema.
@@ -192,9 +235,11 @@ type ToolDefinition struct {
 
 // ChatRequest configures a single streaming LLM inference call.
 type ChatRequest struct {
-	SessionID      string           `json:"session_id,omitempty"` // prompt_cache_key / Codex session-id / x-opencode-session
+	SessionID      string           `json:"session_id,omitempty"`   // fallback when AffinityKey is empty
+	AffinityKey    string           `json:"affinity_key,omitempty"` // derived <session_id>-e<epoch> routing/cache key
 	Model          string           `json:"model,omitempty"`
-	SystemPrompt   string           `json:"system_prompt,omitempty"` // top-level system prompt placed per wire protocol
+	SystemPrompt   string           `json:"system_prompt,omitempty"`  // frozen top-level static system prompt
+	EphemeralTail  string           `json:"ephemeral_tail,omitempty"` // transient tail telemetry/alert; never persisted, placed after cache breakpoints
 	Messages       []UnifiedMessage `json:"messages"`
 	Tools          []ToolDefinition `json:"tools,omitempty"`
 	ToolChoice     string           `json:"tool_choice,omitempty"` // "auto" | "none" | "any"
@@ -202,6 +247,15 @@ type ChatRequest struct {
 	MaxTokens      int              `json:"max_tokens,omitempty"`
 	ThinkingLevel  ThinkingLevel    `json:"thinking_level,omitempty"`
 	ThinkingBudget int              `json:"thinking_budget,omitempty"`
+	PromptCaching  *bool            `json:"prompt_caching,omitempty"` // optional per-request override (e.g. false for rollup summarization)
+}
+
+// EffectiveAffinityKey returns AffinityKey when set, falling back to SessionID.
+func (r ChatRequest) EffectiveAffinityKey() string {
+	if k := strings.TrimSpace(r.AffinityKey); k != "" {
+		return k
+	}
+	return strings.TrimSpace(r.SessionID)
 }
 
 // ChatResponse holds the fully assembled, ordered response of a StreamChat call.
@@ -231,6 +285,13 @@ type LLMClient interface {
 	TestConnection(ctx context.Context) (*ConnectionTestResult, error)
 }
 
+// AffinityCapable is an optional capability interface implemented by wire.LLMClient
+// wrappers to declare whether the underlying provider instance actually transmits
+// an affinity routing key/header upstream (preventing no-op "fake" epoch rotations).
+type AffinityCapable interface {
+	SupportsAffinityRouting() bool
+}
+
 // ThinkingFormat identifies how an OpenAI Chat-compatible endpoint toggles thinking mode.
 type ThinkingFormat string
 
@@ -250,6 +311,44 @@ const (
 	MaxTokensFieldCompletion MaxTokensField = "max_completion_tokens"
 )
 
+// CacheTTL configures optional Anthropic ephemeral cache TTL tier ("5m" default or "1h").
+type CacheTTL string
+
+const (
+	CacheTTLDefault CacheTTL = ""
+	CacheTTL5m      CacheTTL = "5m"
+	CacheTTL1h      CacheTTL = "1h"
+)
+
+// IsValid reports whether t is empty, "5m", or "1h".
+func (t CacheTTL) IsValid() bool {
+	switch t {
+	case CacheTTLDefault, CacheTTL5m, CacheTTL1h:
+		return true
+	default:
+		return false
+	}
+}
+
+// PromptCacheKeyMode controls whether OpenAI Chat sends prompt_cache_key.
+type PromptCacheKeyMode string
+
+const (
+	PromptCacheKeyModeAuto     PromptCacheKeyMode = "auto"
+	PromptCacheKeyModeEnabled  PromptCacheKeyMode = "enabled"
+	PromptCacheKeyModeDisabled PromptCacheKeyMode = "disabled"
+)
+
+// IsValid reports whether m is empty, "auto", "enabled", or "disabled".
+func (m PromptCacheKeyMode) IsValid() bool {
+	switch m {
+	case "", PromptCacheKeyModeAuto, PromptCacheKeyModeEnabled, PromptCacheKeyModeDisabled:
+		return true
+	default:
+		return false
+	}
+}
+
 // CompatFlags holds provider-preset-specific protocol behavior overrides shared
 // across the 5 Wire drivers and 7 Provider presets.
 type CompatFlags struct {
@@ -262,18 +361,21 @@ type CompatFlags struct {
 	RequiresReasoningContentOnCurrentTurn bool
 	StripReasoningOnHistoricalTurns       bool
 	NormalizeReasoningField               string // e.g. "reasoning_content" for OpenCode Go
+	PromptCacheKeyMode                    PromptCacheKeyMode
 
 	// OpenAI Responses / Codex knobs.
 	CodexMode bool
 
-	// OpenCode Go knobs.
+	// OpenCode Go & compatible gateway affinity knobs.
 	InjectOpenCodeSessionHeader bool
 	DisablePromptCacheRetention bool
+	SessionAffinityHeader       string // optional custom header name (e.g. "x-session-affinity")
 
 	// Anthropic Messages knobs.
 	AnthropicVersion             string // defaults to "2023-06-01"
 	AnthropicInterleavedThinking bool
-	MaxCacheControlBreakpoints   int // defaults to 3, strictly capped at <= 3
+	MaxCacheControlBreakpoints   int      // defaults to 3, strictly capped at <= 3
+	CacheTTL                     CacheTTL // "5m" (default) or "1h"
 }
 
 // DriverConfig carries resolved endpoint, credentials, defaults, compatibility flags,
@@ -296,6 +398,60 @@ type DriverConfig struct {
 	ExtraHeaders     map[string]string // sanitized custom headers
 	Compat           CompatFlags
 	HTTPClient       *http.Client // injectable HTTP client (SafeHTTPClient in prod, httptest in tests)
+}
+
+// SupportsAffinityRouting reports whether this resolved DriverConfig actually writes
+// an affinity key into the outbound HTTP body or headers. Direct providers that do not
+// consume routing keys (official Claude/Gemini without custom affinity header, Ollama)
+// return false so the breaker never performs no-op epoch bumps.
+func (cfg DriverConfig) SupportsAffinityRouting() bool {
+	if cfg.WireAPI == store.WireAPIOllamaChat {
+		return false
+	}
+	if strings.TrimSpace(cfg.Compat.SessionAffinityHeader) != "" {
+		return true
+	}
+	if cfg.Compat.InjectOpenCodeSessionHeader {
+		return true
+	}
+
+	promptCachingEnabled := cfg.PromptCaching == nil || *cfg.PromptCaching
+
+	switch cfg.WireAPI {
+	case store.WireAPIOpenAIResponses:
+		if cfg.Compat.CodexMode || cfg.ProviderType == store.ProviderTypeCodex {
+			return promptCachingEnabled
+		}
+		return promptCachingEnabled && !cfg.Compat.DisablePromptCacheRetention
+	case store.WireAPIOpenAIChat:
+		return cfg.ShouldSendOpenAIChatPromptCacheKey()
+	default:
+		return false
+	}
+}
+
+// ShouldSendOpenAIChatPromptCacheKey reports whether OpenAI Chat should emit
+// `prompt_cache_key` in the request JSON body under the current config.
+func (cfg DriverConfig) ShouldSendOpenAIChatPromptCacheKey() bool {
+	if cfg.PromptCaching != nil && !*cfg.PromptCaching {
+		return false
+	}
+	switch cfg.Compat.PromptCacheKeyMode {
+	case PromptCacheKeyModeDisabled:
+		return false
+	case PromptCacheKeyModeEnabled:
+		return true
+	default: // "" or PromptCacheKeyModeAuto
+		return isOfficialOpenAIEndpoint(cfg.BaseURL)
+	}
+}
+
+func isOfficialOpenAIEndpoint(rawBaseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawBaseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimRight(u.Hostname(), "."), "api.openai.com")
 }
 
 // Driver is the low-level protocol contract implemented by each of the 5 pure-Go

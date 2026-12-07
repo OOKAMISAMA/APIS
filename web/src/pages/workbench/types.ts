@@ -1,13 +1,16 @@
 import type {
   CommandExecutionDTO,
+  ContextBudgetDTO,
   LLMProviderDTO,
   MessageDTO,
   NodeDTO,
   NodeMetrics,
   NodeStatus,
   PendingApprovalDTO,
+  SessionCacheStatsDTO,
   SessionDTO,
   SessionNodeBinding,
+  SessionRollupStateDTO,
   TriggerType,
 } from "@/lib/api";
 import type { NodeAvailability, NodeColorToken, RiskLevel } from "@/lib/semantics";
@@ -112,6 +115,13 @@ export interface WorkbenchSessionItem {
   title: string;
   llmProviderId: string | null;
   autoModeUntil: string | null;
+  affinityEpoch: number;
+  affinityKey: string;
+  supportsAffinityRouting: boolean;
+  promptFrozen: boolean;
+  cacheStats: SessionCacheStatsDTO | null;
+  contextBudget: ContextBudgetDTO | null;
+  rollupState: SessionRollupStateDTO | null;
   createdAt: string;
   updatedAt: string;
   pendingApprovalsCount: number;

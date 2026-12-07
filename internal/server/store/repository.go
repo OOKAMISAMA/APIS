@@ -34,6 +34,11 @@ type SessionRepository interface {
 	GetByID(ctx context.Context, id string) (*Session, error)
 	List(ctx context.Context) ([]*Session, error)
 	Update(ctx context.Context, session *Session) error
+	FreezePromptSnapshot(ctx context.Context, id, snapshot, metaJSON string, updatedAt time.Time) error
+	UpdatePromptSnapshotMeta(ctx context.Context, id, metaJSON string, updatedAt time.Time) error
+	BumpAffinityEpoch(ctx context.Context, id, cacheStatsJSON string, updatedAt time.Time) (int, error)
+	UpdateCacheStats(ctx context.Context, id, cacheStatsJSON string, updatedAt time.Time) error
+	UpdateRollupState(ctx context.Context, params RollupStateUpdate) (int, error)
 	Delete(ctx context.Context, id string) error
 	AddNode(ctx context.Context, sn *SessionNode) error
 	RemoveNode(ctx context.Context, sessionID, nodeID string) error

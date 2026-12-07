@@ -13,6 +13,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -51,16 +52,31 @@ type SessionNodeItem struct {
 	AddedAt        time.Time            `json:"added_at"`
 }
 
+// SessionRollupState exposes non-destructive Rollup checkpoint observability for a session.
+type SessionRollupState struct {
+	AnchorMessageID string     `json:"anchor_message_id,omitempty"`
+	SummaryText     string     `json:"summary_text,omitempty"`
+	RollupCount     int        `json:"rollup_count"`
+	LastRollupAt    *time.Time `json:"last_rollup_at,omitempty"`
+}
+
 // SessionResponse is the HTTP representation of a troubleshooting session.
 type SessionResponse struct {
-	ID                    string            `json:"id"`
-	Title                 string            `json:"title"`
-	LLMProviderID         *string           `json:"llm_provider_id,omitempty"`
-	AutoModeUntil         *time.Time        `json:"auto_mode_until,omitempty"`
-	CreatedAt             time.Time         `json:"created_at"`
-	UpdatedAt             time.Time         `json:"updated_at"`
-	Nodes                 []SessionNodeItem `json:"nodes"`
-	PendingApprovalsCount int               `json:"pending_approvals_count"`
+	ID                      string                   `json:"id"`
+	Title                   string                   `json:"title"`
+	LLMProviderID           *string                  `json:"llm_provider_id,omitempty"`
+	AutoModeUntil           *time.Time               `json:"auto_mode_until,omitempty"`
+	AffinityEpoch           int                      `json:"affinity_epoch"`
+	AffinityKey             string                   `json:"affinity_key"`
+	SupportsAffinityRouting bool                     `json:"supports_affinity_routing"`
+	PromptFrozen            bool                     `json:"prompt_frozen"`
+	CacheStats              store.SessionCacheStats  `json:"cache_stats"`
+	ContextBudget           *providers.ContextBudget `json:"context_budget,omitempty"`
+	RollupState             *SessionRollupState      `json:"rollup_state,omitempty"`
+	CreatedAt               time.Time                `json:"created_at"`
+	UpdatedAt               time.Time                `json:"updated_at"`
+	Nodes                   []SessionNodeItem        `json:"nodes"`
+	PendingApprovalsCount   int                      `json:"pending_approvals_count"`
 }
 
 // MessageResponse is the HTTP representation of a persisted session message.
@@ -228,6 +244,18 @@ func (s *Server) buildSessionNodes(ctx context.Context, sessionID string) ([]Ses
 	return items, nil
 }
 
+func (s *Server) resolveSessionProvider(ctx context.Context, sess *store.Session) *store.LLMProvider {
+	if sess != nil && sess.LLMProviderID != nil && strings.TrimSpace(*sess.LLMProviderID) != "" {
+		if p, err := s.store.LLMProviders().GetByID(ctx, strings.TrimSpace(*sess.LLMProviderID)); err == nil && p != nil {
+			return p
+		}
+	}
+	if p, err := s.store.LLMProviders().GetDefault(ctx); err == nil && p != nil {
+		return p
+	}
+	return nil
+}
+
 func (s *Server) buildSessionResponse(ctx context.Context, sess *store.Session) (SessionResponse, error) {
 	nodes, err := s.buildSessionNodes(ctx, sess.ID)
 	if err != nil {
@@ -237,15 +265,44 @@ func (s *Server) buildSessionResponse(ctx context.Context, sess *store.Session) 
 	if s.orchestrator != nil {
 		pendingCount = len(s.orchestrator.ListPendingApprovals(sess.ID))
 	}
+
+	stats := store.ParseSessionCacheStats(sess.CacheStatsJSON)
+	prov := s.resolveSessionProvider(ctx, sess)
+	supportsAffinity := providers.SupportsAffinityRoutingForProvider(prov)
+
+	ctxWindow := 128_000
+	maxTokens := 0
+	if prov != nil {
+		cp := *prov
+		cp.ApplyDefaults()
+		extra, _ := providers.ParseExtraConfig(cp.ExtraConfigJSON)
+		ctxWindow = providers.ResolveContextWindow(cp.ProviderType, cp.ModelID, extra)
+		maxTokens = extra.MaxTokens
+	}
+	budget := providers.ComputeContextBudget(stats.LastContextTokens, ctxWindow, maxTokens, sess.RollupAnchorMessageID != "")
+	rollupState := &SessionRollupState{
+		AnchorMessageID: sess.RollupAnchorMessageID,
+		SummaryText:     sess.RollupSummaryText,
+		RollupCount:     stats.RollupCount,
+		LastRollupAt:    stats.LastRollupAt,
+	}
+
 	return SessionResponse{
-		ID:                    sess.ID,
-		Title:                 sess.Title,
-		LLMProviderID:         sess.LLMProviderID,
-		AutoModeUntil:         sess.AutoModeUntil,
-		CreatedAt:             sess.CreatedAt,
-		UpdatedAt:             sess.UpdatedAt,
-		Nodes:                 nodes,
-		PendingApprovalsCount: pendingCount,
+		ID:                      sess.ID,
+		Title:                   sess.Title,
+		LLMProviderID:           sess.LLMProviderID,
+		AutoModeUntil:           sess.AutoModeUntil,
+		AffinityEpoch:           sess.AffinityEpoch,
+		AffinityKey:             wire.DeriveAffinityKey(sess.ID, sess.AffinityEpoch, ai.AffinityMaxKeyRunes),
+		SupportsAffinityRouting: supportsAffinity,
+		PromptFrozen:            strings.TrimSpace(sess.SystemPromptSnapshot) != "",
+		CacheStats:              stats,
+		ContextBudget:           &budget,
+		RollupState:             rollupState,
+		CreatedAt:               sess.CreatedAt,
+		UpdatedAt:               sess.UpdatedAt,
+		Nodes:                   nodes,
+		PendingApprovalsCount:   pendingCount,
 	}, nil
 }
 
@@ -276,7 +333,7 @@ func dedupeNodeIDs(ids []string) []string {
 	return out
 }
 
-func (s *Server) writeSystemDividerMessage(ctx context.Context, sessionID, content string) error {
+func (s *Server) writeSystemDividerMessage(ctx context.Context, sessionID, content, blocksJSON string) error {
 	msgID, err := generateResourceID("msg")
 	if err != nil {
 		return fmt.Errorf("generate system message id: %w", err)
@@ -287,6 +344,7 @@ func (s *Server) writeSystemDividerMessage(ctx context.Context, sessionID, conte
 		Role:          store.RoleSystem,
 		Content:       content,
 		ToolCallsJSON: "[]",
+		BlocksJSON:    blocksJSON,
 		CreatedAt:     s.now(),
 	})
 }
@@ -518,6 +576,9 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "failed to update session")
 		return
 	}
+	if req.LLMProviderID != nil && s.orchestrator != nil {
+		s.orchestrator.ResetAffinityBreaker(id)
+	}
 
 	resp, err := s.buildSessionResponse(r.Context(), sess)
 	if err != nil {
@@ -606,6 +667,7 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 
 	newSet := make(map[string]struct{}, len(nodeIDs))
 	nodeNames := make(map[string]string, len(nodeIDs))
+	nodeObjs := make(map[string]*store.Node, len(nodeIDs))
 	for _, nid := range nodeIDs {
 		node, err := s.store.Nodes().GetByID(r.Context(), nid)
 		if err != nil {
@@ -618,6 +680,7 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 		}
 		newSet[nid] = struct{}{}
 		nodeNames[nid] = node.Name
+		nodeObjs[nid] = node
 	}
 
 	usedColors := make(map[string]bool)
@@ -629,7 +692,13 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 
 	now := s.now()
 	nextBindings := make([]*store.SessionNode, 0, len(nodeIDs))
-	var addedNames, removedNames []string
+	var (
+		addedNames   []string
+		removedNames []string
+		addedInfos   []ai.NodeContextInfo
+		removedPairs [][2]string
+		removedIDs   []string
+	)
 	for _, nid := range nodeIDs {
 		if prev, ok := existingMap[nid]; ok {
 			color := prev.ColorToken
@@ -650,6 +719,7 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 				AddedAt:    now,
 			})
 			addedNames = append(addedNames, nodeNames[nid])
+			addedInfos = append(addedInfos, ai.NodeContextFromStore(nodeObjs[nid]))
 		}
 	}
 	for _, prev := range existing {
@@ -659,6 +729,8 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 				name = node.Name
 			}
 			removedNames = append(removedNames, name)
+			removedPairs = append(removedPairs, [2]string{prev.NodeID, name})
+			removedIDs = append(removedIDs, prev.NodeID)
 		}
 	}
 
@@ -675,9 +747,16 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 		dividerParts = append(dividerParts, fmt.Sprintf("已将节点 %s 移出本次排障", strings.Join(removedNames, "、")))
 	}
 	if len(dividerParts) > 0 {
-		if err := s.writeSystemDividerMessage(r.Context(), id, "— "+strings.Join(dividerParts, "；")+" —"); err != nil {
+		blocksJSON := ""
+		if strings.TrimSpace(sess.SystemPromptSnapshot) != "" {
+			blocksJSON = ai.BuildScopeChangeDeltaBlocksJSON(addedInfos, removedPairs)
+		}
+		if err := s.writeSystemDividerMessage(r.Context(), id, "— "+strings.Join(dividerParts, "；")+" —", blocksJSON); err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "failed to record scope change message")
 			return
+		}
+		if strings.TrimSpace(sess.SystemPromptSnapshot) != "" {
+			_ = ai.SyncFrozenMetaNodeChanges(r.Context(), s.store, id, addedInfos, removedIDs, now)
 		}
 		sess.UpdatedAt = now
 		_ = s.store.Sessions().Update(r.Context(), sess)
@@ -746,6 +825,7 @@ func (s *Server) handleAddSessionNodes(w http.ResponseWriter, r *http.Request) {
 
 	var newIDs []string
 	nodeNames := make(map[string]string)
+	nodeObjs := make(map[string]*store.Node)
 	for _, nid := range toAdd {
 		if _, already := existingSet[nid]; already {
 			continue
@@ -761,6 +841,7 @@ func (s *Server) handleAddSessionNodes(w http.ResponseWriter, r *http.Request) {
 		}
 		newIDs = append(newIDs, nid)
 		nodeNames[nid] = node.Name
+		nodeObjs[nid] = node
 	}
 
 	if len(existing)+len(newIDs) > MaxSessionNodes {
@@ -770,6 +851,7 @@ func (s *Server) handleAddSessionNodes(w http.ResponseWriter, r *http.Request) {
 
 	now := s.now()
 	var addedNames []string
+	var addedInfos []ai.NodeContextInfo
 	for _, nid := range newIDs {
 		sn := &store.SessionNode{
 			SessionID:  id,
@@ -782,12 +864,20 @@ func (s *Server) handleAddSessionNodes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		addedNames = append(addedNames, nodeNames[nid])
+		addedInfos = append(addedInfos, ai.NodeContextFromStore(nodeObjs[nid]))
 	}
 
 	if len(addedNames) > 0 {
-		if err := s.writeSystemDividerMessage(r.Context(), id, fmt.Sprintf("— 已将节点 %s 加入本次排障 —", strings.Join(addedNames, "、"))); err != nil {
+		blocksJSON := ""
+		if strings.TrimSpace(sess.SystemPromptSnapshot) != "" {
+			blocksJSON = ai.BuildScopeChangeDeltaBlocksJSON(addedInfos, nil)
+		}
+		if err := s.writeSystemDividerMessage(r.Context(), id, fmt.Sprintf("— 已将节点 %s 加入本次排障 —", strings.Join(addedNames, "、")), blocksJSON); err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "failed to record scope change message")
 			return
+		}
+		if strings.TrimSpace(sess.SystemPromptSnapshot) != "" {
+			_ = ai.SyncFrozenMetaNodeChanges(r.Context(), s.store, id, addedInfos, nil, now)
 		}
 		sess.UpdatedAt = now
 		_ = s.store.Sessions().Update(r.Context(), sess)
@@ -837,9 +927,16 @@ func (s *Server) handleRemoveSessionNode(w http.ResponseWriter, r *http.Request)
 	}
 
 	now := s.now()
-	if err := s.writeSystemDividerMessage(r.Context(), id, fmt.Sprintf("— 已将节点 %s 移出本次排障 —", nodeName)); err != nil {
+	blocksJSON := ""
+	if strings.TrimSpace(sess.SystemPromptSnapshot) != "" {
+		blocksJSON = ai.BuildNodeRemovedDeltaBlocksJSON(nodeID, nodeName)
+	}
+	if err := s.writeSystemDividerMessage(r.Context(), id, fmt.Sprintf("— 已将节点 %s 移出本次排障 —", nodeName), blocksJSON); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to record scope change message")
 		return
+	}
+	if strings.TrimSpace(sess.SystemPromptSnapshot) != "" {
+		_ = ai.SyncFrozenMetaNodeChanges(r.Context(), s.store, id, nil, []string{nodeID}, now)
 	}
 	sess.UpdatedAt = now
 	_ = s.store.Sessions().Update(r.Context(), sess)
@@ -1281,6 +1378,190 @@ func (s *Server) handleSessionAutoMode(w http.ResponseWriter, r *http.Request) {
 		"session_id":      id,
 		"enabled":         false,
 		"auto_mode_until": nil,
+	})
+}
+
+func (s *Server) isAsyncSessionRunning(sessionID string) bool {
+	s.runsMu.Lock()
+	_, busy := s.sessionRuns[sessionID]
+	s.runsMu.Unlock()
+	if busy {
+		return true
+	}
+	if s.orchestrator != nil && s.orchestrator.IsSessionRunning(sessionID) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleRotateSessionAffinity(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeAPIError(w, http.StatusBadRequest, "session id is required")
+		return
+	}
+
+	if s.isAsyncSessionRunning(id) {
+		writeAPIError(w, http.StatusConflict, "会话正在运行中，请等待本轮结束或中止后再执行手动换路")
+		return
+	}
+
+	var (
+		newEpoch int
+		affKey   string
+		err      error
+	)
+
+	if s.orchestrator != nil {
+		newEpoch, affKey, err = s.orchestrator.RotateSessionAffinity(r.Context(), id, ai.EpochBumpReasonManualRotate)
+		if err != nil {
+			switch {
+			case errors.Is(err, ai.ErrSessionNotFound):
+				writeAPIError(w, http.StatusNotFound, "session not found")
+			case errors.Is(err, ai.ErrSessionBusy):
+				writeAPIError(w, http.StatusConflict, "会话正在运行中，请等待本轮结束或中止后再执行手动换路")
+			case errors.Is(err, ai.ErrAffinityNotSupported):
+				writeAPIError(w, http.StatusBadRequest, "当前直连模型渠道不使用亲和路由键，不支持手动换路")
+			default:
+				writeAPIError(w, http.StatusInternalServerError, "failed to rotate session affinity")
+			}
+			return
+		}
+		if s.ownsSSE {
+			supported := true
+			s.sse.PublishAIEvent(ai.Event{
+				Type:                    ai.EventSessionAffinityChanged,
+				SessionID:               id,
+				Timestamp:               s.now(),
+				AffinityEpoch:           &newEpoch,
+				AffinityKey:             affKey,
+				SupportsAffinityRouting: &supported,
+				Reason:                  ai.EpochBumpReasonManualRotate,
+			})
+		}
+	} else {
+		sess, loadErr := s.store.Sessions().GetByID(r.Context(), id)
+		if loadErr != nil {
+			if errors.Is(loadErr, store.ErrNotFound) {
+				writeAPIError(w, http.StatusNotFound, "session not found")
+				return
+			}
+			writeAPIError(w, http.StatusInternalServerError, "failed to load session")
+			return
+		}
+		prov := s.resolveSessionProvider(r.Context(), sess)
+		if !providers.SupportsAffinityRoutingForProvider(prov) {
+			writeAPIError(w, http.StatusBadRequest, "当前直连模型渠道不使用亲和路由键，不支持手动换路")
+			return
+		}
+		now := s.now()
+		stats := store.ParseSessionCacheStats(sess.CacheStatsJSON)
+		stats.LastEpochBumpReason = ai.EpochBumpReasonManualRotate
+		stats.LastEpochBumpedAt = &now
+		newEpoch, err = s.store.Sessions().BumpAffinityEpoch(r.Context(), id, store.MarshalSessionCacheStats(stats), now)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to rotate session affinity")
+			return
+		}
+		affKey = wire.DeriveAffinityKey(id, newEpoch, ai.AffinityMaxKeyRunes)
+		supported := true
+		s.sse.PublishAIEvent(ai.Event{
+			Type:                    ai.EventSessionAffinityChanged,
+			SessionID:               id,
+			Timestamp:               now,
+			AffinityEpoch:           &newEpoch,
+			AffinityKey:             affKey,
+			SupportsAffinityRouting: &supported,
+			Reason:                  ai.EpochBumpReasonManualRotate,
+			CacheStats:              &stats,
+		})
+	}
+
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"session_id":     id,
+		"affinity_epoch": newEpoch,
+		"affinity_key":   affKey,
+		"reason":         ai.EpochBumpReasonManualRotate,
+	})
+}
+
+func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeAPIError(w, http.StatusBadRequest, "session id is required")
+		return
+	}
+	if s.orchestrator == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "ai orchestrator is not configured")
+		return
+	}
+	if s.isAsyncSessionRunning(id) {
+		writeAPIError(w, http.StatusConflict, "会话正在运行中，请等待本轮结束或中止后再执行上下文压缩")
+		return
+	}
+
+	sess, err := s.store.Sessions().GetByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to load session")
+		return
+	}
+	if err := s.validateSessionProviderReady(r.Context(), sess); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	res, err := s.orchestrator.CompactSession(r.Context(), id, ai.RunOptions{
+		EventSink: s.turnEventSink(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, ai.ErrSessionNotFound):
+			writeAPIError(w, http.StatusNotFound, "session not found")
+		case errors.Is(err, ai.ErrSessionBusy):
+			writeAPIError(w, http.StatusConflict, "会话正在运行中，请等待本轮结束或中止后再执行上下文压缩")
+		case errors.Is(err, ai.ErrNoSafeRollupCut), errors.Is(err, ai.ErrRollupNotEligible):
+			writeAPIError(w, http.StatusBadRequest, "当前会话历史上下文不足或处于单个原子工具调用组内，暂无可安全压缩的归档切点")
+		case errors.Is(err, ai.ErrNoLLMClient):
+			writeAPIError(w, http.StatusBadRequest, "尚未配置可用的 LLM 模型，无法执行上下文归档压缩")
+		case errors.Is(err, oauth.ErrOAuthNotConnected):
+			writeAPIError(w, http.StatusBadRequest, msgCodexOAuthNotConnected)
+		default:
+			writeAPIError(w, http.StatusInternalServerError, "上下文压缩归档失败，请稍后重试")
+		}
+		return
+	}
+
+	updatedSess, err := s.store.Sessions().GetByID(r.Context(), id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load compacted session")
+		return
+	}
+	sessResp, err := s.buildSessionResponse(r.Context(), updatedSess)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to build session response")
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"session_id":              res.SessionID,
+		"anchor_message_id":       res.AnchorMessageID,
+		"summary_text":            res.SummaryText,
+		"archived_messages_count": res.ArchivedMessagesCount,
+		"kept_messages_count":     res.KeptMessagesCount,
+		"estimated_before_tokens": res.EstimatedBeforeTokens,
+		"estimated_after_tokens":  res.EstimatedAfterTokens,
+		"saved_tokens":            res.SavedTokens,
+		"rollup_count":            res.RollupCount,
+		"affinity_epoch":          res.AffinityEpoch,
+		"affinity_key":            res.AffinityKey,
+		"affinity_bumped":         res.AffinityBumped,
+		"cache_stats":             res.CacheStats,
+		"context_budget":          res.ContextBudget,
+		"session":                 sessResp,
 	})
 }
 

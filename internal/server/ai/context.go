@@ -2,18 +2,26 @@ package ai
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
+const promptSnapshotMetaVer = 1
+
 // NodeContextInfo combines persisted node metadata with live Hub connectivity
-// and heartbeat metrics for System Prompt injection.
+// and heartbeat metrics. Static fields go into frozen prefixes / persisted Deltas;
+// volatile fields (Status, Metrics) go strictly into L2 EphemeralTail.
 type NodeContextInfo struct {
 	ID             string
 	Name           string
@@ -26,6 +34,80 @@ type NodeContextInfo struct {
 	Tags           []string
 	NodeContext    string
 	Metrics        *protocol.HeartbeatPayload
+}
+
+// PromptSnapshotMeta tracks the hashes of GlobalContext and bound nodes already
+// synchronized into a session's frozen system_prompt_snapshot or appended Delta messages.
+type PromptSnapshotMeta struct {
+	Version           int               `json:"v"`
+	GlobalContextHash string            `json:"global_context_hash"`
+	KnownNodes        map[string]string `json:"known_nodes"` // node_id -> sha256(static node card)
+}
+
+// NormalizePromptText normalizes CRLF/CR line endings to LF and trims outer whitespace
+// so prompt snapshots and SHA-256 fingerprints are byte-identical across platforms.
+func NormalizePromptText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.TrimSpace(s)
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// ParsePromptSnapshotMeta decodes sessions.prompt_snapshot_meta_json tolerantly.
+func ParsePromptSnapshotMeta(raw string) PromptSnapshotMeta {
+	meta := PromptSnapshotMeta{
+		Version:    promptSnapshotMetaVer,
+		KnownNodes: make(map[string]string),
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return meta
+	}
+	if err := json.Unmarshal([]byte(trimmed), &meta); err != nil {
+		return PromptSnapshotMeta{
+			Version:    promptSnapshotMetaVer,
+			KnownNodes: make(map[string]string),
+		}
+	}
+	if meta.Version <= 0 {
+		meta.Version = promptSnapshotMetaVer
+	}
+	if meta.KnownNodes == nil {
+		meta.KnownNodes = make(map[string]string)
+	}
+	return meta
+}
+
+// MarshalPromptSnapshotMeta encodes meta into deterministic JSON.
+func MarshalPromptSnapshotMeta(meta PromptSnapshotMeta) string {
+	if meta.Version <= 0 {
+		meta.Version = promptSnapshotMetaVer
+	}
+	if meta.KnownNodes == nil {
+		meta.KnownNodes = make(map[string]string)
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+// BuildPromptSnapshotMeta computes the baseline snapshot metadata for (globalContext, nodes).
+func BuildPromptSnapshotMeta(globalContext string, nodes []NodeContextInfo) PromptSnapshotMeta {
+	meta := PromptSnapshotMeta{
+		Version:           promptSnapshotMetaVer,
+		GlobalContextHash: sha256Hex(NormalizePromptText(globalContext)),
+		KnownNodes:        make(map[string]string, len(nodes)),
+	}
+	for _, n := range nodes {
+		meta.KnownNodes[n.ID] = sha256Hex(FormatNodeStaticCard(n))
+	}
+	return meta
 }
 
 // LoadGlobalContext reads and decodes store.SettingKeyGlobalContext.
@@ -51,7 +133,7 @@ func decodeGlobalContextJSON(raw string) string {
 	}
 	var asString string
 	if err := json.Unmarshal([]byte(trimmed), &asString); err == nil {
-		return strings.TrimSpace(asString)
+		return NormalizePromptText(asString)
 	}
 	var asObj struct {
 		Content       string `json:"content"`
@@ -61,18 +143,59 @@ func decodeGlobalContextJSON(raw string) string {
 	if err := json.Unmarshal([]byte(trimmed), &asObj); err == nil {
 		switch {
 		case strings.TrimSpace(asObj.Content) != "":
-			return strings.TrimSpace(asObj.Content)
+			return NormalizePromptText(asObj.Content)
 		case strings.TrimSpace(asObj.GlobalContext) != "":
-			return strings.TrimSpace(asObj.GlobalContext)
+			return NormalizePromptText(asObj.GlobalContext)
 		case strings.TrimSpace(asObj.Text) != "":
-			return strings.TrimSpace(asObj.Text)
+			return NormalizePromptText(asObj.Text)
 		}
 	}
-	return trimmed
+	return NormalizePromptText(trimmed)
 }
 
-// LoadSessionNodeContexts loads all nodes bound to sessionID and overlays live
-// Hub state (status, relay topology, metrics) when available.
+// NodeContextFromStore converts a persisted store.Node into a NodeContextInfo with
+// sorted Tags and normalized NodeContext (without live Hub overlay).
+func NodeContextFromStore(node *store.Node) NodeContextInfo {
+	if node == nil {
+		return NodeContextInfo{}
+	}
+	info := NodeContextInfo{
+		ID:          node.ID,
+		Name:        node.Name,
+		Status:      node.Status,
+		ConnectMode: node.ConnectMode,
+		InternalIP:  node.InternalIP,
+		PublicIP:    node.PublicIP,
+		OSInfo:      node.OSInfo,
+		NodeContext: truncateRunes(NormalizePromptText(node.NodeContext), MaxNodeContextRunes),
+	}
+	if node.ViaRelayNodeID != nil {
+		info.ViaRelayNodeID = *node.ViaRelayNodeID
+	}
+	if strings.TrimSpace(node.TagsJSON) != "" {
+		var tags []string
+		if json.Unmarshal([]byte(node.TagsJSON), &tags) == nil && len(tags) > 0 {
+			sorted := make([]string, 0, len(tags))
+			for _, t := range tags {
+				if trimmed := strings.TrimSpace(t); trimmed != "" {
+					sorted = append(sorted, trimmed)
+				}
+			}
+			slices.Sort(sorted)
+			info.Tags = sorted
+		}
+	}
+	if strings.TrimSpace(node.MetricsJSON) != "" && strings.TrimSpace(node.MetricsJSON) != "{}" {
+		var metrics protocol.HeartbeatPayload
+		if json.Unmarshal([]byte(node.MetricsJSON), &metrics) == nil {
+			info.Metrics = &metrics
+		}
+	}
+	return info
+}
+
+// LoadSessionNodeContexts loads all nodes bound to sessionID (in deterministic
+// added_at ASC, node_id ASC order) and overlays live Hub state when available.
 func LoadSessionNodeContexts(
 	ctx context.Context,
 	st store.Store,
@@ -100,34 +223,10 @@ func LoadSessionNodeContexts(
 			return nil, fmt.Errorf("get node %q: %w", sn.NodeID, err)
 		}
 
-		info := NodeContextInfo{
-			ID:          node.ID,
-			Name:        node.Name,
-			Status:      node.Status,
-			ConnectMode: node.ConnectMode,
-			InternalIP:  node.InternalIP,
-			PublicIP:    node.PublicIP,
-			OSInfo:      node.OSInfo,
-			NodeContext: truncateRunes(strings.TrimSpace(node.NodeContext), MaxNodeContextRunes),
-		}
-		if node.ViaRelayNodeID != nil {
-			info.ViaRelayNodeID = *node.ViaRelayNodeID
-		}
-		if strings.TrimSpace(node.TagsJSON) != "" {
-			var tags []string
-			if json.Unmarshal([]byte(node.TagsJSON), &tags) == nil {
-				info.Tags = tags
-			}
-		}
-		if strings.TrimSpace(node.MetricsJSON) != "" && strings.TrimSpace(node.MetricsJSON) != "{}" {
-			var metrics protocol.HeartbeatPayload
-			if json.Unmarshal([]byte(node.MetricsJSON), &metrics) == nil {
-				info.Metrics = &metrics
-			}
-		}
+		info := NodeContextFromStore(node)
 
-		// Overlay live Hub state when available so mid-session offline/relay_lost
-		// transitions are visible immediately to the LLM.
+		// Overlay live Hub state for volatile telemetry/status (used in L2 EphemeralTail,
+		// NEVER included in frozen L0 static SystemPrompt).
 		if disp != nil {
 			if live, ok := disp.GetNodeState(node.ID); ok {
 				info.Status = live.Status
@@ -148,27 +247,60 @@ func LoadSessionNodeContexts(
 	return out, nil
 }
 
-// BuildSystemPrompt constructs the deterministic System Prompt injected into the
-// LLM at the start of every reasoning step, combining safety/non-interactive
-// instructions, Global Context, and all scoped Node Contexts.
-func BuildSystemPrompt(globalContext string, nodes []NodeContextInfo) string {
+// FormatNodeStaticCard renders the deterministic, strictly static metadata card for a
+// single node. It NEVER includes Status, heartbeat Metrics, or timestamps.
+func FormatNodeStaticCard(n NodeContextInfo) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "- node_id: `%s` | 名称: %s", n.ID, fallbackText(n.Name, n.ID))
+	if n.ConnectMode != "" {
+		fmt.Fprintf(&b, " | 接入方式: %s", n.ConnectMode)
+	}
+	if n.ViaRelayNodeID != "" {
+		fmt.Fprintf(&b, " (经由中继: %s)", n.ViaRelayNodeID)
+	}
+	if n.OSInfo != "" {
+		fmt.Fprintf(&b, " | OS: %s", strings.TrimSpace(n.OSInfo))
+	}
+	if n.InternalIP != "" {
+		fmt.Fprintf(&b, " | 内网IP: %s", strings.TrimSpace(n.InternalIP))
+	}
+	if n.PublicIP != "" {
+		fmt.Fprintf(&b, " | 公网IP: %s", strings.TrimSpace(n.PublicIP))
+	}
+	if len(n.Tags) > 0 {
+		tagsCopy := make([]string, len(n.Tags))
+		copy(tagsCopy, n.Tags)
+		slices.Sort(tagsCopy)
+		fmt.Fprintf(&b, " | 标签: [%s]", strings.Join(tagsCopy, ", "))
+	}
+	if nc := NormalizePromptText(n.NodeContext); nc != "" {
+		fmt.Fprintf(&b, "\n  环境备忘 (Node Context):\n  %s", indentLines(nc, "  "))
+	}
+	return b.String()
+}
+
+// BuildStaticSystemPrompt constructs the byte-stable L0 frozen System Prompt combining
+// static safety instructions, normalized Global Context, and initial scoped node static
+// baselines. It strictly forbids Status, heartbeat Metrics, and timestamps so upstream
+// Prompt Cache remains 100% intact across heartbeats and multi-step ReAct turns.
+func BuildStaticSystemPrompt(globalContext string, nodes []NodeContextInfo) string {
 	var b strings.Builder
 
 	b.WriteString(`你是 APIS（轻量化 AI 交互式运维排障平台）的中心端运维排障专家。
 请严格遵守以下执行约束：
-1. 只能针对“当前会话作用域节点”列表中的 node_id 调用 execute_command 工具，严禁臆造或调用作用域之外的节点。
+1. 只能针对“当前会话作用域节点”列表（含后续系统作用域增量更新）中的 node_id 调用 execute_command 工具，严禁臆造或调用作用域之外的节点。
 2. 所有命令必须是非交互式单行 Linux 命令（例如使用 top -bn1、tail -n 100、ping -c 4，严禁运行 vim、less、top、tail -f 等阻塞交互命令）。
 3. 排查多台机器时，可以在同一轮推理中并发发起多个 execute_command 工具调用以提高排查效率。
 4. 中心端安全风控网关会对命令进行确定性分级（L1 只读自动放行、L2 变更需人工审批、L3 毁灭性红线强制二次确认）。如果某条命令被用户拒绝，请认真阅读拒绝理由并调整排查或修复方案。
 5. 如果命令返回 CONNECTION_LOST（节点在执行期间断联），无法确认命令是否已生效，切勿盲目重复执行非幂等写操作。
 6. 优先汇总多机证据给出清晰的根因分析与分步修复建议。`)
 
-	if gc := strings.TrimSpace(globalContext); gc != "" {
+	if gc := NormalizePromptText(globalContext); gc != "" {
 		b.WriteString("\n\n## 全局运维偏好 (Global Context)\n")
 		b.WriteString(gc)
 	}
 
-	b.WriteString("\n\n## 当前会话作用域节点 (Session Nodes)\n")
+	b.WriteString("\n\n## 初始会话作用域节点基线 (Session Nodes)\n")
 	if len(nodes) == 0 {
 		b.WriteString("当前会话尚未绑定任何节点，请提示用户先在工作台添加节点。")
 		return b.String()
@@ -178,35 +310,165 @@ func BuildSystemPrompt(globalContext string, nodes []NodeContextInfo) string {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "- node_id: `%s` | 名称: %s | 状态: %s", n.ID, fallbackText(n.Name, n.ID), fallbackText(string(n.Status), string(store.NodeStatusOffline)))
-		if n.ConnectMode != "" {
-			fmt.Fprintf(&b, " | 接入方式: %s", n.ConnectMode)
-		}
-		if n.ViaRelayNodeID != "" {
-			fmt.Fprintf(&b, " (经由中继: %s)", n.ViaRelayNodeID)
-		}
-		if n.OSInfo != "" {
-			fmt.Fprintf(&b, " | OS: %s", n.OSInfo)
-		}
-		if n.InternalIP != "" {
-			fmt.Fprintf(&b, " | 内网IP: %s", n.InternalIP)
-		}
-		if n.PublicIP != "" {
-			fmt.Fprintf(&b, " | 公网IP: %s", n.PublicIP)
-		}
-		if len(n.Tags) > 0 {
-			fmt.Fprintf(&b, " | 标签: [%s]", strings.Join(n.Tags, ", "))
-		}
-		if n.Metrics != nil {
-			fmt.Fprintf(&b, " | 实时指标: CPU %.1f%%, MEM %.1f%%, DISK %.1f%%, Load1m %.2f",
-				n.Metrics.CPUPct, n.Metrics.MemPct, n.Metrics.DiskPct, n.Metrics.Load1m)
-		}
-		if n.NodeContext != "" {
-			fmt.Fprintf(&b, "\n  环境备忘 (Node Context):\n  %s", indentLines(n.NodeContext, "  "))
-		}
+		b.WriteString(FormatNodeStaticCard(n))
 	}
 
 	return b.String()
+}
+
+// BuildSystemPrompt is an alias for BuildStaticSystemPrompt retained for caller compatibility.
+func BuildSystemPrompt(globalContext string, nodes []NodeContextInfo) string {
+	return BuildStaticSystemPrompt(globalContext, nodes)
+}
+
+// BuildEphemeralNodeTelemetry builds the L2 transient real-time node telemetry block
+// attached ONLY on new user prompt turns (never persisted, never placed before cache breakpoints).
+func BuildEphemeralNodeTelemetry(nodes []NodeContextInfo) string {
+	if len(nodes) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("<live_node_telemetry>\n")
+	for i, n := range nodes {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		status := fallbackText(string(n.Status), string(store.NodeStatusOffline))
+		fmt.Fprintf(&b, "- node_id: `%s` | 名称: %s | 实时状态: %s", n.ID, fallbackText(n.Name, n.ID), status)
+		if n.Status == store.NodeStatusRelayLost && n.ViaRelayNodeID != "" {
+			fmt.Fprintf(&b, " (上游中继 %s 离线)", n.ViaRelayNodeID)
+		}
+		if n.Metrics != nil {
+			fmt.Fprintf(&b, " | CPU %.1f%%, MEM %.1f%%, DISK %.1f%%, Load1m %.2f",
+				n.Metrics.CPUPct, n.Metrics.MemPct, n.Metrics.DiskPct, n.Metrics.Load1m)
+		}
+	}
+	b.WriteString("\n</live_node_telemetry>")
+	return b.String()
+}
+
+// BuildEphemeralTopologyAlert detects critical node status transitions (e.g. online -> offline/relay_lost
+// or recovery) during consecutive ReAct tool steps and returns a minimal transient alert block
+// only when a status transition actually occurred. Routine metric jitter produces an empty string.
+func BuildEphemeralTopologyAlert(
+	nodes []NodeContextInfo,
+	prevStatuses map[string]store.NodeStatus,
+) (string, map[string]store.NodeStatus) {
+	next := make(map[string]store.NodeStatus, len(nodes))
+	var alerts []string
+	for _, n := range nodes {
+		cur := n.Status
+		if cur == "" {
+			cur = store.NodeStatusOffline
+		}
+		next[n.ID] = cur
+		if prevStatuses == nil {
+			continue
+		}
+		prev, existed := prevStatuses[n.ID]
+		if !existed || prev == cur {
+			continue
+		}
+		line := fmt.Sprintf("- node_id `%s` (%s) 状态变化: %s -> %s", n.ID, fallbackText(n.Name, n.ID), prev, cur)
+		if cur == store.NodeStatusRelayLost && n.ViaRelayNodeID != "" {
+			line += fmt.Sprintf(" (上游中继 %s 离线)", n.ViaRelayNodeID)
+		}
+		alerts = append(alerts, line)
+	}
+	if len(alerts) == 0 {
+		return "", next
+	}
+	return "<live_node_alert>\n" + strings.Join(alerts, "\n") + "\n</live_node_alert>", next
+}
+
+// BuildNodeAddedDeltaBlocksJSON creates the structured blocks_json payload for a single
+// mid-session node-added system message (UI renders concise Content, LLM consumes BlocksJSON).
+func BuildNodeAddedDeltaBlocksJSON(node NodeContextInfo) string {
+	text := "[作用域节点新增]\n以下节点已加入当前排障会话，现可对其调用 execute_command：\n" + FormatNodeStaticCard(node)
+	raw, err := marshalMessageBlocks([]wire.ContentBlock{
+		{Type: wire.BlockTypeText, Text: text},
+	}, nil)
+	if err != nil {
+		return ""
+	}
+	return raw
+}
+
+// BuildNodeRemovedDeltaBlocksJSON creates the structured blocks_json payload for a single
+// mid-session node-removed system message (UI renders concise Content, LLM consumes BlocksJSON).
+func BuildNodeRemovedDeltaBlocksJSON(nodeID, nodeName string) string {
+	label := fallbackText(nodeName, nodeID)
+	text := fmt.Sprintf("[作用域节点移出]\n节点 `%s`（%s）已从当前排障会话移出，后续严禁再对其调用 execute_command。", nodeID, label)
+	raw, err := marshalMessageBlocks([]wire.ContentBlock{
+		{Type: wire.BlockTypeText, Text: text},
+	}, nil)
+	if err != nil {
+		return ""
+	}
+	return raw
+}
+
+// BuildScopeChangeDeltaBlocksJSON creates a single structured blocks_json payload covering
+// one or more added/removed nodes for mid-session scope updates (eliminating double writes).
+func BuildScopeChangeDeltaBlocksJSON(added []NodeContextInfo, removed [][2]string) string {
+	var parts []string
+	if len(added) > 0 {
+		var cards []string
+		for _, n := range added {
+			cards = append(cards, FormatNodeStaticCard(n))
+		}
+		parts = append(parts, "[作用域节点新增]\n以下节点已加入当前排障会话，现可对其调用 execute_command：\n"+strings.Join(cards, "\n"))
+	}
+	if len(removed) > 0 {
+		var lines []string
+		for _, pair := range removed {
+			label := fallbackText(pair[1], pair[0])
+			lines = append(lines, fmt.Sprintf("- 节点 `%s`（%s）已移出作用域，后续严禁再对其调用 execute_command。", pair[0], label))
+		}
+		parts = append(parts, "[作用域节点移出]\n"+strings.Join(lines, "\n"))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	raw, err := marshalMessageBlocks([]wire.ContentBlock{
+		{Type: wire.BlockTypeText, Text: strings.Join(parts, "\n\n")},
+	}, nil)
+	if err != nil {
+		return ""
+	}
+	return raw
+}
+
+// SyncFrozenMetaNodeChanges updates sessions.prompt_snapshot_meta_json in-place when
+// nodes are added or removed via the REST API on an already-frozen session, ensuring
+// Orchestrator's preparePromptState never writes a duplicate second system Delta message.
+func SyncFrozenMetaNodeChanges(
+	ctx context.Context,
+	st store.Store,
+	sessionID string,
+	added []NodeContextInfo,
+	removedNodeIDs []string,
+	now time.Time,
+) error {
+	if st == nil || sessionID == "" {
+		return nil
+	}
+	sess, err := st.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(sess.SystemPromptSnapshot) == "" {
+		// Session has not frozen its initial prefix yet; first inference will capture final nodes.
+		return nil
+	}
+	meta := ParsePromptSnapshotMeta(sess.PromptSnapshotMetaJSON)
+	for _, n := range added {
+		meta.KnownNodes[n.ID] = sha256Hex(FormatNodeStaticCard(n))
+	}
+	for _, id := range removedNodeIDs {
+		delete(meta.KnownNodes, id)
+	}
+	return st.Sessions().UpdatePromptSnapshotMeta(ctx, sessionID, MarshalPromptSnapshotMeta(meta), now)
 }
 
 func fallbackText(s, def string) string {

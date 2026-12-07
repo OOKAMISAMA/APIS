@@ -22,10 +22,12 @@ import {
   api,
   APIError,
   type AuthType,
+  type CacheTTLOption,
   type CreateLLMProviderRequest,
   type LLMConnectionTestResult,
   type LLMProviderDTO,
   type ModelSource,
+  type PromptCacheKeyMode,
   type ProviderCatalogDTO,
   type ProviderExtraConfig,
   type ProviderType,
@@ -78,6 +80,24 @@ interface FormErrors {
   max_tokens?: string;
   thinking_budget?: string;
   num_ctx?: string;
+  context_window?: string;
+  session_affinity_header?: string;
+}
+
+const RESERVED_AFFINITY_HEADERS = new Set([
+  "authorization",
+  "x-api-key",
+  "host",
+  "content-type",
+  "content-length",
+  "connection",
+  "cookie",
+  "transfer-encoding",
+  "chatgpt-account-id",
+]);
+
+function isValidHeaderName(name: string): boolean {
+  return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name);
 }
 
 const EMPTY_OAUTH_STATE: CodexOAuthState = {
@@ -148,6 +168,12 @@ export function LLMProviderModal({
   const [promptCaching, setPromptCaching] = useState<boolean | undefined>(
     undefined
   );
+  const [cacheTTL, setCacheTTL] = useState<CacheTTLOption | "">("");
+  const [promptCacheKeyMode, setPromptCacheKeyMode] = useState<
+    PromptCacheKeyMode | ""
+  >("");
+  const [sessionAffinityHeader, setSessionAffinityHeader] = useState("");
+  const [contextWindow, setContextWindow] = useState("");
   const [reasoningSummary, setReasoningSummary] = useState<
     ReasoningSummaryLevel | ""
   >("");
@@ -217,6 +243,16 @@ export function LLMProviderModal({
     setNumCtx(cfg?.num_ctx && cfg.num_ctx > 0 ? String(cfg.num_ctx) : "");
     setPromptCaching(
       typeof cfg?.prompt_caching === "boolean" ? cfg.prompt_caching : undefined
+    );
+    setCacheTTL((cfg?.cache_ttl as CacheTTLOption | "") || "");
+    setPromptCacheKeyMode(
+      (cfg?.prompt_cache_key_mode as PromptCacheKeyMode | "") || ""
+    );
+    setSessionAffinityHeader(cfg?.session_affinity_header || "");
+    setContextWindow(
+      cfg?.context_window && cfg.context_window > 0
+        ? String(cfg.context_window)
+        : ""
     );
     setReasoningSummary(
       (cfg?.reasoning_summary as ReasoningSummaryLevel | "") || ""
@@ -556,6 +592,28 @@ export function LLMProviderModal({
     if (!parsedNumCtx.valid) {
       extraErrors.num_ctx = "Num Ctx 必须为非负整数";
     }
+    const parsedContextWindow = parseOptionalNonNegInt(contextWindow);
+    if (!parsedContextWindow.valid) {
+      extraErrors.context_window = "上下文窗口必须为非负整数";
+    } else if (
+      parsedContextWindow.value !== undefined &&
+      parsedContextWindow.value > 0 &&
+      parsedContextWindow.value < 1024
+    ) {
+      extraErrors.context_window = "上下文窗口至少为 1024 Token（留空则自动推断）";
+    }
+    const trimmedAffinityHeader = sessionAffinityHeader.trim();
+    if (trimmedAffinityHeader) {
+      if (!isValidHeaderName(trimmedAffinityHeader)) {
+        extraErrors.session_affinity_header =
+          "请求头名称只能包含合法 HTTP Header Token 字符（如 x-session-affinity）";
+      } else if (
+        RESERVED_AFFINITY_HEADERS.has(trimmedAffinityHeader.toLowerCase())
+      ) {
+        extraErrors.session_affinity_header =
+          "禁止覆盖保留 HTTP 请求头（如 Authorization / Host / Content-Type）";
+      }
+    }
 
     if (Object.keys(extraErrors).length > 0) {
       return { ok: false, extraErrors };
@@ -576,6 +634,18 @@ export function LLMProviderModal({
     }
     if (typeof promptCaching === "boolean") {
       cfg.prompt_caching = promptCaching;
+    }
+    if (cacheTTL) {
+      cfg.cache_ttl = cacheTTL;
+    }
+    if (promptCacheKeyMode) {
+      cfg.prompt_cache_key_mode = promptCacheKeyMode;
+    }
+    if (trimmedAffinityHeader) {
+      cfg.session_affinity_header = trimmedAffinityHeader;
+    }
+    if (parsedContextWindow.value && parsedContextWindow.value > 0) {
+      cfg.context_window = parsedContextWindow.value;
     }
     if (reasoningSummary) {
       cfg.reasoning_summary = reasoningSummary;
@@ -658,6 +728,11 @@ export function LLMProviderModal({
     providerType === "openai" ||
     wireApi === "anthropic_messages" ||
     wireApi === "openai_responses";
+  const showCacheTTL =
+    providerType === "claude" || wireApi === "anthropic_messages";
+  const showPromptCacheKeyMode = wireApi === "openai_chat";
+  const showAffinityHeader =
+    providerType !== "ollama_pro" && wireApi !== "ollama_chat";
   const showReasoningSummary =
     wireApi === "openai_responses" || providerType === "codex";
 
@@ -872,6 +947,12 @@ export function LLMProviderModal({
   if (maxTokens.trim()) advancedSummaryChips.push(`max:${maxTokens.trim()}`);
   if (showNumCtx && numCtx.trim())
     advancedSummaryChips.push(`ctx:${numCtx.trim()}`);
+  if (showCacheTTL && cacheTTL)
+    advancedSummaryChips.push(`ttl:${cacheTTL}`);
+  if (showPromptCacheKeyMode && promptCacheKeyMode)
+    advancedSummaryChips.push(`cache_key:${promptCacheKeyMode}`);
+  if (contextWindow.trim())
+    advancedSummaryChips.push(`win:${contextWindow.trim()}`);
 
   return (
     <div
@@ -1606,6 +1687,143 @@ export function LLMProviderModal({
                       />
                     </label>
                   )}
+
+                  {/* Cache Affinity & Context Budget Controls */}
+                  <div className="grid grid-cols-1 gap-3 border-t border-border/60 pt-3 sm:grid-cols-2">
+                    {showCacheTTL && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="llm-cache-ttl"
+                          className="block text-xs font-medium text-foreground"
+                        >
+                          Anthropic 缓存 TTL（cache_ttl）
+                        </label>
+                        <select
+                          id="llm-cache-ttl"
+                          value={cacheTTL}
+                          disabled={saving}
+                          onChange={(e) =>
+                            setCacheTTL(e.target.value as CacheTTLOption | "")
+                          }
+                          data-testid="llm-select-cache-ttl"
+                          className="min-h-[44px] w-full rounded-lg border border-input bg-background px-2.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]"
+                        >
+                          <option value="">默认（5m 标准缓存）</option>
+                          <option value="5m">5m（标准 5 分钟）</option>
+                          <option value="1h">1h（长效 1 小时，2× 写入计费）</option>
+                        </select>
+                        <p className="text-[11px] text-muted-foreground">
+                          长排障会话可选 1h，注意 Anthropic 1h 缓存写入单价高于 5m
+                        </p>
+                      </div>
+                    )}
+
+                    {showPromptCacheKeyMode && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="llm-prompt-cache-key-mode"
+                          className="block text-xs font-medium text-foreground"
+                        >
+                          OpenAI 亲和键模式（prompt_cache_key_mode）
+                        </label>
+                        <select
+                          id="llm-prompt-cache-key-mode"
+                          value={promptCacheKeyMode}
+                          disabled={saving}
+                          onChange={(e) =>
+                            setPromptCacheKeyMode(
+                              e.target.value as PromptCacheKeyMode | ""
+                            )
+                          }
+                          data-testid="llm-select-prompt-cache-key-mode"
+                          className="min-h-[44px] w-full rounded-lg border border-input bg-background px-2.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]"
+                        >
+                          <option value="">auto（默认，仅官方 api.openai.com 发送）</option>
+                          <option value="auto">auto（仅官方域名发送，防老中转 400）</option>
+                          <option value="enabled">enabled（强制发送 prompt_cache_key）</option>
+                          <option value="disabled">disabled（禁用）</option>
+                        </select>
+                      </div>
+                    )}
+
+                    {showAffinityHeader && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="llm-session-affinity-header"
+                          className="block text-xs font-medium text-foreground"
+                        >
+                          自定义亲和请求头（session_affinity_header）
+                        </label>
+                        <input
+                          id="llm-session-affinity-header"
+                          type="text"
+                          value={sessionAffinityHeader}
+                          onChange={(e) => {
+                            setSessionAffinityHeader(e.target.value);
+                            if (errors.session_affinity_header)
+                              setErrors((p) => ({
+                                ...p,
+                                session_affinity_header: undefined,
+                              }));
+                          }}
+                          placeholder="留空默认（如 x-session-affinity）"
+                          data-testid="llm-input-session-affinity-header"
+                          className={cn(
+                            "min-h-[44px] w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]",
+                            errors.session_affinity_header
+                              ? "border-rose-500"
+                              : "border-input"
+                          )}
+                        />
+                        {errors.session_affinity_header ? (
+                          <p className="text-xs text-rose-400">
+                            {errors.session_affinity_header}
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-muted-foreground">
+                            面向兼容聚合网关时，写入会话亲和键以提升上游路由命中
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="llm-context-window"
+                        className="block text-xs font-medium text-foreground"
+                      >
+                        上下文窗口上限（context_window）
+                      </label>
+                      <input
+                        id="llm-context-window"
+                        type="number"
+                        min={0}
+                        step={4096}
+                        value={contextWindow}
+                        onChange={(e) => {
+                          setContextWindow(e.target.value);
+                          if (errors.context_window)
+                            setErrors((p) => ({
+                              ...p,
+                              context_window: undefined,
+                            }));
+                        }}
+                        placeholder="留空按模型自动推断（如 128000）"
+                        data-testid="llm-input-context-window"
+                        className={cn(
+                          "min-h-[44px] w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]",
+                          errors.context_window
+                            ? "border-rose-500"
+                            : "border-input"
+                        )}
+                      />
+                      {errors.context_window && (
+                        <p className="text-xs text-rose-400">
+                          {errors.context_window}
+                        </p>
+                      )}
+                    </div>
+                  </div>
 
                   {/* Temperature & Max Tool Steps */}
                   <div className="grid grid-cols-1 gap-4 border-t border-border/60 pt-3 sm:grid-cols-2">

@@ -33,13 +33,14 @@ const (
 
 // SettingsOverviewResponse is returned by GET /api/v1/settings.
 type SettingsOverviewResponse struct {
-	GlobalContext     string           `json:"global_context"`
-	L1CustomWhitelist []string         `json:"l1_custom_whitelist"`
-	DisabledBuiltins  []string         `json:"disabled_builtins"`
-	BuiltinL1Rules    []guard.RuleMeta `json:"builtin_l1_rules"`
-	BuiltinL3Rules    []guard.RuleMeta `json:"builtin_l3_rules"`
-	LLMProvidersCount int              `json:"llm_providers_count"`
-	HasLLMProvider    bool             `json:"has_llm_provider"`
+	GlobalContext               string           `json:"global_context"`
+	L1CustomWhitelist           []string         `json:"l1_custom_whitelist"`
+	DisabledBuiltins            []string         `json:"disabled_builtins"`
+	BuiltinL1Rules              []guard.RuleMeta `json:"builtin_l1_rules"`
+	BuiltinL3Rules              []guard.RuleMeta `json:"builtin_l3_rules"`
+	LLMProvidersCount           int              `json:"llm_providers_count"`
+	HasLLMProvider              bool             `json:"has_llm_provider"`
+	ApprovalCacheWarmingEnabled bool             `json:"approval_cache_warming_enabled"`
 }
 
 // LLMProviderResponse is the strictly redacted HTTP representation of an LLMProvider.
@@ -77,6 +78,10 @@ type CodexOAuthExchangeResponse struct {
 
 type putGlobalContextRequest struct {
 	GlobalContext string `json:"global_context"`
+}
+
+type putSettingsRequest struct {
+	ApprovalCacheWarmingEnabled *bool `json:"approval_cache_warming_enabled"`
 }
 
 type putSecurityPolicyRequest struct {
@@ -200,14 +205,55 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		l3Rules = []guard.RuleMeta{}
 	}
 
+	warmingEnabled := ai.IsApprovalCacheWarmingEnabled(r.Context(), s.store)
+
 	writeAPIJSON(w, http.StatusOK, SettingsOverviewResponse{
-		GlobalContext:     globalCtx,
-		L1CustomWhitelist: guardCfg.CustomWhitelist,
-		DisabledBuiltins:  guardCfg.DisabledBuiltin,
-		BuiltinL1Rules:    l1Rules,
-		BuiltinL3Rules:    l3Rules,
-		LLMProvidersCount: len(providerList),
-		HasLLMProvider:    len(providerList) > 0,
+		GlobalContext:               globalCtx,
+		L1CustomWhitelist:           guardCfg.CustomWhitelist,
+		DisabledBuiltins:            guardCfg.DisabledBuiltin,
+		BuiltinL1Rules:              l1Rules,
+		BuiltinL3Rules:              l3Rules,
+		LLMProvidersCount:           len(providerList),
+		HasLLMProvider:              len(providerList) > 0,
+		ApprovalCacheWarmingEnabled: warmingEnabled,
+	})
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRegisterBodyBytes))
+	dec.DisallowUnknownFields()
+
+	var req putSettingsRequest
+	if err := dec.Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid settings payload (only whitelisted fields are permitted)")
+		return
+	}
+	if req.ApprovalCacheWarmingEnabled == nil {
+		writeAPIError(w, http.StatusBadRequest, "approval_cache_warming_enabled boolean is required")
+		return
+	}
+
+	encoded, err := json.Marshal(*req.ApprovalCacheWarmingEnabled)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to encode setting")
+		return
+	}
+	now := s.now()
+	if err := s.store.Settings().Set(r.Context(), &store.Setting{
+		Key:       store.SettingKeyApprovalCacheWarmingEnabled,
+		ValueJSON: string(encoded),
+		UpdatedAt: now,
+	}); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to persist approval_cache_warming_enabled")
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"ok":                             true,
+		"approval_cache_warming_enabled": *req.ApprovalCacheWarmingEnabled,
+		"updated_at":                     now,
 	})
 }
 

@@ -45,6 +45,7 @@ func (d *AnthropicMessagesDriver) WireAPI() store.WireAPI {
 
 type anthCacheControl struct {
 	Type string `json:"type"`
+	TTL  string `json:"ttl,omitempty"`
 }
 
 type anthBlock interface {
@@ -55,9 +56,13 @@ type anthTextBlock struct {
 	Type         string            `json:"type"`
 	Text         string            `json:"text"`
 	CacheControl *anthCacheControl `json:"cache_control,omitempty"`
+	ephemeral    bool
 }
 
 func (b *anthTextBlock) anthMarkCacheable(cc *anthCacheControl) bool {
+	if b.ephemeral {
+		return false
+	}
 	b.CacheControl = cc
 	return true
 }
@@ -257,7 +262,7 @@ func (d *AnthropicMessagesDriver) StreamChat(
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		return nil, fmt.Errorf("anthropic messages: http client is required: %w", ErrInvalidRequest)
 	}
 
 	resp, err := client.Do(httpReq)
@@ -416,6 +421,9 @@ func anthBuildRequest(cfg DriverConfig, req ChatRequest, model string) (anthRequ
 		}
 	}
 
+	if req.PromptCaching != nil {
+		cfg.PromptCaching = req.PromptCaching
+	}
 	anthApplyPromptCaching(&payload, cfg)
 
 	return payload, useInterleavedBeta
@@ -493,6 +501,13 @@ func anthResolveThinking(
 		BudgetTokens: budget,
 	}
 	return thinkingCfg, nil, true, maxTokens
+}
+
+// AnthropicSupportsAdaptiveThinking reports whether modelID belongs to Claude 4.6+
+// (e.g. claude-opus-4-6, claude-sonnet-4-6, claude-4-6, claude-sonnet-4.6, claude-5-*),
+// which supports adaptive thinking without conflicting budget_tokens.
+func AnthropicSupportsAdaptiveThinking(modelID string) bool {
+	return anthSupportsAdaptiveThinking(modelID)
 }
 
 // anthSupportsAdaptiveThinking reports whether modelID belongs to Claude 4.6+
@@ -659,6 +674,22 @@ func anthBuildMessages(cfg DriverConfig, req ChatRequest, model string) []anthMe
 		})
 	}
 
+	if ephem := strings.TrimSpace(req.EphemeralTail); ephem != "" {
+		ephemBlock := &anthTextBlock{
+			Type:      "text",
+			Text:      ephem,
+			ephemeral: true,
+		}
+		if len(out) > 0 && out[len(out)-1].Role == RoleUser {
+			out[len(out)-1].Content = append(out[len(out)-1].Content, ephemBlock)
+		} else {
+			out = append(out, anthMessage{
+				Role:    RoleUser,
+				Content: []anthBlock{ephemBlock},
+			})
+		}
+	}
+
 	return out
 }
 
@@ -684,20 +715,29 @@ func anthApplyPromptCaching(payload *anthRequest, cfg DriverConfig) {
 		maxBP = anthDefaultMaxCacheBreakpoints
 	}
 
+	newCC := func() *anthCacheControl {
+		cc := &anthCacheControl{Type: "ephemeral"}
+		if cfg.Compat.CacheTTL == CacheTTL1h {
+			cc.TTL = string(CacheTTL1h)
+		}
+		return cc
+	}
+
 	used := 0
 	// 1. Last block of system prompt.
 	if used < maxBP && len(payload.System) > 0 {
-		payload.System[len(payload.System)-1].CacheControl = &anthCacheControl{Type: "ephemeral"}
+		payload.System[len(payload.System)-1].CacheControl = newCC()
 		used++
 	}
 
 	// 2. Last tool definition.
 	if used < maxBP && len(payload.Tools) > 0 {
-		payload.Tools[len(payload.Tools)-1].CacheControl = &anthCacheControl{Type: "ephemeral"}
+		payload.Tools[len(payload.Tools)-1].CacheControl = newCC()
 		used++
 	}
 
-	// 3. Last cacheable block (text or tool_result) of the LAST role=="user" message only.
+	// 3. Last persisted cacheable block (text or tool_result, skipping ephemeral tail blocks)
+	// of the LAST role=="user" message only.
 	if used < maxBP {
 		for i := len(payload.Messages) - 1; i >= 0; i-- {
 			if payload.Messages[i].Role != RoleUser {
@@ -705,7 +745,7 @@ func anthApplyPromptCaching(payload *anthRequest, cfg DriverConfig) {
 			}
 			content := payload.Messages[i].Content
 			for j := len(content) - 1; j >= 0; j-- {
-				if content[j].anthMarkCacheable(&anthCacheControl{Type: "ephemeral"}) {
+				if content[j].anthMarkCacheable(newCC()) {
 					used++
 					break
 				}
@@ -748,8 +788,12 @@ func anthApplyHeaders(header http.Header, cfg DriverConfig, req ChatRequest, use
 		}
 	}
 
-	if cfg.Compat.InjectOpenCodeSessionHeader && strings.TrimSpace(req.SessionID) != "" {
-		header.Set("x-opencode-session", strings.TrimSpace(req.SessionID))
+	affinityKey := req.EffectiveAffinityKey()
+	if cfg.Compat.InjectOpenCodeSessionHeader && affinityKey != "" {
+		header.Set("x-opencode-session", affinityKey)
+	}
+	if customHeader := strings.TrimSpace(cfg.Compat.SessionAffinityHeader); customHeader != "" && affinityKey != "" {
+		header.Set(customHeader, affinityKey)
 	}
 }
 
@@ -1166,25 +1210,43 @@ func anthMergeUsage(dst *TokenUsage, src *anthRawUsage) bool {
 	if dst == nil || src == nil {
 		return false
 	}
+	clamp0 := func(v int) int {
+		if v < 0 {
+			return 0
+		}
+		return v
+	}
 	updated := false
-	if src.InputTokens != nil && (*src.InputTokens > 0 || dst.InputTokens == 0) {
-		dst.InputTokens = *src.InputTokens
-		updated = true
+	if src.InputTokens != nil {
+		v := clamp0(*src.InputTokens)
+		if v > 0 || dst.InputTokens == 0 {
+			dst.InputTokens = v
+			updated = true
+		}
 	}
-	if src.OutputTokens != nil && (*src.OutputTokens > 0 || dst.OutputTokens == 0) {
-		dst.OutputTokens = *src.OutputTokens
-		updated = true
+	if src.OutputTokens != nil {
+		v := clamp0(*src.OutputTokens)
+		if v > 0 || dst.OutputTokens == 0 {
+			dst.OutputTokens = v
+			updated = true
+		}
 	}
-	if src.CacheReadInputTokens != nil && (*src.CacheReadInputTokens > 0 || dst.CacheReadTokens == 0) {
-		dst.CacheReadTokens = *src.CacheReadInputTokens
-		updated = true
+	if src.CacheReadInputTokens != nil {
+		v := clamp0(*src.CacheReadInputTokens)
+		if v > 0 || dst.CacheReadTokens == 0 {
+			dst.CacheReadTokens = v
+			updated = true
+		}
 	}
-	if src.CacheCreationInputTokens != nil && (*src.CacheCreationInputTokens > 0 || dst.CacheWriteTokens == 0) {
-		dst.CacheWriteTokens = *src.CacheCreationInputTokens
-		updated = true
+	if src.CacheCreationInputTokens != nil {
+		v := clamp0(*src.CacheCreationInputTokens)
+		if v > 0 || dst.CacheWriteTokens == 0 {
+			dst.CacheWriteTokens = v
+			updated = true
+		}
 	}
 	if updated {
-		dst.TotalTokens = dst.InputTokens + dst.OutputTokens + dst.CacheReadTokens + dst.CacheWriteTokens
+		dst.TotalTokens = dst.TotalInputTokens() + dst.OutputTokens
 	}
 	return updated
 }

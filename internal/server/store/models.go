@@ -180,9 +180,10 @@ const (
 
 // Well-known setting keys stored in the settings table.
 const (
-	SettingKeyAdminPasswordHash = "admin_password_hash"
-	SettingKeyL1CustomWhitelist = "l1_custom_whitelist"
-	SettingKeyGlobalContext     = "global_context"
+	SettingKeyAdminPasswordHash           = "admin_password_hash"
+	SettingKeyL1CustomWhitelist           = "l1_custom_whitelist"
+	SettingKeyGlobalContext               = "global_context"
+	SettingKeyApprovalCacheWarmingEnabled = "approval_cache_warming_enabled"
 )
 
 // Node maps to the `nodes` table (assets, relay topology, and node context).
@@ -204,14 +205,87 @@ type Node struct {
 	CreatedAt       time.Time
 }
 
-// Session maps to the `sessions` table (troubleshooting sessions and temporary auto mode).
+// Session maps to the `sessions` table (troubleshooting sessions, temporary auto mode,
+// frozen prompt prefix snapshots, channel affinity epoch, cache stats, and rollup anchor).
 type Session struct {
-	ID            string
-	Title         string
-	LLMProviderID *string
-	AutoModeUntil *time.Time
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	ID                     string
+	Title                  string
+	LLMProviderID          *string
+	AutoModeUntil          *time.Time
+	SystemPromptSnapshot   string
+	PromptSnapshotMetaJSON string
+	AffinityEpoch          int
+	CacheStatsJSON         string
+	RollupAnchorMessageID  string
+	RollupSummaryText      string
+	CreatedAt              time.Time
+	UpdatedAt              time.Time
+}
+
+// SessionCacheStats holds session-scoped prompt cache observability and affinity rotation metadata,
+// serialized as JSON inside sessions.cache_stats_json.
+type SessionCacheStats struct {
+	Version               int        `json:"v"`
+	Requests              int        `json:"requests"`
+	CacheHitRequests      int        `json:"cache_hit_requests"`
+	TotalInputTokens      int64      `json:"total_input_tokens"`       // Uncached prompt input tokens
+	TotalCacheReadTokens  int64      `json:"total_cache_read_tokens"`  // Cache hit read tokens
+	TotalCacheWriteTokens int64      `json:"total_cache_write_tokens"` // Cache creation write tokens
+	TotalOutputTokens     int64      `json:"total_output_tokens"`
+	LastInputTokens       int        `json:"last_input_tokens"`       // Last turn uncached input tokens
+	LastCacheReadTokens   int        `json:"last_cache_read_tokens"`  // Last turn cache read tokens
+	LastCacheWriteTokens  int        `json:"last_cache_write_tokens"` // Last turn cache write tokens
+	LastContextTokens     int        `json:"last_context_tokens"`     // Last turn total input context (uncached + read + write)
+	LastHitRate           float64    `json:"last_hit_rate"`           // cache_read / total_input
+	AvgHitRate            float64    `json:"avg_hit_rate"`            // total_cache_read / (total_input + total_cache_read + total_cache_write)
+	LastProviderType      string     `json:"last_provider_type,omitempty"`
+	LastModelID           string     `json:"last_model_id,omitempty"`
+	LastEpochBumpReason   string     `json:"last_epoch_bump_reason,omitempty"` // "upstream_5xx" | "manual_rotate" | "rollup_reset"
+	LastEpochBumpedAt     *time.Time `json:"last_epoch_bumped_at,omitempty"`
+	RollupCount           int        `json:"rollup_count,omitempty"`
+	LastRollupAt          *time.Time `json:"last_rollup_at,omitempty"`
+	WarmingCount          int        `json:"warming_count,omitempty"`
+}
+
+// ParseSessionCacheStats decodes sessions.cache_stats_json tolerantly, returning a
+// zero-initialized SessionCacheStats (with Version=1) when empty or malformed.
+func ParseSessionCacheStats(raw string) SessionCacheStats {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return SessionCacheStats{Version: 1}
+	}
+	var stats SessionCacheStats
+	if err := json.Unmarshal([]byte(trimmed), &stats); err != nil {
+		return SessionCacheStats{Version: 1}
+	}
+	if stats.Version <= 0 {
+		stats.Version = 1
+	}
+	return stats
+}
+
+// MarshalSessionCacheStats serializes stats into canonical JSON suitable for storage.
+func MarshalSessionCacheStats(stats SessionCacheStats) string {
+	if stats.Version <= 0 {
+		stats.Version = 1
+	}
+	raw, err := json.Marshal(stats)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+// RollupStateUpdate holds the atomic column updates performed by SessionRepository.UpdateRollupState.
+type RollupStateUpdate struct {
+	SessionID              string
+	RollupAnchorMessageID  string
+	RollupSummaryText      string
+	SystemPromptSnapshot   string
+	PromptSnapshotMetaJSON string
+	CacheStatsJSON         string
+	BumpAffinityEpoch      bool
+	UpdatedAt              time.Time
 }
 
 // SessionNode maps to the `session_nodes` table (multi-node scope and color badges).

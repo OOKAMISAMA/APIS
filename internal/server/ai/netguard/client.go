@@ -19,10 +19,13 @@ import (
 const (
 	DefaultDialTimeout           = 10 * time.Second
 	DefaultTLSHandshakeTimeout   = 10 * time.Second
-	DefaultResponseHeaderTimeout = 60 * time.Second
+	DefaultResponseHeaderTimeout = 120 * time.Second
 	DefaultIdleConnTimeout       = 90 * time.Second
 	DefaultExpectContinueTimeout = 1 * time.Second
 	DefaultModelsTimeout         = 10 * time.Second
+	DefaultMaxIdleConns          = 100
+	DefaultMaxIdleConnsPerHost   = 16
+	DefaultMaxConnsPerHost       = 64
 )
 
 // Resolver abstracts DNS lookup so SafeRoundTripper can be tested deterministically
@@ -41,6 +44,9 @@ type ClientOptions struct {
 	DialTimeout           time.Duration
 	TLSHandshakeTimeout   time.Duration
 	ResponseHeaderTimeout time.Duration
+	MaxIdleConns          int
+	MaxIdleConnsPerHost   int
+	MaxConnsPerHost       int
 	Timeout               time.Duration // optional overall client timeout; 0 disables client-wide timeout for streaming
 	TLSClientConfig       *tls.Config
 	ProxyFunc             func(*http.Request) (*url.URL, error) // defaults to ProxyFromEnvironment
@@ -103,6 +109,18 @@ func NewSafeRoundTripper(opts ClientOptions) (*SafeRoundTripper, error) {
 	if respHeaderTimeout <= 0 {
 		respHeaderTimeout = DefaultResponseHeaderTimeout
 	}
+	maxIdleConns := opts.MaxIdleConns
+	if maxIdleConns <= 0 {
+		maxIdleConns = DefaultMaxIdleConns
+	}
+	maxIdleConnsPerHost := opts.MaxIdleConnsPerHost
+	if maxIdleConnsPerHost <= 0 {
+		maxIdleConnsPerHost = DefaultMaxIdleConnsPerHost
+	}
+	maxConnsPerHost := opts.MaxConnsPerHost
+	if maxConnsPerHost <= 0 {
+		maxConnsPerHost = DefaultMaxConnsPerHost
+	}
 
 	proxyFunc := opts.ProxyFunc
 	if proxyFunc == nil {
@@ -134,7 +152,9 @@ func NewSafeRoundTripper(opts ClientOptions) (*SafeRoundTripper, error) {
 		Proxy:                 nil,
 		DialContext:           rt.SafeDialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
+		MaxIdleConns:          maxIdleConns,
+		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
+		MaxConnsPerHost:       maxConnsPerHost,
 		IdleConnTimeout:       DefaultIdleConnTimeout,
 		TLSHandshakeTimeout:   tlsTimeout,
 		ResponseHeaderTimeout: respHeaderTimeout,
@@ -151,7 +171,9 @@ func NewSafeRoundTripper(opts ClientOptions) (*SafeRoundTripper, error) {
 		},
 		DialContext:           rt.safeProxyDialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
+		MaxIdleConns:          maxIdleConns,
+		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
+		MaxConnsPerHost:       maxConnsPerHost,
 		IdleConnTimeout:       DefaultIdleConnTimeout,
 		TLSHandshakeTimeout:   tlsTimeout,
 		ResponseHeaderTimeout: respHeaderTimeout,

@@ -56,11 +56,19 @@ function appendCappedOutput(prev: string, chunk: string): {
 }
 
 function normalizeSessionItem(s: SessionDTO): WorkbenchSessionItem {
+  const epoch = typeof s.affinity_epoch === "number" ? s.affinity_epoch : 0;
   return {
     id: s.id,
     title: s.title || "新排障会话",
     llmProviderId: s.llm_provider_id ?? null,
     autoModeUntil: s.auto_mode_until ?? null,
+    affinityEpoch: epoch,
+    affinityKey: s.affinity_key || (s.id ? `${s.id}-e${epoch}` : ""),
+    supportsAffinityRouting: Boolean(s.supports_affinity_routing),
+    promptFrozen: Boolean(s.prompt_frozen),
+    cacheStats: s.cache_stats ?? null,
+    contextBudget: s.context_budget ?? null,
+    rollupState: s.rollup_state ?? null,
     createdAt: s.created_at,
     updatedAt: s.updated_at,
     pendingApprovalsCount: s.pending_approvals_count ?? 0,
@@ -130,6 +138,12 @@ export function useWorkbenchController() {
   } | null>(null);
 
   const [isRunning, setIsRunning] = useState(false);
+  const [rotatingAffinity, setRotatingAffinity] = useState(false);
+  const [compactingSession, setCompactingSession] = useState(false);
+  const [compactFeedback, setCompactFeedback] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
   const [stepLimit, setStepLimit] = useState<StepLimitState>(() => {
     if (demoRef.current) {
       const sid = demoRef.current.activeSessionId;
@@ -653,6 +667,99 @@ export function useWorkbenchController() {
           }
           break;
         }
+        case "session_cache_updated": {
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.id !== activeSessionId) return s;
+              return {
+                ...s,
+                affinityEpoch:
+                  typeof evt.affinity_epoch === "number"
+                    ? evt.affinity_epoch
+                    : s.affinityEpoch,
+                affinityKey: evt.affinity_key ?? s.affinityKey,
+                supportsAffinityRouting:
+                  typeof evt.supports_affinity_routing === "boolean"
+                    ? evt.supports_affinity_routing
+                    : s.supportsAffinityRouting,
+                promptFrozen: true,
+                cacheStats: evt.cache_stats ?? s.cacheStats,
+                contextBudget: evt.context_budget ?? s.contextBudget,
+              };
+            })
+          );
+          break;
+        }
+        case "session_affinity_changed": {
+          const nextEpoch =
+            typeof evt.affinity_epoch === "number" ? evt.affinity_epoch : null;
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.id !== activeSessionId) return s;
+              const epoch = nextEpoch ?? s.affinityEpoch;
+              return {
+                ...s,
+                affinityEpoch: epoch,
+                affinityKey: evt.affinity_key || `${s.id}-e${epoch}`,
+                supportsAffinityRouting:
+                  typeof evt.supports_affinity_routing === "boolean"
+                    ? evt.supports_affinity_routing
+                    : s.supportsAffinityRouting,
+                cacheStats: evt.cache_stats ?? s.cacheStats,
+              };
+            })
+          );
+          const epochLabel = nextEpoch !== null ? `e${nextEpoch}` : "新代际";
+          const dividerText =
+            evt.reason === "upstream_5xx"
+              ? `— 上游通道异常，已自动切换至亲和代际 ${epochLabel} —`
+              : evt.reason === "manual_rotate"
+                ? `— 已手动切换至亲和代际 ${epochLabel} —`
+                : evt.reason === "rollup_reset"
+                  ? `— 上下文已归档压缩，亲和通道切换至 ${epochLabel} —`
+                  : `— 会话亲和通道已切换至 ${epochLabel} —`;
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `sys-affinity-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              session_id: activeSessionId,
+              role: "system",
+              content: dividerText,
+              created_at: evt.timestamp || new Date().toISOString(),
+            },
+          ]);
+          break;
+        }
+        case "session_rollup_completed": {
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.id !== activeSessionId) return s;
+              return {
+                ...s,
+                affinityEpoch:
+                  typeof evt.affinity_epoch === "number"
+                    ? evt.affinity_epoch
+                    : s.affinityEpoch,
+                affinityKey: evt.affinity_key ?? s.affinityKey,
+                promptFrozen: true,
+                cacheStats: evt.cache_stats ?? s.cacheStats,
+                contextBudget: evt.context_budget ?? s.contextBudget,
+                rollupState: {
+                  anchor_message_id:
+                    evt.anchor_message_id ?? s.rollupState?.anchor_message_id,
+                  summary_text: s.rollupState?.summary_text,
+                  rollup_count:
+                    typeof evt.rollup_count === "number"
+                      ? evt.rollup_count
+                      : (s.rollupState?.rollup_count ?? 0) + 1,
+                  last_rollup_at: evt.timestamp ?? new Date().toISOString(),
+                },
+              };
+            })
+          );
+          void loadSessionDetail(activeSessionId);
+          break;
+        }
         default:
           break;
       }
@@ -690,6 +797,21 @@ export function useWorkbenchController() {
         title: "新排障会话",
         llmProviderId: defaultProvider ?? null,
         autoModeUntil: null,
+        affinityEpoch: 0,
+        affinityKey: `${id}-e0`,
+        supportsAffinityRouting: true,
+        promptFrozen: false,
+        cacheStats: null,
+        contextBudget: {
+          context_window: 128000,
+          high_watermark_tokens: 96000,
+          keep_recent_tokens: 44800,
+          estimated_tokens: 0,
+          usage_ratio: 0,
+          has_rollup: false,
+          auto_rollup_eligible: true,
+        },
+        rollupState: null,
         createdAt: now,
         updatedAt: now,
         pendingApprovalsCount: 0,
@@ -797,9 +919,24 @@ export function useWorkbenchController() {
       );
       if (!isDemoMode) {
         try {
-          await api.sessions.update(activeSessionId, {
+          const updated = await api.sessions.update(activeSessionId, {
             llm_provider_id: providerId,
           });
+          if (updated && updated.id) {
+            const normalized = normalizeSessionItem(updated);
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === activeSessionId
+                  ? {
+                      ...s,
+                      ...normalized,
+                      nodeCount: s.nodeCount,
+                      pendingApprovalsCount: s.pendingApprovalsCount,
+                    }
+                  : s
+              )
+            );
+          }
         } catch (err) {
           setError(err instanceof Error ? err.message : "切换模型失败");
         }
@@ -807,6 +944,183 @@ export function useWorkbenchController() {
     },
     [activeSessionId, isDemoMode]
   );
+
+  const rotateSessionAffinity = useCallback(async () => {
+    if (!activeSessionId || isRunning || rotatingAffinity) return;
+    if (isDemoMode) {
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== activeSessionId) return s;
+          const nextEpoch = s.affinityEpoch + 1;
+          const nowIso = new Date().toISOString();
+          return {
+            ...s,
+            affinityEpoch: nextEpoch,
+            affinityKey: `${s.id}-e${nextEpoch}`,
+            cacheStats: {
+              requests: s.cacheStats?.requests ?? 0,
+              cache_hit_requests: s.cacheStats?.cache_hit_requests ?? 0,
+              total_input_tokens: s.cacheStats?.total_input_tokens ?? 0,
+              total_cache_read_tokens: s.cacheStats?.total_cache_read_tokens ?? 0,
+              total_cache_write_tokens: s.cacheStats?.total_cache_write_tokens ?? 0,
+              total_output_tokens: s.cacheStats?.total_output_tokens ?? 0,
+              last_input_tokens: s.cacheStats?.last_input_tokens ?? 0,
+              last_cache_read_tokens: s.cacheStats?.last_cache_read_tokens ?? 0,
+              last_cache_write_tokens: s.cacheStats?.last_cache_write_tokens ?? 0,
+              last_context_tokens: s.cacheStats?.last_context_tokens ?? 0,
+              last_hit_rate: s.cacheStats?.last_hit_rate ?? 0,
+              avg_hit_rate: s.cacheStats?.avg_hit_rate ?? 0,
+              ...s.cacheStats,
+              last_epoch_bump_reason: "manual_rotate",
+              last_epoch_bumped_at: nowIso,
+            },
+          };
+        })
+      );
+      return;
+    }
+
+    setRotatingAffinity(true);
+    setError(null);
+    try {
+      const res = await api.sessions.rotateAffinity(activeSessionId);
+      const nowIso = new Date().toISOString();
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== activeSessionId) return s;
+          return {
+            ...s,
+            affinityEpoch: res.affinity_epoch,
+            affinityKey: res.affinity_key,
+            cacheStats: s.cacheStats
+              ? {
+                  ...s.cacheStats,
+                  last_epoch_bump_reason: res.reason || "manual_rotate",
+                  last_epoch_bumped_at: nowIso,
+                }
+              : {
+                  requests: 0,
+                  cache_hit_requests: 0,
+                  total_input_tokens: 0,
+                  total_cache_read_tokens: 0,
+                  total_cache_write_tokens: 0,
+                  total_output_tokens: 0,
+                  last_input_tokens: 0,
+                  last_cache_read_tokens: 0,
+                  last_cache_write_tokens: 0,
+                  last_context_tokens: 0,
+                  last_hit_rate: 0,
+                  avg_hit_rate: 0,
+                  last_epoch_bump_reason: res.reason || "manual_rotate",
+                  last_epoch_bumped_at: nowIso,
+                },
+          };
+        })
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "手动换路失败");
+    } finally {
+      setRotatingAffinity(false);
+    }
+  }, [activeSessionId, isDemoMode, isRunning, rotatingAffinity]);
+
+  const canCompactSession = useMemo(() => {
+    if (!activeSessionId || isRunning) return false;
+    const anchorId = activeSession?.rollupState?.anchor_message_id;
+    let activeMsgs = messages;
+    if (anchorId) {
+      const idx = messages.findIndex((m) => m.id === anchorId);
+      if (idx >= 0) {
+        activeMsgs = messages.slice(idx);
+      }
+    }
+    const nonSystem = activeMsgs.filter((m) => m.role !== "system");
+    return nonSystem.length >= 3;
+  }, [activeSession?.rollupState?.anchor_message_id, activeSessionId, isRunning, messages]);
+
+  const compactSession = useCallback(async () => {
+    if (!activeSessionId || isRunning || compactingSession) return;
+    setCompactFeedback(null);
+    if (isDemoMode) {
+      const anchor = messages.find((m, idx) => idx >= 2 && (m.role === "user" || m.role === "assistant"));
+      if (!anchor) {
+        setCompactFeedback({
+          type: "error",
+          message: "当前会话历史上下文不足，暂无可安全压缩的归档切点",
+        });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === activeSessionId
+            ? {
+                ...s,
+                rollupState: {
+                  anchor_message_id: anchor.id,
+                  summary_text:
+                    "## 1. 排查目标与故障现象\n演示模式检查点归档。\n## 2. 当前作用域节点与拓扑状态\n已绑定节点在线。\n## 3. 已确认事实与关键证据\n历史日志已保留。\n## 4. 已执行的变更操作（L2/L3）与结果\n无\n## 5. 已排除的假设\n无\n## 6. 待办排查/修复下一步\n继续排障。",
+                  rollup_count: (s.rollupState?.rollup_count ?? 0) + 1,
+                  last_rollup_at: nowIso,
+                },
+              }
+            : s
+        )
+      );
+      setCompactFeedback({
+        type: "success",
+        message: "已完成上下文归档压缩（演示模式）",
+      });
+      return;
+    }
+
+    setCompactingSession(true);
+    setError(null);
+    try {
+      const res = await api.sessions.compact(activeSessionId);
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== activeSessionId) return s;
+          if (res.session) {
+            const norm = normalizeSessionItem(res.session);
+            return {
+              ...s,
+              ...norm,
+              nodeCount: s.nodeCount,
+              pendingApprovalsCount: s.pendingApprovalsCount,
+            };
+          }
+          return {
+            ...s,
+            affinityEpoch: res.affinity_epoch,
+            affinityKey: res.affinity_key,
+            promptFrozen: true,
+            cacheStats: res.cache_stats ?? s.cacheStats,
+            contextBudget: res.context_budget ?? s.contextBudget,
+            rollupState: {
+              anchor_message_id: res.anchor_message_id,
+              summary_text: res.summary_text,
+              rollup_count: res.rollup_count,
+              last_rollup_at: new Date().toISOString(),
+            },
+          };
+        })
+      );
+      const savedLabel =
+        res.saved_tokens >= 1000
+          ? `${(res.saved_tokens / 1000).toFixed(1)}k`
+          : String(res.saved_tokens);
+      setCompactFeedback({
+        type: "success",
+        message: `已归档 ${res.archived_messages_count} 条早期消息，节省约 ${savedLabel} tokens`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "上下文压缩归档失败";
+      setCompactFeedback({ type: "error", message: msg });
+    } finally {
+      setCompactingSession(false);
+    }
+  }, [activeSessionId, compactingSession, isDemoMode, isRunning, messages]);
 
   const setSessionNodeIds = useCallback(
     async (nextNodeIds: string[]) => {
@@ -1473,6 +1787,10 @@ export function useWorkbenchController() {
     timeline,
     pendingApprovalCards,
     isRunning,
+    rotatingAffinity,
+    compactingSession,
+    canCompactSession,
+    compactFeedback,
     stepLimit,
     autoModeUntil,
     autoModeRemainingSec,
@@ -1482,6 +1800,8 @@ export function useWorkbenchController() {
     deleteSession,
     renameSession,
     setSessionModel,
+    rotateSessionAffinity,
+    compactSession,
     setSessionNodeIds,
     removeNodeFromSession,
     updateNodeContext,

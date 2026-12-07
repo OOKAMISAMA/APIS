@@ -53,6 +53,17 @@ func WithModelFetcherHTTPClientBuilder(fn func(store.ProviderType) (*http.Client
 	}
 }
 
+// WithModelFetcherTransportPool injects a shared SSRF-isolated netguard.TransportPool so
+// ModelFetcher reuses pooled connections instead of allocating per-call http.Transports.
+func WithModelFetcherTransportPool(pool *netguard.TransportPool) ModelFetcherOption {
+	return func(f *ModelFetcher) {
+		if pool != nil {
+			f.pool = pool
+			f.ownsPool = false
+		}
+	}
+}
+
 // WithModelFetcherTimeout overrides the default 10-second total timeout.
 func WithModelFetcherTimeout(timeout time.Duration) ModelFetcherOption {
 	return func(f *ModelFetcher) {
@@ -78,6 +89,8 @@ type ModelFetcher struct {
 	timeout           time.Duration
 	repo              store.LLMProviderRepository
 	encryptor         *store.Encryptor
+	pool              *netguard.TransportPool
+	ownsPool          bool
 	httpClientBuilder func(store.ProviderType) (*http.Client, error)
 }
 
@@ -104,7 +117,25 @@ func NewModelFetcher(netCfg netguard.Config, opts ...ModelFetcherOption) (*Model
 			opt(f)
 		}
 	}
+	if f.pool == nil && f.httpClientBuilder == nil {
+		pool, err := netguard.NewTransportPool(netCfg)
+		if err != nil {
+			return nil, fmt.Errorf("new model fetcher: init transport pool: %w", err)
+		}
+		f.pool = pool
+		f.ownsPool = true
+	}
 	return f, nil
+}
+
+// Close closes idle connections if ModelFetcher owns its internal TransportPool.
+func (f *ModelFetcher) Close() {
+	if f == nil {
+		return
+	}
+	if f.ownsPool && f.pool != nil {
+		f.pool.Close()
+	}
 }
 
 // FetchModels resolves available models for req within a 10-second total timeout.
@@ -236,12 +267,7 @@ func (f *ModelFetcher) httpClientFor(providerType store.ProviderType) (*http.Cli
 	if f.httpClientBuilder != nil {
 		return f.httpClientBuilder(providerType)
 	}
-	return netguard.NewSafeHTTPClient(netguard.ClientOptions{
-		Policy:              f.netCfg.Policy,
-		ProviderType:        providerType,
-		AllowedPrivateHosts: f.netCfg.AllowedPrivateHosts,
-		Timeout:             f.timeout,
-	})
+	return f.pool.HTTPClientFor(providerType, f.timeout)
 }
 
 func (f *ModelFetcher) fetchOllamaTagsModels(

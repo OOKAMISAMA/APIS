@@ -148,7 +148,7 @@ func (d *OpenAIChatDriver) StreamChat(
 
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		return nil, fmt.Errorf("openai_chat: http client is required: %w", ErrInvalidRequest)
 	}
 
 	resp, err := httpClient.Do(httpReq)
@@ -573,10 +573,12 @@ func oaiChatApplyHeaders(httpReq *http.Request, cfg DriverConfig, req ChatReques
 		httpReq.Header.Del("Authorization")
 	}
 
-	if cfg.Compat.InjectOpenCodeSessionHeader {
-		if sid := strings.TrimSpace(req.SessionID); sid != "" {
-			httpReq.Header.Set("x-opencode-session", sid)
-		}
+	affinityKey := req.EffectiveAffinityKey()
+	if cfg.Compat.InjectOpenCodeSessionHeader && affinityKey != "" {
+		httpReq.Header.Set("x-opencode-session", affinityKey)
+	}
+	if customHeader := strings.TrimSpace(cfg.Compat.SessionAffinityHeader); customHeader != "" && affinityKey != "" {
+		httpReq.Header.Set(customHeader, affinityKey)
 	}
 }
 
@@ -617,6 +619,15 @@ func oaiChatBuildRequestPayload(cfg DriverConfig, req ChatRequest, model string)
 	// Omit `store` when SupportsStore is nil or false (e.g. DeepSeek / OpenCode Go).
 	if cfg.Compat.SupportsStore != nil && *cfg.Compat.SupportsStore {
 		payload["store"] = false
+	}
+
+	if req.PromptCaching != nil {
+		cfg.PromptCaching = req.PromptCaching
+	}
+	if cfg.ShouldSendOpenAIChatPromptCacheKey() {
+		if cacheKey := ClampAffinityKey(req.EffectiveAffinityKey(), oaiRespPromptCacheKeyMax); cacheKey != "" {
+			payload["prompt_cache_key"] = cacheKey
+		}
 	}
 
 	thinkingLevel := cfg.ThinkingLevel
@@ -774,6 +785,34 @@ func oaiChatBuildWireMessages(cfg DriverConfig, req ChatRequest, model string) [
 					"content": text,
 				})
 			}
+		}
+	}
+
+	// Attach EphemeralTail strictly AFTER TransformMessages so DeepSeek lastUserIdx
+	// and same-turn reasoning_content preservation are never perturbed.
+	// Never synthesize a new trailing role="user" message after tool results.
+	if ephem := strings.TrimSpace(req.EphemeralTail); ephem != "" {
+		if len(out) > 0 {
+			last := out[len(out)-1]
+			lastRole, _ := last["role"].(string)
+			if lastRole == "user" || lastRole == "tool" {
+				existing, _ := last["content"].(string)
+				if existing != "" {
+					last["content"] = existing + "\n\n" + ephem
+				} else {
+					last["content"] = ephem
+				}
+			} else {
+				out = append(out, map[string]any{
+					"role":    systemRole,
+					"content": ephem,
+				})
+			}
+		} else {
+			out = append(out, map[string]any{
+				"role":    systemRole,
+				"content": ephem,
+			})
 		}
 	}
 

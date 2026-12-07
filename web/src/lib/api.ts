@@ -306,11 +306,96 @@ export interface SessionNodeBinding {
   node?: NodeDTO;
 }
 
+export interface SessionCacheStatsDTO {
+  v?: number;
+  requests: number;
+  cache_hit_requests: number;
+  total_input_tokens: number;
+  total_cache_read_tokens: number;
+  total_cache_write_tokens: number;
+  total_output_tokens: number;
+  last_input_tokens: number;
+  last_cache_read_tokens: number;
+  last_cache_write_tokens: number;
+  last_context_tokens: number;
+  last_hit_rate: number;
+  avg_hit_rate: number;
+  last_provider_type?: string;
+  last_model_id?: string;
+  last_epoch_bump_reason?: string;
+  last_epoch_bumped_at?: string | null;
+  rollup_count?: number;
+  last_rollup_at?: string | null;
+  warming_count?: number;
+}
+
+export interface ContextBudgetDTO {
+  estimated_tokens: number;
+  context_window: number;
+  high_watermark_tokens?: number;
+  keep_recent_tokens?: number;
+  usage_ratio?: number;
+  has_rollup?: boolean;
+  auto_rollup_eligible?: boolean;
+  // Backwards-compatible aliases
+  reserve_tokens?: number;
+  high_watermark?: number;
+  rollup_eligible?: boolean;
+}
+
+export interface SessionRollupStateDTO {
+  anchor_message_id?: string;
+  summary_text?: string;
+  rollup_count: number;
+  last_rollup_at?: string | null;
+}
+
+export interface CompactSessionResponse {
+  session_id: string;
+  anchor_message_id: string;
+  summary_text: string;
+  archived_messages_count: number;
+  kept_messages_count: number;
+  estimated_before_tokens: number;
+  estimated_after_tokens: number;
+  saved_tokens: number;
+  rollup_count: number;
+  affinity_epoch: number;
+  affinity_key: string;
+  affinity_bumped: boolean;
+  cache_stats: SessionCacheStatsDTO;
+  context_budget: ContextBudgetDTO;
+  session?: SessionDTO;
+}
+
+export interface TokenUsageDTO {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number;
+  total_tokens?: number;
+}
+
+export interface RotateAffinityResponse {
+  session_id: string;
+  affinity_epoch: number;
+  affinity_key: string;
+  reason: string;
+}
+
 export interface SessionDTO {
   id: string;
   title: string;
   llm_provider_id?: string | null;
   auto_mode_until?: string | null;
+  affinity_epoch?: number;
+  affinity_key?: string;
+  supports_affinity_routing?: boolean;
+  prompt_frozen?: boolean;
+  cache_stats?: SessionCacheStatsDTO | null;
+  context_budget?: ContextBudgetDTO | null;
+  rollup_state?: SessionRollupStateDTO | null;
   created_at: string;
   updated_at: string;
   nodes?: SessionNodeBinding[];
@@ -454,12 +539,19 @@ export type ReasoningSummaryLevel = "auto" | "concise" | "detailed";
 
 export type ModelSource = "remote" | "preset" | "preset_fallback";
 
+export type CacheTTLOption = "5m" | "1h";
+export type PromptCacheKeyMode = "auto" | "enabled" | "disabled";
+
 export interface ProviderExtraConfig {
   max_tokens?: number;
   thinking_level?: ThinkingLevel | "";
   thinking_budget?: number;
   num_ctx?: number;
   prompt_caching?: boolean;
+  cache_ttl?: CacheTTLOption | "";
+  prompt_cache_key_mode?: PromptCacheKeyMode | "";
+  session_affinity_header?: string;
+  context_window?: number;
   reasoning_summary?: ReasoningSummaryLevel | "";
   custom_headers?: Record<string, string>;
 }
@@ -636,6 +728,7 @@ export interface SettingsResponse {
   builtin_l3_rules: unknown[];
   llm_providers_count: number;
   has_llm_provider: boolean;
+  approval_cache_warming_enabled?: boolean;
 }
 
 // ============================================================================
@@ -838,6 +931,22 @@ export const api = {
           body: payload,
         }
       ),
+
+    rotateAffinity: (id: string) =>
+      request<RotateAffinityResponse>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/affinity/rotate`,
+        {
+          method: "POST",
+        }
+      ),
+
+    compact: (id: string) =>
+      request<CompactSessionResponse>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/compact`,
+        {
+          method: "POST",
+        }
+      ),
   },
 
   approvals: {
@@ -879,6 +988,16 @@ export const api = {
   settings: {
     get: (signal?: AbortSignal) =>
       request<SettingsResponse>("/api/v1/settings", { signal }),
+
+    updateCacheWarming: (approval_cache_warming_enabled: boolean) =>
+      request<{
+        ok?: boolean;
+        approval_cache_warming_enabled: boolean;
+        updated_at?: string;
+      }>("/api/v1/settings", {
+        method: "PUT",
+        body: { approval_cache_warming_enabled },
+      }),
 
     updateGlobalContext: (global_context: string) =>
       request<{ ok?: boolean }>("/api/v1/settings/global-context", {

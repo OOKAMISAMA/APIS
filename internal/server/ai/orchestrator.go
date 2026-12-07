@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,17 +40,77 @@ type OrchestratorConfig struct {
 	MasterKey        []byte
 	TruncateConfig   TruncateConfig
 	DefaultMaxSteps  int
-	Now              func() time.Time
-	EventSink        func(Event)
-	Logger           *slog.Logger
+	Now                     func() time.Time
+	SleepFn                 func(ctx context.Context, d time.Duration) error
+	CacheWarmingInterval    time.Duration
+	CacheWarmingMaxRefreshes int
+	EventSink               func(Event)
+	Logger                  *slog.Logger
 }
 
 type activeSessionRun struct {
 	sessionID string
 	cancel    context.CancelFunc
 
-	mu    sync.Mutex
-	tasks map[string]string // taskID -> nodeID
+	mu              sync.Mutex
+	tasks           map[string]string // taskID -> nodeID
+	warmingSnap     *warmingSnapshot
+	approvalWaiters int
+	warmer          *approvalWarmer
+}
+
+func (r *activeSessionRun) setWarmingSnapshot(snap *warmingSnapshot) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.warmingSnap = snap
+	r.mu.Unlock()
+}
+
+func (r *activeSessionRun) acquireApprovalWarmer(startFn func(snap *warmingSnapshot) *approvalWarmer) func() {
+	if r == nil || startFn == nil {
+		return func() {}
+	}
+	r.mu.Lock()
+	r.approvalWaiters++
+	if r.approvalWaiters == 1 && r.warmer == nil && r.warmingSnap != nil {
+		r.warmer = startFn(r.warmingSnap)
+	}
+	r.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			if r.approvalWaiters > 0 {
+				r.approvalWaiters--
+			}
+			var toStop *approvalWarmer
+			if r.approvalWaiters == 0 && r.warmer != nil {
+				toStop = r.warmer
+				r.warmer = nil
+			}
+			r.mu.Unlock()
+			if toStop != nil {
+				toStop.Stop()
+			}
+		})
+	}
+}
+
+func (r *activeSessionRun) stopAllWarmers() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	toStop := r.warmer
+	r.warmer = nil
+	r.warmingSnap = nil
+	r.mu.Unlock()
+	if toStop != nil {
+		toStop.Stop()
+	}
 }
 
 func (r *activeSessionRun) addTask(taskID, nodeID string) {
@@ -105,6 +166,10 @@ type Orchestrator struct {
 	truncateCfg          TruncateConfig
 	defaultMaxSteps      int
 	nowFn                func() time.Time
+	sleepFn              func(ctx context.Context, d time.Duration) error
+	warmingInterval      time.Duration
+	warmingMaxRefreshes  int
+	breaker              *AffinityBreaker
 	globalSink           func(Event)
 	logger               *slog.Logger
 
@@ -138,6 +203,10 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	sleepFn := cfg.SleepFn
+	if sleepFn == nil {
+		sleepFn = jitteredSleep
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -180,6 +249,10 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		truncateCfg:          cfg.TruncateConfig.withDefaults(),
 		defaultMaxSteps:      maxSteps,
 		nowFn:                nowFn,
+		sleepFn:              sleepFn,
+		warmingInterval:      cfg.CacheWarmingInterval,
+		warmingMaxRefreshes:  cfg.CacheWarmingMaxRefreshes,
+		breaker:              NewAffinityBreaker(nowFn),
 		globalSink:           cfg.EventSink,
 		logger:               logger,
 		baseCtx:              baseCtx,
@@ -370,7 +443,17 @@ func (o *Orchestrator) SummarizeTurn(
 		Timestamp: o.now(),
 	})
 
-	sysPrompt, msgs, err := o.buildPromptMessages(runCtx, sessionID)
+	if err := o.preparePromptState(runCtx, sessionID); err != nil {
+		o.emit(opts.EventSink, Event{
+			Type:      EventRunError,
+			SessionID: sessionID,
+			Timestamp: o.now(),
+			Error:     netguard.RedactAndTruncate(err.Error(), netguard.DefaultMaxErrorMessageBytes),
+		})
+		return nil, err
+	}
+
+	sysPrompt, msgs, ephemeralTail, _, sessNow, err := o.buildPromptMessages(runCtx, sessionID, nil)
 	if err != nil {
 		o.emit(opts.EventSink, Event{
 			Type:      EventRunError,
@@ -391,26 +474,18 @@ func (o *Orchestrator) SummarizeTurn(
 	})
 	msgs = o.transformMessagesForResolved(msgs, resolved)
 
-	resp, err := resolved.client.StreamChat(runCtx, wire.ChatRequest{
+	baseReq := wire.ChatRequest{
 		SessionID:      sessionID,
 		Model:          resolved.modelID,
 		SystemPrompt:   sysPrompt,
+		EphemeralTail:  ephemeralTail,
 		Messages:       msgs,
 		Temperature:    resolved.temperature,
 		MaxTokens:      resolved.maxTokens,
 		ThinkingLevel:  resolved.thinkingLevel,
 		ThinkingBudget: resolved.thinkingBudget,
-	}, func(ev wire.StreamEvent) {
-		if delta, ok := mapStreamEventToDelta(ev); ok {
-			d := delta
-			o.emit(opts.EventSink, Event{
-				Type:      EventAssistantDelta,
-				SessionID: sessionID,
-				Timestamp: o.now(),
-				Delta:     &d,
-			})
-		}
-	})
+	}
+	resp, _, _, _, err := o.streamChatWithAffinityBreaker(runCtx, sessionID, resolved, baseReq, sessNow.AffinityEpoch, 0, opts.EventSink)
 	if err != nil {
 		if runCtx.Err() != nil {
 			o.emit(opts.EventSink, Event{
@@ -436,6 +511,7 @@ func (o *Orchestrator) SummarizeTurn(
 		return nil, fmt.Errorf("marshal summary blocks: %w", err)
 	}
 	o.logTokenUsage(sessionID, resp, origin)
+	o.recordSessionCacheUsage(runCtx, sessionID, resp, origin, resolved, sysPrompt, opts.EventSink)
 
 	assistantMsg := &store.Message{
 		ID:            newID("msg"),
@@ -759,6 +835,10 @@ func (o *Orchestrator) runLoop(
 	})
 
 	stepsUsed := 0
+	turnRotations := 0
+	proactiveRollupDone := false
+	contextLengthRecovered := false
+	var prevNodeStatuses map[string]store.NodeStatus
 	for stepsUsed < maxSteps {
 		if runCtx.Err() != nil {
 			o.emit(sink, Event{
@@ -774,7 +854,40 @@ func (o *Orchestrator) runLoop(
 			}, ErrAborted
 		}
 
-		sysPrompt, msgs, err := o.buildPromptMessages(runCtx, sessionID)
+		// Explicit preparation phase (lazy prefix freeze + out-of-band GlobalContext/NodeContext diff).
+		// Kept strictly outside the retryable pure-read buildPromptMessages().
+		if err := o.preparePromptState(runCtx, sessionID); err != nil {
+			o.emit(sink, Event{
+				Type:      EventRunError,
+				SessionID: sessionID,
+				Timestamp: o.now(),
+				Error:     netguard.RedactAndTruncate(err.Error(), netguard.DefaultMaxErrorMessageBytes),
+			})
+			return nil, err
+		}
+
+		// Proactive high-watermark Rollup (at most once per RunTurn/ContinueTurn to prevent loops).
+		if !proactiveRollupDone {
+			rolled, rollupErr := o.maybeProactiveRollup(runCtx, sessionID, resolved, sink)
+			if rollupErr != nil && runCtx.Err() != nil {
+				o.emit(sink, Event{
+					Type:      EventRunAborted,
+					SessionID: sessionID,
+					Timestamp: o.now(),
+					StepsUsed: stepsUsed,
+				})
+				return &RunResult{
+					SessionID: sessionID,
+					Status:    RunStatusAborted,
+					StepsUsed: stepsUsed,
+				}, ErrAborted
+			}
+			if rolled {
+				proactiveRollupDone = true
+			}
+		}
+
+		sysPrompt, msgs, ephemeralTail, nextNodeStatuses, sessNow, err := o.buildPromptMessages(runCtx, sessionID, prevNodeStatuses)
 		if err != nil {
 			o.emit(sink, Event{
 				Type:      EventRunError,
@@ -784,12 +897,14 @@ func (o *Orchestrator) runLoop(
 			})
 			return nil, err
 		}
+		prevNodeStatuses = nextNodeStatuses
 		msgs = o.transformMessagesForResolved(msgs, resolved)
 
-		resp, err := resolved.client.StreamChat(runCtx, wire.ChatRequest{
+		baseReq := wire.ChatRequest{
 			SessionID:      sessionID,
 			Model:          resolved.modelID,
 			SystemPrompt:   sysPrompt,
+			EphemeralTail:  ephemeralTail,
 			Messages:       msgs,
 			Tools:          []wire.ToolDefinition{ExecuteCommandToolUnified()},
 			ToolChoice:     "auto",
@@ -797,17 +912,11 @@ func (o *Orchestrator) runLoop(
 			MaxTokens:      resolved.maxTokens,
 			ThinkingLevel:  resolved.thinkingLevel,
 			ThinkingBudget: resolved.thinkingBudget,
-		}, func(ev wire.StreamEvent) {
-			if delta, ok := mapStreamEventToDelta(ev); ok {
-				d := delta
-				o.emit(sink, Event{
-					Type:      EventAssistantDelta,
-					SessionID: sessionID,
-					Timestamp: o.now(),
-					Delta:     &d,
-				})
-			}
-		})
+		}
+		resp, finalEpoch, newTurnRotations, emittedStreamData, err := o.streamChatWithAffinityBreaker(
+			runCtx, sessionID, resolved, baseReq, sessNow.AffinityEpoch, turnRotations, sink,
+		)
+		turnRotations = newTurnRotations
 		if err != nil {
 			if runCtx.Err() != nil {
 				o.emit(sink, Event{
@@ -821,6 +930,31 @@ func (o *Orchestrator) runLoop(
 					Status:    RunStatusAborted,
 					StepsUsed: stepsUsed,
 				}, ErrAborted
+			}
+			// Passive self-healing: when upstream rejects with ErrContextLength before any
+			// streamed output reached the user, perform one forced Rollup (halving keepRecentTokens)
+			// and retry the step transparently.
+			if !emittedStreamData && errors.Is(err, wire.ErrContextLength) && !contextLengthRecovered {
+				contextLengthRecovered = true
+				_, _, _, keepRecent := ComputeRollupWatermarks(resolved.effectiveContextWindow(), resolved.maxTokens)
+				forcedKeep := keepRecent / 2
+				if forcedKeep <= 0 {
+					forcedKeep = 512
+				}
+				if o.logger != nil {
+					o.logger.Warn("upstream context length exceeded; attempting passive rollup self-healing",
+						slog.String("session_id", sessionID),
+						slog.Int("forced_keep_recent_tokens", forcedKeep),
+					)
+				}
+				if _, rollupErr := o.executeRollup(runCtx, sessionID, resolved, forcedKeep, true, sink); rollupErr == nil {
+					continue
+				} else if o.logger != nil {
+					o.logger.Warn("passive rollup self-healing failed",
+						slog.String("session_id", sessionID),
+						slog.Any("err", rollupErr),
+					)
+				}
 			}
 			o.emit(sink, Event{
 				Type:      EventRunError,
@@ -848,6 +982,7 @@ func (o *Orchestrator) runLoop(
 			return nil, fmt.Errorf("marshal assistant blocks: %w", err)
 		}
 		o.logTokenUsage(sessionID, resp, origin)
+		o.recordSessionCacheUsage(runCtx, sessionID, resp, origin, resolved, sysPrompt, sink)
 
 		assistantMsg := &store.Message{
 			ID:            newID("msg"),
@@ -905,6 +1040,24 @@ func (o *Orchestrator) runLoop(
 			return nil, err
 		}
 
+		// Record exact replay snapshot for optional approval-scoped cache warming.
+		// Strictly scoped to this tool round and cleared immediately once tool calls finish.
+		lastCtxTokens := 0
+		if resp.Usage != nil {
+			lastCtxTokens = resp.Usage.TotalInputTokens()
+		} else {
+			lastCtxTokens = store.ParseSessionCacheStats(sessNow.CacheStatsJSON).LastContextTokens
+		}
+		executedReq := baseReq
+		executedReq.SessionID = sessionID
+		executedReq.AffinityKey = wire.DeriveAffinityKey(sessionID, finalEpoch, AffinityMaxKeyRunes)
+		run.setWarmingSnapshot(&warmingSnapshot{
+			sessionID:         sessionID,
+			resolved:          resolved,
+			request:           executedReq,
+			lastContextTokens: lastCtxTokens,
+		})
+
 		// Execute all tool calls in this round concurrently and collect results
 		// in their original order.
 		results := make([]toolExecOutcome, len(toolCalls))
@@ -918,6 +1071,7 @@ func (o *Orchestrator) runLoop(
 			}(i, tc)
 		}
 		wg.Wait()
+		run.stopAllWarmers()
 
 		if runCtx.Err() != nil {
 			o.emit(sink, Event{
@@ -1054,7 +1208,7 @@ func (o *Orchestrator) executeSingleToolCall(
 			CreatedAt:  o.now(),
 		}
 
-		outcome, waitErr := o.waitForApproval(runCtx, pendingInfo, sink)
+		outcome, waitErr := o.waitForApproval(runCtx, run, pendingInfo, sink)
 		if waitErr != nil {
 			return "命令审批已取消（会话中止）。", true
 		}
@@ -1300,6 +1454,7 @@ func formatToolOutputForLLM(
 
 func (o *Orchestrator) waitForApproval(
 	runCtx context.Context,
+	run *activeSessionRun,
 	info PendingApproval,
 	sink func(Event),
 ) (approvalOutcome, error) {
@@ -1327,6 +1482,11 @@ func (o *Orchestrator) waitForApproval(
 		Command:   info.Command,
 		RiskLevel: info.RiskLevel,
 	})
+
+	stopWarmer := run.acquireApprovalWarmer(func(snap *warmingSnapshot) *approvalWarmer {
+		return o.startApprovalWarmer(runCtx, snap, sink)
+	})
+	defer stopWarmer()
 
 	select {
 	case outcome := <-entry.decisionCh:
@@ -1469,6 +1629,7 @@ func (o *Orchestrator) acquireSessionRun(ctx context.Context, sessionID string) 
 
 func (o *Orchestrator) releaseSessionRun(sessionID string, run *activeSessionRun) {
 	run.cancel()
+	run.stopAllWarmers()
 	o.mu.Lock()
 	if cur, ok := o.activeRuns[sessionID]; ok && cur == run {
 		delete(o.activeRuns, sessionID)
@@ -1484,6 +1645,110 @@ type resolvedLLM struct {
 	maxTokens      int
 	thinkingLevel  wire.ThinkingLevel
 	thinkingBudget int
+	contextWindow  int
+}
+
+func (r resolvedLLM) supportsAffinityRouting() bool {
+	if capClient, ok := r.client.(wire.AffinityCapable); ok {
+		return capClient.SupportsAffinityRouting()
+	}
+	if r.provider != nil {
+		return providers.SupportsAffinityRoutingForProvider(r.provider)
+	}
+	return false
+}
+
+func (r resolvedLLM) providerID() string {
+	if r.provider != nil && strings.TrimSpace(r.provider.ID) != "" {
+		return strings.TrimSpace(r.provider.ID)
+	}
+	return "default"
+}
+
+func (r resolvedLLM) effectiveContextWindow() int {
+	if r.contextWindow > 0 {
+		return r.contextWindow
+	}
+	return 128_000
+}
+
+// IsSessionRunning reports whether sessionID currently has an active orchestration turn.
+func (o *Orchestrator) IsSessionRunning(sessionID string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, ok := o.activeRuns[strings.TrimSpace(sessionID)]
+	return ok
+}
+
+// ResetAffinityBreaker clears in-memory 5xx fault counters and cooldown history for sessionID
+// (called when switching LLM provider or manually rotating affinity).
+func (o *Orchestrator) ResetAffinityBreaker(sessionID string) {
+	if o == nil || o.breaker == nil {
+		return
+	}
+	o.breaker.ResetSession(strings.TrimSpace(sessionID))
+}
+
+// RotateSessionAffinity manually bumps a session's affinity_epoch when idle and backed
+// by a provider that supports affinity routing.
+func (o *Orchestrator) RotateSessionAffinity(ctx context.Context, sessionID, reason string) (int, string, error) {
+	if ctx == nil {
+		return 0, "", fmt.Errorf("rotate session affinity: nil context: %w", ErrInvalidConfig)
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return 0, "", fmt.Errorf("rotate session affinity: empty session_id: %w", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = EpochBumpReasonManualRotate
+	}
+
+	if o.IsSessionRunning(sessionID) {
+		return 0, "", fmt.Errorf("rotate session affinity %q: %w", sessionID, ErrSessionBusy)
+	}
+
+	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return 0, "", fmt.Errorf("rotate session affinity %q: %w", sessionID, ErrSessionNotFound)
+		}
+		return 0, "", fmt.Errorf("rotate session affinity load session %q: %w", sessionID, err)
+	}
+
+	provider, err := o.loadEffectiveProvider(ctx, sess)
+	if err != nil {
+		return 0, "", err
+	}
+	if !providers.SupportsAffinityRoutingForProvider(provider) {
+		return 0, "", fmt.Errorf("rotate session affinity %q: %w", sessionID, ErrAffinityNotSupported)
+	}
+
+	newEpoch, err := o.bumpSessionAffinityEpoch(ctx, sessionID, reason, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	o.ResetAffinityBreaker(sessionID)
+	return newEpoch, wire.DeriveAffinityKey(sessionID, newEpoch, AffinityMaxKeyRunes), nil
+}
+
+func (o *Orchestrator) loadEffectiveProvider(ctx context.Context, sess *store.Session) (*store.LLMProvider, error) {
+	if sess != nil && sess.LLMProviderID != nil && strings.TrimSpace(*sess.LLMProviderID) != "" {
+		p, err := o.store.LLMProviders().GetByID(ctx, strings.TrimSpace(*sess.LLMProviderID))
+		if err == nil {
+			return p, nil
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("load session llm provider %q: %w", *sess.LLMProviderID, err)
+		}
+	}
+	p, err := o.store.LLMProviders().GetDefault(ctx)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load default llm provider: %w", err)
+	}
+	return p, nil
 }
 
 func (o *Orchestrator) resolveLLMClient(
@@ -1519,6 +1784,9 @@ func (o *Orchestrator) resolveLLMClient(
 			out.maxTokens = extra.MaxTokens
 			out.thinkingLevel = extra.ThinkingLevel
 			out.thinkingBudget = extra.ThinkingBudget
+			out.contextWindow = providers.ResolveContextWindow(cp.ProviderType, out.modelID, extra)
+		} else {
+			out.contextWindow = providers.ResolveContextWindow(cp.ProviderType, out.modelID, providers.ProviderExtraConfig{})
 		}
 	}
 
@@ -1577,26 +1845,183 @@ func (o *Orchestrator) resolveMaxSteps(override int, sess *store.Session, ctx co
 	return o.defaultMaxSteps
 }
 
-func (o *Orchestrator) buildPromptMessages(ctx context.Context, sessionID string) (string, []wire.UnifiedMessage, error) {
+// preparePromptState runs strictly BEFORE LLM inference (outside retryable buildPromptMessages)
+// to perform lazy initial prefix freezing and emit single minimal persisted system Deltas when
+// GlobalContext, NodeContext, or out-of-band session_nodes changed after freezing.
+func (o *Orchestrator) preparePromptState(ctx context.Context, sessionID string) error {
+	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("prepare prompt state load session %q: %w", sessionID, err)
+	}
 	globalCtx, err := LoadGlobalContext(ctx, o.store)
 	if err != nil {
-		return "", nil, err
+		return err
 	}
 	nodeCtxs, err := LoadSessionNodeContexts(ctx, o.store, o.dispatcher, sessionID)
 	if err != nil {
-		return "", nil, err
+		return err
 	}
-	sysPrompt := BuildSystemPrompt(globalCtx, nodeCtxs)
+
+	now := o.now()
+
+	// Lazy freeze on first inference (also handles legacy pre-003 sessions seamlessly).
+	if strings.TrimSpace(sess.SystemPromptSnapshot) == "" {
+		staticPrompt := BuildStaticSystemPrompt(globalCtx, nodeCtxs)
+		meta := BuildPromptSnapshotMeta(globalCtx, nodeCtxs)
+		if err := o.store.Sessions().FreezePromptSnapshot(ctx, sessionID, staticPrompt, MarshalPromptSnapshotMeta(meta), now); err != nil {
+			return fmt.Errorf("freeze prompt snapshot %q: %w", sessionID, err)
+		}
+		return nil
+	}
+
+	// Already frozen: compute minimal diff against prompt_snapshot_meta_json.
+	meta := ParsePromptSnapshotMeta(sess.PromptSnapshotMetaJSON)
+	var deltaParts []string
+	var uiLabels []string
+	metaChanged := false
+
+	normGlobal := NormalizePromptText(globalCtx)
+	globalHash := sha256Hex(normGlobal)
+	if globalHash != meta.GlobalContextHash {
+		if normGlobal == "" {
+			deltaParts = append(deltaParts, "[全局运维偏好已清空]\n管理员已清空全局运维偏好（Global Context），后续不再应用旧的全局偏好。")
+		} else {
+			deltaParts = append(deltaParts, "[全局运维偏好已更新]\n请按以下最新全局运维偏好（Global Context）覆盖旧偏好：\n"+normGlobal)
+		}
+		uiLabels = append(uiLabels, "全局运维偏好已更新")
+		meta.GlobalContextHash = globalHash
+		metaChanged = true
+	}
+
+	currentByID := make(map[string]NodeContextInfo, len(nodeCtxs))
+	for _, n := range nodeCtxs {
+		currentByID[n.ID] = n
+		card := FormatNodeStaticCard(n)
+		cardHash := sha256Hex(card)
+		prevHash, existed := meta.KnownNodes[n.ID]
+		if !existed {
+			deltaParts = append(deltaParts, "[作用域节点新增]\n以下节点已加入当前排障会话，现可对其调用 execute_command：\n"+card)
+			uiLabels = append(uiLabels, fmt.Sprintf("新增节点 %s", fallbackText(n.Name, n.ID)))
+			meta.KnownNodes[n.ID] = cardHash
+			metaChanged = true
+		} else if prevHash != cardHash {
+			deltaParts = append(deltaParts, "[节点环境信息已更新]\n以下节点的静态属性/环境备忘（Node Context）已更新，请以最新信息为准：\n"+card)
+			uiLabels = append(uiLabels, fmt.Sprintf("更新节点 %s 环境信息", fallbackText(n.Name, n.ID)))
+			meta.KnownNodes[n.ID] = cardHash
+			metaChanged = true
+		}
+	}
+
+	var removedIDs []string
+	for knownID := range meta.KnownNodes {
+		if _, stillPresent := currentByID[knownID]; !stillPresent {
+			removedIDs = append(removedIDs, knownID)
+		}
+	}
+	slices.Sort(removedIDs)
+	for _, remID := range removedIDs {
+		deltaParts = append(deltaParts, fmt.Sprintf("[作用域节点移出]\n节点 `%s` 已从当前排障会话移出，后续严禁再对其调用 execute_command。", remID))
+		uiLabels = append(uiLabels, fmt.Sprintf("移出节点 %s", remID))
+		delete(meta.KnownNodes, remID)
+		metaChanged = true
+	}
+
+	if !metaChanged {
+		return nil
+	}
+
+	if len(deltaParts) > 0 {
+		llmText := strings.Join(deltaParts, "\n\n")
+		blocksJSON, err := marshalMessageBlocks([]wire.ContentBlock{
+			{Type: wire.BlockTypeText, Text: llmText},
+		}, nil)
+		if err != nil {
+			return fmt.Errorf("marshal prompt delta blocks: %w", err)
+		}
+		uiContent := "— " + strings.Join(uiLabels, "；") + " —"
+		deltaMsg := &store.Message{
+			ID:            newID("msg"),
+			SessionID:     sessionID,
+			Role:          store.RoleSystem,
+			Content:       uiContent,
+			ToolCallsJSON: "[]",
+			BlocksJSON:    blocksJSON,
+			CreatedAt:     now,
+		}
+		if err := o.store.Messages().Create(ctx, deltaMsg); err != nil {
+			return fmt.Errorf("persist prompt delta message: %w", err)
+		}
+	}
+
+	if err := o.store.Sessions().UpdatePromptSnapshotMeta(ctx, sessionID, MarshalPromptSnapshotMeta(meta), now); err != nil {
+		return fmt.Errorf("update prompt snapshot meta %q: %w", sessionID, err)
+	}
+	return nil
+}
+
+// buildPromptMessages is strictly PURE READ (zero database write side effects) so it can
+// be safely called on retries or inspections without duplicating messages or mutating state.
+func (o *Orchestrator) buildPromptMessages(
+	ctx context.Context,
+	sessionID string,
+	prevNodeStatuses map[string]store.NodeStatus,
+) (string, []wire.UnifiedMessage, string, map[string]store.NodeStatus, *store.Session, error) {
+	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		return "", nil, "", nil, nil, fmt.Errorf("load session %q: %w", sessionID, err)
+	}
+	nodeCtxs, err := LoadSessionNodeContexts(ctx, o.store, o.dispatcher, sessionID)
+	if err != nil {
+		return "", nil, "", nil, nil, err
+	}
+
+	sysPrompt := sess.SystemPromptSnapshot
+	if strings.TrimSpace(sysPrompt) == "" {
+		globalCtx, err := LoadGlobalContext(ctx, o.store)
+		if err != nil {
+			return "", nil, "", nil, nil, err
+		}
+		sysPrompt = BuildStaticSystemPrompt(globalCtx, nodeCtxs)
+	}
 
 	history, err := o.store.Messages().ListBySession(ctx, sessionID)
 	if err != nil {
-		return "", nil, fmt.Errorf("load session messages %q: %w", sessionID, err)
+		return "", nil, "", nil, nil, fmt.Errorf("load session messages %q: %w", sessionID, err)
 	}
 
-	msgs := make([]wire.UnifiedMessage, 0, len(history))
-	for _, m := range history {
+	activeHistory, anchorActive, anchorMissing := sliceActiveHistory(history, sess.RollupAnchorMessageID)
+	if anchorMissing && o.logger != nil {
+		o.logger.Warn("rollup anchor missing from session messages; falling back to full history",
+			slog.String("session_id", sessionID),
+			slog.String("rollup_anchor_message_id", sess.RollupAnchorMessageID),
+		)
+	}
+
+	msgs := make([]wire.UnifiedMessage, 0, len(activeHistory)+1)
+	if anchorActive {
+		if checkpoint := FormatRollupCheckpointMessage(sess.RollupSummaryText); checkpoint != "" {
+			msgs = append(msgs, wire.UnifiedMessage{
+				Role: wire.RoleUser,
+				Blocks: []wire.ContentBlock{
+					{Type: wire.BlockTypeText, Text: checkpoint},
+				},
+			})
+		}
+	}
+
+	seenNonSystem := anchorActive
+	for _, m := range activeHistory {
 		if m == nil {
 			continue
+		}
+		// Skip leading pre-freeze system scope-change dividers that precede the first
+		// user/assistant/tool message: lazy initial freeze has already captured the final
+		// bound nodes into the static SystemPromptSnapshot.
+		if !seenNonSystem {
+			if m.Role == store.RoleSystem {
+				continue
+			}
+			seenNonSystem = true
 		}
 		if msg, ok := reconstructUnifiedMessageFromBlocks(m); ok {
 			msgs = append(msgs, msg)
@@ -1608,7 +2033,260 @@ func (o *Orchestrator) buildPromptMessages(ctx context.Context, sessionID string
 		}
 	}
 
-	return sysPrompt, msgs, nil
+	var ephemeralTail string
+	var nextStatuses map[string]store.NodeStatus
+	if len(msgs) > 0 && msgs[len(msgs)-1].Role == wire.RoleUser {
+		// New user turn: attach full L2 live node telemetry once.
+		ephemeralTail = BuildEphemeralNodeTelemetry(nodeCtxs)
+		_, nextStatuses = BuildEphemeralTopologyAlert(nodeCtxs, nil)
+	} else {
+		// Consecutive ReAct tool step: skip routine heartbeat jitter; emit only critical topology transitions.
+		ephemeralTail, nextStatuses = BuildEphemeralTopologyAlert(nodeCtxs, prevNodeStatuses)
+	}
+
+	return sysPrompt, msgs, ephemeralTail, nextStatuses, sess, nil
+}
+
+func (o *Orchestrator) streamChatWithAffinityBreaker(
+	runCtx context.Context,
+	sessionID string,
+	resolved resolvedLLM,
+	baseReq wire.ChatRequest,
+	currentEpoch int,
+	turnRotations int,
+	sink func(Event),
+) (*wire.ChatResponse, int, int, bool, error) {
+	supportsAffinity := resolved.supportsAffinityRouting()
+	providerID := resolved.providerID()
+
+	for attempt := 0; attempt < 3; attempt++ {
+		req := baseReq
+		req.SessionID = sessionID
+		req.AffinityKey = wire.DeriveAffinityKey(sessionID, currentEpoch, AffinityMaxKeyRunes)
+
+		emittedStreamData := false
+		resp, err := resolved.client.StreamChat(runCtx, req, func(ev wire.StreamEvent) {
+			if delta, ok := mapStreamEventToDelta(ev); ok {
+				emittedStreamData = true
+				d := delta
+				o.emit(sink, Event{
+					Type:      EventAssistantDelta,
+					SessionID: sessionID,
+					Timestamp: o.now(),
+					Delta:     &d,
+				})
+			}
+		})
+		if err == nil {
+			o.breaker.RecordSuccess(sessionID, providerID)
+			return resp, currentEpoch, turnRotations, emittedStreamData, nil
+		}
+
+		if runCtx.Err() != nil {
+			return nil, currentEpoch, turnRotations, emittedStreamData, err
+		}
+		if !IsStickyUpstreamFault(err) {
+			return nil, currentEpoch, turnRotations, emittedStreamData, err
+		}
+		if emittedStreamData {
+			// Already streamed visible content to the user: never silently retry to prevent duplicated output.
+			o.breaker.RecordStickyFailure(sessionID, providerID)
+			return nil, currentEpoch, turnRotations, true, err
+		}
+
+		o.breaker.RecordStickyFailure(sessionID, providerID)
+
+		if attempt == 0 {
+			// Retry 1: same epoch after 500ms backoff to protect warm cache against transient glitches.
+			if sleepErr := o.sleepFn(runCtx, AffinityRetryDelaySameEpoch); sleepErr != nil {
+				return nil, currentEpoch, turnRotations, false, sleepErr
+			}
+			continue
+		}
+
+		if attempt == 1 {
+			if supportsAffinity {
+				if !o.breaker.CanRotate(sessionID, providerID, turnRotations) {
+					// Cooldown guard active (3 rotations / 5min or 1 rotation / turn): prevent rotation storm.
+					if o.logger != nil {
+						o.logger.Warn("affinity auto-rotation suppressed by cooldown guard",
+							slog.String("session_id", sessionID),
+							slog.String("provider_id", providerID),
+							slog.Int("affinity_epoch", currentEpoch),
+						)
+					}
+					return nil, currentEpoch, turnRotations, false, err
+				}
+				if sleepErr := o.sleepFn(runCtx, AffinityRetryDelayRotated); sleepErr != nil {
+					return nil, currentEpoch, turnRotations, false, sleepErr
+				}
+				newEpoch, bumpErr := o.bumpSessionAffinityEpoch(runCtx, sessionID, EpochBumpReasonUpstream5xx, sink)
+				if bumpErr != nil {
+					return nil, currentEpoch, turnRotations, false, err
+				}
+				currentEpoch = newEpoch
+				turnRotations++
+				o.breaker.RecordRotation(sessionID, providerID)
+				continue
+			}
+
+			// Provider does NOT support affinity routing (e.g. direct Claude/Gemini/Ollama):
+			// perform backoff retry with identical configuration; NEVER bump epoch or emit rotation SSE.
+			if sleepErr := o.sleepFn(runCtx, AffinityRetryDelayRotated); sleepErr != nil {
+				return nil, currentEpoch, turnRotations, false, sleepErr
+			}
+			continue
+		}
+
+		return nil, currentEpoch, turnRotations, false, err
+	}
+
+	return nil, currentEpoch, turnRotations, false, ErrAborted
+}
+
+func (o *Orchestrator) bumpSessionAffinityEpoch(
+	ctx context.Context,
+	sessionID string,
+	reason string,
+	sink func(Event),
+) (int, error) {
+	now := o.now()
+	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		return 0, fmt.Errorf("bump affinity epoch load session %q: %w", sessionID, err)
+	}
+	stats := store.ParseSessionCacheStats(sess.CacheStatsJSON)
+	stats.LastEpochBumpReason = reason
+	stats.LastEpochBumpedAt = &now
+
+	newEpoch, err := o.store.Sessions().BumpAffinityEpoch(ctx, sessionID, store.MarshalSessionCacheStats(stats), now)
+	if err != nil {
+		return 0, fmt.Errorf("bump affinity epoch %q: %w", sessionID, err)
+	}
+
+	affKey := wire.DeriveAffinityKey(sessionID, newEpoch, AffinityMaxKeyRunes)
+	supported := true
+	o.emit(sink, Event{
+		Type:                    EventSessionAffinityChanged,
+		SessionID:               sessionID,
+		Timestamp:               now,
+		AffinityEpoch:           &newEpoch,
+		AffinityKey:             affKey,
+		SupportsAffinityRouting: &supported,
+		Reason:                  reason,
+		CacheStats:              &stats,
+	})
+	return newEpoch, nil
+}
+
+func (o *Orchestrator) recordSessionCacheUsage(
+	ctx context.Context,
+	sessionID string,
+	resp *wire.ChatResponse,
+	origin *wire.MessageOrigin,
+	resolved resolvedLLM,
+	sysPrompt string,
+	sink func(Event),
+) {
+	if resp == nil || resp.Usage == nil {
+		return
+	}
+	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		return
+	}
+
+	u := *resp.Usage
+	clamp0 := func(v int) int {
+		if v < 0 {
+			return 0
+		}
+		return v
+	}
+
+	inTok := clamp0(u.InputTokens)
+	cacheRead := clamp0(u.CacheReadTokens)
+	cacheWrite := clamp0(u.CacheWriteTokens)
+	outTok := clamp0(u.OutputTokens)
+	totalIn := u.TotalInputTokens()
+	hitRate := u.CacheHitRate()
+
+	stats := store.ParseSessionCacheStats(sess.CacheStatsJSON)
+	prevRequests := stats.Requests
+	prevModel := stats.LastModelID
+
+	stats.Version = 1
+	stats.Requests++
+	if cacheRead > 0 {
+		stats.CacheHitRequests++
+	}
+	stats.TotalInputTokens += int64(inTok)
+	stats.TotalCacheReadTokens += int64(cacheRead)
+	stats.TotalCacheWriteTokens += int64(cacheWrite)
+	stats.TotalOutputTokens += int64(outTok)
+	stats.LastInputTokens = inTok
+	stats.LastCacheReadTokens = cacheRead
+	stats.LastCacheWriteTokens = cacheWrite
+	stats.LastContextTokens = totalIn
+	stats.LastHitRate = hitRate
+
+	totalAllIn := stats.TotalInputTokens + stats.TotalCacheReadTokens + stats.TotalCacheWriteTokens
+	if totalAllIn > 0 {
+		stats.AvgHitRate = float64(stats.TotalCacheReadTokens) / float64(totalAllIn)
+	}
+	if origin != nil {
+		if origin.ProviderType != "" {
+			stats.LastProviderType = string(origin.ProviderType)
+		}
+		if origin.ModelID != "" {
+			stats.LastModelID = origin.ModelID
+		}
+	}
+	if stats.LastModelID == "" {
+		stats.LastModelID = resolved.modelID
+	}
+
+	// Structured diagnostic warning on unexpected cache miss across repeated same-model steps.
+	if o.logger != nil && prevRequests > 0 && prevModel != "" && prevModel == stats.LastModelID && cacheRead == 0 && totalIn > 2048 {
+		prefixHash := sha256Hex(sysPrompt)
+		if len(prefixHash) > 16 {
+			prefixHash = prefixHash[:16]
+		}
+		o.logger.Warn("unexpected prompt cache miss on repeated same-model turn",
+			slog.String("session_id", sessionID),
+			slog.String("model", stats.LastModelID),
+			slog.Int("total_input_tokens", totalIn),
+			slog.Int("cache_write_tokens", cacheWrite),
+			slog.String("prefix_hash", prefixHash),
+		)
+	}
+
+	now := o.now()
+	if err := o.store.Sessions().UpdateCacheStats(ctx, sessionID, store.MarshalSessionCacheStats(stats), now); err != nil {
+		if o.logger != nil {
+			o.logger.Warn("persist session cache stats failed", slog.String("session_id", sessionID), slog.Any("err", err))
+		}
+		return
+	}
+
+	ctxWindow := resolved.contextWindow
+	if ctxWindow <= 0 {
+		ctxWindow = 128_000
+	}
+	budget := providers.ComputeContextBudget(stats.LastContextTokens, ctxWindow, resolved.maxTokens, sess.RollupAnchorMessageID != "")
+	epoch := sess.AffinityEpoch
+	supported := resolved.supportsAffinityRouting()
+
+	o.emit(sink, Event{
+		Type:                    EventSessionCacheUpdated,
+		SessionID:               sessionID,
+		Timestamp:               now,
+		AffinityEpoch:           &epoch,
+		AffinityKey:             wire.DeriveAffinityKey(sessionID, epoch, AffinityMaxKeyRunes),
+		SupportsAffinityRouting: &supported,
+		CacheStats:              &stats,
+		ContextBudget:           &budget,
+	})
 }
 
 func reconstructUnifiedMessageFromBlocks(m *store.Message) (wire.UnifiedMessage, bool) {
@@ -1825,7 +2503,8 @@ func (o *Orchestrator) logTokenUsage(sessionID string, resp *wire.ChatResponse, 
 		slog.String("wire_api", string(wireAPI)),
 		slog.String("model", resp.Model),
 		slog.String("stop_reason", string(resp.StopReason)),
-		slog.Int("input_tokens", resp.Usage.InputTokens),
+		slog.Int("uncached_input_tokens", resp.Usage.InputTokens),
+		slog.Int("total_input_tokens", resp.Usage.TotalInputTokens()),
 		slog.Int("output_tokens", resp.Usage.OutputTokens),
 		slog.Int("cache_read_tokens", resp.Usage.CacheReadTokens),
 		slog.Int("cache_write_tokens", resp.Usage.CacheWriteTokens),

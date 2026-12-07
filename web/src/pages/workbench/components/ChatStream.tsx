@@ -1,7 +1,18 @@
-import React from "react";
-import { Bot, Loader2, Sparkles, User } from "lucide-react";
+import React, { useState } from "react";
+import {
+  Archive,
+  Bot,
+  ChevronDown,
+  ChevronUp,
+  Loader2,
+  Sparkles,
+  User,
+} from "lucide-react";
 import { SafeMarkdown } from "@/components/SafeMarkdown";
-import type { ApprovalDecisionRequest } from "@/lib/api";
+import type {
+  ApprovalDecisionRequest,
+  SessionRollupStateDTO,
+} from "@/lib/api";
 import { StepLimitCard } from "@/pages/workbench/components/StepLimitCard";
 import { ToolCallGroup } from "@/pages/workbench/components/ToolCallGroup";
 import type {
@@ -17,6 +28,7 @@ interface ChatStreamProps {
   isRunning: boolean;
   stepLimit: StepLimitState;
   highlightedTaskId: string | null;
+  rollupState?: SessionRollupStateDTO | null;
   onSubmitApproval: (
     taskId: string,
     decision: ApprovalDecisionRequest
@@ -45,6 +57,7 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   isRunning,
   stepLimit,
   highlightedTaskId,
+  rollupState = null,
   onSubmitApproval,
   onSubmitBatchL2,
   onCancelTask,
@@ -52,6 +65,11 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   onSummarizeNow,
   onQuickPrompt,
 }) => {
+  const [rollupExpanded, setRollupExpanded] = useState(false);
+  const rollupAnchorId = rollupState?.anchor_message_id || "";
+  const rollupCount = rollupState?.rollup_count ?? 0;
+  const rollupSummary = rollupState?.summary_text || "";
+
   return (
     <div
       ref={scrollContainerRef}
@@ -101,62 +119,123 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
               );
             }
 
+            const showRollupCheckpoint =
+              Boolean(rollupAnchorId) && item.id === rollupAnchorId;
+
+            const rollupDividerNode = showRollupCheckpoint ? (
+              <div
+                data-testid="rollup-checkpoint-divider"
+                className="my-2 flex flex-col gap-2"
+              >
+                <div className="flex items-center justify-center gap-2.5">
+                  <span className="h-px flex-1 bg-border/80" />
+                  <button
+                    type="button"
+                    onClick={() => setRollupExpanded((prev) => !prev)}
+                    aria-expanded={rollupExpanded}
+                    data-testid="rollup-checkpoint-toggle"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-border bg-muted/60 px-3 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-accent hover:text-foreground sm:min-h-[30px] sm:py-1"
+                  >
+                    <Archive className="h-3.5 w-3.5 shrink-0 text-primary" />
+                    <span>
+                      以上早期对话已归档为运维检查点（第 {Math.max(1, rollupCount)}{" "}
+                      次），原始记录完整保留
+                    </span>
+                    {rollupSummary &&
+                      (rollupExpanded ? (
+                        <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                      ))}
+                  </button>
+                  <span className="h-px flex-1 bg-border/80" />
+                </div>
+
+                {rollupExpanded && rollupSummary && (
+                  <div
+                    data-testid="rollup-checkpoint-summary"
+                    className="rounded-xl border border-border bg-card/85 p-3.5 text-xs shadow-sm"
+                  >
+                    <div className="mb-2 flex items-center justify-between border-b border-border/70 pb-1.5 text-[11px] font-semibold text-foreground">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Archive className="h-3.5 w-3.5 text-primary" />
+                        运维检查点归档摘要（第 {Math.max(1, rollupCount)} 次）
+                      </span>
+                      <span className="font-normal text-muted-foreground">
+                        非破坏性归档 · 上方历史仍可正常查阅
+                      </span>
+                    </div>
+                    <SafeMarkdown
+                      content={rollupSummary}
+                      size="sm"
+                      highlightWarnings={false}
+                    />
+                  </div>
+                )}
+              </div>
+            ) : null;
+
             // System Scope-Change / Auto-mode Divider
             if (item.role === "system") {
               return (
-                <div
-                  key={item.id}
-                  data-testid="system-scope-divider"
-                  className="flex items-center justify-center gap-3 py-1"
-                >
-                  <span className="h-px flex-1 bg-border/80" />
-                  <span className="text-center font-mono text-[11px] text-muted-foreground">
-                    {item.content}
-                  </span>
-                  <span className="h-px flex-1 bg-border/80" />
-                </div>
+                <React.Fragment key={item.id}>
+                  {rollupDividerNode}
+                  <div
+                    data-testid="system-scope-divider"
+                    className="flex items-center justify-center gap-3 py-1"
+                  >
+                    <span className="h-px flex-1 bg-border/80" />
+                    <span className="text-center font-mono text-[11px] text-muted-foreground">
+                      {item.content}
+                    </span>
+                    <span className="h-px flex-1 bg-border/80" />
+                  </div>
+                </React.Fragment>
               );
             }
 
             // User Bubble
             if (item.role === "user") {
               return (
-                <div
-                  key={item.id}
-                  className="flex min-w-0 items-start justify-end gap-2.5"
-                >
-                  <div className="min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
-                    <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                      {item.content}
+                <React.Fragment key={item.id}>
+                  {rollupDividerNode}
+                  <div className="flex min-w-0 items-start justify-end gap-2.5">
+                    <div className="min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
+                      <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                        {item.content}
+                      </div>
+                    </div>
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-muted-foreground">
+                      <User className="h-3.5 w-3.5" />
                     </div>
                   </div>
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-muted-foreground">
-                    <User className="h-3.5 w-3.5" />
-                  </div>
-                </div>
+                </React.Fragment>
               );
             }
 
             // Assistant Bubble
             return (
-              <div key={item.id} className="flex min-w-0 items-start gap-2.5">
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-blue-500/35 bg-blue-500/15 text-blue-400">
-                  <Bot className="h-3.5 w-3.5" />
+              <React.Fragment key={item.id}>
+                {rollupDividerNode}
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-blue-500/35 bg-blue-500/15 text-blue-400">
+                    <Bot className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border border-border bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
+                    {item.reasoningContent && (
+                      <div className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                        {item.reasoningContent}
+                      </div>
+                    )}
+                    <SafeMarkdown
+                      content={item.content}
+                      size="sm"
+                      highlightWarnings={false}
+                      streaming={item.isStreaming}
+                    />
+                  </div>
                 </div>
-                <div className="min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border border-border bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
-                  {item.reasoningContent && (
-                    <div className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                      {item.reasoningContent}
-                    </div>
-                  )}
-                  <SafeMarkdown
-                    content={item.content}
-                    size="sm"
-                    highlightWarnings={false}
-                    streaming={item.isStreaming}
-                  />
-                </div>
-              </div>
+              </React.Fragment>
             );
           })
         )}
