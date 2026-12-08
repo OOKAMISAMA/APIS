@@ -25,6 +25,8 @@ services:
       # Keep true behind HTTPS reverse proxy; set false for plain HTTP local testing.
       APIS_COOKIE_SECURE: ${APIS_COOKIE_SECURE:-true}
       APIS_TRUST_PROXY_HEADERS: ${APIS_TRUST_PROXY_HEADERS:-true}
+      APIS_TRUSTED_PROXY_CIDRS: ${APIS_TRUSTED_PROXY_CIDRS:-}
+      APIS_CLIENT_IP_HEADER: ${APIS_CLIENT_IP_HEADER:-}
       # Optional 302 fallback base URL when Agent binaries are not placed in ./data/downloads.
       APIS_AGENT_RELEASE_BASE_URL: ${APIS_AGENT_RELEASE_BASE_URL:-}
       # Outbound LLM SSRF policy (balanced | strict | allow_private) and private target allowlist.

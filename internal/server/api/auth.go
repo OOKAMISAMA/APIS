@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,13 +175,15 @@ func (l *loginRateLimiter) pruneLocked(ip string, cutoff time.Time) []time.Time 
 }
 
 type authManager struct {
-	store        store.Store
-	jwtSecret    []byte
-	jwtTTL       time.Duration
-	cookieSecure bool
-	trustProxy   bool
-	nowFn        func() time.Time
-	limiter      *loginRateLimiter
+	store          store.Store
+	jwtSecret      []byte
+	jwtTTL         time.Duration
+	cookieSecure   bool
+	trustProxy     bool
+	trustedProxies []netip.Prefix
+	clientIPHeader string
+	nowFn          func() time.Time
+	limiter        *loginRateLimiter
 
 	mu         sync.RWMutex
 	tokenEpoch int64
@@ -188,6 +191,58 @@ type authManager struct {
 
 	// passwordMu serializes admin password initialization and changes.
 	passwordMu sync.Mutex
+}
+
+var defaultTrustedProxyPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("fc00::/7"),
+}
+
+func parseTrustedProxyCIDRs(raw []string) ([]netip.Prefix, error) {
+	if len(raw) == 0 {
+		out := make([]netip.Prefix, len(defaultTrustedProxyPrefixes))
+		copy(out, defaultTrustedProxyPrefixes)
+		return out, nil
+	}
+	prefixes := make([]netip.Prefix, 0, len(raw))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(trimmed, "/") {
+			p, err := netip.ParsePrefix(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", trimmed, ErrInvalidRequest)
+			}
+			prefixes = append(prefixes, normalizePrefix(p))
+			continue
+		}
+		addr, err := netip.ParseAddr(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy IP %q: %w", trimmed, ErrInvalidRequest)
+		}
+		addr = addr.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	if len(prefixes) == 0 {
+		out := make([]netip.Prefix, len(defaultTrustedProxyPrefixes))
+		copy(out, defaultTrustedProxyPrefixes)
+		return out, nil
+	}
+	return prefixes, nil
+}
+
+func normalizePrefix(p netip.Prefix) netip.Prefix {
+	addr := p.Addr()
+	if addr.Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(addr.Unmap(), p.Bits()-96).Masked()
+	}
+	return p.Masked()
 }
 
 func newAuthManager(st store.Store, cfg ServerConfig, nowFn func() time.Time) (*authManager, error) {
@@ -200,16 +255,31 @@ func newAuthManager(st store.Store, cfg ServerConfig, nowFn func() time.Time) (*
 		ttl = defaultJWTTTL
 	}
 
+	var trustedProxies []netip.Prefix
+	if cfg.TrustProxyHeaders {
+		trustedProxies, err = parseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	clientIPHeader := strings.TrimSpace(cfg.TrustedClientIPHeader)
+	if clientIPHeader != "" {
+		clientIPHeader = http.CanonicalHeaderKey(clientIPHeader)
+	}
+
 	am := &authManager{
-		store:        st,
-		jwtSecret:    secret,
-		jwtTTL:       ttl,
-		cookieSecure: cfg.CookieSecure,
-		trustProxy:   cfg.TrustProxyHeaders,
-		nowFn:        nowFn,
-		limiter:      newLoginRateLimiter(cfg.LoginRateLimitMax, cfg.LoginRateLimitWindow),
-		tokenEpoch:   1,
-		revokedJTI:   make(map[string]time.Time),
+		store:          st,
+		jwtSecret:      secret,
+		jwtTTL:         ttl,
+		cookieSecure:   cfg.CookieSecure,
+		trustProxy:     cfg.TrustProxyHeaders,
+		trustedProxies: trustedProxies,
+		clientIPHeader: clientIPHeader,
+		nowFn:          nowFn,
+		limiter:        newLoginRateLimiter(cfg.LoginRateLimitMax, cfg.LoginRateLimitWindow),
+		tokenEpoch:     1,
+		revokedJTI:     make(map[string]time.Time),
 	}
 
 	initCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -509,27 +579,125 @@ func (a *authManager) clearAuthCookie(w http.ResponseWriter) {
 	})
 }
 
-func (a *authManager) clientIP(r *http.Request) string {
-	if a.trustProxy {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if first, _, ok := strings.Cut(xff, ","); ok {
-				if ip := strings.TrimSpace(first); ip != "" {
-					return ip
-				}
-			} else {
-				return xff
+func (a *authManager) isTrustedProxy(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range a.trustedProxies {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseClientAddr(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	// Strip optional enclosing quotes (some proxies quote IPv6 values).
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
+		s = host
+	} else if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		s = s[1 : len(s)-1]
+	}
+	// Strip optional IPv6 zone identifier before parsing/canonicalizing.
+	if idx := strings.IndexByte(s, '%'); idx >= 0 {
+		s = s[:idx]
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil || !addr.IsValid() {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func (a *authManager) extractForwardedForIP(r *http.Request) (netip.Addr, bool) {
+	values := r.Header.Values("X-Forwarded-For")
+	if len(values) == 0 {
+		return netip.Addr{}, false
+	}
+
+	// Flatten all X-Forwarded-For header lines in wire order to prevent
+	// multi-header smuggling, then walk strictly right-to-left (nearest proxy first).
+	var parts []string
+	for _, line := range values {
+		for _, part := range strings.Split(line, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				parts = append(parts, trimmed)
 			}
 		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			return xri
+	}
+	if len(parts) == 0 {
+		return netip.Addr{}, false
+	}
+
+	// Walk right-to-left: return the first valid IP that is not itself a trusted
+	// proxy hop. Stop immediately if an unparseable token is encountered so
+	// malformed hops cannot expose spoofed leftmost entries.
+	var lastTrusted netip.Addr
+	for i := len(parts) - 1; i >= 0; i-- {
+		addr, ok := parseClientAddr(parts[i])
+		if !ok {
+			if lastTrusted.IsValid() {
+				return lastTrusted, true
+			}
+			return netip.Addr{}, false
 		}
+		if !a.isTrustedProxy(addr) {
+			return addr, true
+		}
+		lastTrusted = addr
+	}
+	// If every hop in X-Forwarded-For is within trusted private ranges (e.g.
+	// internal LAN client behind a local reverse proxy), return the leftmost hop.
+	if lastTrusted.IsValid() {
+		return lastTrusted, true
+	}
+	return netip.Addr{}, false
+}
+
+func extractHeaderIP(r *http.Request, headerName string) (netip.Addr, bool) {
+	vals := r.Header.Values(headerName)
+	for i := len(vals) - 1; i >= 0; i-- {
+		if addr, ok := parseClientAddr(vals[i]); ok {
+			return addr, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+func (a *authManager) clientIP(r *http.Request) string {
+	peerAddr, peerValid := parseClientAddr(r.RemoteAddr)
+
+	if a.trustProxy && peerValid && a.isTrustedProxy(peerAddr) {
+		if a.clientIPHeader != "" {
+			if addr, ok := extractHeaderIP(r, a.clientIPHeader); ok {
+				return addr.String()
+			}
+		}
+		if addr, ok := a.extractForwardedForIP(r); ok {
+			return addr.String()
+		}
+		if addr, ok := extractHeaderIP(r, "X-Real-IP"); ok {
+			return addr.String()
+		}
+	}
+
+	if peerValid {
+		return peerAddr.String()
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err == nil && host != "" {
 		return host
 	}
-	if r.RemoteAddr != "" {
-		return strings.TrimSpace(r.RemoteAddr)
+	if trimmed := strings.TrimSpace(r.RemoteAddr); trimmed != "" {
+		return trimmed
 	}
 	return "unknown"
 }

@@ -263,6 +263,8 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		InitialAdminPassword:  os.Getenv("APIS_INITIAL_ADMIN_PASSWORD"),
 		CookieSecure:          parseBoolEnv("APIS_COOKIE_SECURE", false),
 		TrustProxyHeaders:     parseBoolEnv("APIS_TRUST_PROXY_HEADERS", true),
+		TrustedProxyCIDRs:     parseCSVEnv("APIS_TRUSTED_PROXY_CIDRS"),
+		TrustedClientIPHeader: strings.TrimSpace(os.Getenv("APIS_CLIENT_IP_HEADER")),
 		HeartbeatPollInterval: hbPollInterval,
 	})
 	if err != nil {
@@ -727,6 +729,24 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseCSVEnv(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func parseBoolEnv(key string, fallback bool) bool {

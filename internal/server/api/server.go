@@ -53,13 +53,15 @@ type ServerConfig struct {
 	Encryptor *store.Encryptor
 
 	// Auth and rate-limiting settings.
-	JWTSecret            []byte
-	JWTTTL               time.Duration
-	InitialAdminPassword string
-	CookieSecure         bool
-	TrustProxyHeaders    bool
-	LoginRateLimitMax    int
-	LoginRateLimitWindow time.Duration
+	JWTSecret             []byte
+	JWTTTL                time.Duration
+	InitialAdminPassword  string
+	CookieSecure          bool
+	TrustProxyHeaders     bool
+	TrustedProxyCIDRs     []string
+	TrustedClientIPHeader string
+	LoginRateLimitMax     int
+	LoginRateLimitWindow  time.Duration
 
 	// SSE settings.
 	SSEPingInterval       time.Duration
