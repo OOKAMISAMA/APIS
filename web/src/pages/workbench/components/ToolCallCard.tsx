@@ -1,17 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Ban,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   Edit3,
   ShieldAlert,
   Square,
   Terminal,
   WifiOff,
+  WrapText,
   X,
   XCircle,
   Zap,
@@ -20,6 +23,13 @@ import type { ApprovalDecisionRequest } from "@/lib/api";
 import { getNodeColorCapsule } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { AnsiOutput, splitOutputLines } from "@/pages/workbench/ansi";
+import {
+  analyzeCommandText,
+  COMMAND_COLLAPSED_MAX_HEIGHT_PX,
+  computeCommandTextareaRows,
+  copyCommandText,
+  resolveApprovalSubmission,
+} from "@/pages/workbench/commandDisplay";
 import {
   clampNonNegativeMs,
   computeCardElapsedMs,
@@ -49,12 +59,64 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
 }) => {
   const [editingCmd, setEditingCmd] = useState(false);
   const [cmdDraft, setCmdDraft] = useState(card.finalCommand);
+  const [wrapCommand, setWrapCommand] = useState(true);
+  const [commandExpanded, setCommandExpanded] = useState(false);
+  const [commandOverflowsHeight, setCommandOverflowsHeight] = useState(false);
+  const [copiedCommand, setCopiedCommand] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const commandViewportRef = useRef<HTMLDivElement | null>(null);
 
   const [rejectFormOpen, setRejectFormOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
 
   const [l3Confirmed, setL3Confirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  const commandMetrics = useMemo(
+    () => analyzeCommandText(card.finalCommand),
+    [card.finalCommand]
+  );
+  const editTextareaRows = useMemo(
+    () => computeCommandTextareaRows(cmdDraft),
+    [cmdDraft]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (editingCmd) {
+      return undefined;
+    }
+    const el = commandViewportRef.current;
+    if (!el) return undefined;
+
+    const measure = () => {
+      const exceedsCap = commandExpanded
+        ? el.scrollHeight > COMMAND_COLLAPSED_MAX_HEIGHT_PX + 2
+        : el.scrollHeight > el.clientHeight + 2;
+      setCommandOverflowsHeight(exceedsCap);
+    };
+
+    measure();
+    const raf = requestAnimationFrame(measure);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(measure);
+      observer.observe(el);
+    }
+
+    return () => {
+      cancelAnimationFrame(raf);
+      observer?.disconnect();
+    };
+  }, [card.finalCommand, wrapCommand, commandExpanded, editingCmd]);
 
   // Output collapse state: Exit 0 > 10 lines defaults collapsed; Exit Non-0 defaults expanded
   const outputLines = useMemo(
@@ -152,25 +214,37 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
       card.finalCommand &&
       card.originalCommand !== card.finalCommand);
 
-  const commandWasEdited =
-    editingCmd && cmdDraft.trim() !== "" && cmdDraft.trim() !== card.finalCommand;
+  const approvalSubmission = useMemo(
+    () =>
+      resolveApprovalSubmission({
+        originalCommand: card.finalCommand,
+        draftCommand: cmdDraft,
+        isEditing: editingCmd,
+        isL3,
+        l3Confirmed,
+      }),
+    [card.finalCommand, cmdDraft, editingCmd, isL3, l3Confirmed]
+  );
+
+  const commandWasEdited = approvalSubmission.isModified;
+
+  const handleCopyCommand = async () => {
+    const ok = await copyCommandText(card.finalCommand);
+    if (!ok) return;
+    setCopiedCommand(true);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedCommand(false);
+    }, 1800);
+  };
 
   const handleApproveOrModify = async () => {
-    if (isL3 && !l3Confirmed) return;
+    if (!approvalSubmission.canSubmit || !approvalSubmission.payload) return;
     setSubmitting(true);
     try {
-      if (editingCmd && cmdDraft.trim() !== card.finalCommand) {
-        await onSubmitApproval(card.taskId, {
-          action: "modify",
-          modified_command: cmdDraft.trim(),
-          confirm_high_risk: isL3 ? true : undefined,
-        });
-      } else {
-        await onSubmitApproval(card.taskId, {
-          action: "approve",
-          confirm_high_risk: isL3 ? true : undefined,
-        });
-      }
+      await onSubmitApproval(card.taskId, approvalSubmission.payload);
       setEditingCmd(false);
     } finally {
       setSubmitting(false);
@@ -401,10 +475,10 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
         {isPending && isL3 && (
           <div
             data-testid={`l3-redline-reason-${card.taskId}`}
-            className="flex items-start gap-2 rounded-lg border border-rose-500/55 bg-rose-500/15 px-3 py-2 text-xs text-rose-700 dark:text-rose-200"
+            className="flex min-w-0 items-start gap-2 rounded-lg border border-rose-500/55 bg-rose-500/15 px-3 py-2 text-xs text-rose-700 dark:text-rose-200"
           >
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-500 dark:text-rose-300" />
-            <div className="min-w-0">
+            <div className="min-w-0 break-words [overflow-wrap:anywhere]">
               <span className="font-bold">命中红线：</span>
               <span>
                 {card.riskReason ||
@@ -417,18 +491,18 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
 
         {/* AI Reasoning Explanation */}
         {card.reason && (
-          <p className="text-xs leading-relaxed text-muted-foreground">
+          <p className="min-w-0 break-words text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
             <span className="font-medium text-foreground">理由：</span>
             {card.reason}
           </p>
         )}
 
-        {/* Command Block (Horizontally scrollable — never overflows mobile viewport) */}
-        <div className="min-w-0">
+        {/* Command Block: Default full auto-wrap for safety, optional horizontal scroll toggle, vertical cap + expand for very tall commands */}
+        <div className="min-w-0 max-w-full">
           {isPending && editingCmd ? (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="font-medium text-amber-500 dark:text-amber-300">
+            <div className="min-w-0 max-w-full space-y-1.5">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="min-w-0 font-medium text-amber-700 dark:text-amber-300">
                   正在行内编辑命令（提交后将自动告知 LLM 已人工修改）
                 </span>
                 <button
@@ -437,7 +511,8 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
                     setCmdDraft(card.finalCommand);
                     setEditingCmd(false);
                   }}
-                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  data-testid={`cancel-edit-cmd-btn-${card.taskId}`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
                 >
                   <X className="h-3 w-3" />
                   <span>取消编辑</span>
@@ -446,40 +521,153 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
               <textarea
                 value={cmdDraft}
                 onChange={(e) => setCmdDraft(e.target.value)}
-                rows={2}
+                rows={editTextareaRows}
+                wrap="soft"
+                spellCheck={false}
                 data-testid={`edit-cmd-input-${card.taskId}`}
-                className="w-full rounded-lg border border-amber-500/60 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 focus:border-primary focus:outline-none"
+                className="min-w-0 w-full max-w-full max-h-[26rem] resize-y overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-amber-500/60 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-100 [overflow-wrap:anywhere] focus:border-primary focus:outline-none"
               />
+              {approvalSubmission.isEmptyDraft && (
+                <p
+                  data-testid={`edit-cmd-empty-error-${card.taskId}`}
+                  className="text-[11px] text-rose-600 dark:text-rose-400"
+                >
+                  命令内容不能为空，请填写有效命令或点击取消编辑。
+                </p>
+              )}
             </div>
           ) : (
-            <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border/80 bg-slate-950 px-2.5 py-2 text-slate-100">
-              <Terminal
-                className="h-3.5 w-3.5 shrink-0 text-slate-400"
-                aria-hidden="true"
-              />
-              <div
-                data-testid={`command-scroll-container-${card.taskId}`}
-                className="apis-terminal-scroll min-w-0 flex-1"
-              >
-                <code className="whitespace-nowrap font-mono text-xs text-slate-100">
-                  <span className="select-none text-emerald-400">$ </span>
-                  {card.finalCommand}
-                </code>
+            <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border/80 bg-slate-950 text-slate-100">
+              {/* Slim Command Utility Bar */}
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/90 bg-slate-900/80 px-2.5 py-1.5">
+                <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-slate-400">
+                  <Terminal
+                    className="h-3.5 w-3.5 shrink-0 text-emerald-400"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate font-mono font-medium text-slate-300">
+                    {commandMetrics.isMultiline
+                      ? `多行脚本 · ${commandMetrics.lineCount} 行`
+                      : "执行命令"}
+                  </span>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWrapCommand((prev) => !prev);
+                      setCommandExpanded(false);
+                    }}
+                    data-testid={`toggle-cmd-wrap-btn-${card.taskId}`}
+                    aria-pressed={wrapCommand}
+                    title={
+                      wrapCommand
+                        ? "当前为自动换行，点击切换为横向滚动"
+                        : "当前为横向滚动，点击切换为自动换行"
+                    }
+                    className="inline-flex min-h-[26px] items-center gap-1 rounded border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white"
+                  >
+                    {wrapCommand ? (
+                      <WrapText className="h-3 w-3 shrink-0 text-emerald-400" />
+                    ) : (
+                      <ArrowLeftRight className="h-3 w-3 shrink-0 text-blue-400" />
+                    )}
+                    <span>{wrapCommand ? "换行" : "滚动"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyCommand()}
+                    data-testid={`copy-cmd-btn-${card.taskId}`}
+                    title="复制原始命令"
+                    className="inline-flex min-h-[26px] items-center gap-1 rounded border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white"
+                  >
+                    {copiedCommand ? (
+                      <>
+                        <Check className="h-3 w-3 shrink-0 text-emerald-400" />
+                        <span className="text-emerald-300">已复制</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3 shrink-0" />
+                        <span>复制</span>
+                      </>
+                    )}
+                  </button>
+
+                  {isPending && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCmdDraft(card.finalCommand);
+                        setEditingCmd(true);
+                      }}
+                      data-testid={`edit-cmd-btn-${card.taskId}`}
+                      title="编辑命令后执行"
+                      className="inline-flex min-h-[26px] items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-amber-400/60 hover:text-amber-300"
+                    >
+                      <Edit3 className="h-3 w-3 shrink-0" />
+                      <span>编辑</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {isPending && (
+              {/* Command Code Viewport */}
+              <div
+                ref={commandViewportRef}
+                data-testid={`command-scroll-container-${card.taskId}`}
+                data-wrap-mode={wrapCommand ? "wrap" : "scroll"}
+                data-command-expanded={commandExpanded ? "true" : "false"}
+                className={cn(
+                  "apis-terminal-scroll min-w-0 max-w-full px-3 py-2.5",
+                  !commandExpanded && "max-h-[17rem] overflow-y-auto"
+                )}
+              >
+                <pre
+                  className={cn(
+                    "m-0 min-w-0 max-w-full font-mono text-xs leading-relaxed text-slate-100",
+                    wrapCommand
+                      ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                      : "whitespace-pre"
+                  )}
+                >
+                  <code
+                    data-testid={`command-code-${card.taskId}`}
+                    className="font-mono"
+                  >
+                    {!commandMetrics.isMultiline && (
+                      <span className="select-none text-emerald-400">$ </span>
+                    )}
+                    {card.finalCommand}
+                  </code>
+                </pre>
+              </div>
+
+              {/* Expand / Collapse Bar for Tall Commands */}
+              {(commandOverflowsHeight || commandExpanded) && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setCmdDraft(card.finalCommand);
-                    setEditingCmd(true);
-                  }}
-                  data-testid={`edit-cmd-btn-${card.taskId}`}
-                  title="编辑命令后执行"
-                  className="inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-amber-400/60 hover:text-amber-300"
+                  onClick={() => setCommandExpanded((prev) => !prev)}
+                  data-testid={`toggle-cmd-expand-btn-${card.taskId}`}
+                  className="flex w-full items-center justify-center gap-1 border-t border-slate-800 bg-slate-900/90 py-1.5 text-[11px] font-medium text-blue-400 transition-colors hover:bg-slate-800 hover:text-blue-300"
                 >
-                  <Edit3 className="h-3 w-3" />
-                  <span>编辑</span>
+                  {commandExpanded ? (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>收起命令</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      <span>
+                        {commandMetrics.isMultiline
+                          ? `展开完整命令（共 ${commandMetrics.lineCount} 行）`
+                          : "展开完整命令"}
+                      </span>
+                    </>
+                  )}
                 </button>
               )}
             </div>
@@ -553,25 +741,25 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
             )}
 
             {/* Primary Approval Buttons: >= 44px height on mobile, generous spacing */}
-            <div className="flex items-center justify-between gap-3 sm:justify-end">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 sm:justify-end">
               <button
                 type="button"
                 disabled={submitting}
                 onClick={() => setRejectFormOpen((prev) => !prev)}
                 data-testid={`reject-btn-${card.taskId}`}
-                className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-4 text-xs font-semibold text-foreground transition-colors hover:border-rose-500/50 hover:bg-rose-500/10 hover:text-rose-400 disabled:opacity-50 sm:flex-initial md:min-h-[36px]"
+                className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-border bg-background px-3.5 text-xs font-semibold text-foreground transition-colors hover:border-rose-500/50 hover:bg-rose-500/10 hover:text-rose-400 disabled:opacity-50 sm:flex-initial md:min-h-[36px]"
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-3.5 w-3.5 shrink-0" />
                 <span>拒绝执行</span>
               </button>
 
               <button
                 type="button"
-                disabled={submitting || (isL3 && !l3Confirmed)}
+                disabled={submitting || !approvalSubmission.canSubmit}
                 onClick={() => void handleApproveOrModify()}
                 data-testid={`approve-btn-${card.taskId}`}
                 className={cn(
-                  "inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg px-4 text-xs font-semibold text-white shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40 sm:flex-initial md:min-h-[36px]",
+                  "inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-semibold text-white shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40 sm:flex-initial md:min-h-[36px]",
                   isL3
                     ? "bg-rose-600 hover:bg-rose-500"
                     : commandWasEdited
@@ -579,7 +767,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
                       : "bg-emerald-600 hover:bg-emerald-500"
                 )}
               >
-                <Check className="h-3.5 w-3.5" />
+                <Check className="h-3.5 w-3.5 shrink-0" />
                 <span>
                   {commandWasEdited ? "保存修改并执行" : "批准并执行"}
                 </span>
@@ -590,7 +778,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
 
         {/* Rejected Reason Display */}
         {isRejected && card.rejectReason && (
-          <div className="rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
+          <div className="min-w-0 break-words rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
             <span className="font-medium text-foreground">拒绝理由：</span>
             {card.rejectReason}
           </div>
