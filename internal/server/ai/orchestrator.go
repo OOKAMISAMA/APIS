@@ -1177,6 +1177,7 @@ func (o *Orchestrator) executeSingleToolCall(
 	}
 
 	taskID := newID("task")
+	createdAt := o.now()
 	originalCmd := args.Command
 	guardRes := o.guard.Evaluate(originalCmd)
 	autoActive := o.checkAutoModeActive(runCtx, sessionID, sink)
@@ -1205,7 +1206,7 @@ func (o *Orchestrator) executeSingleToolCall(
 			RiskLevel:  guardRes.Level,
 			RuleID:     guardRes.RuleID,
 			RiskReason: guardRes.Reason,
-			CreatedAt:  o.now(),
+			CreatedAt:  createdAt,
 		}
 
 		outcome, waitErr := o.waitForApproval(runCtx, run, pendingInfo, sink)
@@ -1239,7 +1240,7 @@ func (o *Orchestrator) executeSingleToolCall(
 				TriggerType:     store.TriggerRejected,
 				RejectReason:    rejectReason,
 				Status:          "rejected",
-				CreatedAt:       o.now(),
+				CreatedAt:       createdAt,
 			}
 			_ = o.store.CommandExecutions().Create(runCtx, execRec)
 			o.emit(sink, Event{
@@ -1280,6 +1281,8 @@ func (o *Orchestrator) executeSingleToolCall(
 	req.TimeoutSec = req.EffectiveTimeoutSec()
 	req.MaxOutputBytes = req.EffectiveMaxOutputBytes()
 
+	startedAt := o.now()
+	startedAtVal := startedAt
 	execRec := &store.CommandExecution{
 		ID:              taskID,
 		SessionID:       sessionID,
@@ -1290,7 +1293,8 @@ func (o *Orchestrator) executeSingleToolCall(
 		RiskLevel:       store.RiskLevel(finalRisk),
 		TriggerType:     trigger,
 		Status:          "running",
-		CreatedAt:       o.now(),
+		StartedAt:       &startedAtVal,
+		CreatedAt:       createdAt,
 	}
 	if err := o.store.CommandExecutions().Create(runCtx, execRec); err != nil {
 		return fmt.Sprintf("错误: 持久化命令审计记录失败: %v", err), true
@@ -1302,7 +1306,7 @@ func (o *Orchestrator) executeSingleToolCall(
 		MessageID: assistantMsgID,
 		TaskID:    taskID,
 		NodeID:    args.NodeID,
-		Timestamp: o.now(),
+		Timestamp: startedAt,
 		Command:   finalCmd,
 		RiskLevel: finalRisk,
 		Trigger:   trigger,
@@ -1329,21 +1333,24 @@ func (o *Orchestrator) executeSingleToolCall(
 	if err != nil {
 		run.removeTask(taskID)
 		errOut := err.Error()
+		durationMS := clampNonNegativeMS(o.now().Sub(startedAt).Milliseconds())
 		execRec.Status = "error"
 		execRec.OutputText = errOut
+		execRec.DurationMS = durationMS
 		_ = o.store.CommandExecutions().Update(context.Background(), execRec)
 		o.emit(sink, Event{
-			Type:      EventCommandDone,
-			SessionID: sessionID,
-			MessageID: assistantMsgID,
-			TaskID:    taskID,
-			NodeID:    args.NodeID,
-			Timestamp: o.now(),
-			Command:   finalCmd,
-			RiskLevel: finalRisk,
-			Trigger:   trigger,
-			Status:    "error",
-			Error:     errOut,
+			Type:       EventCommandDone,
+			SessionID:  sessionID,
+			MessageID:  assistantMsgID,
+			TaskID:     taskID,
+			NodeID:     args.NodeID,
+			Timestamp:  o.now(),
+			Command:    finalCmd,
+			RiskLevel:  finalRisk,
+			Trigger:    trigger,
+			Status:     "error",
+			DurationMS: durationMS,
+			Error:      errOut,
 		})
 		return fmt.Sprintf("命令下发至节点 %s 失败: %v", args.NodeID, err), true
 	}
@@ -1357,25 +1364,28 @@ func (o *Orchestrator) executeSingleToolCall(
 		cancel()
 
 		pair := SanitizeAndTruncate(acc.String(), o.truncateCfg)
+		durationMS := clampNonNegativeMS(o.now().Sub(startedAt).Milliseconds())
 		execRec.Status = string(protocol.ExecStatusCanceled)
 		execRec.OutputText = pair.AuditText
 		execRec.Truncated = acc.Truncated() || pair.AuditTruncated
+		execRec.DurationMS = durationMS
 		updateCtx, updateCancel := context.WithTimeout(context.Background(), cancelCommandTimeout)
 		_ = o.store.CommandExecutions().Update(updateCtx, execRec)
 		updateCancel()
 
 		o.emit(sink, Event{
-			Type:      EventCommandDone,
-			SessionID: sessionID,
-			MessageID: assistantMsgID,
-			TaskID:    taskID,
-			NodeID:    args.NodeID,
-			Timestamp: o.now(),
-			Command:   finalCmd,
-			RiskLevel: finalRisk,
-			Trigger:   trigger,
-			Status:    execRec.Status,
-			Truncated: execRec.Truncated,
+			Type:       EventCommandDone,
+			SessionID:  sessionID,
+			MessageID:  assistantMsgID,
+			TaskID:     taskID,
+			NodeID:     args.NodeID,
+			Timestamp:  o.now(),
+			Command:    finalCmd,
+			RiskLevel:  finalRisk,
+			Trigger:    trigger,
+			Status:     execRec.Status,
+			Truncated:  execRec.Truncated,
+			DurationMS: durationMS,
 		})
 		return "命令执行已被人工中止。", true
 	}
@@ -1383,12 +1393,17 @@ func (o *Orchestrator) executeSingleToolCall(
 	pair := SanitizeAndTruncate(acc.String(), o.truncateCfg)
 	exitCode := res.ExitCode
 	truncated := acc.Truncated() || res.Truncated || pair.AuditTruncated
+	durationMS := res.DurationMS
+	if durationMS <= 0 {
+		durationMS = clampNonNegativeMS(o.now().Sub(startedAt).Milliseconds())
+	}
+	res.DurationMS = durationMS
 
 	execRec.Status = res.Status
 	execRec.ExitCode = &exitCode
 	execRec.OutputText = pair.AuditText
 	execRec.Truncated = truncated
-	execRec.DurationMS = res.DurationMS
+	execRec.DurationMS = durationMS
 	if err := o.store.CommandExecutions().Update(runCtx, execRec); err != nil {
 		// Fall back to bounded background context only if runCtx just raced with cancellation.
 		updateCtx, updateCancel := context.WithTimeout(context.Background(), cancelCommandTimeout)
@@ -1409,7 +1424,7 @@ func (o *Orchestrator) executeSingleToolCall(
 		ExitCode:   &exitCode,
 		Status:     res.Status,
 		Truncated:  truncated,
-		DurationMS: res.DurationMS,
+		DurationMS: durationMS,
 		Error:      res.ErrorMsg,
 	})
 
@@ -2549,6 +2564,13 @@ func (o *Orchestrator) emit(turnSink func(Event), ev Event) {
 
 func (o *Orchestrator) now() time.Time {
 	return o.nowFn().UTC()
+}
+
+func clampNonNegativeMS(ms int64) int64 {
+	if ms < 0 {
+		return 0
+	}
+	return ms
 }
 
 func newID(prefix string) string {

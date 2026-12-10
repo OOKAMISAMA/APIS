@@ -127,6 +127,13 @@ var schemaMigrations = []migration{
 			`ALTER TABLE sessions ADD COLUMN rollup_summary_text TEXT NOT NULL DEFAULT '';`,
 		},
 	},
+	{
+		version: 4,
+		name:    "004_command_execution_started_at",
+		stmts: []string{
+			`ALTER TABLE command_executions ADD COLUMN started_at INTEGER;`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

@@ -406,6 +406,7 @@ export function createDemoWorkbenchDataset(): DemoWorkbenchDataset {
         output_text: LIVE_ANSI_STREAM_OUTPUT,
         truncated: false,
         duration_ms: 4200,
+        started_at: new Date(Date.now() - 4200).toISOString(),
         created_at: isoAgo(21),
       },
       // Group 2: Exit Non-0 expanded stderr, Auto-approved L2, Timeout & Disconnected states

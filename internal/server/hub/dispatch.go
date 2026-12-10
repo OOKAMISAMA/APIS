@@ -335,12 +335,16 @@ func (h *Hub) onExecGraceExpired(nodeID, taskID string, gen uint64) {
 
 func (h *Hub) finalizeLostTasks(tasks []*activeTask, now time.Time) {
 	for _, task := range tasks {
+		durationMS := now.Sub(task.startedAt).Milliseconds()
+		if durationMS < 0 {
+			durationMS = 0
+		}
 		res := TaskResult{
 			TaskID:     task.taskID,
 			NodeID:     task.nodeID,
 			ExitCode:   -1,
 			Status:     protocol.TaskStatusConnectionLost,
-			DurationMS: now.Sub(task.startedAt).Milliseconds(),
+			DurationMS: durationMS,
 			ErrorMsg:   ConnectionLostWarning,
 		}
 		task.doneCh <- res

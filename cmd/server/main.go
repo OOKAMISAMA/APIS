@@ -154,6 +154,12 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		}
 	}()
 
+	if recovered, rerr := st.CommandExecutions().MarkStaleRunningInterrupted(ctx, time.Now().UTC()); rerr != nil {
+		logger.Warn("recover stale running command executions failed", "err", rerr)
+	} else if recovered > 0 {
+		logger.Info("recovered stale running command executions on startup", "count", recovered)
+	}
+
 	broker := api.NewSSEBroker()
 	defer broker.Close()
 

@@ -61,6 +61,7 @@ type CommandExecutionRepository interface {
 	Update(ctx context.Context, exec *CommandExecution) error
 	ListBySession(ctx context.Context, sessionID string) ([]*CommandExecution, error)
 	ListAudit(ctx context.Context, filter AuditFilter) ([]*CommandExecution, error)
+	MarkStaleRunningInterrupted(ctx context.Context, now time.Time) (int64, error)
 }
 
 // LLMProviderRepository manages encrypted LLM provider configurations.

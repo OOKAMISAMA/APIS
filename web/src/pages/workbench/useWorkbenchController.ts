@@ -20,6 +20,12 @@ import {
   type DemoWorkbenchDataset,
 } from "@/pages/workbench/demoFixtures";
 import {
+  applyCancelCardUpdate,
+  applyCommandDoneCardUpdate,
+  applyCommandStreamCardUpdate,
+  mergeLoadedToolCards,
+} from "@/pages/workbench/timing";
+import {
   approvalToToolCard,
   executionToToolCard,
   extractMetrics,
@@ -124,7 +130,7 @@ export function useWorkbenchController() {
     if (!demoRef.current) return [];
     const sid = demoRef.current.activeSessionId;
     const execCards = (demoRef.current.executionsBySession[sid] ?? []).map(
-      executionToToolCard
+      (exec) => executionToToolCard(exec)
     );
     const approvalCards = (demoRef.current.approvalsBySession[sid] ?? []).map(
       approvalToToolCard
@@ -161,6 +167,17 @@ export function useWorkbenchController() {
   const [autoModeUntil, setAutoModeUntil] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const autoExpiredHandledRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  const loadSeqRef = useRef(0);
+  const sseTaskMutationTimeRef = useRef<Map<string, number>>(new Map());
+  const sseRunStateUpdatedAtRef = useRef<{
+    sessionId: string;
+    at: number;
+  } | null>(null);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? null,
@@ -309,14 +326,17 @@ export function useWorkbenchController() {
 
   // Load session detail from real backend API
   const loadSessionDetail = useCallback(
-    async (sessionId: string) => {
+    async (
+      sessionId: string,
+      options?: { preserveStoppedRunState?: boolean }
+    ) => {
       if (isDemoMode && demoRef.current) {
         const ds = demoRef.current;
         const sess = ds.sessions.find((s) => s.id === sessionId);
         setSessionBindings(ds.sessionNodesBySession[sessionId] ?? []);
         setMessages(ds.messagesBySession[sessionId] ?? []);
         const execCards = (ds.executionsBySession[sessionId] ?? []).map(
-          executionToToolCard
+          (exec) => executionToToolCard(exec)
         );
         const approvalCards = (ds.approvalsBySession[sessionId] ?? []).map(
           approvalToToolCard
@@ -336,20 +356,65 @@ export function useWorkbenchController() {
       }
 
       setSessionLoading(true);
+      const seq = ++loadSeqRef.current;
+      const requestStartedAtMs = Date.now();
       try {
         const detail = await api.sessions.get(sessionId);
+        if (
+          loadSeqRef.current !== seq ||
+          (activeSessionIdRef.current !== null &&
+            activeSessionIdRef.current !== sessionId)
+        ) {
+          return;
+        }
         setSessionBindings(
           (detail.nodes ?? detail.session.nodes ?? []) as BackendSessionNodeBinding[]
         );
         setMessages(detail.messages ?? []);
 
-        const execCards = (detail.executions ?? []).map(executionToToolCard);
+        const parsedServerTime = detail.server_time
+          ? Date.parse(detail.server_time)
+          : Number.NaN;
+        const anchorOptions = {
+          nowMs: Date.now(),
+          serverTimeMs: Number.isFinite(parsedServerTime)
+            ? parsedServerTime
+            : undefined,
+        };
+        const execCards = (detail.executions ?? []).map((exec) =>
+          executionToToolCard(exec, anchorOptions)
+        );
         const execTaskIds = new Set(execCards.map((c) => c.taskId));
         const approvalCards = (detail.pending_approvals ?? [])
           .filter((a) => !execTaskIds.has(a.task_id))
           .map(approvalToToolCard);
 
-        setToolCards([...execCards, ...approvalCards]);
+        const loadedCards = [...execCards, ...approvalCards];
+        setToolCards((prev) =>
+          mergeLoadedToolCards(prev, loadedCards, sessionId, {
+            requestStartedAtMs,
+            sseMutationTimeByTaskId: sseTaskMutationTimeRef.current,
+          })
+        );
+
+        const backendIsRunning = Boolean(
+          detail.is_running ?? detail.session?.is_running ?? false
+        );
+        const lastRunUpdate = sseRunStateUpdatedAtRef.current;
+        const sseChangedRunDuringLoad =
+          lastRunUpdate !== null &&
+          lastRunUpdate.sessionId === sessionId &&
+          lastRunUpdate.at >= requestStartedAtMs;
+        if (!sseChangedRunDuringLoad) {
+          if (options?.preserveStoppedRunState && backendIsRunning) {
+            // Avoid flipping isRunning back to true during the sub-ms window
+            // between run_completed/run_aborted emission and backend run cleanup.
+            setIsRunning(false);
+          } else {
+            setIsRunning(backendIsRunning);
+          }
+        }
+
         setAutoModeUntil(detail.session.auto_mode_until ?? null);
         autoExpiredHandledRef.current = null;
         setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
@@ -361,11 +426,16 @@ export function useWorkbenchController() {
         );
         setError(null);
       } catch (err) {
+        if (loadSeqRef.current !== seq) {
+          return;
+        }
         setError(
           err instanceof Error ? err.message : "加载会话详情失败，请稍后重试"
         );
       } finally {
-        setSessionLoading(false);
+        if (loadSeqRef.current === seq) {
+          setSessionLoading(false);
+        }
       }
     },
     [isDemoMode]
@@ -403,6 +473,7 @@ export function useWorkbenchController() {
             requestedSession) ||
           list[0]?.id ||
           null;
+        activeSessionIdRef.current = initialId;
         setActiveSessionId(initialId);
         if (initialId) {
           await loadSessionDetail(initialId);
@@ -439,12 +510,20 @@ export function useWorkbenchController() {
 
       switch (evt.type) {
         case "run_started": {
+          sseRunStateUpdatedAtRef.current = {
+            sessionId: activeSessionId,
+            at: Date.now(),
+          };
           setIsRunning(true);
           setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
           setStreamingDraft({ content: "", reasoning: "" });
           break;
         }
         case "assistant_delta": {
+          sseRunStateUpdatedAtRef.current = {
+            sessionId: activeSessionId,
+            at: Date.now(),
+          };
           setIsRunning(true);
           setStreamingDraft((prev) => ({
             content: (prev?.content ?? "") + (evt.delta?.content ?? ""),
@@ -476,6 +555,7 @@ export function useWorkbenchController() {
         case "approval_required": {
           if (evt.approval) {
             const card = approvalToToolCard(evt.approval);
+            sseTaskMutationTimeRef.current.set(card.taskId, Date.now());
             setToolCards((prev) => {
               const exists = prev.some((c) => c.taskId === card.taskId);
               if (exists) {
@@ -489,6 +569,8 @@ export function useWorkbenchController() {
         case "approval_resolved": {
           const taskId = evt.task_id ?? evt.approval?.task_id;
           if (!taskId) break;
+          const now = Date.now();
+          sseTaskMutationTimeRef.current.set(taskId, now);
           setToolCards((prev) =>
             prev.map((card) => {
               if (card.taskId !== taskId) return card;
@@ -508,7 +590,7 @@ export function useWorkbenchController() {
                 triggerType:
                   evt.action === "modify" ? "modified" : "approved",
                 isPendingApproval: false,
-                startedAtMs: Date.now(),
+                startedAtMs: card.startedAtMs ?? now,
               };
             })
           );
@@ -517,6 +599,12 @@ export function useWorkbenchController() {
         case "command_start": {
           const taskId = evt.task_id;
           if (!taskId) break;
+          const now = Date.now();
+          sseRunStateUpdatedAtRef.current = {
+            sessionId: activeSessionId,
+            at: now,
+          };
+          sseTaskMutationTimeRef.current.set(taskId, now);
           setIsRunning(true);
           setToolCards((prev) => {
             const existing = prev.find((c) => c.taskId === taskId);
@@ -529,7 +617,7 @@ export function useWorkbenchController() {
                       finalCommand: evt.command || c.finalCommand,
                       riskLevel: evt.risk_level || c.riskLevel,
                       triggerType: evt.trigger_type || c.triggerType,
-                      startedAtMs: c.startedAtMs ?? Date.now(),
+                      startedAtMs: c.startedAtMs ?? now,
                       isPendingApproval: false,
                     }
                   : c
@@ -540,7 +628,7 @@ export function useWorkbenchController() {
               taskId,
               sessionId: activeSessionId,
               messageId: evt.message_id ?? null,
-              groupKey: evt.message_id || `live-${evt.timestamp?.slice(0, 19) || Date.now()}`,
+              groupKey: evt.message_id || `live-${evt.timestamp?.slice(0, 19) || now}`,
               nodeId: evt.node_id || "",
               originalCommand: evt.command || "",
               finalCommand: evt.command || "",
@@ -551,7 +639,7 @@ export function useWorkbenchController() {
               outputText: "",
               truncated: false,
               durationMs: 0,
-              startedAtMs: Date.now(),
+              startedAtMs: now,
               createdAt: evt.timestamp || new Date().toISOString(),
               isPendingApproval: false,
             };
@@ -563,20 +651,18 @@ export function useWorkbenchController() {
           const taskId = evt.task_id;
           const chunk = evt.chunk ?? "";
           if (!taskId || !chunk) break;
+          const now = Date.now();
+          sseTaskMutationTimeRef.current.set(taskId, now);
           setToolCards((prev) =>
             prev.map((card) => {
               if (card.taskId !== taskId) return card;
-              const appended = appendCappedOutput(card.outputText, chunk);
-              return {
-                ...card,
-                status: card.status === "pending" ? "running" : card.status,
-                outputText: appended.text,
-                stderrText:
-                  evt.stream === "stderr"
-                    ? (card.stderrText || "") + chunk
-                    : card.stderrText,
-                truncated: card.truncated || appended.truncated,
-              };
+              return applyCommandStreamCardUpdate(
+                card,
+                chunk,
+                evt.stream,
+                appendCappedOutput,
+                now
+              );
             })
           );
           break;
@@ -584,34 +670,12 @@ export function useWorkbenchController() {
         case "command_done": {
           const taskId = evt.task_id;
           if (!taskId) break;
+          const now = Date.now();
+          sseTaskMutationTimeRef.current.set(taskId, now);
           setToolCards((prev) =>
             prev.map((card) => {
               if (card.taskId !== taskId) return card;
-              const rawStatus = (evt.status || "").toLowerCase();
-              let nextStatus: ToolCardItem["status"] = "success";
-              if (rawStatus === "timeout" || rawStatus === "timed_out") {
-                nextStatus = "timeout";
-              } else if (
-                rawStatus === "disconnected" ||
-                rawStatus === "agent_disconnected" ||
-                rawStatus === "aborted" ||
-                rawStatus === "cancelled"
-              ) {
-                nextStatus = "disconnected";
-              } else if (
-                rawStatus === "failed" ||
-                (typeof evt.exit_code === "number" && evt.exit_code !== 0)
-              ) {
-                nextStatus = "failed";
-              }
-              return {
-                ...card,
-                status: nextStatus,
-                exitCode: evt.exit_code ?? card.exitCode,
-                durationMs: evt.duration_ms ?? card.durationMs,
-                truncated: Boolean(evt.truncated ?? card.truncated),
-                isPendingApproval: false,
-              };
+              return applyCommandDoneCardUpdate(card, evt, now);
             })
           );
           break;
@@ -643,6 +707,10 @@ export function useWorkbenchController() {
           break;
         }
         case "step_limit_reached": {
+          sseRunStateUpdatedAtRef.current = {
+            sessionId: activeSessionId,
+            at: Date.now(),
+          };
           setIsRunning(false);
           setStreamingDraft(null);
           setStepLimit({
@@ -654,12 +722,22 @@ export function useWorkbenchController() {
         }
         case "run_completed":
         case "run_aborted": {
+          sseRunStateUpdatedAtRef.current = {
+            sessionId: activeSessionId,
+            at: Date.now(),
+          };
           setIsRunning(false);
           setStreamingDraft(null);
-          void loadSessionDetail(activeSessionId);
+          void loadSessionDetail(activeSessionId, {
+            preserveStoppedRunState: true,
+          });
           break;
         }
         case "run_error": {
+          sseRunStateUpdatedAtRef.current = {
+            sessionId: activeSessionId,
+            at: Date.now(),
+          };
           setIsRunning(false);
           setStreamingDraft(null);
           if (evt.error) {
@@ -775,6 +853,7 @@ export function useWorkbenchController() {
   const selectSession = useCallback(
     async (sessionId: string) => {
       if (sessionId === activeSessionId) return;
+      activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
       await loadSessionDetail(sessionId);
     },
@@ -846,6 +925,7 @@ export function useWorkbenchController() {
       });
       const item = normalizeSessionItem(created);
       setSessions((prev) => [item, ...prev]);
+      activeSessionIdRef.current = item.id;
       setActiveSessionId(item.id);
       await loadSessionDetail(item.id);
     } catch (err) {
@@ -873,6 +953,7 @@ export function useWorkbenchController() {
         const remaining = prev.filter((s) => s.id !== sessionId);
         if (activeSessionId === sessionId) {
           const nextId = remaining[0]?.id ?? null;
+          activeSessionIdRef.current = nextId;
           setActiveSessionId(nextId);
           if (nextId) {
             void loadSessionDetail(nextId);
@@ -1329,21 +1410,20 @@ export function useWorkbenchController() {
 
   const abortRun = useCallback(async () => {
     if (!activeSessionId) return;
+    const now = Date.now();
+    sseRunStateUpdatedAtRef.current = { sessionId: activeSessionId, at: now };
     setIsRunning(false);
     setStreamingDraft(null);
     setToolCards((prev) =>
-      prev.map((c) =>
-        c.status === "running"
-          ? {
-              ...c,
-              status: "disconnected",
-              outputText:
-                c.outputText +
-                (c.outputText ? "\n" : "") +
-                "[已收到紧急中止指令，进程组已终止]",
-            }
-          : c
-      )
+      prev.map((c) => {
+        if (c.status !== "running") return c;
+        sseTaskMutationTimeRef.current.set(c.taskId, now);
+        return applyCancelCardUpdate(
+          c,
+          "[已收到紧急中止指令，进程组已终止]",
+          now
+        );
+      })
     );
     if (!isDemoMode) {
       try {
@@ -1385,17 +1465,12 @@ export function useWorkbenchController() {
   const cancelTask = useCallback(
     async (taskId: string) => {
       if (!activeSessionId) return;
+      const now = Date.now();
+      sseTaskMutationTimeRef.current.set(taskId, now);
       setToolCards((prev) =>
         prev.map((c) =>
           c.taskId === taskId
-            ? {
-                ...c,
-                status: "disconnected",
-                outputText:
-                  c.outputText +
-                  (c.outputText ? "\n" : "") +
-                  "[用户已手动中止该命令]",
-              }
+            ? applyCancelCardUpdate(c, "[用户已手动中止该命令]", now)
             : c
         )
       );
@@ -1452,11 +1527,19 @@ export function useWorkbenchController() {
         return;
       }
 
+      sseRunStateUpdatedAtRef.current = {
+        sessionId: activeSessionId,
+        at: Date.now(),
+      };
       setIsRunning(true);
       setStreamingDraft({ content: "", reasoning: "" });
       try {
         await api.sessions.sendMessage(activeSessionId, { content: trimmed });
       } catch (err) {
+        sseRunStateUpdatedAtRef.current = {
+          sessionId: activeSessionId,
+          at: Date.now(),
+        };
         setIsRunning(false);
         setStreamingDraft(null);
         setError(err instanceof Error ? err.message : "发送消息失败");
@@ -1545,6 +1628,8 @@ export function useWorkbenchController() {
 
       try {
         await api.approvals.submit(taskId, decision);
+        const now = Date.now();
+        sseTaskMutationTimeRef.current.set(taskId, now);
         setToolCards((prev) =>
           prev.map((c) => {
             if (c.taskId !== taskId) return c;
@@ -1566,7 +1651,7 @@ export function useWorkbenchController() {
               triggerType:
                 decision.action === "modify" ? "modified" : "approved",
               status: "running",
-              startedAtMs: Date.now(),
+              startedAtMs: c.startedAtMs ?? now,
               isPendingApproval: false,
             };
           })
@@ -1612,6 +1697,10 @@ export function useWorkbenchController() {
           }))
         );
         const idSet = new Set(eligibleCards.map((c) => c.taskId));
+        const now = Date.now();
+        for (const id of idSet) {
+          sseTaskMutationTimeRef.current.set(id, now);
+        }
         setToolCards((prev) =>
           prev.map((c) => {
             if (!idSet.has(c.taskId)) return c;
@@ -1628,7 +1717,7 @@ export function useWorkbenchController() {
               ...c,
               status: "running",
               triggerType: "approved",
-              startedAtMs: Date.now(),
+              startedAtMs: c.startedAtMs ?? now,
               isPendingApproval: false,
             };
           })
@@ -1658,10 +1747,18 @@ export function useWorkbenchController() {
         return;
       }
 
+      sseRunStateUpdatedAtRef.current = {
+        sessionId: activeSessionId,
+        at: Date.now(),
+      };
       setIsRunning(true);
       try {
         await api.sessions.continueRun(activeSessionId, extraSteps);
       } catch (err) {
+        sseRunStateUpdatedAtRef.current = {
+          sessionId: activeSessionId,
+          at: Date.now(),
+        };
         setIsRunning(false);
         setError(err instanceof Error ? err.message : "继续排查请求失败");
       }
@@ -1687,10 +1784,18 @@ export function useWorkbenchController() {
       return;
     }
 
+    sseRunStateUpdatedAtRef.current = {
+      sessionId: activeSessionId,
+      at: Date.now(),
+    };
     setIsRunning(true);
     try {
       await api.sessions.summarize(activeSessionId);
     } catch (err) {
+      sseRunStateUpdatedAtRef.current = {
+        sessionId: activeSessionId,
+        at: Date.now(),
+      };
       setIsRunning(false);
       setError(err instanceof Error ? err.message : "请求总结失败");
     }

@@ -400,6 +400,7 @@ export interface SessionDTO {
   updated_at: string;
   nodes?: SessionNodeBinding[];
   pending_approvals_count?: number;
+  is_running?: boolean;
 }
 
 export interface ListSessionsResponse {
@@ -443,6 +444,8 @@ export interface CommandExecutionDTO {
   output_text?: string;
   truncated: boolean;
   duration_ms: number;
+  elapsed_ms?: number | null;
+  started_at?: string | null;
   created_at: string;
 }
 
@@ -467,6 +470,8 @@ export interface SessionDetailResponse {
   messages: MessageDTO[];
   executions: CommandExecutionDTO[];
   pending_approvals: PendingApprovalDTO[];
+  is_running?: boolean;
+  server_time?: string;
 }
 
 export interface ApprovalDecisionRequest {
@@ -501,6 +506,7 @@ export interface ListAuditResponse {
   items: CommandExecutionDTO[];
   limit: number;
   offset: number;
+  server_time?: string;
 }
 
 export type ProviderType =

@@ -300,14 +300,14 @@ export function ExecutionSnapshotDrawer({
                     <Clock className="h-3.5 w-3.5 shrink-0" />
                     <span>执行时间：</span>
                     <span className="font-mono text-foreground">
-                      {formatAuditTimestamp(record.created_at)}
+                      {formatAuditTimestamp(record.started_at || record.created_at)}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
                     <Timer className="h-3.5 w-3.5 shrink-0" />
                     <span>执行耗时：</span>
                     <span className="font-mono text-foreground">
-                      {formatDurationMs(record.duration_ms)}
+                      {formatDurationMs(record.elapsed_ms ?? record.duration_ms)}
                     </span>
                   </div>
                 </div>

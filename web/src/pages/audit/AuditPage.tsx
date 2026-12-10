@@ -627,7 +627,7 @@ export function AuditPage() {
                         </td>
 
                         <td className="whitespace-nowrap px-4 py-3 text-right font-mono text-muted-foreground">
-                          {formatDurationMs(item.duration_ms)}
+                          {formatDurationMs(item.elapsed_ms ?? item.duration_ms)}
                         </td>
 
                         <td className="whitespace-nowrap px-4 py-3 text-right">
@@ -733,7 +733,9 @@ export function AuditPage() {
                     <div className="flex items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
                       <div className="flex items-center gap-3 font-mono">
                         <span>{formatAuditShortTime(item.created_at)}</span>
-                        <span>{formatDurationMs(item.duration_ms)}</span>
+                        <span>
+                          {formatDurationMs(item.elapsed_ms ?? item.duration_ms)}
+                        </span>
                       </div>
 
                       <Button

@@ -1207,7 +1207,7 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
                                 </span>
                               )}
                             <span className="font-mono text-[10px] text-muted-foreground">
-                              {formatDurationMs(item.duration_ms)}
+                              {formatDurationMs(item.elapsed_ms ?? item.duration_ms)}
                             </span>
                           </div>
                           <div className="flex items-center gap-1 text-[10px] text-muted-foreground">

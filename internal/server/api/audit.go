@@ -17,9 +17,10 @@ const (
 
 // AuditListResponse is returned by GET /api/v1/audit.
 type AuditListResponse struct {
-	Items  []CommandExecutionResponse `json:"items"`
-	Limit  int                        `json:"limit"`
-	Offset int                        `json:"offset"`
+	Items      []CommandExecutionResponse `json:"items"`
+	Limit      int                        `json:"limit"`
+	Offset     int                        `json:"offset"`
+	ServerTime time.Time                  `json:"server_time"`
 }
 
 func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
@@ -85,10 +86,12 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := s.now()
 	writeAPIJSON(w, http.StatusOK, AuditListResponse{
-		Items:  toExecutionResponses(execs),
-		Limit:  limit,
-		Offset: offset,
+		Items:      toExecutionResponsesAt(execs, now),
+		Limit:      limit,
+		Offset:     offset,
+		ServerTime: now,
 	})
 }
 
@@ -109,7 +112,7 @@ func (s *Server) handleGetAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeAPIJSON(w, http.StatusOK, toExecutionResponse(execRec))
+	writeAPIJSON(w, http.StatusOK, toExecutionResponseAt(execRec, s.now()))
 }
 
 func parseFlexibleTime(raw string) (time.Time, error) {

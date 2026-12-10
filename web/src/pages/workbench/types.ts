@@ -14,6 +14,17 @@ import type {
   TriggerType,
 } from "@/lib/api";
 import type { NodeAvailability, NodeColorToken, RiskLevel } from "@/lib/semantics";
+import {
+  isTerminalToolCardStatus,
+  mapExecutionStatus,
+  resolveInitialCardDurationMs,
+  resolveRunningStartedAtMs,
+  type RunningAnchorOptions,
+  type ToolCardStatus,
+} from "@/pages/workbench/timing";
+
+export { isTerminalToolCardStatus, mapExecutionStatus };
+export type { RunningAnchorOptions, ToolCardStatus };
 
 /**
  * Normalized node representation bound to the active troubleshooting session.
@@ -42,15 +53,6 @@ export interface WorkbenchNode {
   colorToken: NodeColorToken | string;
   addedAt?: string;
 }
-
-export type ToolCardStatus =
-  | "pending"
-  | "running"
-  | "success"
-  | "failed"
-  | "rejected"
-  | "timeout"
-  | "disconnected";
 
 /**
  * Unified runtime model for a command execution / approval card in the timeline.
@@ -157,41 +159,10 @@ export function extractMetrics(metrics?: NodeMetrics | null): WorkbenchNode["met
   };
 }
 
-export function mapExecutionStatus(exec: CommandExecutionDTO): ToolCardStatus {
-  const s = (exec.status || "").toLowerCase();
-  if (s === "pending" || s === "awaiting_approval" || s === "waiting_approval") {
-    return "pending";
-  }
-  if (s === "running" || s === "dispatched" || s === "executing") {
-    return "running";
-  }
-  if (s === "rejected" || exec.trigger_type === "rejected") {
-    return "rejected";
-  }
-  if (s === "timeout" || s === "timed_out") {
-    return "timeout";
-  }
-  if (
-    s === "disconnected" ||
-    s === "agent_disconnected" ||
-    s === "connection_lost" ||
-    s === "unknown" ||
-    s === "aborted" ||
-    s === "cancelled" ||
-    s === "canceled"
-  ) {
-    return "disconnected";
-  }
-  if (s === "failed" || s === "error") {
-    return "failed";
-  }
-  if (typeof exec.exit_code === "number") {
-    return exec.exit_code === 0 ? "success" : "failed";
-  }
-  return "success";
-}
-
-export function executionToToolCard(exec: CommandExecutionDTO): ToolCardItem {
+export function executionToToolCard(
+  exec: CommandExecutionDTO,
+  options?: RunningAnchorOptions
+): ToolCardItem {
   const status = mapExecutionStatus(exec);
   return {
     id: exec.id,
@@ -209,7 +180,8 @@ export function executionToToolCard(exec: CommandExecutionDTO): ToolCardItem {
     exitCode: exec.exit_code ?? null,
     outputText: exec.output_text || "",
     truncated: Boolean(exec.truncated),
-    durationMs: exec.duration_ms || 0,
+    durationMs: resolveInitialCardDurationMs(exec),
+    startedAtMs: resolveRunningStartedAtMs(exec, options),
     createdAt: exec.created_at,
     isPendingApproval: status === "pending",
   };

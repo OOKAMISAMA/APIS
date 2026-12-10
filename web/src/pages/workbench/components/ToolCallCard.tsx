@@ -20,6 +20,11 @@ import type { ApprovalDecisionRequest } from "@/lib/api";
 import { getNodeColorCapsule } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { AnsiOutput, splitOutputLines } from "@/pages/workbench/ansi";
+import {
+  clampNonNegativeMs,
+  computeCardElapsedMs,
+  formatCardDuration,
+} from "@/pages/workbench/timing";
 import type { ToolCardItem, WorkbenchNode } from "@/pages/workbench/types";
 
 interface ToolCallCardProps {
@@ -33,14 +38,7 @@ interface ToolCallCardProps {
   onCancelTask: (taskId: string) => Promise<void>;
 }
 
-function formatDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "0.0s";
-  if (ms < 1000) return `${(ms / 1000).toFixed(1)}s`;
-  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-  const m = Math.floor(ms / 60000);
-  const s = Math.floor((ms % 60000) / 1000);
-  return `${m}m${s}s`;
-}
+const formatDuration = formatCardDuration;
 
 export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   card,
@@ -81,20 +79,47 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
     }
   }, [card.status, outputLines.length]);
 
-  // Live timer while running
-  const [elapsedMs, setElapsedMs] = useState(card.durationMs || 0);
-  useEffect(() => {
+  // Live timer while running — compute initial value synchronously from baseStart
+  // so remounting/switching back never flashes 0.0s on the first frame.
+  const fallbackStartRef = useRef<number | null>(null);
+  const effectiveBaseStart = useMemo<number | null>(() => {
     if (card.status !== "running") {
-      setElapsedMs(card.durationMs || 0);
+      fallbackStartRef.current = null;
+      return null;
+    }
+    if (typeof card.startedAtMs === "number" && Number.isFinite(card.startedAtMs)) {
+      fallbackStartRef.current = card.startedAtMs;
+      return card.startedAtMs;
+    }
+    if (fallbackStartRef.current === null) {
+      fallbackStartRef.current = Date.now() - clampNonNegativeMs(card.durationMs);
+    }
+    return fallbackStartRef.current;
+  }, [card.status, card.startedAtMs, card.durationMs]);
+
+  const [, setTickNow] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (card.status !== "running" || effectiveBaseStart === null) {
       return undefined;
     }
-    const baseStart = card.startedAtMs ?? Date.now() - (card.durationMs || 0);
-    setElapsedMs(Math.max(0, Date.now() - baseStart));
+    setTickNow(Date.now());
     const timer = setInterval(() => {
-      setElapsedMs(Math.max(0, Date.now() - baseStart));
+      setTickNow(Date.now());
     }, 100);
     return () => clearInterval(timer);
-  }, [card.status, card.startedAtMs, card.durationMs]);
+  }, [card.status, effectiveBaseStart]);
+
+  const elapsedMs =
+    card.status === "running" && effectiveBaseStart !== null
+      ? computeCardElapsedMs(
+          {
+            status: card.status,
+            startedAtMs: effectiveBaseStart,
+            durationMs: card.durationMs,
+          },
+          Date.now()
+        )
+      : clampNonNegativeMs(card.durationMs);
 
   // Auto-scroll live output to bottom while running
   const liveOutputRef = useRef<HTMLDivElement | null>(null);
@@ -118,6 +143,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   const isFailed = card.status === "failed";
   const isRejected = card.status === "rejected";
   const isTimeout = card.status === "timeout";
+  const isCanceled = card.status === "canceled";
   const isDisconnected = card.status === "disconnected";
   const isAutoApproved = card.triggerType === "auto_mode";
   const isModified =
@@ -175,8 +201,8 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
         ? "border-rose-500/60 bg-card"
         : isTimeout || isDisconnected
           ? "border-amber-500/60 bg-card"
-          : isRejected
-            ? "border-border bg-card/60 opacity-85"
+          : isRejected || isCanceled
+            ? "border-border bg-card/60 opacity-90"
             : "border-border bg-card";
 
   // Output rendering lines
@@ -245,7 +271,12 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
                 <span className="relative inline-flex h-2 w-2 rounded-full bg-blue-500" />
               </span>
               <span>执行中</span>
-              <span className="font-mono">{formatDuration(elapsedMs)}</span>
+              <span
+                data-testid={`tool-card-duration-${card.taskId}`}
+                className="font-mono"
+              >
+                {formatDuration(elapsedMs)}
+              </span>
             </span>
           )}
 
@@ -253,7 +284,10 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
             <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
               <CheckCircle2 className="h-3 w-3" />
               <span>Exit 0</span>
-              <span className="opacity-80">
+              <span
+                data-testid={`tool-card-duration-${card.taskId}`}
+                className="opacity-80"
+              >
                 ({formatDuration(card.durationMs)})
               </span>
             </span>
@@ -263,7 +297,10 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
             <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300">
               <XCircle className="h-3 w-3" />
               <span>Exit {card.exitCode ?? 1}</span>
-              <span className="opacity-80">
+              <span
+                data-testid={`tool-card-duration-${card.taskId}`}
+                className="opacity-80"
+              >
                 ({formatDuration(card.durationMs)})
               </span>
             </span>
@@ -280,7 +317,23 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
             <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
               <Clock className="h-3 w-3" />
               <span>执行超时</span>
-              <span className="font-mono opacity-80">
+              <span
+                data-testid={`tool-card-duration-${card.taskId}`}
+                className="font-mono opacity-80"
+              >
+                ({formatDuration(card.durationMs)})
+              </span>
+            </span>
+          )}
+
+          {isCanceled && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-slate-500/45 bg-slate-500/15 px-2 py-0.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              <Square className="h-3 w-3" />
+              <span>已中止</span>
+              <span
+                data-testid={`tool-card-duration-${card.taskId}`}
+                className="font-mono opacity-80"
+              >
                 ({formatDuration(card.durationMs)})
               </span>
             </span>
@@ -290,6 +343,12 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
             <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
               <WifiOff className="h-3 w-3" />
               <span>连接中断</span>
+              <span
+                data-testid={`tool-card-duration-${card.taskId}`}
+                className="font-mono opacity-80"
+              >
+                ({formatDuration(card.durationMs)})
+              </span>
             </span>
           )}
 

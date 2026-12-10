@@ -256,20 +256,31 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
                     "shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold",
                     card.status === "success"
                       ? "bg-emerald-500/15 text-emerald-400"
-                      : card.status === "timeout"
-                        ? "bg-amber-500/15 text-amber-400"
-                        : card.status === "disconnected"
-                          ? "bg-rose-500/15 text-rose-400"
-                          : "bg-slate-500/15 text-slate-400"
+                      : card.status === "running"
+                        ? "bg-blue-500/15 text-blue-400"
+                        : card.status === "timeout"
+                          ? "bg-amber-500/15 text-amber-400"
+                          : card.status === "disconnected" ||
+                              card.status === "failed"
+                            ? "bg-rose-500/15 text-rose-400"
+                            : "bg-slate-500/15 text-slate-400"
                   )}
                 >
                   {card.status === "success"
                     ? "Exit 0"
-                    : card.status === "timeout"
-                      ? "超时"
-                      : card.status === "disconnected"
-                        ? "连接中断"
-                        : card.status}
+                    : card.status === "running"
+                      ? "执行中"
+                      : card.status === "failed"
+                        ? `Exit ${card.exitCode ?? 1}`
+                        : card.status === "timeout"
+                          ? "超时"
+                          : card.status === "canceled"
+                            ? "已中止"
+                            : card.status === "disconnected"
+                              ? "连接中断"
+                              : card.status === "rejected"
+                                ? "已拒绝"
+                                : card.status}
                 </span>
               </button>
             );

@@ -861,7 +861,7 @@ type sqliteCommandExecutionRepo struct {
 const cmdExecSelectColumns = `
 	id, session_id, message_id, node_id, original_command, final_command,
 	risk_level, trigger_type, reject_reason, status, exit_code, output_text,
-	truncated, duration_ms, created_at`
+	truncated, duration_ms, started_at, created_at`
 
 func (r *sqliteCommandExecutionRepo) Create(ctx context.Context, exec *CommandExecution) error {
 	if exec == nil || exec.ID == "" || exec.SessionID == "" || exec.NodeID == "" {
@@ -872,8 +872,8 @@ func (r *sqliteCommandExecutionRepo) Create(ctx context.Context, exec *CommandEx
 		`INSERT INTO command_executions (
 			id, session_id, message_id, node_id, original_command, final_command,
 			risk_level, trigger_type, reject_reason, status, exit_code, output_text,
-			truncated, duration_ms, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			truncated, duration_ms, started_at, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		exec.ID,
 		exec.SessionID,
 		nullableStringToSQL(exec.MessageID),
@@ -888,6 +888,7 @@ func (r *sqliteCommandExecutionRepo) Create(ctx context.Context, exec *CommandEx
 		exec.OutputText,
 		boolToSQL(exec.Truncated),
 		exec.DurationMS,
+		nullableTimeToSQL(exec.StartedAt),
 		timeOrNowMillis(exec.CreatedAt),
 	)
 	if err != nil {
@@ -904,6 +905,7 @@ func scanCommandExecution(scanner rowScanner) (*CommandExecution, error) {
 		triggerType string
 		exitCode    sql.NullInt64
 		truncated   int
+		startedAt   sql.NullInt64
 		createdAt   int64
 	)
 	err := scanner.Scan(
@@ -921,6 +923,7 @@ func scanCommandExecution(scanner rowScanner) (*CommandExecution, error) {
 		&c.OutputText,
 		&truncated,
 		&c.DurationMS,
+		&startedAt,
 		&createdAt,
 	)
 	if err != nil {
@@ -931,6 +934,7 @@ func scanCommandExecution(scanner rowScanner) (*CommandExecution, error) {
 	c.TriggerType = TriggerType(triggerType)
 	c.ExitCode = nullableIntFromSQL(exitCode)
 	c.Truncated = truncated != 0
+	c.StartedAt = nullableTimeFromSQL(startedAt)
 	c.CreatedAt = time.UnixMilli(createdAt).UTC()
 	return &c, nil
 }
@@ -957,7 +961,7 @@ func (r *sqliteCommandExecutionRepo) Update(ctx context.Context, exec *CommandEx
 		`UPDATE command_executions SET
 			message_id = ?, original_command = ?, final_command = ?,
 			risk_level = ?, trigger_type = ?, reject_reason = ?, status = ?,
-			exit_code = ?, output_text = ?, truncated = ?, duration_ms = ?
+			exit_code = ?, output_text = ?, truncated = ?, duration_ms = ?, started_at = ?
 		WHERE id = ?`,
 		nullableStringToSQL(exec.MessageID),
 		exec.OriginalCommand,
@@ -970,6 +974,7 @@ func (r *sqliteCommandExecutionRepo) Update(ctx context.Context, exec *CommandEx
 		exec.OutputText,
 		boolToSQL(exec.Truncated),
 		exec.DurationMS,
+		nullableTimeToSQL(exec.StartedAt),
 		exec.ID,
 	)
 	if err != nil {
@@ -1078,6 +1083,30 @@ func (r *sqliteCommandExecutionRepo) ListAudit(ctx context.Context, filter Audit
 		return nil, fmt.Errorf("iterate audit executions: %w", err)
 	}
 	return result, nil
+}
+
+func (r *sqliteCommandExecutionRepo) MarkStaleRunningInterrupted(ctx context.Context, now time.Time) (int64, error) {
+	nowMS := timeOrNowMillis(now)
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE command_executions
+		SET status = ?,
+			duration_ms = CASE
+				WHEN duration_ms > 0 THEN duration_ms
+				ELSE MAX(0, ? - COALESCE(started_at, created_at))
+			END
+		WHERE LOWER(status) IN ('running', 'dispatched', 'executing')`,
+		protocol.TaskStatusConnectionLost,
+		nowMS,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("mark stale running command executions interrupted: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("mark stale running command executions rows affected: %w", err)
+	}
+	return affected, nil
 }
 
 // --- LLMProviderRepository ---

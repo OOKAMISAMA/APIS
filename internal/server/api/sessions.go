@@ -77,6 +77,7 @@ type SessionResponse struct {
 	UpdatedAt               time.Time                `json:"updated_at"`
 	Nodes                   []SessionNodeItem        `json:"nodes"`
 	PendingApprovalsCount   int                      `json:"pending_approvals_count"`
+	IsRunning               bool                     `json:"is_running"`
 }
 
 // MessageResponse is the HTTP representation of a persisted session message.
@@ -105,6 +106,8 @@ type CommandExecutionResponse struct {
 	OutputText      string            `json:"output_text"`
 	Truncated       bool              `json:"truncated"`
 	DurationMS      int64             `json:"duration_ms"`
+	ElapsedMS       *int64            `json:"elapsed_ms,omitempty"`
+	StartedAt       *time.Time        `json:"started_at,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
 }
 
@@ -115,6 +118,8 @@ type SessionDetailResponse struct {
 	Messages         []MessageResponse          `json:"messages"`
 	Executions       []CommandExecutionResponse `json:"executions"`
 	PendingApprovals []ai.PendingApproval       `json:"pending_approvals"`
+	IsRunning        bool                       `json:"is_running"`
+	ServerTime       time.Time                  `json:"server_time"`
 }
 
 type createSessionRequest struct {
@@ -183,8 +188,12 @@ func toMessageResponses(msgs []*store.Message) []MessageResponse {
 	return out
 }
 
-func toExecutionResponse(c *store.CommandExecution) CommandExecutionResponse {
-	return CommandExecutionResponse{
+func toExecutionResponseAt(c *store.CommandExecution, now time.Time) CommandExecutionResponse {
+	durationMS := c.DurationMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+	resp := CommandExecutionResponse{
 		ID:              c.ID,
 		SessionID:       c.SessionID,
 		MessageID:       c.MessageID,
@@ -198,18 +207,27 @@ func toExecutionResponse(c *store.CommandExecution) CommandExecutionResponse {
 		ExitCode:        c.ExitCode,
 		OutputText:      c.OutputText,
 		Truncated:       c.Truncated,
-		DurationMS:      c.DurationMS,
+		DurationMS:      durationMS,
+		StartedAt:       c.StartedAt,
 		CreatedAt:       c.CreatedAt,
 	}
+	if store.IsRunningExecutionStatus(c.Status) {
+		elapsed := now.Sub(c.EffectiveStartedAt()).Milliseconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		resp.ElapsedMS = &elapsed
+	}
+	return resp
 }
 
-func toExecutionResponses(execs []*store.CommandExecution) []CommandExecutionResponse {
+func toExecutionResponsesAt(execs []*store.CommandExecution, now time.Time) []CommandExecutionResponse {
 	out := make([]CommandExecutionResponse, 0, len(execs))
 	for _, c := range execs {
 		if c == nil {
 			continue
 		}
-		out = append(out, toExecutionResponse(c))
+		out = append(out, toExecutionResponseAt(c, now))
 	}
 	return out
 }
@@ -303,6 +321,7 @@ func (s *Server) buildSessionResponse(ctx context.Context, sess *store.Session) 
 		UpdatedAt:               sess.UpdatedAt,
 		Nodes:                   nodes,
 		PendingApprovalsCount:   pendingCount,
+		IsRunning:               s.isAsyncSessionRunning(sess.ID),
 	}, nil
 }
 
@@ -507,12 +526,15 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	now := s.now()
 	writeAPIJSON(w, http.StatusOK, SessionDetailResponse{
 		Session:          sessResp,
 		Nodes:            sessResp.Nodes,
 		Messages:         toMessageResponses(msgs),
-		Executions:       toExecutionResponses(execs),
+		Executions:       toExecutionResponsesAt(execs, now),
 		PendingApprovals: pending,
+		IsRunning:        sessResp.IsRunning,
+		ServerTime:       now,
 	})
 }
 
@@ -979,9 +1001,12 @@ func (s *Server) handleListSessionMessages(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	now := s.now()
 	writeAPIJSON(w, http.StatusOK, map[string]any{
-		"messages":   toMessageResponses(msgs),
-		"executions": toExecutionResponses(execs),
+		"messages":    toMessageResponses(msgs),
+		"executions":  toExecutionResponsesAt(execs, now),
+		"is_running":  s.isAsyncSessionRunning(id),
+		"server_time": now,
 	})
 }
 

@@ -323,7 +323,30 @@ type CommandExecution struct {
 	OutputText      string
 	Truncated       bool
 	DurationMS      int64
+	StartedAt       *time.Time
 	CreatedAt       time.Time
+}
+
+// EffectiveStartedAt returns StartedAt when recorded (when execution entered running),
+// falling back to CreatedAt for legacy records created before schema v4.
+func (c *CommandExecution) EffectiveStartedAt() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	if c.StartedAt != nil && !c.StartedAt.IsZero() {
+		return c.StartedAt.UTC()
+	}
+	return c.CreatedAt.UTC()
+}
+
+// IsRunningExecutionStatus reports whether status represents an in-flight execution.
+func IsRunningExecutionStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "running", "dispatched", "executing":
+		return true
+	default:
+		return false
+	}
 }
 
 // LLMProvider maps to the `llm_providers` table (multi-protocol encrypted provider configs).
