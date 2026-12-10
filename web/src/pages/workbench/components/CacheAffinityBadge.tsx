@@ -15,6 +15,7 @@ import type {
   SessionRollupStateDTO,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { PortalPopover } from "@/components/ui/portal-popover";
 
 interface CacheAffinityBadgeProps {
   affinityEpoch: number;
@@ -95,32 +96,13 @@ export const CacheAffinityBadge: React.FC<CacheAffinityBadgeProps> = ({
   externalCloseSignal,
 }) => {
   const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (externalCloseSignal !== undefined && externalCloseSignal > 0) {
       setOpen(false);
     }
   }, [externalCloseSignal]);
-
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      if (open && rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && open) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open]);
 
   const requests = cacheStats?.requests ?? 0;
   const hasStats = requests > 0;
@@ -158,19 +140,24 @@ export const CacheAffinityBadge: React.FC<CacheAffinityBadgeProps> = ({
         ? "bg-amber-500"
         : "bg-emerald-500";
 
-  const toggleOpen = () => {
-    const next = !open;
+  const handleOpenChange = (next: boolean) => {
     setOpen(next);
     onOpenChange?.(next);
   };
 
+  const toggleOpen = () => {
+    handleOpenChange(!open);
+  };
+
   return (
-    <div className="relative" ref={rootRef}>
+    <div className="relative">
       <button
+        ref={triggerRef}
         type="button"
         onClick={toggleOpen}
         data-testid="cache-affinity-badge"
         aria-expanded={open}
+        aria-haspopup="dialog"
         aria-label="查看会话缓存与亲和通道状态"
         className={cn(
           "inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors",
@@ -189,11 +176,18 @@ export const CacheAffinityBadge: React.FC<CacheAffinityBadgeProps> = ({
         )}
       </button>
 
-      {open && (
-        <div
-          data-testid="cache-affinity-popover"
-          className="absolute right-0 top-full z-50 mt-1.5 w-80 max-w-[calc(100vw-1.5rem)] rounded-xl border border-border bg-popover p-3.5 text-xs text-popover-foreground shadow-xl"
-        >
+      <PortalPopover
+        open={open}
+        onOpenChange={handleOpenChange}
+        triggerRef={triggerRef}
+        align="end"
+        preferredSide="bottom"
+        sideOffset={6}
+        role="dialog"
+        ariaLabel="会话缓存与亲和通道状态"
+        testId="cache-affinity-popover"
+        className="w-80 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border border-border bg-popover p-3.5 text-xs text-popover-foreground shadow-xl"
+      >
           {/* Header */}
           <div className="mb-3 flex items-center justify-between gap-2 border-b border-border pb-2">
             <div className="flex items-center gap-1.5 font-semibold text-foreground">
@@ -437,8 +431,7 @@ export const CacheAffinityBadge: React.FC<CacheAffinityBadgeProps> = ({
               </div>
             )}
           </div>
-        </div>
-      )}
+      </PortalPopover>
     </div>
   );
 };

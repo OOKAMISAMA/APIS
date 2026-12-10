@@ -30,6 +30,7 @@ import {
   getNodeStatusMeta,
 } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
+import { PortalPopover } from "@/components/ui/portal-popover";
 import {
   getOAuthStatusMeta,
   getProviderBadgeMeta,
@@ -127,46 +128,13 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   const [modelOpen, setModelOpen] = useState(false);
   const [cacheCloseSignal, setCacheCloseSignal] = useState(0);
 
-  const scopeRef = useRef<HTMLDivElement | null>(null);
-  const autoRef = useRef<HTMLDivElement | null>(null);
-  const modelRef = useRef<HTMLDivElement | null>(null);
+  const scopeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const autoTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     setTitleDraft(sessionTitle);
   }, [sessionTitle]);
-
-  // Close popovers on outside click or Escape
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (scopeOpen && scopeRef.current && !scopeRef.current.contains(target)) {
-        setScopeOpen(false);
-      }
-      if (
-        autoPopoverOpen &&
-        autoRef.current &&
-        !autoRef.current.contains(target)
-      ) {
-        setAutoPopoverOpen(false);
-      }
-      if (modelOpen && modelRef.current && !modelRef.current.contains(target)) {
-        setModelOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setScopeOpen(false);
-        setAutoPopoverOpen(false);
-        setModelOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [scopeOpen, autoPopoverOpen, modelOpen]);
 
   const openScopePicker = () => {
     setDraftNodeIds(boundNodes.map((n) => n.nodeId));
@@ -396,10 +364,13 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
           })}
 
           {/* + Add Node Scope Picker Trigger */}
-          <div className="relative shrink-0" ref={scopeRef}>
+          <div className="relative shrink-0">
             <button
+              ref={scopeTriggerRef}
               type="button"
               onClick={openScopePicker}
+              aria-expanded={scopeOpen}
+              aria-haspopup="dialog"
               data-testid="add-node-scope-btn"
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-dashed border-border bg-background/70 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/60 hover:text-foreground"
             >
@@ -407,13 +378,18 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
               <span>添加节点</span>
             </button>
 
-            {scopeOpen && (
-              <div
-                data-testid="node-scope-popover"
-                role="dialog"
-                aria-label="选择会话节点"
-                className="fixed left-3 right-3 top-28 z-50 rounded-xl border border-border bg-popover p-3 shadow-2xl sm:absolute sm:left-0 sm:right-auto sm:top-full sm:mt-2 sm:w-[360px]"
-              >
+            <PortalPopover
+              open={scopeOpen}
+              onOpenChange={setScopeOpen}
+              triggerRef={scopeTriggerRef}
+              align="start"
+              preferredSide="bottom"
+              sideOffset={8}
+              role="dialog"
+              ariaLabel="选择会话节点"
+              testId="node-scope-popover"
+              className="w-[360px] max-w-[calc(100vw-16px)] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border border-border bg-popover p-3 shadow-2xl"
+            >
                 <div className="flex items-center justify-between gap-2 pb-2">
                   <div className="text-xs font-semibold text-foreground">
                     节点作用域选择
@@ -579,8 +555,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
                     </button>
                   </div>
                 </div>
-              </div>
-            )}
+            </PortalPopover>
           </div>
         </div>
       </div>
@@ -614,8 +589,9 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
         />
 
         {/* Model Switcher */}
-        <div className="relative" ref={modelRef}>
+        <div className="relative">
           <button
+            ref={modelTriggerRef}
             type="button"
             onClick={() => {
               setModelOpen((prev) => !prev);
@@ -623,6 +599,8 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
               setAutoPopoverOpen(false);
               setCacheCloseSignal((n) => n + 1);
             }}
+            aria-expanded={modelOpen}
+            aria-haspopup="menu"
             data-testid="model-switcher-btn"
             className={cn(
               "inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent",
@@ -655,11 +633,17 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           </button>
 
-          {modelOpen && (
-            <div
-              data-testid="model-switcher-menu"
-              className="absolute right-0 top-full z-50 mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl border border-border bg-popover p-1.5 shadow-xl"
-            >
+          <PortalPopover
+            open={modelOpen}
+            onOpenChange={setModelOpen}
+            triggerRef={modelTriggerRef}
+            align="end"
+            preferredSide="bottom"
+            sideOffset={6}
+            ariaLabel="切换 LLM 模型"
+            testId="model-switcher-menu"
+            className="w-72 max-w-[calc(100vw-16px)] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border border-border bg-popover p-1.5 shadow-xl"
+          >
               {providers.length === 0 ? (
                 <div className="space-y-2 px-2.5 py-3 text-xs text-muted-foreground">
                   <p>暂无可用模型，请前往系统设置配置 LLM Provider。</p>
@@ -777,13 +761,13 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
                   </div>
                 </div>
               )}
-            </div>
-          )}
+          </PortalPopover>
         </div>
 
         {/* Temporary Auto-Mode Button + Secondary Confirmation Popover */}
-        <div className="relative" ref={autoRef}>
+        <div className="relative">
           <button
+            ref={autoTriggerRef}
             type="button"
             onClick={() => {
               if (isAutoModeActive) {
@@ -793,7 +777,10 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
               setAutoPopoverOpen((prev) => !prev);
               setScopeOpen(false);
               setModelOpen(false);
+              setCacheCloseSignal((n) => n + 1);
             }}
+            aria-expanded={autoPopoverOpen && !isAutoModeActive}
+            aria-haspopup="dialog"
             data-testid="auto-mode-toggle-btn"
             data-auto-active={isAutoModeActive ? "true" : "false"}
             className={cn(
@@ -817,13 +804,18 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
             </span>
           </button>
 
-          {autoPopoverOpen && !isAutoModeActive && (
-            <div
-              data-testid="auto-mode-confirm-popover"
-              role="dialog"
-              aria-label="开启临时全自动模式二次确认"
-              className="fixed left-3 right-3 top-28 z-50 rounded-xl border border-amber-500/50 bg-popover p-4 shadow-2xl sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-[340px]"
-            >
+          <PortalPopover
+            open={autoPopoverOpen && !isAutoModeActive}
+            onOpenChange={setAutoPopoverOpen}
+            triggerRef={autoTriggerRef}
+            align="end"
+            preferredSide="bottom"
+            sideOffset={8}
+            role="dialog"
+            ariaLabel="开启临时全自动模式二次确认"
+            testId="auto-mode-confirm-popover"
+            className="w-[340px] max-w-[calc(100vw-16px)] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border border-amber-500/50 bg-popover p-4 shadow-2xl"
+          >
               <div className="flex items-start gap-2.5">
                 <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-500/15 text-rose-400">
                   <ShieldAlert className="h-4 w-4" />
@@ -892,8 +884,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
                   确认开启 ({selectedDuration} 分钟)
                 </button>
               </div>
-            </div>
-          )}
+          </PortalPopover>
         </div>
 
         {/* Desktop Right Context Panel Collapse Toggle */}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -8,6 +8,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { PortalPopover } from "@/components/ui/portal-popover";
 import type { ModelSource, RecommendedModelDTO } from "@/lib/api";
 import { SEMANTIC_STYLES } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
@@ -42,21 +43,7 @@ export function ModelCombobox({
   disabled = false,
 }: ModelComboboxProps) {
   const [dropdownOpen, setDropdownOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!dropdownOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (
-        containerRef.current &&
-        !containerRef.current.contains(e.target as Node)
-      ) {
-        setDropdownOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [dropdownOpen]);
+  const inputWrapperRef = useRef<HTMLDivElement | null>(null);
 
   const options = useMemo<RecommendedModelDTO[]>(() => {
     const base =
@@ -114,7 +101,7 @@ export function ModelCombobox({
   }, [source, options.length, presetModels.length]);
 
   return (
-    <div ref={containerRef} className="space-y-1.5">
+    <div className="space-y-1.5">
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <label
           htmlFor="llm-model-id"
@@ -136,21 +123,20 @@ export function ModelCombobox({
       </div>
 
       <div className="flex flex-col gap-2 sm:flex-row sm:items-stretch">
-        <div className="relative flex-1">
+        <div ref={inputWrapperRef} className="relative flex-1">
           <input
             id="llm-model-id"
             type="text"
             value={value}
             disabled={disabled}
+            role="combobox"
+            aria-expanded={dropdownOpen && options.length > 0}
+            aria-haspopup="listbox"
+            aria-autocomplete="list"
             onFocus={() => setDropdownOpen(true)}
             onChange={(e) => {
               onChange(e.target.value);
               setDropdownOpen(true);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                setDropdownOpen(false);
-              }
             }}
             placeholder={placeholder}
             autoComplete="off"
@@ -176,43 +162,50 @@ export function ModelCombobox({
             />
           </button>
 
-          {dropdownOpen && options.length > 0 && (
-            <div
-              role="listbox"
-              aria-label="可选模型列表"
-              data-testid="llm-model-options"
-              className="absolute left-0 right-0 top-full z-30 mt-1 max-h-56 overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-xl"
-            >
-              {filteredOptions.map((item) => {
-                const selected = item.id === value.trim();
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="option"
-                    aria-selected={selected}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      onChange(item.id);
-                      setDropdownOpen(false);
-                    }}
-                    className={cn(
-                      "flex min-h-[44px] w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left font-mono text-xs transition-colors md:min-h-[34px]",
-                      selected
-                        ? "bg-primary/15 text-primary dark:text-blue-300"
-                        : "text-foreground hover:bg-accent"
-                    )}
-                  >
-                    <span className="truncate">{item.label}</span>
-                    {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
-                  </button>
-                );
-              })}
-              <div className="border-t border-border/60 px-2.5 py-1.5 text-[10px] text-muted-foreground">
-                支持直接输入任意自定义 Model ID
-              </div>
+          <PortalPopover
+            open={dropdownOpen && options.length > 0}
+            onOpenChange={setDropdownOpen}
+            triggerRef={inputWrapperRef}
+            align="start"
+            preferredSide="bottom"
+            sideOffset={4}
+            matchTriggerWidth
+            zIndexClass="z-[60]"
+            role="listbox"
+            ariaLabel="可选模型列表"
+            testId="llm-model-options"
+            restoreFocusOnEscape={false}
+            className="max-h-56 overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-xl"
+          >
+            {filteredOptions.map((item) => {
+              const selected = item.id === value.trim();
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    onChange(item.id);
+                    setDropdownOpen(false);
+                  }}
+                  className={cn(
+                    "flex min-h-[44px] w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left font-mono text-xs transition-colors md:min-h-[34px]",
+                    selected
+                      ? "bg-primary/15 text-primary dark:text-blue-300"
+                      : "text-foreground hover:bg-accent"
+                  )}
+                >
+                  <span className="truncate">{item.label}</span>
+                  {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                </button>
+              );
+            })}
+            <div className="border-t border-border/60 px-2.5 py-1.5 text-[10px] text-muted-foreground">
+              支持直接输入任意自定义 Model ID
             </div>
-          )}
+          </PortalPopover>
         </div>
 
         <Button

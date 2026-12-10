@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -35,6 +36,8 @@ import { SEMANTIC_STYLES } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { useSSEStore } from "@/stores/sseStore";
 import { Button } from "@/components/ui/button";
+import { PortalMenu } from "@/components/ui/portal-menu";
+import { PortalPopover } from "@/components/ui/portal-popover";
 import {
   extractNodeMetrics,
   getDisplayAvailability,
@@ -195,21 +198,50 @@ function ContextMemoIcon({
   onClick: (e: React.MouseEvent) => void;
 }) {
   const previewLines = getContextPreviewLines(nodeContext);
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const tooltipId = useId();
+
   if (previewLines.length === 0) return null;
 
   return (
-    <div className="group/memo relative inline-flex">
+    <div className="relative inline-flex">
       <button
+        ref={triggerRef}
         type="button"
-        onClick={onClick}
+        onClick={(e) => {
+          setOpen(false);
+          onClick(e);
+        }}
+        onMouseEnter={() => setOpen(true)}
+        onMouseLeave={() => setOpen(false)}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
         aria-label="查看节点环境备忘"
+        aria-describedby={open ? tooltipId : undefined}
+        data-testid="node-context-memo-btn"
         className="inline-flex h-6 w-6 items-center justify-center rounded border border-blue-500/35 bg-blue-500/10 text-blue-600 transition-colors hover:bg-blue-500/20 dark:text-blue-300"
       >
         <FileText className="h-3.5 w-3.5" />
       </button>
 
-      {/* Hover / Focus 2-line preview tooltip */}
-      <div className="pointer-events-none invisible absolute bottom-full left-1/2 z-30 mb-2 w-64 -translate-x-1/2 rounded-lg border border-border bg-popover p-2.5 text-left opacity-0 shadow-xl transition-all group-hover/memo:visible group-hover/memo:opacity-100 group-focus-within/memo:visible group-focus-within/memo:opacity-100">
+      {/* Portal Hover / Focus 2-line preview tooltip (escapes table overflow-x-auto clipping) */}
+      <PortalPopover
+        id={tooltipId}
+        open={open}
+        onOpenChange={setOpen}
+        triggerRef={triggerRef}
+        preferredSide="top"
+        align="center"
+        sideOffset={8}
+        role="tooltip"
+        testId="node-context-memo-tooltip"
+        interactive={false}
+        closeOnOutsideClick={false}
+        closeOnEscape
+        restoreFocusOnEscape={false}
+        className="w-64 rounded-lg border border-border bg-popover p-2.5 text-left shadow-xl"
+      >
         <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-blue-500">
           Node Context 预览
         </div>
@@ -220,7 +252,86 @@ function ContextMemoIcon({
             </div>
           ))}
         </div>
-      </div>
+      </PortalPopover>
+    </div>
+  );
+}
+
+function NodeRowActionMenu({
+  node,
+  open,
+  onOpenChange,
+  onRequestRevoke,
+  onRequestDelete,
+}: {
+  node: ExtendedNodeDTO;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onRequestRevoke: () => void;
+  onRequestDelete: () => void;
+}) {
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuId = useId();
+
+  return (
+    <div className="relative" data-node-action-menu="true">
+      <Button
+        ref={triggerRef}
+        type="button"
+        size="icon"
+        variant="ghost"
+        aria-label="更多操作"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
+        data-testid={`node-more-btn-${node.id}`}
+        onClick={() => onOpenChange(!open)}
+        className="h-8 w-8 text-muted-foreground hover:text-foreground"
+      >
+        <MoreHorizontal className="h-4 w-4" />
+      </Button>
+
+      <PortalMenu
+        id={menuId}
+        open={open}
+        onOpenChange={onOpenChange}
+        triggerRef={triggerRef}
+        align="end"
+        preferredSide="bottom"
+        ariaLabel={`${node.name} 更多操作`}
+        testId={`node-more-menu-${node.id}`}
+        className="w-36"
+      >
+        <button
+          type="button"
+          role="menuitem"
+          tabIndex={-1}
+          disabled={node.revoked}
+          data-testid={`node-revoke-action-${node.id}`}
+          onClick={() => {
+            onOpenChange(false);
+            onRequestRevoke();
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-amber-600 transition-colors hover:bg-amber-500/10 focus-visible:bg-amber-500/10 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45 dark:text-amber-400"
+        >
+          <KeyRound className="h-3.5 w-3.5 shrink-0" />
+          <span>{node.revoked ? "凭证已吊销" : "吊销凭证"}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          tabIndex={-1}
+          data-testid={`node-delete-action-${node.id}`}
+          onClick={() => {
+            onOpenChange(false);
+            onRequestDelete();
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-rose-600 transition-colors hover:bg-rose-500/10 focus-visible:bg-rose-500/10 focus-visible:outline-none dark:text-rose-400"
+        >
+          <Trash2 className="h-3.5 w-3.5 shrink-0" />
+          <span>删除节点</span>
+        </button>
+      </PortalMenu>
     </div>
   );
 }
@@ -307,7 +418,7 @@ export const NodesPage: React.FC = () => {
     return () => controller.abort();
   }, [fetchNodes]);
 
-  // Close tag dropdown & row more menu on outside click / ESC
+  // Close tag dropdown on outside click / ESC
   useEffect(() => {
     const handleMouseDown = (e: MouseEvent) => {
       if (
@@ -316,15 +427,10 @@ export const NodesPage: React.FC = () => {
       ) {
         setTagDropdownOpen(false);
       }
-      const targetEl = e.target as HTMLElement | null;
-      if (!targetEl?.closest("[data-node-action-menu]")) {
-        setOpenMenuNodeId(null);
-      }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setTagDropdownOpen(false);
-        setOpenMenuNodeId(null);
       }
     };
     document.addEventListener("mousedown", handleMouseDown);
@@ -1104,64 +1210,20 @@ export const NodesPage: React.FC = () => {
                             详情/备忘
                           </Button>
 
-                          {/* More Menu */}
-                          <div
-                            className="relative"
-                            data-node-action-menu="true"
-                          >
-                            <Button
-                              type="button"
-                              size="icon"
-                              variant="ghost"
-                              aria-label="更多操作"
-                              aria-expanded={openMenuNodeId === node.id}
-                              data-testid={`node-more-btn-${node.id}`}
-                              onClick={() =>
-                                setOpenMenuNodeId((prev) =>
-                                  prev === node.id ? null : node.id
-                                )
-                              }
-                              className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                            >
-                              <MoreHorizontal className="h-4 w-4" />
-                            </Button>
-
-                            {openMenuNodeId === node.id && (
-                              <div className="absolute right-0 z-30 mt-1 w-36 rounded-lg border border-border bg-popover p-1 text-left shadow-xl">
-                                <button
-                                  type="button"
-                                  disabled={node.revoked}
-                                  onClick={() => {
-                                    setOpenMenuNodeId(null);
-                                    setPendingConfirm({
-                                      kind: "revoke",
-                                      node,
-                                    });
-                                  }}
-                                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-amber-600 transition-colors hover:bg-amber-500/10 disabled:opacity-45 dark:text-amber-400"
-                                >
-                                  <KeyRound className="h-3.5 w-3.5" />
-                                  <span>
-                                    {node.revoked ? "凭证已吊销" : "吊销凭证"}
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenMenuNodeId(null);
-                                    setPendingConfirm({
-                                      kind: "delete",
-                                      node,
-                                    });
-                                  }}
-                                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs text-rose-600 transition-colors hover:bg-rose-500/10 dark:text-rose-400"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                  <span>删除节点</span>
-                                </button>
-                              </div>
-                            )}
-                          </div>
+                          {/* More Menu (Portal-mounted to document.body with viewport boundary flip) */}
+                          <NodeRowActionMenu
+                            node={node}
+                            open={openMenuNodeId === node.id}
+                            onOpenChange={(nextOpen) =>
+                              setOpenMenuNodeId(nextOpen ? node.id : null)
+                            }
+                            onRequestRevoke={() =>
+                              setPendingConfirm({ kind: "revoke", node })
+                            }
+                            onRequestDelete={() =>
+                              setPendingConfirm({ kind: "delete", node })
+                            }
+                          />
                         </div>
                       </td>
                     </tr>

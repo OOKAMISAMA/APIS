@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --test src/pages/workbench/timing.test.ts"
+    "test": "node --test src/pages/workbench/timing.test.ts src/components/ui/portal-position.test.ts"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.2.0",
