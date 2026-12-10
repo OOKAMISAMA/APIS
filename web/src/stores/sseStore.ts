@@ -452,44 +452,48 @@ export const useSSEStore = create<SSEState>((set, get) => ({
       type: envelope.type,
     } as SSEAIEventPayload;
 
-    set((state) => {
-      let pendingApprovalsById = state.pendingApprovalsById;
-      let pendingApprovalsCount = state.pendingApprovalsCount;
+    // Skip Zustand recentEvents churn on high-frequency token deltas so unrelated
+    // subscribers do not re-render on every streamed chunk.
+    if (envelope.type !== "assistant_delta") {
+      set((state) => {
+        let pendingApprovalsById = state.pendingApprovalsById;
+        let pendingApprovalsCount = state.pendingApprovalsCount;
 
-      if (envelope.type === "approval_required") {
-        const approval = aiPayload.approval;
-        const taskId = approval?.task_id ?? aiPayload.task_id;
-        if (taskId) {
-          const alreadyTracked = Boolean(pendingApprovalsById[taskId]);
-          if (approval) {
-            pendingApprovalsById = {
-              ...pendingApprovalsById,
-              [taskId]: approval,
-            };
+        if (envelope.type === "approval_required") {
+          const approval = aiPayload.approval;
+          const taskId = approval?.task_id ?? aiPayload.task_id;
+          if (taskId) {
+            const alreadyTracked = Boolean(pendingApprovalsById[taskId]);
+            if (approval) {
+              pendingApprovalsById = {
+                ...pendingApprovalsById,
+                [taskId]: approval,
+              };
+            }
+            if (!alreadyTracked) {
+              pendingApprovalsCount += 1;
+            }
           }
-          if (!alreadyTracked) {
-            pendingApprovalsCount += 1;
+        } else if (envelope.type === "approval_resolved") {
+          const taskId = aiPayload.task_id ?? aiPayload.approval?.task_id;
+          if (taskId && pendingApprovalsById[taskId]) {
+            const nextMap = { ...pendingApprovalsById };
+            delete nextMap[taskId];
+            pendingApprovalsById = nextMap;
           }
+          pendingApprovalsCount = Math.max(0, pendingApprovalsCount - 1);
         }
-      } else if (envelope.type === "approval_resolved") {
-        const taskId = aiPayload.task_id ?? aiPayload.approval?.task_id;
-        if (taskId && pendingApprovalsById[taskId]) {
-          const nextMap = { ...pendingApprovalsById };
-          delete nextMap[taskId];
-          pendingApprovalsById = nextMap;
-        }
-        pendingApprovalsCount = Math.max(0, pendingApprovalsCount - 1);
-      }
 
-      return {
-        pendingApprovalsById,
-        pendingApprovalsCount,
-        recentEvents: [record, ...state.recentEvents].slice(
-          0,
-          MAX_RECENT_EVENTS
-        ),
-      };
-    });
+        return {
+          pendingApprovalsById,
+          pendingApprovalsCount,
+          recentEvents: [record, ...state.recentEvents].slice(
+            0,
+            MAX_RECENT_EVENTS
+          ),
+        };
+      });
+    }
 
     for (const listener of aiEventListeners) {
       try {

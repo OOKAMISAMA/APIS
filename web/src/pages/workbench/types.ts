@@ -94,6 +94,8 @@ export interface TimelineMessageItem {
   reasoningContent?: string;
   createdAt: string;
   isStreaming?: boolean;
+  isError?: boolean;
+  errorMessage?: string;
 }
 
 export interface TimelineToolGroupItem {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
   Edit3,
@@ -8,6 +8,7 @@ import {
   Sparkles,
   XCircle,
 } from "lucide-react";
+import { SafeMarkdown } from "@/components/SafeMarkdown";
 import { Button } from "@/components/ui/button";
 import { api, APIError } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -25,227 +26,6 @@ const QUICK_PREFERENCE_CHIPS = [
 interface GlobalContextSectionProps {
   initialContext: string;
   onSaved: (nextContext: string) => void;
-}
-
-// ============================================================================
-// Pure React Safe Markdown Renderer (Zero dangerouslySetInnerHTML)
-// ============================================================================
-
-function renderInlineMarkdown(text: string): React.ReactNode[] {
-  const nodes: React.ReactNode[] = [];
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
-  let lastIndex = 0;
-  let key = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(
-        <React.Fragment key={key++}>
-          {text.slice(lastIndex, match.index)}
-        </React.Fragment>
-      );
-    }
-    const token = match[0];
-    if (token.startsWith("`") && token.endsWith("`")) {
-      nodes.push(
-        <code
-          key={key++}
-          className="rounded bg-muted px-1.5 py-0.5 font-mono text-[12px] text-foreground"
-        >
-          {token.slice(1, -1)}
-        </code>
-      );
-    } else if (token.startsWith("**") && token.endsWith("**")) {
-      nodes.push(
-        <strong key={key++} className="font-semibold text-foreground">
-          {token.slice(2, -2)}
-        </strong>
-      );
-    } else if (token.startsWith("*") && token.endsWith("*")) {
-      nodes.push(
-        <em key={key++} className="italic">
-          {token.slice(1, -1)}
-        </em>
-      );
-    }
-    lastIndex = tokenRe.lastIndex;
-  }
-
-  if (lastIndex < text.length) {
-    nodes.push(
-      <React.Fragment key={key++}>{text.slice(lastIndex)}</React.Fragment>
-    );
-  }
-  return nodes;
-}
-
-function SafeMarkdownPreview({ markdown }: { markdown: string }) {
-  const blocks = useMemo(() => {
-    const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-    const result: React.ReactNode[] = [];
-    let i = 0;
-    let blockKey = 0;
-
-    while (i < lines.length) {
-      const line = lines[i];
-
-      // Fenced code block
-      if (line.trimStart().startsWith("```")) {
-        const codeLines: string[] = [];
-        i += 1;
-        while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
-          codeLines.push(lines[i]);
-          i += 1;
-        }
-        if (i < lines.length) i += 1;
-        result.push(
-          <div
-            key={blockKey++}
-            className="apis-terminal-scroll overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs text-slate-100"
-          >
-            <pre className="whitespace-pre">{codeLines.join("\n")}</pre>
-          </div>
-        );
-        continue;
-      }
-
-      // Blank line
-      if (!line.trim()) {
-        i += 1;
-        continue;
-      }
-
-      // Headings
-      const headingMatch = line.match(/^(#{1,3})\s+(.*)$/);
-      if (headingMatch) {
-        const level = headingMatch[1].length;
-        const content = renderInlineMarkdown(headingMatch[2]);
-        if (level === 1) {
-          result.push(
-            <h1
-              key={blockKey++}
-              className="border-b border-border pb-1 text-base font-bold text-foreground"
-            >
-              {content}
-            </h1>
-          );
-        } else if (level === 2) {
-          result.push(
-            <h2
-              key={blockKey++}
-              className="text-sm font-semibold text-foreground"
-            >
-              {content}
-            </h2>
-          );
-        } else {
-          result.push(
-            <h3
-              key={blockKey++}
-              className="text-xs font-semibold uppercase tracking-wide text-foreground"
-            >
-              {content}
-            </h3>
-          );
-        }
-        i += 1;
-        continue;
-      }
-
-      // Blockquote
-      if (line.trimStart().startsWith("> ")) {
-        const quoteLines: string[] = [];
-        while (i < lines.length && lines[i].trimStart().startsWith("> ")) {
-          quoteLines.push(lines[i].trimStart().slice(2));
-          i += 1;
-        }
-        result.push(
-          <blockquote
-            key={blockKey++}
-            className="border-l-2 border-primary/60 pl-3 text-xs italic text-muted-foreground"
-          >
-            {quoteLines.map((ql, idx) => (
-              <p key={idx}>{renderInlineMarkdown(ql)}</p>
-            ))}
-          </blockquote>
-        );
-        continue;
-      }
-
-      // Unordered list
-      if (/^\s*[-*]\s+/.test(line)) {
-        const listItems: string[] = [];
-        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-          listItems.push(lines[i].replace(/^\s*[-*]\s+/, ""));
-          i += 1;
-        }
-        result.push(
-          <ul
-            key={blockKey++}
-            className="list-disc space-y-1 pl-5 text-xs text-foreground/90"
-          >
-            {listItems.map((item, idx) => (
-              <li key={idx}>{renderInlineMarkdown(item)}</li>
-            ))}
-          </ul>
-        );
-        continue;
-      }
-
-      // Ordered list
-      if (/^\s*\d+\.\s+/.test(line)) {
-        const listItems: string[] = [];
-        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          listItems.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
-          i += 1;
-        }
-        result.push(
-          <ol
-            key={blockKey++}
-            className="list-decimal space-y-1 pl-5 text-xs text-foreground/90"
-          >
-            {listItems.map((item, idx) => (
-              <li key={idx}>{renderInlineMarkdown(item)}</li>
-            ))}
-          </ol>
-        );
-        continue;
-      }
-
-      // Paragraph
-      const paraLines: string[] = [];
-      while (
-        i < lines.length &&
-        lines[i].trim() &&
-        !lines[i].trimStart().startsWith("```") &&
-        !/^(#{1,3})\s+/.test(lines[i]) &&
-        !lines[i].trimStart().startsWith("> ") &&
-        !/^\s*[-*]\s+/.test(lines[i]) &&
-        !/^\s*\d+\.\s+/.test(lines[i])
-      ) {
-        paraLines.push(lines[i]);
-        i += 1;
-      }
-      result.push(
-        <p key={blockKey++} className="text-xs leading-relaxed text-foreground/90">
-          {renderInlineMarkdown(paraLines.join(" "))}
-        </p>
-      );
-    }
-
-    return result;
-  }, [markdown]);
-
-  if (!markdown.trim()) {
-    return (
-      <div className="py-12 text-center text-xs text-muted-foreground">
-        暂无全局运维偏好内容，请切换到“编辑”模式填写或点击上方快捷偏好标签插入。
-      </div>
-    );
-  }
-
-  return <div className="space-y-3">{blocks}</div>;
 }
 
 export function GlobalContextSection({
@@ -460,7 +240,16 @@ export function GlobalContextSection({
             data-testid="global-context-preview"
             className="min-h-[310px] p-4"
           >
-            <SafeMarkdownPreview markdown={content} />
+            <SafeMarkdown
+              content={content}
+              size="xs"
+              highlightWarnings
+              emptyFallback={
+                <div className="py-12 text-center text-xs text-muted-foreground">
+                  暂无全局运维偏好内容，请切换到“编辑”模式填写或点击上方快捷偏好标签插入。
+                </div>
+              }
+            />
           </div>
         )}
       </div>

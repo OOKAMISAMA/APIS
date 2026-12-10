@@ -1,5 +1,6 @@
-import React, { useState } from "react";
+import React, { memo, useState } from "react";
 import {
+  AlertTriangle,
   Archive,
   Bot,
   ChevronDown,
@@ -49,6 +50,112 @@ const QUICK_PROMPTS = [
   "排查 Nginx 502 错误日志与上游端口监听连通性",
   "查看最近 50 行系统服务报错日志并给出修复建议",
 ];
+
+interface ChatMessageBubbleProps {
+  role: "user" | "assistant" | "system";
+  content: string;
+  reasoningContent?: string;
+  isStreaming?: boolean;
+  isError?: boolean;
+  errorMessage?: string;
+}
+
+/**
+ * Memoized message bubble receiving primitive props so historical messages
+ * do not re-render while the active SSE streaming draft updates.
+ */
+const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
+  ({ role, content, reasoningContent, isStreaming, isError, errorMessage }) => {
+    // System Scope-Change / Auto-mode Divider
+    if (role === "system") {
+      return (
+        <div
+          data-testid="system-scope-divider"
+          className="flex items-center justify-center gap-3 py-1"
+        >
+          <span className="h-px flex-1 bg-border/80" />
+          <span className="text-center font-mono text-[11px] text-muted-foreground">
+            {content}
+          </span>
+          <span className="h-px flex-1 bg-border/80" />
+        </div>
+      );
+    }
+
+    // User Bubble
+    if (role === "user") {
+      return (
+        <div className="flex min-w-0 items-start justify-end gap-2.5">
+          <div className="min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
+            <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+              {content}
+            </div>
+          </div>
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-muted-foreground">
+            <User className="h-3.5 w-3.5" />
+          </div>
+        </div>
+      );
+    }
+
+    // Defensive guard against blank historical assistant bubbles
+    if (!isStreaming && !isError && !content.trim() && !reasoningContent?.trim()) {
+      return null;
+    }
+
+    // Assistant Bubble
+    return (
+      <div
+        data-testid={isError ? "assistant-error-bubble" : undefined}
+        className="flex min-w-0 items-start gap-2.5"
+      >
+        <div
+          className={
+            isError
+              ? "flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-rose-500/40 bg-rose-500/15 text-rose-500 dark:text-rose-400"
+              : "flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-blue-500/35 bg-blue-500/15 text-blue-400"
+          }
+        >
+          <Bot className="h-3.5 w-3.5" />
+        </div>
+        <div
+          className={
+            isError
+              ? "min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border border-rose-500/40 bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground"
+              : "min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border border-border bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground"
+          }
+        >
+          {reasoningContent && (
+            <div className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground whitespace-pre-wrap break-words">
+              {reasoningContent}
+            </div>
+          )}
+          <SafeMarkdown
+            content={content}
+            size="sm"
+            highlightWarnings={false}
+            streaming={isStreaming}
+          />
+          {isError && (
+            <div
+              role="alert"
+              data-testid="assistant-stream-error-notice"
+              className="flex items-start gap-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 break-words">
+                生成因异常中断，已保留上述已输出内容
+                {errorMessage ? `：${errorMessage}` : ""}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+);
+
+ChatMessageBubble.displayName = "ChatMessageBubble";
 
 export const ChatStream: React.FC<ChatStreamProps> = ({
   scrollContainerRef,
@@ -125,7 +232,7 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
             const rollupDividerNode = showRollupCheckpoint ? (
               <div
                 data-testid="rollup-checkpoint-divider"
-                className="my-2 flex flex-col gap-2"
+                className="my-2 flex min-w-0 max-w-full flex-col gap-2"
               >
                 <div className="flex items-center justify-center gap-2.5">
                   <span className="h-px flex-1 bg-border/80" />
@@ -154,7 +261,7 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                 {rollupExpanded && rollupSummary && (
                   <div
                     data-testid="rollup-checkpoint-summary"
-                    className="rounded-xl border border-border bg-card/85 p-3.5 text-xs shadow-sm"
+                    className="min-w-0 max-w-full overflow-hidden rounded-xl border border-border bg-card/85 p-3.5 text-xs shadow-sm"
                   >
                     <div className="mb-2 flex items-center justify-between border-b border-border/70 pb-1.5 text-[11px] font-semibold text-foreground">
                       <span className="inline-flex items-center gap-1.5">
@@ -175,66 +282,17 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
               </div>
             ) : null;
 
-            // System Scope-Change / Auto-mode Divider
-            if (item.role === "system") {
-              return (
-                <React.Fragment key={item.id}>
-                  {rollupDividerNode}
-                  <div
-                    data-testid="system-scope-divider"
-                    className="flex items-center justify-center gap-3 py-1"
-                  >
-                    <span className="h-px flex-1 bg-border/80" />
-                    <span className="text-center font-mono text-[11px] text-muted-foreground">
-                      {item.content}
-                    </span>
-                    <span className="h-px flex-1 bg-border/80" />
-                  </div>
-                </React.Fragment>
-              );
-            }
-
-            // User Bubble
-            if (item.role === "user") {
-              return (
-                <React.Fragment key={item.id}>
-                  {rollupDividerNode}
-                  <div className="flex min-w-0 items-start justify-end gap-2.5">
-                    <div className="min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
-                      <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                        {item.content}
-                      </div>
-                    </div>
-                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-muted-foreground">
-                      <User className="h-3.5 w-3.5" />
-                    </div>
-                  </div>
-                </React.Fragment>
-              );
-            }
-
-            // Assistant Bubble
             return (
               <React.Fragment key={item.id}>
                 {rollupDividerNode}
-                <div className="flex min-w-0 items-start gap-2.5">
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-blue-500/35 bg-blue-500/15 text-blue-400">
-                    <Bot className="h-3.5 w-3.5" />
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border border-border bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
-                    {item.reasoningContent && (
-                      <div className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                        {item.reasoningContent}
-                      </div>
-                    )}
-                    <SafeMarkdown
-                      content={item.content}
-                      size="sm"
-                      highlightWarnings={false}
-                      streaming={item.isStreaming}
-                    />
-                  </div>
-                </div>
+                <ChatMessageBubble
+                  role={item.role}
+                  content={item.content}
+                  reasoningContent={item.reasoningContent}
+                  isStreaming={item.isStreaming}
+                  isError={item.isError}
+                  errorMessage={item.errorMessage}
+                />
               </React.Fragment>
             );
           })

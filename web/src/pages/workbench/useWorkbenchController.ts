@@ -26,6 +26,10 @@ import {
   mergeLoadedToolCards,
 } from "@/pages/workbench/timing";
 import {
+  assembleWorkbenchTimeline,
+  type StreamingDraftInput,
+} from "@/pages/workbench/timelineHelpers";
+import {
   approvalToToolCard,
   executionToToolCard,
   extractMetrics,
@@ -36,6 +40,12 @@ import {
   type WorkbenchNode,
   type WorkbenchSessionItem,
 } from "@/pages/workbench/types";
+
+type WorkbenchMessageItem = MessageDTO & {
+  reasoningContent?: string;
+  isError?: boolean;
+  errorMessage?: string;
+};
 
 const MAX_SESSION_NODES = 10;
 const MAX_FRONTEND_OUTPUT_BYTES = 1024 * 1024; // 1MB cap per UI spec
@@ -120,7 +130,7 @@ export function useWorkbenchController() {
       : []
   );
 
-  const [messages, setMessages] = useState<MessageDTO[]>(() =>
+  const [messages, setMessages] = useState<WorkbenchMessageItem[]>(() =>
     demoRef.current
       ? demoRef.current.messagesBySession[demoRef.current.activeSessionId] ?? []
       : []
@@ -138,10 +148,84 @@ export function useWorkbenchController() {
     return [...execCards, ...approvalCards];
   });
 
-  const [streamingDraft, setStreamingDraft] = useState<{
-    content: string;
-    reasoning: string;
-  } | null>(null);
+  const [streamingDraft, setStreamingDraft] =
+    useState<StreamingDraftInput | null>(null);
+  const streamingDraftRef = useRef<StreamingDraftInput | null>(null);
+  const pendingDeltaRef = useRef<{ content: string; reasoning: string }>({
+    content: "",
+    reasoning: "",
+  });
+  const deltaRafIdRef = useRef<number | null>(null);
+
+  const cancelPendingDeltaRaf = useCallback(() => {
+    if (deltaRafIdRef.current !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(deltaRafIdRef.current);
+      } else {
+        clearTimeout(deltaRafIdRef.current);
+      }
+      deltaRafIdRef.current = null;
+    }
+  }, []);
+
+  const resetStreamingDraft = useCallback(
+    (next: StreamingDraftInput | null) => {
+      cancelPendingDeltaRaf();
+      pendingDeltaRef.current = { content: "", reasoning: "" };
+      streamingDraftRef.current = next;
+      setStreamingDraft(next);
+    },
+    [cancelPendingDeltaRaf]
+  );
+
+  const flushPendingDelta = useCallback((): StreamingDraftInput | null => {
+    cancelPendingDeltaRaf();
+    const pending = pendingDeltaRef.current;
+    if (!pending.content && !pending.reasoning) {
+      return streamingDraftRef.current;
+    }
+    pendingDeltaRef.current = { content: "", reasoning: "" };
+    const prev = streamingDraftRef.current;
+    const next: StreamingDraftInput = {
+      content: (prev?.content ?? "") + pending.content,
+      reasoning: (prev?.reasoning ?? "") + pending.reasoning,
+      createdAt: prev?.createdAt ?? new Date().toISOString(),
+    };
+    streamingDraftRef.current = next;
+    setStreamingDraft(next);
+    return next;
+  }, [cancelPendingDeltaRaf]);
+
+  const enqueueDelta = useCallback(
+    (contentChunk: string, reasoningChunk: string) => {
+      if (!contentChunk && !reasoningChunk) {
+        return;
+      }
+      pendingDeltaRef.current.content += contentChunk;
+      pendingDeltaRef.current.reasoning += reasoningChunk;
+      if (deltaRafIdRef.current !== null) {
+        return;
+      }
+      if (typeof requestAnimationFrame === "function") {
+        deltaRafIdRef.current = requestAnimationFrame(() => {
+          deltaRafIdRef.current = null;
+          flushPendingDelta();
+        });
+      } else {
+        deltaRafIdRef.current = setTimeout(() => {
+          deltaRafIdRef.current = null;
+          flushPendingDelta();
+        }, 16) as unknown as number;
+      }
+    },
+    [flushPendingDelta]
+  );
+
+  useEffect(() => {
+    return () => {
+      cancelPendingDeltaRaf();
+    };
+  }, [cancelPendingDeltaRaf]);
 
   const [isRunning, setIsRunning] = useState(false);
   const [rotatingAffinity, setRotatingAffinity] = useState(false);
@@ -350,7 +434,7 @@ export function useWorkbenchController() {
             maxSteps: 15,
           }
         );
-        setStreamingDraft(null);
+        resetStreamingDraft(null);
         setIsRunning(false);
         return;
       }
@@ -418,7 +502,7 @@ export function useWorkbenchController() {
         setAutoModeUntil(detail.session.auto_mode_until ?? null);
         autoExpiredHandledRef.current = null;
         setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
-        setStreamingDraft(null);
+        resetStreamingDraft(null);
         setSessions((prev) =>
           prev.map((s) =>
             s.id === sessionId ? normalizeSessionItem(detail.session) : s
@@ -438,7 +522,7 @@ export function useWorkbenchController() {
         }
       }
     },
-    [isDemoMode]
+    [isDemoMode, resetStreamingDraft]
   );
 
   // Initial bootstrap (real backend mode)
@@ -516,7 +600,11 @@ export function useWorkbenchController() {
           };
           setIsRunning(true);
           setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
-          setStreamingDraft({ content: "", reasoning: "" });
+          resetStreamingDraft({
+            content: "",
+            reasoning: "",
+            createdAt: evt.timestamp || new Date().toISOString(),
+          });
           break;
         }
         case "assistant_delta": {
@@ -525,15 +613,14 @@ export function useWorkbenchController() {
             at: Date.now(),
           };
           setIsRunning(true);
-          setStreamingDraft((prev) => ({
-            content: (prev?.content ?? "") + (evt.delta?.content ?? ""),
-            reasoning:
-              (prev?.reasoning ?? "") + (evt.delta?.reasoning_content ?? ""),
-          }));
+          enqueueDelta(
+            evt.delta?.content ?? "",
+            evt.delta?.reasoning_content ?? ""
+          );
           break;
         }
         case "assistant_message": {
-          setStreamingDraft(null);
+          resetStreamingDraft(null);
           if (evt.content) {
             const msgId = evt.message_id || `msg-ai-${Date.now()}`;
             setMessages((prev) => {
@@ -712,7 +799,7 @@ export function useWorkbenchController() {
             at: Date.now(),
           };
           setIsRunning(false);
-          setStreamingDraft(null);
+          resetStreamingDraft(null);
           setStepLimit({
             reached: true,
             stepsUsed: evt.steps_used ?? 15,
@@ -727,7 +814,7 @@ export function useWorkbenchController() {
             at: Date.now(),
           };
           setIsRunning(false);
-          setStreamingDraft(null);
+          resetStreamingDraft(null);
           void loadSessionDetail(activeSessionId, {
             preserveStoppedRunState: true,
           });
@@ -738,8 +825,28 @@ export function useWorkbenchController() {
             sessionId: activeSessionId,
             at: Date.now(),
           };
+          const partialDraft = flushPendingDelta();
           setIsRunning(false);
-          setStreamingDraft(null);
+          resetStreamingDraft(null);
+          if (partialDraft && partialDraft.content.trim()) {
+            const errMsgId = `msg-ai-err-${Date.now()}`;
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: errMsgId,
+                session_id: activeSessionId,
+                role: "assistant",
+                content: partialDraft.content,
+                reasoningContent: partialDraft.reasoning || undefined,
+                created_at:
+                  partialDraft.createdAt ||
+                  evt.timestamp ||
+                  new Date().toISOString(),
+                isError: true,
+                errorMessage: evt.error || "流式响应异常中断",
+              },
+            ]);
+          }
           if (evt.error) {
             setError(evt.error);
           }
@@ -844,7 +951,14 @@ export function useWorkbenchController() {
     });
 
     return unsubscribe;
-  }, [activeSessionId, isDemoMode, loadSessionDetail]);
+  }, [
+    activeSessionId,
+    enqueueDelta,
+    flushPendingDelta,
+    isDemoMode,
+    loadSessionDetail,
+    resetStreamingDraft,
+  ]);
 
   // =========================================================================
   // Session & Scope Actions
@@ -1413,7 +1527,7 @@ export function useWorkbenchController() {
     const now = Date.now();
     sseRunStateUpdatedAtRef.current = { sessionId: activeSessionId, at: now };
     setIsRunning(false);
-    setStreamingDraft(null);
+    resetStreamingDraft(null);
     setToolCards((prev) =>
       prev.map((c) => {
         if (c.status !== "running") return c;
@@ -1432,7 +1546,7 @@ export function useWorkbenchController() {
         setError(err instanceof Error ? err.message : "中止执行失败");
       }
     }
-  }, [activeSessionId, isDemoMode]);
+  }, [activeSessionId, isDemoMode, resetStreamingDraft]);
 
   const emergencyAbort = useCallback(async () => {
     if (!activeSessionId) return;
@@ -1506,12 +1620,13 @@ export function useWorkbenchController() {
 
       if (isDemoMode) {
         setIsRunning(true);
-        setStreamingDraft({
+        resetStreamingDraft({
           content: "正在结合当前绑定节点上下文分析您的问题...",
           reasoning: "",
+          createdAt: new Date().toISOString(),
         });
         setTimeout(() => {
-          setStreamingDraft(null);
+          resetStreamingDraft(null);
           setIsRunning(false);
           setMessages((prev) => [
             ...prev,
@@ -1532,7 +1647,11 @@ export function useWorkbenchController() {
         at: Date.now(),
       };
       setIsRunning(true);
-      setStreamingDraft({ content: "", reasoning: "" });
+      resetStreamingDraft({
+        content: "",
+        reasoning: "",
+        createdAt: new Date().toISOString(),
+      });
       try {
         await api.sessions.sendMessage(activeSessionId, { content: trimmed });
       } catch (err) {
@@ -1541,11 +1660,11 @@ export function useWorkbenchController() {
           at: Date.now(),
         };
         setIsRunning(false);
-        setStreamingDraft(null);
+        resetStreamingDraft(null);
         setError(err instanceof Error ? err.message : "发送消息失败");
       }
     },
-    [activeSessionId, isDemoMode]
+    [activeSessionId, isDemoMode, resetStreamingDraft]
   );
 
   const submitApproval = useCallback(
@@ -1806,73 +1925,7 @@ export function useWorkbenchController() {
   // =========================================================================
 
   const timeline = useMemo<TimelineItem[]>(() => {
-    const items: TimelineItem[] = [];
-
-    // Group tool cards by groupKey preserving order
-    const groupOrder: string[] = [];
-    const cardsByGroup = new Map<string, ToolCardItem[]>();
-    for (const card of toolCards) {
-      const key = card.groupKey || card.messageId || `card-${card.id}`;
-      if (!cardsByGroup.has(key)) {
-        cardsByGroup.set(key, []);
-        groupOrder.push(key);
-      }
-      cardsByGroup.get(key)!.push(card);
-    }
-
-    const attachedGroups = new Set<string>();
-
-    for (const msg of messages) {
-      if (msg.role === "tool") continue;
-      items.push({
-        kind: "message",
-        id: msg.id,
-        role: msg.role,
-        content: msg.content,
-        createdAt: msg.created_at,
-      });
-
-      const attached = cardsByGroup.get(msg.id);
-      if (attached && attached.length > 0) {
-        attachedGroups.add(msg.id);
-        items.push({
-          kind: "tool_group",
-          id: `group-${msg.id}`,
-          groupKey: msg.id,
-          createdAt: attached[0].createdAt,
-          cards: attached,
-        });
-      }
-    }
-
-    // Append any unattached tool groups (e.g. live SSE cards or standalone pending approvals)
-    for (const key of groupOrder) {
-      if (attachedGroups.has(key)) continue;
-      const groupCards = cardsByGroup.get(key);
-      if (!groupCards || groupCards.length === 0) continue;
-      items.push({
-        kind: "tool_group",
-        id: `group-${key}`,
-        groupKey: key,
-        createdAt: groupCards[0].createdAt,
-        cards: groupCards,
-      });
-    }
-
-    // Append live streaming assistant draft at the bottom
-    if (streamingDraft && (streamingDraft.content || streamingDraft.reasoning)) {
-      items.push({
-        kind: "message",
-        id: "streaming-draft",
-        role: "assistant",
-        content: streamingDraft.content,
-        reasoningContent: streamingDraft.reasoning,
-        createdAt: new Date().toISOString(),
-        isStreaming: true,
-      });
-    }
-
-    return items;
+    return assembleWorkbenchTimeline(messages, toolCards, streamingDraft);
   }, [messages, streamingDraft, toolCards]);
 
   return {
