@@ -305,8 +305,9 @@ type Event struct {
 	DurationMS int64           `json:"duration_ms,omitempty"`
 	StepsUsed  int             `json:"steps_used,omitempty"`
 	MaxSteps   int             `json:"max_steps,omitempty"`
-	AutoUntil  *time.Time         `json:"auto_mode_until,omitempty"`
+	AutoUntil               *time.Time               `json:"auto_mode_until,omitempty"`
 	Content                 string                   `json:"content,omitempty"`
+	ReasoningContent        string                   `json:"reasoning_content,omitempty"`
 	Usage                   *UnifiedTokenUsage       `json:"usage,omitempty"`
 	AffinityEpoch           *int                     `json:"affinity_epoch,omitempty"`
 	AffinityKey             string                   `json:"affinity_key,omitempty"`

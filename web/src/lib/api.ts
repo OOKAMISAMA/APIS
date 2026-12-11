@@ -418,6 +418,7 @@ export interface MessageDTO {
   session_id: string;
   role: "user" | "assistant" | "tool" | "system";
   content: string;
+  reasoning_content?: string;
   tool_calls_json?: string;
   created_at: string;
 }

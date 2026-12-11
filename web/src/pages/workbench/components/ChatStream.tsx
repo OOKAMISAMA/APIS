@@ -1,4 +1,4 @@
-import React, { memo, useState } from "react";
+import React, { memo, useCallback, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -14,8 +14,10 @@ import type {
   ApprovalDecisionRequest,
   SessionRollupStateDTO,
 } from "@/lib/api";
+import { ReasoningPanel } from "@/pages/workbench/components/ReasoningPanel";
 import { StepLimitCard } from "@/pages/workbench/components/StepLimitCard";
 import { ToolCallGroup } from "@/pages/workbench/components/ToolCallGroup";
+import type { ReasoningExpandedMap } from "@/pages/workbench/timelineHelpers";
 import type {
   StepLimitState,
   TimelineItem,
@@ -30,6 +32,8 @@ interface ChatStreamProps {
   stepLimit: StepLimitState;
   highlightedTaskId: string | null;
   rollupState?: SessionRollupStateDTO | null;
+  reasoningExpandedById?: ReasoningExpandedMap;
+  onToggleReasoning?: (messageId: string) => void;
   onSubmitApproval: (
     taskId: string,
     decision: ApprovalDecisionRequest
@@ -52,9 +56,12 @@ const QUICK_PROMPTS = [
 ];
 
 interface ChatMessageBubbleProps {
+  id: string;
   role: "user" | "assistant" | "system";
   content: string;
   reasoningContent?: string;
+  reasoningExpanded: boolean;
+  onToggleReasoning?: (messageId: string) => void;
   isStreaming?: boolean;
   isError?: boolean;
   errorMessage?: string;
@@ -65,7 +72,21 @@ interface ChatMessageBubbleProps {
  * do not re-render while the active SSE streaming draft updates.
  */
 const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
-  ({ role, content, reasoningContent, isStreaming, isError, errorMessage }) => {
+  ({
+    id,
+    role,
+    content,
+    reasoningContent,
+    reasoningExpanded,
+    onToggleReasoning,
+    isStreaming,
+    isError,
+    errorMessage,
+  }) => {
+    const handleToggleReasoning = useCallback(() => {
+      onToggleReasoning?.(id);
+    }, [id, onToggleReasoning]);
+
     // System Scope-Change / Auto-mode Divider
     if (role === "system") {
       return (
@@ -98,15 +119,28 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
       );
     }
 
+    const hasContent = content.trim().length > 0;
+    const hasReasoning = Boolean(reasoningContent?.trim());
+
     // Defensive guard against blank historical assistant bubbles
-    if (!isStreaming && !isError && !content.trim() && !reasoningContent?.trim()) {
+    if (!isStreaming && !isError && !hasContent && !hasReasoning) {
       return null;
     }
+
+    const isReasoningOnly = hasReasoning && !hasContent && !isError;
+    const isThinkingActive = Boolean(isStreaming && !hasContent);
 
     // Assistant Bubble
     return (
       <div
-        data-testid={isError ? "assistant-error-bubble" : undefined}
+        data-message-id={id}
+        data-testid={
+          isError
+            ? "assistant-error-bubble"
+            : isReasoningOnly
+              ? "assistant-reasoning-only-bubble"
+              : "assistant-message-bubble"
+        }
         className="flex min-w-0 items-start gap-2.5"
       >
         <div
@@ -125,17 +159,23 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
               : "min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border border-border bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground"
           }
         >
-          {reasoningContent && (
-            <div className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground whitespace-pre-wrap break-words">
-              {reasoningContent}
-            </div>
+          {hasReasoning && (
+            <ReasoningPanel
+              id={id}
+              content={reasoningContent!}
+              isThinking={isThinkingActive}
+              expanded={reasoningExpanded}
+              onToggle={onToggleReasoning ? handleToggleReasoning : undefined}
+            />
           )}
-          <SafeMarkdown
-            content={content}
-            size="sm"
-            highlightWarnings={false}
-            streaming={isStreaming}
-          />
+          {(hasContent || (isStreaming && !hasReasoning)) && (
+            <SafeMarkdown
+              content={content}
+              size="sm"
+              highlightWarnings={false}
+              streaming={isStreaming}
+            />
+          )}
           {isError && (
             <div
               role="alert"
@@ -165,6 +205,8 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   stepLimit,
   highlightedTaskId,
   rollupState = null,
+  reasoningExpandedById = {},
+  onToggleReasoning,
   onSubmitApproval,
   onSubmitBatchL2,
   onCancelTask,
@@ -286,9 +328,12 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
               <React.Fragment key={item.id}>
                 {rollupDividerNode}
                 <ChatMessageBubble
+                  id={item.id}
                   role={item.role}
                   content={item.content}
                   reasoningContent={item.reasoningContent}
+                  reasoningExpanded={Boolean(reasoningExpandedById[item.id])}
+                  onToggleReasoning={onToggleReasoning}
                   isStreaming={item.isStreaming}
                   isError={item.isError}
                   errorMessage={item.errorMessage}

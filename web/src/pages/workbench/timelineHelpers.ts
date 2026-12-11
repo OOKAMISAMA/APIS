@@ -1,8 +1,11 @@
+export const STREAMING_DRAFT_ID = "streaming-draft";
+
 export interface TimelineSourceMessage {
   id: string;
   role: "user" | "assistant" | "tool" | "system";
   content: string;
   reasoningContent?: string;
+  reasoning_content?: string;
   created_at: string;
   isError?: boolean;
   errorMessage?: string;
@@ -45,25 +48,96 @@ export interface StreamingDraftInput {
   createdAt: string;
 }
 
+export type ReasoningExpandedMap = Record<string, boolean>;
+
+/**
+ * Resolves human-readable reasoning text from either camelCase (`reasoningContent`)
+ * or API snake_case (`reasoning_content`) fields, returning `undefined` when blank.
+ */
+export function resolveMessageReasoningContent(msg: {
+  reasoningContent?: string | null;
+  reasoning_content?: string | null;
+}): string | undefined {
+  const raw =
+    typeof msg.reasoningContent === "string"
+      ? msg.reasoningContent
+      : typeof msg.reasoning_content === "string"
+        ? msg.reasoning_content
+        : "";
+  return raw.trim().length > 0 ? raw : undefined;
+}
+
+/**
+ * Toggles the manual expanded/collapsed state for a single message's reasoning panel.
+ */
+export function toggleReasoningExpanded(
+  state: ReasoningExpandedMap,
+  messageId: string
+): ReasoningExpandedMap {
+  return {
+    ...state,
+    [messageId]: !state[messageId],
+  };
+}
+
+/**
+ * Transfers any explicit user expand/collapse choice made during streaming onto
+ * the finalized persisted message ID and clears the draft key for subsequent turns.
+ */
+export function promoteStreamingReasoningExpanded(
+  state: ReasoningExpandedMap,
+  finalizedMessageId: string,
+  draftId: string = STREAMING_DRAFT_ID
+): ReasoningExpandedMap {
+  if (!(draftId in state)) {
+    return state;
+  }
+  const draftExpanded = Boolean(state[draftId]);
+  const next: ReasoningExpandedMap = { ...state };
+  delete next[draftId];
+  if (finalizedMessageId) {
+    next[finalizedMessageId] = draftExpanded;
+  }
+  return next;
+}
+
+/**
+ * Clears any transient expanded state attached to the active streaming draft.
+ */
+export function clearStreamingReasoningExpanded(
+  state: ReasoningExpandedMap,
+  draftId: string = STREAMING_DRAFT_ID
+): ReasoningExpandedMap {
+  if (!(draftId in state)) {
+    return state;
+  }
+  const next: ReasoningExpandedMap = { ...state };
+  delete next[draftId];
+  return next;
+}
+
 /**
  * Determines whether a non-streaming historical message should render a chat bubble.
  * - `tool` messages are represented by tool cards, never chat bubbles.
  * - Non-streaming `assistant` messages with both empty content and empty reasoning
- *   (e.g. tool-call-only historical turns) are filtered out to prevent blank bubbles.
+ *   (e.g. tool-call-only historical turns without thinking) are filtered out to prevent blank bubbles.
+ * - Assistant messages with non-empty reasoningContent and empty content (e.g. thinking before
+ *   tool calls) are preserved so users can inspect the reasoning process.
  */
 export function shouldRenderHistoryMessage(msg: {
   role: string;
   content?: string | null;
   reasoningContent?: string | null;
+  reasoning_content?: string | null;
   isError?: boolean;
 }): boolean {
   if (msg.role === "tool") {
     return false;
   }
   if (msg.role === "assistant" && !msg.isError) {
-    const hasContent = typeof msg.content === "string" && msg.content.trim().length > 0;
-    const hasReasoning =
-      typeof msg.reasoningContent === "string" && msg.reasoningContent.trim().length > 0;
+    const hasContent =
+      typeof msg.content === "string" && msg.content.trim().length > 0;
+    const hasReasoning = Boolean(resolveMessageReasoningContent(msg));
     return hasContent || hasReasoning;
   }
   return true;
@@ -95,13 +169,14 @@ export function assembleWorkbenchTimeline<TCard extends TimelineToolCardLike>(
   const attachedGroups = new Set<string>();
 
   for (const msg of messages) {
+    const reasoningContent = resolveMessageReasoningContent(msg);
     if (shouldRenderHistoryMessage(msg) && msg.role !== "tool") {
       items.push({
         kind: "message",
         id: msg.id,
         role: msg.role,
         content: msg.content,
-        reasoningContent: msg.reasoningContent,
+        reasoningContent,
         createdAt: msg.created_at,
         isError: msg.isError,
         errorMessage: msg.errorMessage,
@@ -134,13 +209,19 @@ export function assembleWorkbenchTimeline<TCard extends TimelineToolCardLike>(
     });
   }
 
-  if (streamingDraft && (streamingDraft.content || streamingDraft.reasoning)) {
+  if (
+    streamingDraft &&
+    (streamingDraft.content.length > 0 ||
+      streamingDraft.reasoning.trim().length > 0)
+  ) {
     items.push({
       kind: "message",
-      id: "streaming-draft",
+      id: STREAMING_DRAFT_ID,
       role: "assistant",
       content: streamingDraft.content,
-      reasoningContent: streamingDraft.reasoning,
+      reasoningContent: streamingDraft.reasoning.trim()
+        ? streamingDraft.reasoning
+        : undefined,
       createdAt: streamingDraft.createdAt,
       isStreaming: true,
     });

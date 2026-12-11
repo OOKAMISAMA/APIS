@@ -198,6 +198,8 @@ export const WorkbenchPage: React.FC = () => {
               stepLimit={ctrl.stepLimit}
               highlightedTaskId={highlightedTaskId}
               rollupState={ctrl.activeSession?.rollupState ?? null}
+              reasoningExpandedById={ctrl.reasoningExpandedById}
+              onToggleReasoning={ctrl.toggleReasoningPanel}
               onSubmitApproval={ctrl.submitApproval}
               onSubmitBatchL2={ctrl.submitBatchL2}
               onCancelTask={ctrl.cancelTask}

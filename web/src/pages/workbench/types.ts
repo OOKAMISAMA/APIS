@@ -216,6 +216,33 @@ export function approvalToToolCard(approval: PendingApprovalDTO): ToolCardItem {
   };
 }
 
+export interface WorkbenchMessageItem extends MessageDTO {
+  reasoningContent?: string;
+  isError?: boolean;
+  errorMessage?: string;
+}
+
+export function normalizeWorkbenchMessage(
+  msg: MessageDTO & {
+    reasoningContent?: string;
+    isError?: boolean;
+    errorMessage?: string;
+  }
+): WorkbenchMessageItem {
+  const rawReasoning =
+    typeof msg.reasoningContent === "string"
+      ? msg.reasoningContent
+      : typeof msg.reasoning_content === "string"
+        ? msg.reasoning_content
+        : "";
+  const reasoning = rawReasoning.trim() ? rawReasoning : undefined;
+  return {
+    ...msg,
+    reasoning_content: reasoning,
+    reasoningContent: reasoning,
+  };
+}
+
 export type SessionSummaryDTO = SessionDTO;
 export type ProviderOptionDTO = LLMProviderDTO;
 export type RawMessageDTO = MessageDTO;

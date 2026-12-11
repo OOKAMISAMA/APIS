@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --test src/pages/workbench/timing.test.ts src/pages/workbench/commandDisplay.test.ts src/pages/workbench/timelineHelpers.test.ts src/components/ui/portal-position.test.ts src/components/safeMarkdownCore.test.ts"
+    "test": "node --test src/pages/workbench/timing.test.ts src/pages/workbench/commandDisplay.test.ts src/pages/workbench/timelineHelpers.test.ts src/pages/workbench/components/reasoningPanel.test.ts src/components/ui/portal-position.test.ts src/components/safeMarkdownCore.test.ts"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.2.0",

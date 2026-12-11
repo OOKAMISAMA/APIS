@@ -27,25 +27,25 @@ import {
 } from "@/pages/workbench/timing";
 import {
   assembleWorkbenchTimeline,
+  clearStreamingReasoningExpanded,
+  promoteStreamingReasoningExpanded,
+  toggleReasoningExpanded,
+  type ReasoningExpandedMap,
   type StreamingDraftInput,
 } from "@/pages/workbench/timelineHelpers";
 import {
   approvalToToolCard,
   executionToToolCard,
   extractMetrics,
+  normalizeWorkbenchMessage,
   type BackendSessionNodeBinding,
   type StepLimitState,
   type TimelineItem,
   type ToolCardItem,
+  type WorkbenchMessageItem,
   type WorkbenchNode,
   type WorkbenchSessionItem,
 } from "@/pages/workbench/types";
-
-type WorkbenchMessageItem = MessageDTO & {
-  reasoningContent?: string;
-  isError?: boolean;
-  errorMessage?: string;
-};
 
 const MAX_SESSION_NODES = 10;
 const MAX_FRONTEND_OUTPUT_BYTES = 1024 * 1024; // 1MB cap per UI spec
@@ -132,9 +132,18 @@ export function useWorkbenchController() {
 
   const [messages, setMessages] = useState<WorkbenchMessageItem[]>(() =>
     demoRef.current
-      ? demoRef.current.messagesBySession[demoRef.current.activeSessionId] ?? []
+      ? (
+          demoRef.current.messagesBySession[demoRef.current.activeSessionId] ??
+          []
+        ).map(normalizeWorkbenchMessage)
       : []
   );
+  const [reasoningExpandedById, setReasoningExpandedById] =
+    useState<ReasoningExpandedMap>({});
+
+  const toggleReasoningPanel = useCallback((messageId: string) => {
+    setReasoningExpandedById((prev) => toggleReasoningExpanded(prev, messageId));
+  }, []);
 
   const [toolCards, setToolCards] = useState<ToolCardItem[]>(() => {
     if (!demoRef.current) return [];
@@ -412,13 +421,15 @@ export function useWorkbenchController() {
   const loadSessionDetail = useCallback(
     async (
       sessionId: string,
-      options?: { preserveStoppedRunState?: boolean }
+      options?: { preserveStoppedRunState?: boolean; silent?: boolean }
     ) => {
       if (isDemoMode && demoRef.current) {
         const ds = demoRef.current;
         const sess = ds.sessions.find((s) => s.id === sessionId);
         setSessionBindings(ds.sessionNodesBySession[sessionId] ?? []);
-        setMessages(ds.messagesBySession[sessionId] ?? []);
+        setMessages(
+          (ds.messagesBySession[sessionId] ?? []).map(normalizeWorkbenchMessage)
+        );
         const execCards = (ds.executionsBySession[sessionId] ?? []).map(
           (exec) => executionToToolCard(exec)
         );
@@ -439,7 +450,9 @@ export function useWorkbenchController() {
         return;
       }
 
-      setSessionLoading(true);
+      if (!options?.silent) {
+        setSessionLoading(true);
+      }
       const seq = ++loadSeqRef.current;
       const requestStartedAtMs = Date.now();
       try {
@@ -454,7 +467,7 @@ export function useWorkbenchController() {
         setSessionBindings(
           (detail.nodes ?? detail.session.nodes ?? []) as BackendSessionNodeBinding[]
         );
-        setMessages(detail.messages ?? []);
+        setMessages((detail.messages ?? []).map(normalizeWorkbenchMessage));
 
         const parsedServerTime = detail.server_time
           ? Date.parse(detail.server_time)
@@ -517,7 +530,7 @@ export function useWorkbenchController() {
           err instanceof Error ? err.message : "加载会话详情失败，请稍后重试"
         );
       } finally {
-        if (loadSeqRef.current === seq) {
+        if (!options?.silent && loadSeqRef.current === seq) {
           setSessionLoading(false);
         }
       }
@@ -600,6 +613,9 @@ export function useWorkbenchController() {
           };
           setIsRunning(true);
           setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
+          setReasoningExpandedById((prev) =>
+            clearStreamingReasoningExpanded(prev)
+          );
           resetStreamingDraft({
             content: "",
             reasoning: "",
@@ -620,22 +636,39 @@ export function useWorkbenchController() {
           break;
         }
         case "assistant_message": {
+          const prevDraft = flushPendingDelta();
           resetStreamingDraft(null);
-          if (evt.content) {
+          const resolvedReasoning =
+            typeof evt.reasoning_content === "string"
+              ? evt.reasoning_content
+              : (prevDraft?.reasoning ?? "");
+          const hasContent = Boolean(evt.content?.trim());
+          const hasReasoning = Boolean(resolvedReasoning.trim());
+          if (hasContent || hasReasoning) {
             const msgId = evt.message_id || `msg-ai-${Date.now()}`;
+            setReasoningExpandedById((prev) =>
+              promoteStreamingReasoningExpanded(prev, msgId)
+            );
             setMessages((prev) => {
               if (prev.some((m) => m.id === msgId)) return prev;
               return [
                 ...prev,
-                {
+                normalizeWorkbenchMessage({
                   id: msgId,
                   session_id: activeSessionId,
                   role: "assistant",
                   content: evt.content || "",
+                  reasoning_content: hasReasoning
+                    ? resolvedReasoning
+                    : undefined,
                   created_at: evt.timestamp || new Date().toISOString(),
-                },
+                }),
               ];
             });
+          } else {
+            setReasoningExpandedById((prev) =>
+              clearStreamingReasoningExpanded(prev)
+            );
           }
           break;
         }
@@ -799,6 +832,9 @@ export function useWorkbenchController() {
             at: Date.now(),
           };
           setIsRunning(false);
+          setReasoningExpandedById((prev) =>
+            clearStreamingReasoningExpanded(prev)
+          );
           resetStreamingDraft(null);
           setStepLimit({
             reached: true,
@@ -814,9 +850,13 @@ export function useWorkbenchController() {
             at: Date.now(),
           };
           setIsRunning(false);
+          setReasoningExpandedById((prev) =>
+            clearStreamingReasoningExpanded(prev)
+          );
           resetStreamingDraft(null);
           void loadSessionDetail(activeSessionId, {
             preserveStoppedRunState: true,
+            silent: true,
           });
           break;
         }
@@ -828,24 +868,36 @@ export function useWorkbenchController() {
           const partialDraft = flushPendingDelta();
           setIsRunning(false);
           resetStreamingDraft(null);
-          if (partialDraft && partialDraft.content.trim()) {
+          if (
+            partialDraft &&
+            (partialDraft.content.trim() || partialDraft.reasoning.trim())
+          ) {
             const errMsgId = `msg-ai-err-${Date.now()}`;
+            setReasoningExpandedById((prev) =>
+              promoteStreamingReasoningExpanded(prev, errMsgId)
+            );
             setMessages((prev) => [
               ...prev,
-              {
+              normalizeWorkbenchMessage({
                 id: errMsgId,
                 session_id: activeSessionId,
                 role: "assistant",
                 content: partialDraft.content,
-                reasoningContent: partialDraft.reasoning || undefined,
+                reasoning_content: partialDraft.reasoning.trim()
+                  ? partialDraft.reasoning
+                  : undefined,
                 created_at:
                   partialDraft.createdAt ||
                   evt.timestamp ||
                   new Date().toISOString(),
                 isError: true,
                 errorMessage: evt.error || "流式响应异常中断",
-              },
+              }),
             ]);
+          } else {
+            setReasoningExpandedById((prev) =>
+              clearStreamingReasoningExpanded(prev)
+            );
           }
           if (evt.error) {
             setError(evt.error);
@@ -942,7 +994,7 @@ export function useWorkbenchController() {
               };
             })
           );
-          void loadSessionDetail(activeSessionId);
+          void loadSessionDetail(activeSessionId, { silent: true });
           break;
         }
         default:
@@ -969,6 +1021,7 @@ export function useWorkbenchController() {
       if (sessionId === activeSessionId) return;
       activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
+      setReasoningExpandedById({});
       await loadSessionDetail(sessionId);
     },
     [activeSessionId, loadSessionDetail]
@@ -1025,6 +1078,7 @@ export function useWorkbenchController() {
       );
       setSessionBindings(bindings);
       setMessages([]);
+      setReasoningExpandedById({});
       setToolCards([]);
       setAutoModeUntil(null);
       setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
@@ -1041,6 +1095,7 @@ export function useWorkbenchController() {
       setSessions((prev) => [item, ...prev]);
       activeSessionIdRef.current = item.id;
       setActiveSessionId(item.id);
+      setReasoningExpandedById({});
       await loadSessionDetail(item.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "新建会话失败");
@@ -1069,6 +1124,7 @@ export function useWorkbenchController() {
           const nextId = remaining[0]?.id ?? null;
           activeSessionIdRef.current = nextId;
           setActiveSessionId(nextId);
+          setReasoningExpandedById({});
           if (nextId) {
             void loadSessionDetail(nextId);
           } else {
@@ -1527,6 +1583,7 @@ export function useWorkbenchController() {
     const now = Date.now();
     sseRunStateUpdatedAtRef.current = { sessionId: activeSessionId, at: now };
     setIsRunning(false);
+    setReasoningExpandedById((prev) => clearStreamingReasoningExpanded(prev));
     resetStreamingDraft(null);
     setToolCards((prev) =>
       prev.map((c) => {
@@ -1647,6 +1704,7 @@ export function useWorkbenchController() {
         at: Date.now(),
       };
       setIsRunning(true);
+      setReasoningExpandedById((prev) => clearStreamingReasoningExpanded(prev));
       resetStreamingDraft({
         content: "",
         reasoning: "",
@@ -1943,6 +2001,8 @@ export function useWorkbenchController() {
     boundNodeById,
     providers,
     timeline,
+    reasoningExpandedById,
+    toggleReasoningPanel,
     pendingApprovalCards,
     isRunning,
     rotatingAffinity,

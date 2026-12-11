@@ -505,6 +505,7 @@ func (o *Orchestrator) SummarizeTurn(
 	}
 
 	visibleContent := extractVisibleText(resp.Blocks)
+	reasoningContent := ExtractReasoningText(resp.Blocks)
 	origin := resolveAssistantOrigin(resp, resolved.provider, resolved.modelID)
 	blocksJSON, err := marshalMessageBlocks(resp.Blocks, origin)
 	if err != nil {
@@ -527,12 +528,13 @@ func (o *Orchestrator) SummarizeTurn(
 	}
 
 	o.emit(opts.EventSink, Event{
-		Type:      EventAssistantMessage,
-		SessionID: sessionID,
-		MessageID: assistantMsg.ID,
-		Timestamp: o.now(),
-		Content:   visibleContent,
-		Usage:     resp.Usage,
+		Type:             EventAssistantMessage,
+		SessionID:        sessionID,
+		MessageID:        assistantMsg.ID,
+		Timestamp:        o.now(),
+		Content:          visibleContent,
+		ReasoningContent: reasoningContent,
+		Usage:            resp.Usage,
 	})
 	o.emit(opts.EventSink, Event{
 		Type:      EventRunCompleted,
@@ -966,6 +968,7 @@ func (o *Orchestrator) runLoop(
 		}
 
 		visibleContent := extractVisibleText(resp.Blocks)
+		reasoningContent := ExtractReasoningText(resp.Blocks)
 		toolCalls := extractToolCalls(resp.Blocks)
 		toolCallsJSON := "[]"
 		if len(toolCalls) > 0 {
@@ -1007,12 +1010,13 @@ func (o *Orchestrator) runLoop(
 		}
 
 		o.emit(sink, Event{
-			Type:      EventAssistantMessage,
-			SessionID: sessionID,
-			MessageID: assistantMsg.ID,
-			Timestamp: o.now(),
-			Content:   visibleContent,
-			Usage:     resp.Usage,
+			Type:             EventAssistantMessage,
+			SessionID:        sessionID,
+			MessageID:        assistantMsg.ID,
+			Timestamp:        o.now(),
+			Content:          visibleContent,
+			ReasoningContent: reasoningContent,
+			Usage:            resp.Usage,
 		})
 
 		// If the LLM produced no tool calls, the troubleshooting turn is complete.

@@ -82,12 +82,13 @@ type SessionResponse struct {
 
 // MessageResponse is the HTTP representation of a persisted session message.
 type MessageResponse struct {
-	ID            string            `json:"id"`
-	SessionID     string            `json:"session_id"`
-	Role          store.MessageRole `json:"role"`
-	Content       string            `json:"content"`
-	ToolCallsJSON string            `json:"tool_calls_json"`
-	CreatedAt     time.Time         `json:"created_at"`
+	ID               string            `json:"id"`
+	SessionID        string            `json:"session_id"`
+	Role             store.MessageRole `json:"role"`
+	Content          string            `json:"content"`
+	ReasoningContent string            `json:"reasoning_content,omitempty"`
+	ToolCallsJSON    string            `json:"tool_calls_json"`
+	CreatedAt        time.Time         `json:"created_at"`
 }
 
 // CommandExecutionResponse is the HTTP representation of a command execution / audit record.
@@ -170,6 +171,16 @@ type batchApprovalRequest struct {
 	Decisions    []ai.ApprovalDecision `json:"decisions,omitempty"`
 }
 
+// extractMessageReasoningContent reads human-readable thinking text from an
+// assistant message's BlocksJSON without mutating stored data or exposing
+// provider signatures, encrypted blocks, or raw BlocksJSON.
+func extractMessageReasoningContent(m *store.Message) string {
+	if m == nil || m.Role != store.RoleAssistant {
+		return ""
+	}
+	return ai.ExtractReasoningFromBlocksJSON(m.BlocksJSON)
+}
+
 func toMessageResponses(msgs []*store.Message) []MessageResponse {
 	out := make([]MessageResponse, 0, len(msgs))
 	for _, m := range msgs {
@@ -177,12 +188,13 @@ func toMessageResponses(msgs []*store.Message) []MessageResponse {
 			continue
 		}
 		out = append(out, MessageResponse{
-			ID:            m.ID,
-			SessionID:     m.SessionID,
-			Role:          m.Role,
-			Content:       m.Content,
-			ToolCallsJSON: m.ToolCallsJSON,
-			CreatedAt:     m.CreatedAt,
+			ID:               m.ID,
+			SessionID:        m.SessionID,
+			Role:             m.Role,
+			Content:          m.Content,
+			ReasoningContent: extractMessageReasoningContent(m),
+			ToolCallsJSON:    m.ToolCallsJSON,
+			CreatedAt:        m.CreatedAt,
 		})
 	}
 	return out

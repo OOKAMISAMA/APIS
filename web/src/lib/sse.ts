@@ -97,6 +97,7 @@ export interface SSEAIEventPayload {
   max_steps?: number;
   auto_mode_until?: string | null;
   content?: string;
+  reasoning_content?: string;
   usage?: TokenUsageDTO;
   affinity_epoch?: number;
   affinity_key?: string;
