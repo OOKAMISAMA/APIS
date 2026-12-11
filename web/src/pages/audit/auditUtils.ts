@@ -2,7 +2,7 @@ import {
   SEMANTIC_STYLES,
   type SemanticTone,
   type SemanticToneStyle,
-} from "@/lib/semantics";
+} from "../../lib/semantics.ts";
 import type { CommandExecutionDTO, TriggerType } from "@/lib/api";
 
 // ============================================================================
@@ -344,6 +344,87 @@ export function isCommandModified(item: CommandExecutionDTO): boolean {
 }
 
 // ============================================================================
+// Command Metrics & List-Only Preview (Never mutates raw drawer/diff commands)
+// ============================================================================
+
+export const AUDIT_COMMAND_PREVIEW_MAX_CHARS = 600;
+export const AUDIT_COMMAND_COLLAPSED_MAX_HEIGHT_PX = 272; // 17rem (~13 lines at 12px leading-relaxed)
+export const AUDIT_DIFF_COLLAPSED_MAX_HEIGHT_PX = 272; // 17rem
+
+export interface AuditCommandMetrics {
+  lineCount: number;
+  isMultiline: boolean;
+  isEmpty: boolean;
+}
+
+/**
+ * Inspects a raw shell command string without mutating its content.
+ */
+export function analyzeAuditCommand(command: string): AuditCommandMetrics {
+  if (!command) {
+    return {
+      lineCount: 0,
+      isMultiline: false,
+      isEmpty: true,
+    };
+  }
+
+  const normalized = command.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+
+  const lineCount = lines.length;
+  const isMultiline = lineCount > 1 || normalized.includes("\n");
+  return {
+    lineCount,
+    isMultiline,
+    isEmpty: false,
+  };
+}
+
+export interface AuditCommandPreview extends AuditCommandMetrics {
+  text: string;
+  isPreviewCapped: boolean;
+}
+
+/**
+ * Builds a lightweight preview strictly for audit list rows / mobile cards.
+ * Preserves internal newlines (never collapses them to spaces) and caps only
+ * ultra-large payloads for DOM performance. Never use this for drawer or diff.
+ */
+export function buildAuditListCommandPreview(
+  command: string,
+  maxChars: number = AUDIT_COMMAND_PREVIEW_MAX_CHARS
+): AuditCommandPreview {
+  const metrics = analyzeAuditCommand(command);
+  if (metrics.isEmpty) {
+    return {
+      ...metrics,
+      text: "",
+      isPreviewCapped: false,
+    };
+  }
+
+  const normalized = command.replace(/\r\n/g, "\n");
+  const safeMaxChars = Math.max(32, Math.floor(maxChars));
+  if (normalized.length <= safeMaxChars) {
+    return {
+      ...metrics,
+      text: normalized,
+      isPreviewCapped: false,
+    };
+  }
+
+  return {
+    ...metrics,
+    text: normalized.slice(0, safeMaxChars),
+    isPreviewCapped: true,
+  };
+}
+
+// ============================================================================
 // Token-Level Command Diff (LCS)
 // ============================================================================
 
@@ -354,8 +435,9 @@ export interface DiffPart {
 
 function tokenizeCommand(cmd: string): string[] {
   if (!cmd) return [];
-  // Split preserving whitespace and shell operators as individual tokens for crisp diffs.
-  const matches = cmd.match(/\s+|[|&;<>()]+|[^\s|&;<>()]+/g);
+  // Keep line breaks separate from inline whitespace and shell operators so
+  // multi-line diffs preserve exact indentation and never swallow newlines.
+  const matches = cmd.match(/\r?\n|[^\S\r\n]+|[|&;<>()]+|[^\s|&;<>()]+/g);
   return matches ?? [cmd];
 }
 
@@ -428,6 +510,33 @@ export function computeCommandDiff(
   }
 
   return { beforeParts, afterParts };
+}
+
+/**
+ * Splits flat DiffPart tokens into logical lines while preserving every
+ * segment type, empty line, and indentation verbatim.
+ */
+export function splitDiffPartsByLine(parts: DiffPart[]): DiffPart[][] {
+  if (parts.length === 0) {
+    return [];
+  }
+
+  const lines: DiffPart[][] = [[]];
+  for (const part of parts) {
+    const normalized = part.text.replace(/\r\n/g, "\n");
+    const chunks = normalized.split("\n");
+    for (let idx = 0; idx < chunks.length; idx += 1) {
+      if (idx > 0) {
+        lines.push([]);
+      }
+      const chunk = chunks[idx];
+      if (chunk.length > 0) {
+        lines[lines.length - 1].push({ type: part.type, text: chunk });
+      }
+    }
+  }
+
+  return lines;
 }
 
 // ============================================================================

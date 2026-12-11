@@ -1,8 +1,11 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   ExternalLink,
@@ -10,6 +13,7 @@ import {
   RefreshCw,
   Terminal,
   Timer,
+  WrapText,
   X,
   XCircle,
 } from "lucide-react";
@@ -28,6 +32,8 @@ import {
 import { cn } from "@/lib/utils";
 import { CommandDiffBlock } from "./CommandDiffBlock";
 import {
+  analyzeAuditCommand,
+  AUDIT_COMMAND_COLLAPSED_MAX_HEIGHT_PX,
   copyToClipboard,
   formatAuditTimestamp,
   formatDurationMs,
@@ -56,6 +62,24 @@ export function ExecutionSnapshotDrawer({
   const [error, setError] = useState<string | null>(null);
   const [copiedCommand, setCopiedCommand] = useState(false);
   const [copiedOutput, setCopiedOutput] = useState(false);
+  const [wrapCommand, setWrapCommand] = useState(true);
+  const [commandExpanded, setCommandExpanded] = useState(false);
+  const [commandOverflowsHeight, setCommandOverflowsHeight] = useState(false);
+  const [wrapOutput, setWrapOutput] = useState(true);
+  const commandViewportRef = useRef<HTMLDivElement | null>(null);
+  const copyCommandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyOutputTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyCommandTimerRef.current) {
+        clearTimeout(copyCommandTimerRef.current);
+      }
+      if (copyOutputTimerRef.current) {
+        clearTimeout(copyOutputTimerRef.current);
+      }
+    };
+  }, []);
 
   const loadDetail = useCallback(
     async (id: string, signal?: AbortSignal) => {
@@ -81,6 +105,13 @@ export function ExecutionSnapshotDrawer({
   );
 
   useEffect(() => {
+    setWrapCommand(true);
+    setCommandExpanded(false);
+    setCommandOverflowsHeight(false);
+    setWrapOutput(true);
+    setCopiedCommand(false);
+    setCopiedOutput(false);
+
     if (!executionId) {
       setDetail(null);
       setError(null);
@@ -113,6 +144,39 @@ export function ExecutionSnapshotDrawer({
   }, [executionId, onClose]);
 
   const record = detail ?? initialItem;
+  const executedCommand =
+    record?.final_command || record?.original_command || "";
+  const commandMetrics = useMemo(
+    () => analyzeAuditCommand(executedCommand),
+    [executedCommand]
+  );
+
+  useEffect(() => {
+    if (!executionId) return undefined;
+    const el = commandViewportRef.current;
+    if (!el) return undefined;
+
+    const measure = () => {
+      const exceedsCap = commandExpanded
+        ? el.scrollHeight > AUDIT_COMMAND_COLLAPSED_MAX_HEIGHT_PX + 2
+        : el.scrollHeight > el.clientHeight + 2;
+      setCommandOverflowsHeight(exceedsCap);
+    };
+
+    measure();
+    const raf = requestAnimationFrame(measure);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(measure);
+      observer.observe(el);
+    }
+
+    return () => {
+      cancelAnimationFrame(raf);
+      observer?.disconnect();
+    };
+  }, [executionId, executedCommand, wrapCommand, commandExpanded]);
 
   const outputLinesCount = useMemo(() => {
     if (!record?.output_text) return 0;
@@ -139,8 +203,6 @@ export function ExecutionSnapshotDrawer({
     ? getExecutionOutcomeMeta(record)
     : { label: "--", tone: "slate" as const, style: SEMANTIC_STYLES.slate };
 
-  const executedCommand =
-    record?.final_command || record?.original_command || "";
   const showDiff = record ? isCommandModified(record) : false;
 
   const handleCopyCommand = async () => {
@@ -148,7 +210,13 @@ export function ExecutionSnapshotDrawer({
     const ok = await copyToClipboard(executedCommand);
     if (ok) {
       setCopiedCommand(true);
-      window.setTimeout(() => setCopiedCommand(false), 1800);
+      if (copyCommandTimerRef.current) {
+        clearTimeout(copyCommandTimerRef.current);
+      }
+      copyCommandTimerRef.current = setTimeout(
+        () => setCopiedCommand(false),
+        1800
+      );
     }
   };
 
@@ -157,7 +225,13 @@ export function ExecutionSnapshotDrawer({
     const ok = await copyToClipboard(record.output_text);
     if (ok) {
       setCopiedOutput(true);
-      window.setTimeout(() => setCopiedOutput(false), 1800);
+      if (copyOutputTimerRef.current) {
+        clearTimeout(copyOutputTimerRef.current);
+      }
+      copyOutputTimerRef.current = setTimeout(
+        () => setCopiedOutput(false),
+        1800
+      );
     }
   };
 
@@ -184,9 +258,9 @@ export function ExecutionSnapshotDrawer({
       />
 
       {/* Slide-Over Panel (~600px desktop, full-width mobile) */}
-      <div className="relative z-10 flex h-full w-full max-w-full flex-col border-l border-border bg-card shadow-2xl md:w-[600px]">
+      <div className="relative z-10 flex h-full w-full min-w-0 max-w-full flex-col overflow-hidden border-l border-border bg-card shadow-2xl md:w-[600px]">
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3.5 sm:px-5">
+        <div className="flex min-w-0 items-start justify-between gap-3 border-b border-border px-4 py-3.5 sm:px-5">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <Terminal
@@ -220,12 +294,14 @@ export function ExecutionSnapshotDrawer({
         </div>
 
         {/* Body */}
-        <div className="flex-1 space-y-5 overflow-y-auto px-4 py-4 sm:px-5">
+        <div className="min-w-0 flex-1 space-y-5 overflow-y-auto overflow-x-hidden px-4 py-4 sm:px-5">
           {error && (
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
-              <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+              <div className="flex min-w-0 items-center gap-2">
                 <XCircle className="h-4 w-4 shrink-0" />
-                <span>{error}</span>
+                <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                  {error}
+                </span>
               </div>
               <Button
                 type="button"
@@ -245,7 +321,7 @@ export function ExecutionSnapshotDrawer({
               {/* Metadata Badges Grid */}
               <section
                 aria-label="执行元信息"
-                className="rounded-lg border border-border bg-background/60 p-3.5"
+                className="min-w-0 max-w-full rounded-lg border border-border bg-background/60 p-3.5"
               >
                 <div className="flex flex-wrap items-center gap-2">
                   {/* Node Capsule */}
@@ -295,27 +371,27 @@ export function ExecutionSnapshotDrawer({
                   </span>
                 </div>
 
-                <div className="mt-3 grid grid-cols-1 gap-2 border-t border-border/60 pt-3 text-xs text-muted-foreground sm:grid-cols-2">
-                  <div className="flex items-center gap-2">
+                <div className="mt-3 grid min-w-0 grid-cols-1 gap-2 border-t border-border/60 pt-3 text-xs text-muted-foreground sm:grid-cols-2">
+                  <div className="flex min-w-0 items-center gap-2">
                     <Clock className="h-3.5 w-3.5 shrink-0" />
-                    <span>执行时间：</span>
-                    <span className="font-mono text-foreground">
+                    <span className="shrink-0">执行时间：</span>
+                    <span className="min-w-0 truncate font-mono text-foreground">
                       {formatAuditTimestamp(record.started_at || record.created_at)}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
                     <Timer className="h-3.5 w-3.5 shrink-0" />
-                    <span>执行耗时：</span>
-                    <span className="font-mono text-foreground">
+                    <span className="shrink-0">执行耗时：</span>
+                    <span className="min-w-0 truncate font-mono text-foreground">
                       {formatDurationMs(record.elapsed_ms ?? record.duration_ms)}
                     </span>
                   </div>
                 </div>
 
                 {record.reject_reason && (
-                  <div className="mt-3 rounded-md border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs">
+                  <div className="mt-3 min-w-0 rounded-md border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs">
                     <div className="font-medium text-rose-700 dark:text-rose-400">拒绝理由</div>
-                    <p className="mt-1 whitespace-pre-wrap text-rose-800 dark:text-rose-200/90">
+                    <p className="mt-1 whitespace-pre-wrap break-words text-rose-800 [overflow-wrap:anywhere] dark:text-rose-200/90">
                       {record.reject_reason}
                     </p>
                   </div>
@@ -331,118 +407,252 @@ export function ExecutionSnapshotDrawer({
               )}
 
               {/* Full Executed Command Block */}
-              <section className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    {showDiff ? "实际执行命令（最终版）" : "完整执行命令"}
-                  </h3>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void handleCopyCommand()}
-                    disabled={!executedCommand}
-                    className="min-h-[44px] gap-1.5 px-3 text-xs md:min-h-[32px]"
-                  >
-                    {copiedCommand ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-400" />
-                        <span>已复制</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        <span>复制命令</span>
-                      </>
-                    )}
-                  </Button>
-                </div>
+              <section className="min-w-0 max-w-full space-y-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  {showDiff ? "实际执行命令（最终版）" : "完整执行命令"}
+                </h3>
 
-                <div className="apis-terminal-scroll rounded-lg border border-slate-800 bg-slate-950 p-3.5 font-mono text-xs text-slate-100">
-                  <pre className="whitespace-pre">
-                    <span className="mr-2 select-none text-emerald-400">$</span>
-                    {executedCommand || "(空命令)"}
-                  </pre>
+                <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-slate-800 bg-slate-950 text-slate-100">
+                  {/* Slim Command Utility Bar (Aligned with Workbench ToolCallCard) */}
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/90 bg-slate-900/80 px-3 py-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-slate-400">
+                      <Terminal
+                        className="h-3.5 w-3.5 shrink-0 text-emerald-400"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate font-mono font-medium text-slate-300">
+                        {commandMetrics.isMultiline
+                          ? `多行脚本 · ${commandMetrics.lineCount} 行`
+                          : "执行命令"}
+                      </span>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWrapCommand((prev) => !prev);
+                          setCommandExpanded(false);
+                        }}
+                        data-testid="audit-cmd-wrap-toggle"
+                        aria-pressed={wrapCommand}
+                        title={
+                          wrapCommand
+                            ? "当前为自动换行，点击切换为横向滚动"
+                            : "当前为横向滚动，点击切换为自动换行"
+                        }
+                        className="inline-flex min-h-[28px] items-center gap-1 rounded border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white"
+                      >
+                        {wrapCommand ? (
+                          <WrapText className="h-3 w-3 shrink-0 text-emerald-400" />
+                        ) : (
+                          <ArrowLeftRight className="h-3 w-3 shrink-0 text-blue-400" />
+                        )}
+                        <span>{wrapCommand ? "换行" : "滚动"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyCommand()}
+                        disabled={!executedCommand}
+                        data-testid="audit-cmd-copy-btn"
+                        title="复制原始命令"
+                        className="inline-flex min-h-[28px] items-center gap-1 rounded border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white disabled:opacity-40"
+                      >
+                        {copiedCommand ? (
+                          <>
+                            <Check className="h-3 w-3 shrink-0 text-emerald-400" />
+                            <span className="text-emerald-300">已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3 shrink-0" />
+                            <span>复制</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Full Command Code Viewport (Zero ellipsis truncation) */}
+                  <div
+                    ref={commandViewportRef}
+                    data-testid="audit-cmd-viewport"
+                    data-wrap-mode={wrapCommand ? "wrap" : "scroll"}
+                    data-command-expanded={commandExpanded ? "true" : "false"}
+                    className={cn(
+                      "min-w-0 max-w-full px-3.5 py-2.5",
+                      wrapCommand
+                        ? "overflow-x-hidden"
+                        : "apis-terminal-scroll overflow-x-auto",
+                      !commandExpanded && "max-h-[17rem] overflow-y-auto"
+                    )}
+                  >
+                    <pre
+                      className={cn(
+                        "m-0 min-w-0 max-w-full font-mono text-xs leading-relaxed text-slate-100",
+                        wrapCommand
+                          ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                          : "whitespace-pre"
+                      )}
+                    >
+                      <code
+                        data-testid="audit-cmd-code"
+                        className="font-mono"
+                      >
+                        {!commandMetrics.isMultiline && !commandMetrics.isEmpty && (
+                          <span className="select-none text-emerald-400">$ </span>
+                        )}
+                        {executedCommand || "(空命令)"}
+                      </code>
+                    </pre>
+                  </div>
+
+                  {/* Expand / Collapse Bar for Tall Commands */}
+                  {(commandOverflowsHeight || commandExpanded) && (
+                    <button
+                      type="button"
+                      onClick={() => setCommandExpanded((prev) => !prev)}
+                      data-testid="audit-cmd-expand-toggle"
+                      className="flex w-full items-center justify-center gap-1 border-t border-slate-800 bg-slate-900/90 py-1.5 text-[11px] font-medium text-blue-400 transition-colors hover:bg-slate-800 hover:text-blue-300"
+                    >
+                      {commandExpanded ? (
+                        <>
+                          <ChevronUp className="h-3.5 w-3.5" />
+                          <span>收起命令</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="h-3.5 w-3.5" />
+                          <span>
+                            {commandMetrics.isMultiline
+                              ? `展开完整命令（共 ${commandMetrics.lineCount} 行）`
+                              : "展开完整命令"}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  )}
                 </div>
               </section>
 
               {/* Full Output Terminal Block */}
-              <section className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                      完整终端输出
-                    </h3>
-                    {outputLinesCount > 0 && (
-                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                        {outputLinesCount} 行
-                      </span>
-                    )}
-                    {record.truncated && (
-                      <span
-                        data-testid="audit-truncated-badge"
-                        className={cn(
-                          "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium",
-                          SEMANTIC_STYLES.amber.badge
-                        )}
-                      >
-                        <AlertTriangle className="h-3 w-3 shrink-0" />
-                        输出已截断
-                      </span>
-                    )}
-                  </div>
-
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void handleCopyOutput()}
-                    disabled={!record.output_text}
-                    className="min-h-[44px] gap-1.5 px-3 text-xs md:min-h-[32px]"
-                  >
-                    {copiedOutput ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-400" />
-                        <span>已复制</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        <span>复制输出</span>
-                      </>
-                    )}
-                  </Button>
+              <section className="min-w-0 max-w-full space-y-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    完整终端输出
+                  </h3>
+                  {record.truncated && (
+                    <span
+                      data-testid="audit-truncated-badge"
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium",
+                        SEMANTIC_STYLES.amber.badge
+                      )}
+                    >
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                      输出已截断
+                    </span>
+                  )}
                 </div>
 
                 {record.truncated && (
-                  <div className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                  <div className="flex min-w-0 items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere]">
                       该命令产生的输出超过审计存储上限，系统已保留关键首尾片段并标记截断。
                     </span>
                   </div>
                 )}
 
-                <div className="apis-terminal-scroll max-h-[420px] overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3.5 font-mono text-xs leading-relaxed text-slate-200">
-                  {record.output_text ? (
-                    <pre className="whitespace-pre">
-                      {parseAnsiSegments(record.output_text).map((seg, idx) =>
-                        seg.className ? (
-                          <span key={idx} className={seg.className}>
-                            {seg.text}
-                          </span>
+                <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-slate-800 bg-slate-950 text-slate-200">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/90 bg-slate-900/80 px-3 py-1.5">
+                    <span className="truncate font-mono text-[11px] text-slate-400">
+                      {outputLinesCount > 0 ? `共 ${outputLinesCount} 行输出` : "终端输出"}
+                    </span>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setWrapOutput((prev) => !prev)}
+                        disabled={!record.output_text}
+                        data-testid="audit-output-wrap-toggle"
+                        aria-pressed={wrapOutput}
+                        title={
+                          wrapOutput
+                            ? "当前为自动换行，点击切换为横向滚动"
+                            : "当前为横向滚动，点击切换为自动换行"
+                        }
+                        className="inline-flex min-h-[28px] items-center gap-1 rounded border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white disabled:opacity-40"
+                      >
+                        {wrapOutput ? (
+                          <WrapText className="h-3 w-3 shrink-0 text-emerald-400" />
                         ) : (
-                          <Fragment key={idx}>{seg.text}</Fragment>
-                        )
-                      )}
-                    </pre>
-                  ) : (
-                    <div className="py-6 text-center text-slate-500">
-                      {record.trigger_type === "rejected"
-                        ? "该命令已被拒绝执行，无终端输出。"
-                        : "（无标准输出内容）"}
+                          <ArrowLeftRight className="h-3 w-3 shrink-0 text-blue-400" />
+                        )}
+                        <span>{wrapOutput ? "换行" : "滚动"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyOutput()}
+                        disabled={!record.output_text}
+                        data-testid="audit-output-copy-btn"
+                        title="复制原始终端输出"
+                        className="inline-flex min-h-[28px] items-center gap-1 rounded border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white disabled:opacity-40"
+                      >
+                        {copiedOutput ? (
+                          <>
+                            <Check className="h-3 w-3 shrink-0 text-emerald-400" />
+                            <span className="text-emerald-300">已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3 shrink-0" />
+                            <span>复制</span>
+                          </>
+                        )}
+                      </button>
                     </div>
-                  )}
+                  </div>
+
+                  <div
+                    data-testid="audit-output-viewport"
+                    data-wrap-mode={wrapOutput ? "wrap" : "scroll"}
+                    className={cn(
+                      "max-h-[420px] min-w-0 max-w-full overflow-y-auto p-3.5 font-mono text-xs leading-relaxed text-slate-200",
+                      wrapOutput
+                        ? "overflow-x-hidden"
+                        : "apis-terminal-scroll overflow-x-auto"
+                    )}
+                  >
+                    {record.output_text ? (
+                      <pre
+                        className={cn(
+                          "m-0 min-w-0 max-w-full",
+                          wrapOutput
+                            ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                            : "whitespace-pre"
+                        )}
+                      >
+                        {parseAnsiSegments(record.output_text).map((seg, idx) =>
+                          seg.className ? (
+                            <span key={idx} className={seg.className}>
+                              {seg.text}
+                            </span>
+                          ) : (
+                            <Fragment key={idx}>{seg.text}</Fragment>
+                          )
+                        )}
+                      </pre>
+                    ) : (
+                      <div className="py-6 text-center text-slate-500">
+                        {record.trigger_type === "rejected"
+                          ? "该命令已被拒绝执行，无终端输出。"
+                          : "（无标准输出内容）"}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </section>
             </>

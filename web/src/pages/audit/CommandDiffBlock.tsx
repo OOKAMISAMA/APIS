@@ -1,97 +1,71 @@
-import { useMemo } from "react";
-import { GitCompareArrows } from "lucide-react";
-import { computeCommandDiff } from "./auditUtils";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AUDIT_DIFF_COLLAPSED_MAX_HEIGHT_PX } from "./auditUtils";
+import {
+  buildCommandDiffModel,
+  renderCommandDiffBlockView,
+} from "./commandDiffCore";
 
 interface CommandDiffBlockProps {
   originalCommand: string;
   finalCommand: string;
+  defaultWrap?: boolean;
 }
 
 export function CommandDiffBlock({
   originalCommand,
   finalCommand,
+  defaultWrap = true,
 }: CommandDiffBlockProps) {
-  const { beforeParts, afterParts } = useMemo(
-    () => computeCommandDiff(originalCommand, finalCommand),
+  const [wrapLines, setWrapLines] = useState(defaultWrap);
+  const [expanded, setExpanded] = useState(false);
+  const [overflowsHeight, setOverflowsHeight] = useState(false);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+
+  const model = useMemo(
+    () => buildCommandDiffModel(originalCommand, finalCommand),
     [originalCommand, finalCommand]
   );
 
-  return (
-    <div
-      data-testid="audit-command-diff"
-      className="overflow-hidden rounded-lg border border-amber-500/40 bg-slate-950/90"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-2">
-        <div className="flex items-center gap-2 text-xs font-medium text-amber-300">
-          <GitCompareArrows className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span>修改前后命令对比（Diff）</span>
-        </div>
-        <span className="text-[11px] text-amber-200/80">
-          原 AI 建议命令已被运维人员人工修订
-        </span>
-      </div>
+  useEffect(() => {
+    setExpanded(false);
+  }, [originalCommand, finalCommand]);
 
-      <div className="divide-y divide-slate-800/80 font-mono text-xs leading-relaxed">
-        {/* Before / Original */}
-        <div className="flex bg-rose-950/35">
-          <span
-            aria-label="修改前"
-            className="flex w-9 shrink-0 select-none items-start justify-center border-r border-rose-500/25 bg-rose-500/15 py-2.5 font-bold text-rose-400"
-          >
-            -
-          </span>
-          <div className="apis-terminal-scroll min-w-0 flex-1 overflow-x-auto px-3 py-2.5">
-            <pre className="whitespace-pre text-rose-200/90">
-              {beforeParts.length > 0 ? (
-                beforeParts.map((part, idx) =>
-                  part.type === "removed" ? (
-                    <mark
-                      key={idx}
-                      className="rounded bg-rose-500/35 px-0.5 text-rose-100 underline decoration-rose-400/70"
-                    >
-                      {part.text}
-                    </mark>
-                  ) : (
-                    <span key={idx}>{part.text}</span>
-                  )
-                )
-              ) : (
-                <span className="italic text-slate-500">(空)</span>
-              )}
-            </pre>
-          </div>
-        </div>
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return undefined;
 
-        {/* After / Final */}
-        <div className="flex bg-emerald-950/30">
-          <span
-            aria-label="修改后"
-            className="flex w-9 shrink-0 select-none items-start justify-center border-r border-emerald-500/25 bg-emerald-500/15 py-2.5 font-bold text-emerald-400"
-          >
-            +
-          </span>
-          <div className="apis-terminal-scroll min-w-0 flex-1 overflow-x-auto px-3 py-2.5">
-            <pre className="whitespace-pre text-emerald-200/90">
-              {afterParts.length > 0 ? (
-                afterParts.map((part, idx) =>
-                  part.type === "added" ? (
-                    <mark
-                      key={idx}
-                      className="rounded bg-emerald-500/30 px-0.5 text-emerald-100 underline decoration-emerald-400/70"
-                    >
-                      {part.text}
-                    </mark>
-                  ) : (
-                    <span key={idx}>{part.text}</span>
-                  )
-                )
-              ) : (
-                <span className="italic text-slate-500">(空)</span>
-              )}
-            </pre>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
+    const measure = () => {
+      const exceedsCap = expanded
+        ? el.scrollHeight > AUDIT_DIFF_COLLAPSED_MAX_HEIGHT_PX + 2
+        : el.scrollHeight > el.clientHeight + 2;
+      setOverflowsHeight(exceedsCap);
+    };
+
+    measure();
+    const raf = requestAnimationFrame(measure);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(measure);
+      observer.observe(el);
+    }
+
+    return () => {
+      cancelAnimationFrame(raf);
+      observer?.disconnect();
+    };
+  }, [originalCommand, finalCommand, wrapLines, expanded]);
+
+  return renderCommandDiffBlockView({
+    model,
+    wrapLines,
+    expanded,
+    overflowsHeight,
+    viewportRef,
+    onToggleWrap: () => {
+      setWrapLines((prev) => !prev);
+      setExpanded(false);
+    },
+    onToggleExpand: () => setExpanded((prev) => !prev),
+  });
 }

@@ -32,6 +32,7 @@ import {
 import { cn } from "@/lib/utils";
 import { ExecutionSnapshotDrawer } from "./ExecutionSnapshotDrawer";
 import {
+  buildAuditListCommandPreview,
   EXIT_STATUS_OPTIONS,
   formatAuditShortTime,
   formatAuditTimestamp,
@@ -512,18 +513,27 @@ export function AuditPage() {
           <>
             {/* Desktop Table (>= 768px) */}
             <div className="hidden overflow-x-auto md:block">
-              <table className="w-full border-collapse text-left text-xs">
+              <table className="w-full min-w-[880px] table-fixed border-collapse text-left text-xs">
+                <colgroup>
+                  <col className="w-[116px]" />
+                  <col className="w-[148px]" />
+                  <col />
+                  <col className="w-[56px]" />
+                  <col className="w-[112px]" />
+                  <col className="w-[70px]" />
+                  <col className="w-[126px]" />
+                </colgroup>
                 <thead>
                   <tr className="border-b border-border bg-muted/35 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    <th className="whitespace-nowrap px-4 py-3">时间</th>
-                    <th className="whitespace-nowrap px-4 py-3">目标节点</th>
-                    <th className="px-4 py-3">命令摘要</th>
-                    <th className="whitespace-nowrap px-4 py-3">风险</th>
-                    <th className="whitespace-nowrap px-4 py-3">触发方式</th>
-                    <th className="whitespace-nowrap px-4 py-3 text-right">
+                    <th className="whitespace-nowrap px-3 py-3">时间</th>
+                    <th className="whitespace-nowrap px-3 py-3">目标节点</th>
+                    <th className="px-3 py-3">命令摘要</th>
+                    <th className="whitespace-nowrap px-3 py-3">风险</th>
+                    <th className="whitespace-nowrap px-3 py-3">触发方式</th>
+                    <th className="whitespace-nowrap px-3 py-3 text-right">
                       耗时
                     </th>
-                    <th className="whitespace-nowrap px-4 py-3 text-right">
+                    <th className="whitespace-nowrap px-3 py-3 text-right">
                       结果 / Exit Code
                     </th>
                   </tr>
@@ -542,6 +552,7 @@ export function AuditPage() {
                     const outcomeMeta = getExecutionOutcomeMeta(item);
                     const cmdSummary =
                       item.final_command || item.original_command || "";
+                    const preview = buildAuditListCommandPreview(cmdSummary);
                     const modified = isCommandModified(item);
 
                     return (
@@ -556,55 +567,70 @@ export function AuditPage() {
                           }
                         }}
                         data-testid={`audit-row-${item.id}`}
-                        className="cursor-pointer transition-colors hover:bg-accent/50 focus-visible:bg-accent/60 focus-visible:outline-none"
+                        className="cursor-pointer align-middle transition-colors hover:bg-accent/50 focus-visible:bg-accent/60 focus-visible:outline-none"
                       >
                         <td
-                          className="whitespace-nowrap px-4 py-3 font-mono text-muted-foreground"
+                          className="whitespace-nowrap px-3 py-3 font-mono text-muted-foreground"
                           title={formatAuditTimestamp(item.created_at)}
                         >
                           {formatAuditShortTime(item.created_at)}
                         </td>
 
-                        <td className="whitespace-nowrap px-4 py-3">
+                        <td className="px-3 py-3">
                           <span
+                            title={nodeName}
                             className={cn(
-                              "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
+                              "inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
                               capsule.pill
                             )}
                           >
                             <span
                               className={cn(
-                                "h-1.5 w-1.5 rounded-full",
+                                "h-1.5 w-1.5 shrink-0 rounded-full",
                                 capsule.dot
                               )}
                             />
-                            <span className="max-w-[140px] truncate">
-                              {nodeName}
-                            </span>
+                            <span className="min-w-0 truncate">{nodeName}</span>
                           </span>
                         </td>
 
-                        <td className="max-w-[360px] px-4 py-3">
-                          <div className="flex items-center gap-2">
-                            <code
+                        <td className="min-w-0 px-3 py-2.5">
+                          <div className="flex min-w-0 max-w-full items-start gap-2">
+                            <div
+                              data-testid={`audit-row-cmd-${item.id}`}
                               title={cmdSummary}
-                              className="block truncate rounded bg-muted/80 px-2 py-1 font-mono text-[12px] text-foreground dark:bg-slate-950/90 dark:text-slate-100"
+                              className="min-w-0 flex-1 overflow-hidden rounded-md border border-border/60 bg-muted/75 px-2.5 py-1.5 dark:border-slate-800/80 dark:bg-slate-950/90"
                             >
-                              {cmdSummary || "(空命令)"}
-                            </code>
-                            {modified && (
-                              <span
-                                title="已修改原建议命令，点击查看 Diff"
-                                className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400"
-                              >
-                                <GitCompareArrows className="h-3 w-3" />
-                                Diff
-                              </span>
+                              <code className="line-clamp-2 whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.45] text-foreground [overflow-wrap:anywhere] dark:text-slate-100">
+                                {preview.isEmpty ? "(空命令)" : preview.text}
+                              </code>
+                            </div>
+                            {(modified || preview.isMultiline) && (
+                              <div className="flex shrink-0 flex-col items-end gap-1 pt-0.5">
+                                {modified && (
+                                  <span
+                                    title="已修改原建议命令，点击查看 Diff"
+                                    className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+                                  >
+                                    <GitCompareArrows className="h-3 w-3" />
+                                    Diff
+                                  </span>
+                                )}
+                                {preview.isMultiline && (
+                                  <span
+                                    title={`多行脚本（共 ${preview.lineCount} 行），点击查看完整命令`}
+                                    data-testid={`audit-row-multiline-badge-${item.id}`}
+                                    className="inline-flex shrink-0 items-center rounded border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-blue-600 dark:text-blue-300"
+                                  >
+                                    {preview.lineCount} 行
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </div>
                         </td>
 
-                        <td className="whitespace-nowrap px-4 py-3">
+                        <td className="whitespace-nowrap px-3 py-3">
                           <span
                             className={cn(
                               "inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold",
@@ -615,7 +641,7 @@ export function AuditPage() {
                           </span>
                         </td>
 
-                        <td className="whitespace-nowrap px-4 py-3">
+                        <td className="whitespace-nowrap px-3 py-3">
                           <span
                             className={cn(
                               "inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium",
@@ -626,11 +652,11 @@ export function AuditPage() {
                           </span>
                         </td>
 
-                        <td className="whitespace-nowrap px-4 py-3 text-right font-mono text-muted-foreground">
+                        <td className="whitespace-nowrap px-3 py-3 text-right font-mono text-muted-foreground">
                           {formatDurationMs(item.elapsed_ms ?? item.duration_ms)}
                         </td>
 
-                        <td className="whitespace-nowrap px-4 py-3 text-right">
+                        <td className="whitespace-nowrap px-3 py-3 text-right">
                           <span
                             className={cn(
                               "inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold",
@@ -665,23 +691,27 @@ export function AuditPage() {
                 const outcomeMeta = getExecutionOutcomeMeta(item);
                 const cmdSummary =
                   item.final_command || item.original_command || "";
+                const preview = buildAuditListCommandPreview(cmdSummary);
                 const modified = isCommandModified(item);
 
                 return (
                   <div
                     key={item.id}
                     data-testid={`audit-card-${item.id}`}
-                    className="space-y-2.5 p-3.5"
+                    className="min-w-0 max-w-full space-y-2.5 overflow-hidden p-3.5"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                       <span
                         className={cn(
-                          "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium",
+                          "inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium",
                           capsule.pill
                         )}
                       >
                         <span
-                          className={cn("h-2 w-2 rounded-full", capsule.dot)}
+                          className={cn(
+                            "h-2 w-2 shrink-0 rounded-full",
+                            capsule.dot
+                          )}
                         />
                         <span className="max-w-[160px] truncate">
                           {nodeName}
@@ -690,7 +720,7 @@ export function AuditPage() {
 
                       <span
                         className={cn(
-                          "inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-xs font-semibold",
+                          "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 font-mono text-xs font-semibold",
                           outcomeMeta.style.badge
                         )}
                       >
@@ -698,12 +728,24 @@ export function AuditPage() {
                       </span>
                     </div>
 
-                    {/* Independently horizontally scrollable command block on mobile */}
-                    <div className="apis-terminal-scroll overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100">
-                      <pre className="whitespace-pre">
-                        {cmdSummary || "(空命令)"}
-                      </pre>
-                    </div>
+                    {/* Controlled wrapped command preview on mobile; tap to open full snapshot drawer */}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedItem(item)}
+                      data-testid={`audit-card-cmd-${item.id}`}
+                      aria-label="点击查看完整命令与执行快照"
+                      className="block w-full min-w-0 max-w-full overflow-hidden rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-left font-mono text-xs text-slate-100 transition-colors hover:border-slate-700"
+                    >
+                      <code className="line-clamp-3 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-slate-100 [overflow-wrap:anywhere]">
+                        {preview.isEmpty ? "(空命令)" : preview.text}
+                      </code>
+                      {preview.isMultiline && (
+                        <div className="mt-1.5 flex items-center justify-between border-t border-slate-800/80 pt-1 text-[10px] text-slate-400">
+                          <span>多行脚本 · 共 {preview.lineCount} 行</span>
+                          <span className="text-blue-400">查看完整命令</span>
+                        </div>
+                      )}
+                    </button>
 
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span
@@ -723,7 +765,7 @@ export function AuditPage() {
                         {triggerMeta.badgeLabel}
                       </span>
                       {modified && (
-                        <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-400">
+                        <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
                           <GitCompareArrows className="h-3 w-3" />
                           含 Diff
                         </span>
