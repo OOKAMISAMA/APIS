@@ -132,6 +132,8 @@ export const PortalPopover: React.FC<PortalPopoverProps> = ({
 }) => {
   const contentRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<PortalPositionResult | null>(null);
+  const hasAutoFocusedRef = useRef(false);
+  const isPositioned = position !== null;
 
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current;
@@ -217,18 +219,26 @@ export const PortalPopover: React.FC<PortalPopoverProps> = ({
     });
   }, [open, updatePosition]);
 
-  // Optional auto-focus on open (e.g. menu items)
+  // Optional auto-focus on open (run after position is committed and visibility is "visible",
+  // since browsers ignore .focus() on visibility: hidden elements).
   useEffect(() => {
-    if (!open || !autoFocusSelector) return;
+    if (!open) {
+      hasAutoFocusedRef.current = false;
+      return;
+    }
+    if (!isPositioned || !autoFocusSelector || hasAutoFocusedRef.current) {
+      return;
+    }
     const content = contentRef.current;
     if (!content) return;
+    hasAutoFocusedRef.current = true;
     const items = queryFocusableItems(content, autoFocusSelector);
     if (items.length > 0) {
       items[0].focus({ preventScroll: true });
     } else {
       content.focus({ preventScroll: true });
     }
-  }, [open, autoFocusSelector]);
+  }, [open, isPositioned, autoFocusSelector]);
 
   // Outside click and capture-phase Escape / Tab dismissal
   useEffect(() => {

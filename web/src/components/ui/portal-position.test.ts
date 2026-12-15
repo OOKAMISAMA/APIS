@@ -172,6 +172,53 @@ describe("Portal positioning & boundary flipping", () => {
     assert.equal(pos.top, 292); // 520 - 4 - 224
     assert.equal(pos.left, 240);
   });
+
+  it("positions sidebar bottom and collapsed triggers upward without clipping left edge", () => {
+    // Collapsed 68px sidebar bottom trigger (36x36 button centered at x=16..52, y=700..736)
+    const collapsedPos = computePortalPosition({
+      triggerRect: {
+        top: 700,
+        right: 52,
+        bottom: 736,
+        left: 16,
+        width: 36,
+        height: 36,
+      },
+      contentSize: { width: 160, height: 120 },
+      viewport: { width: 1280, height: 800 },
+      preferredSide: "top",
+      align: "start",
+      sideOffset: 6,
+      viewportPadding: 8,
+    });
+    assert.equal(collapsedPos.side, "top");
+    assert.equal(collapsedPos.align, "start");
+    assert.equal(collapsedPos.top, 574); // 700 - 6 - 120
+    assert.equal(collapsedPos.left, 16);
+
+    // Top-right mobile/login compact trigger (44x44 at right edge of 390px viewport)
+    const topRightPos = computePortalPosition({
+      triggerRect: {
+        top: 16,
+        right: 374,
+        bottom: 60,
+        left: 330,
+        width: 44,
+        height: 44,
+      },
+      contentSize: { width: 160, height: 120 },
+      viewport: { width: 390, height: 844 },
+      preferredSide: "bottom",
+      align: "end",
+      sideOffset: 6,
+      viewportPadding: 8,
+    });
+    assert.equal(topRightPos.side, "bottom");
+    assert.equal(topRightPos.align, "end");
+    assert.equal(topRightPos.top, 66); // 60 + 6
+    assert.equal(topRightPos.left, 214); // 374 - 160
+    assert.ok(topRightPos.left + 160 <= 390 - 8);
+  });
 });
 
 describe("Portal visibility clipping & dismissal rules", () => {

@@ -1,7 +1,6 @@
 import { create } from "zustand";
 import {
   applyTheme,
-  getNextTheme,
   getStoredTheme,
   resolveTheme,
   type ResolvedTheme,
@@ -37,7 +36,6 @@ export interface UIState {
   mobileDrawerOpen: boolean;
 
   setTheme: (theme: ThemeMode) => void;
-  toggleTheme: () => void;
   syncSystemTheme: () => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   toggleSidebar: () => void;
@@ -55,12 +53,6 @@ export const useUIStore = create<UIState>((set, get) => ({
   setTheme: (theme) => {
     const resolvedTheme = applyTheme(theme, true);
     set({ theme, resolvedTheme });
-  },
-
-  toggleTheme: () => {
-    const next = getNextTheme(get().theme);
-    const resolvedTheme = applyTheme(next, true);
-    set({ theme: next, resolvedTheme });
   },
 
   syncSystemTheme: () => {

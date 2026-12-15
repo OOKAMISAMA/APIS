@@ -3,18 +3,15 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   LogOut,
   Menu,
-  Monitor,
-  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
   ShieldCheck,
-  Sun,
   X,
 } from "lucide-react";
+import { ThemeModeSelector } from "@/components/ThemeModeSelector";
 import { Button } from "@/components/ui/button";
 import { SSE_STATUS_META } from "@/lib/semantics";
-import { getThemeToggleMeta, type ThemeMode } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useAuthStore, useSSEStore, useUIStore } from "@/stores";
 import {
@@ -243,30 +240,10 @@ function SidebarNavItem({
   );
 }
 
-function ThemeModeIcon({
-  theme,
-  className = "h-4 w-4 shrink-0",
-}: {
-  theme: ThemeMode;
-  className?: string;
-}) {
-  if (theme === "system") {
-    return <Monitor className={className} aria-hidden="true" />;
-  }
-  if (theme === "light") {
-    return <Sun className={className} aria-hidden="true" />;
-  }
-  return <Moon className={className} aria-hidden="true" />;
-}
-
 export function AppShell() {
   const location = useLocation();
   const navigate = useNavigate();
 
-  const theme = useUIStore((s) => s.theme);
-  const resolvedTheme = useUIStore((s) => s.resolvedTheme);
-  const toggleTheme = useUIStore((s) => s.toggleTheme);
-  const themeMeta = getThemeToggleMeta(theme, resolvedTheme);
   const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
   const mobileDrawerOpen = useUIStore((s) => s.mobileDrawerOpen);
@@ -426,25 +403,16 @@ export function AppShell() {
               sidebarCollapsed ? "flex-col" : "justify-between"
             )}
           >
-            <Button
-              type="button"
-              variant="ghost"
-              size={sidebarCollapsed ? "icon" : "sm"}
-              onClick={toggleTheme}
-              data-testid="theme-toggle"
-              data-theme-mode={theme}
-              title={themeMeta.tooltip}
-              aria-label={themeMeta.ariaLabel}
-              className={cn(
-                "text-muted-foreground hover:text-foreground",
-                !sidebarCollapsed && "flex-1 justify-start gap-2 px-2.5"
-              )}
-            >
-              <ThemeModeIcon theme={theme} />
-              {!sidebarCollapsed && (
-                <span className="truncate text-xs">{themeMeta.label}</span>
-              )}
-            </Button>
+            <ThemeModeSelector
+              variant={sidebarCollapsed ? "compact" : "default"}
+              surface="ghost"
+              preferredSide="top"
+              align="start"
+              testId="theme-selector"
+              className={
+                sidebarCollapsed ? "h-9 w-9" : "h-9 min-w-0 flex-1 px-2.5"
+              }
+            />
 
             <Button
               type="button"
@@ -531,17 +499,14 @@ export function AppShell() {
               </span>
             </span>
 
-            <button
-              type="button"
-              onClick={toggleTheme}
-              data-testid="mobile-theme-toggle"
-              data-theme-mode={theme}
-              title={themeMeta.tooltip}
-              aria-label={themeMeta.ariaLabel}
-              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <ThemeModeIcon theme={theme} className="h-4 w-4" />
-            </button>
+            <ThemeModeSelector
+              variant="compact"
+              surface="ghost"
+              preferredSide="bottom"
+              align="end"
+              testId="mobile-theme-selector"
+              className="min-h-[44px] min-w-[44px] rounded-lg"
+            />
           </div>
         </header>
 
@@ -609,25 +574,22 @@ export function AppShell() {
               <div className="space-y-2.5 border-t border-border p-3">
                 <SSEStatusPill onReconnect={handleReconnect} />
 
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={toggleTheme}
-                    data-testid="mobile-drawer-theme-toggle"
-                    data-theme-mode={theme}
-                    title={themeMeta.tooltip}
-                    aria-label={themeMeta.ariaLabel}
-                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-                  >
-                    <ThemeModeIcon theme={theme} />
-                    <span className="truncate">{themeMeta.shortLabel}</span>
-                  </button>
+                <div className="flex items-center gap-2">
+                  <ThemeModeSelector
+                    variant="default"
+                    surface="outline"
+                    preferredSide="top"
+                    align="start"
+                    zIndexClass="z-[60]"
+                    testId="mobile-drawer-theme-selector"
+                    className="min-h-[44px] min-w-0 flex-1 rounded-lg px-3"
+                  />
 
                   <button
                     type="button"
                     onClick={() => void handleLogout()}
                     data-testid="mobile-drawer-logout"
-                    className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
+                    className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3.5 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
                   >
                     <LogOut className="h-4 w-4 shrink-0" />
                     <span>退出</span>

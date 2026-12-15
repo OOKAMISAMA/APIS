@@ -8,18 +8,15 @@ import {
   KeyRound,
   Loader2,
   Lock,
-  Monitor,
-  Moon,
   ShieldCheck,
-  Sun,
   Terminal,
 } from "lucide-react";
+import { ThemeModeSelector } from "@/components/ThemeModeSelector";
 import { Button } from "@/components/ui/button";
 import { APIError } from "@/lib/api";
 import { SEMANTIC_STYLES } from "@/lib/semantics";
-import { getThemeToggleMeta } from "@/lib/theme";
 import { cn } from "@/lib/utils";
-import { useAuthStore, useUIStore } from "@/stores";
+import { useAuthStore } from "@/stores";
 
 const MIN_SETUP_PASSWORD_LEN = 8;
 
@@ -32,11 +29,6 @@ export function LoginPage() {
   const login = useAuthStore((s) => s.login);
   const setup = useAuthStore((s) => s.setup);
   const checkAuth = useAuthStore((s) => s.checkAuth);
-
-  const theme = useUIStore((s) => s.theme);
-  const resolvedTheme = useUIStore((s) => s.resolvedTheme);
-  const toggleTheme = useUIStore((s) => s.toggleTheme);
-  const themeMeta = getThemeToggleMeta(theme, resolvedTheme);
 
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -130,24 +122,14 @@ export function LoginPage() {
 
       {/* Top-Right Theme Switcher */}
       <div className="fixed right-4 top-4 z-10">
-        <button
-          type="button"
-          onClick={toggleTheme}
-          data-testid="login-theme-toggle"
-          data-theme-mode={theme}
-          title={themeMeta.tooltip}
-          aria-label={themeMeta.ariaLabel}
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-lg border border-border bg-card/85 px-3 text-xs font-medium text-muted-foreground shadow-sm backdrop-blur transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          {theme === "system" ? (
-            <Monitor className="h-4 w-4 shrink-0" aria-hidden="true" />
-          ) : theme === "light" ? (
-            <Sun className="h-4 w-4 shrink-0" aria-hidden="true" />
-          ) : (
-            <Moon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          )}
-          <span>{themeMeta.shortLabel}</span>
-        </button>
+        <ThemeModeSelector
+          variant="compact"
+          surface="outline"
+          preferredSide="bottom"
+          align="end"
+          testId="login-theme-selector"
+          className="min-h-[44px] min-w-[44px] rounded-lg bg-card/85 text-muted-foreground shadow-sm backdrop-blur hover:text-foreground"
+        />
       </div>
 
       {/* Centered Login / Setup Card */}

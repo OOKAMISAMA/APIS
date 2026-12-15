@@ -58,54 +58,49 @@ export function getStoredTheme(): ThemeMode {
   return DEFAULT_THEME;
 }
 
-/**
- * Deterministic 3-state theme cycle: system -> light -> dark -> system.
- */
-export function getNextTheme(current: ThemeMode): ThemeMode {
-  if (current === "system") return "light";
-  if (current === "light") return "dark";
-  return "system";
+export interface ThemeModeOption {
+  mode: ThemeMode;
+  label: string;
 }
 
-export interface ThemeToggleMeta {
+export const THEME_MODE_OPTIONS: readonly ThemeModeOption[] = [
+  { mode: "system", label: "跟随系统" },
+  { mode: "light", label: "浅色模式" },
+  { mode: "dark", label: "深色模式" },
+] as const;
+
+export interface ThemeModeMeta {
   label: string;
-  shortLabel: string;
   tooltip: string;
   ariaLabel: string;
 }
 
 /**
- * Returns unambiguous Chinese labels/tooltips for the 3-state theme switcher.
+ * Returns unambiguous Chinese display labels and tooltips for the 3-state theme selector.
  */
-export function getThemeToggleMeta(
+export function getThemeModeMeta(
   theme: ThemeMode,
   resolvedTheme: ResolvedTheme
-): ThemeToggleMeta {
+): ThemeModeMeta {
   if (theme === "system") {
     const resolvedLabel = resolvedTheme === "dark" ? "深色" : "浅色";
-    const tooltip = `当前：跟随系统（${resolvedLabel}），点击切换为浅色模式`;
     return {
-      label: `跟随系统（${resolvedLabel}）`,
-      shortLabel: "跟随系统",
-      tooltip,
-      ariaLabel: tooltip,
+      label: "跟随系统",
+      tooltip: `外观主题：跟随系统（当前${resolvedLabel}）`,
+      ariaLabel: "外观主题：跟随系统",
     };
   }
   if (theme === "light") {
-    const tooltip = "当前：浅色模式，点击切换为深色模式";
     return {
       label: "浅色模式",
-      shortLabel: "浅色",
-      tooltip,
-      ariaLabel: tooltip,
+      tooltip: "外观主题：浅色模式",
+      ariaLabel: "外观主题：浅色模式",
     };
   }
-  const tooltip = "当前：深色模式，点击切换为跟随系统";
   return {
     label: "深色模式",
-    shortLabel: "深色",
-    tooltip,
-    ariaLabel: tooltip,
+    tooltip: "外观主题：深色模式",
+    ariaLabel: "外观主题：深色模式",
   };
 }
 
