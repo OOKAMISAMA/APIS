@@ -21,6 +21,7 @@ export type {
   CreateLLMProviderRequest,
   FetchModelsRequest,
   FetchModelsResponse,
+  LLMProviderDTO,
   ModelSource,
   OAuthStatus,
   OpenCodeGoPrefixRuleDTO,

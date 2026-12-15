@@ -1500,3 +1500,494 @@ func (r *sqliteSettingRepo) Delete(ctx context.Context, key string) error {
 	}
 	return ensureRowsAffected(res, "delete setting")
 }
+
+// --- AttachmentRepository ---
+
+type sqliteAttachmentRepo struct {
+	store *SQLiteStore
+}
+
+const attachmentSelectCols = `id, session_id, message_id, kind, mime_type, original_filename, storage_key, size_bytes, width, height, sha256, created_at, bound_at`
+
+func scanAttachment(scanner rowScanner) (*SessionAttachment, error) {
+	var (
+		a         SessionAttachment
+		messageID sql.NullString
+		kind      string
+		createdAt int64
+		boundAt   sql.NullInt64
+	)
+	err := scanner.Scan(
+		&a.ID,
+		&a.SessionID,
+		&messageID,
+		&kind,
+		&a.MIMEType,
+		&a.OriginalFilename,
+		&a.StorageKey,
+		&a.SizeBytes,
+		&a.Width,
+		&a.Height,
+		&a.SHA256,
+		&createdAt,
+		&boundAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	a.MessageID = nullableStringFromSQL(messageID)
+	a.Kind = AttachmentKind(kind)
+	a.CreatedAt = time.UnixMilli(createdAt).UTC()
+	a.BoundAt = nullableTimeFromSQL(boundAt)
+	return &a, nil
+}
+
+func validateAttachmentForCreate(att *SessionAttachment) error {
+	if att == nil ||
+		strings.TrimSpace(att.ID) == "" ||
+		strings.TrimSpace(att.SessionID) == "" ||
+		strings.TrimSpace(att.MIMEType) == "" ||
+		strings.TrimSpace(att.StorageKey) == "" ||
+		strings.TrimSpace(att.SHA256) == "" ||
+		att.SizeBytes < 0 ||
+		att.Width <= 0 ||
+		att.Height <= 0 {
+		return fmt.Errorf("create attachment: %w", ErrInvalidInput)
+	}
+	return nil
+}
+
+func insertAttachmentExec(ctx context.Context, exec interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, att *SessionAttachment) error {
+	kind := att.Kind
+	if kind == "" {
+		kind = AttachmentKindImage
+	}
+	_, err := exec.ExecContext(
+		ctx,
+		`INSERT INTO session_attachments (
+			id, session_id, message_id, kind, mime_type, original_filename,
+			storage_key, size_bytes, width, height, sha256, created_at, bound_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		att.ID,
+		att.SessionID,
+		nullableStringToSQL(att.MessageID),
+		string(kind),
+		att.MIMEType,
+		att.OriginalFilename,
+		att.StorageKey,
+		att.SizeBytes,
+		att.Width,
+		att.Height,
+		att.SHA256,
+		timeOrNowMillis(att.CreatedAt),
+		nullableTimeToSQL(att.BoundAt),
+	)
+	if err != nil {
+		return mapSQLiteErr("create attachment", err)
+	}
+	return nil
+}
+
+func (r *sqliteAttachmentRepo) Create(ctx context.Context, att *SessionAttachment) error {
+	if err := validateAttachmentForCreate(att); err != nil {
+		return err
+	}
+	return insertAttachmentExec(ctx, r.store.db, att)
+}
+
+func (r *sqliteAttachmentRepo) CreateWithQuota(ctx context.Context, att *SessionAttachment, limits AttachmentQuotaLimits) error {
+	if err := validateAttachmentForCreate(att); err != nil {
+		return err
+	}
+	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var sessionExists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions WHERE id = ?`, att.SessionID).Scan(&sessionExists); err != nil {
+			return fmt.Errorf("verify session exists for attachment: %w", err)
+		}
+		if sessionExists == 0 {
+			return fmt.Errorf("create attachment session %q: %w", att.SessionID, ErrNotFound)
+		}
+
+		if limits.MaxPerSession > 0 {
+			var sessionCount int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM session_attachments WHERE session_id = ?`, att.SessionID).Scan(&sessionCount); err != nil {
+				return fmt.Errorf("count session attachments: %w", err)
+			}
+			if sessionCount >= limits.MaxPerSession {
+				return fmt.Errorf("session %q attachments (%d >= %d): %w", att.SessionID, sessionCount, limits.MaxPerSession, ErrSessionQuotaExceeded)
+			}
+		}
+
+		if limits.MaxTotalBytes > 0 {
+			var globalBytes int64
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size_bytes), 0) FROM session_attachments`).Scan(&globalBytes); err != nil {
+				return fmt.Errorf("sum global attachment bytes: %w", err)
+			}
+			if globalBytes+att.SizeBytes > limits.MaxTotalBytes {
+				return fmt.Errorf("global attachment bytes (%d + %d > %d): %w", globalBytes, att.SizeBytes, limits.MaxTotalBytes, ErrStorageQuotaExceeded)
+			}
+		}
+
+		return insertAttachmentExec(ctx, tx, att)
+	})
+}
+
+func (r *sqliteAttachmentRepo) GetByID(ctx context.Context, id string) (*SessionAttachment, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, fmt.Errorf("get attachment: %w", ErrInvalidInput)
+	}
+	row := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT `+attachmentSelectCols+` FROM session_attachments WHERE id = ?`,
+		id,
+	)
+	att, err := scanAttachment(row)
+	if err != nil {
+		return nil, mapSQLiteErr("get attachment", err)
+	}
+	return att, nil
+}
+
+func (r *sqliteAttachmentRepo) ListBySession(ctx context.Context, sessionID string) ([]*SessionAttachment, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, fmt.Errorf("list attachments by session: %w", ErrInvalidInput)
+	}
+	rows, err := r.store.db.QueryContext(
+		ctx,
+		`SELECT `+attachmentSelectCols+` FROM session_attachments WHERE session_id = ? ORDER BY created_at ASC, id ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list attachments by session: %w", err)
+	}
+	defer rows.Close()
+
+	var result []*SessionAttachment
+	for rows.Next() {
+		att, err := scanAttachment(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan attachment: %w", err)
+		}
+		result = append(result, att)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate attachments: %w", err)
+	}
+	return result, nil
+}
+
+func (r *sqliteAttachmentRepo) ListByIDs(ctx context.Context, sessionID string, ids []string) ([]*SessionAttachment, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, fmt.Errorf("list attachments by ids: %w", ErrInvalidInput)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	placeholders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, sessionID)
+	for i, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			return nil, fmt.Errorf("list attachments by ids: empty id: %w", ErrInvalidInput)
+		}
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+
+	rows, err := r.store.db.QueryContext(
+		ctx,
+		`SELECT `+attachmentSelectCols+` FROM session_attachments WHERE session_id = ? AND id IN (`+strings.Join(placeholders, ",")+`)`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list attachments by ids: %w", err)
+	}
+	defer rows.Close()
+
+	byID := make(map[string]*SessionAttachment, len(ids))
+	for rows.Next() {
+		att, err := scanAttachment(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan attachment by id: %w", err)
+		}
+		byID[att.ID] = att
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate attachments by ids: %w", err)
+	}
+
+	ordered := make([]*SessionAttachment, 0, len(byID))
+	for _, id := range ids {
+		if att, ok := byID[id]; ok {
+			ordered = append(ordered, att)
+		}
+	}
+	return ordered, nil
+}
+
+func (r *sqliteAttachmentRepo) CreateMessageWithAttachments(
+	ctx context.Context,
+	msg *Message,
+	attachmentIDs []string,
+	boundAt time.Time,
+) ([]*SessionAttachment, error) {
+	if msg == nil || strings.TrimSpace(msg.ID) == "" || strings.TrimSpace(msg.SessionID) == "" || msg.Role == "" {
+		return nil, fmt.Errorf("create message with attachments: %w", ErrInvalidInput)
+	}
+
+	seen := make(map[string]struct{}, len(attachmentIDs))
+	for _, id := range attachmentIDs {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" || trimmed != id {
+			return nil, fmt.Errorf("create message with attachments: invalid attachment id %q: %w", id, ErrInvalidInput)
+		}
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("create message with attachments: duplicate attachment id %q: %w", id, ErrInvalidInput)
+		}
+		seen[id] = struct{}{}
+	}
+
+	if boundAt.IsZero() {
+		boundAt = time.Now().UTC()
+	} else {
+		boundAt = boundAt.UTC()
+	}
+	boundMS := boundAt.UnixMilli()
+
+	var bound []*SessionAttachment
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var sessionExists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions WHERE id = ?`, msg.SessionID).Scan(&sessionExists); err != nil {
+			return fmt.Errorf("verify session exists: %w", err)
+		}
+		if sessionExists == 0 {
+			return fmt.Errorf("create message with attachments session %q: %w", msg.SessionID, ErrNotFound)
+		}
+
+		// Verify all requested attachments exist, belong to msg.SessionID, and are unbound drafts.
+		loaded := make([]*SessionAttachment, 0, len(attachmentIDs))
+		for _, attID := range attachmentIDs {
+			row := tx.QueryRowContext(
+				ctx,
+				`SELECT `+attachmentSelectCols+` FROM session_attachments WHERE id = ? AND session_id = ?`,
+				attID,
+				msg.SessionID,
+			)
+			att, scanErr := scanAttachment(row)
+			if scanErr != nil {
+				return mapSQLiteErr("load attachment for binding", scanErr)
+			}
+			if att.MessageID != nil {
+				return fmt.Errorf("attachment %q already bound to %q: %w", att.ID, *att.MessageID, ErrAttachmentBound)
+			}
+			loaded = append(loaded, att)
+		}
+
+		// Persist message row.
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO messages (id, session_id, role, content, tool_calls_json, blocks_json, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			msg.ID,
+			msg.SessionID,
+			string(msg.Role),
+			msg.Content,
+			defaultIfEmpty(msg.ToolCallsJSON, "[]"),
+			msg.BlocksJSON,
+			timeOrNowMillis(msg.CreatedAt),
+		); err != nil {
+			return mapSQLiteErr("insert message", err)
+		}
+
+		// Atomically bind every attachment to msg.ID.
+		msgIDCopy := msg.ID
+		boundTimeCopy := boundAt
+		for _, att := range loaded {
+			res, err := tx.ExecContext(
+				ctx,
+				`UPDATE session_attachments
+				SET message_id = ?, bound_at = ?
+				WHERE id = ? AND session_id = ? AND message_id IS NULL`,
+				msg.ID,
+				boundMS,
+				att.ID,
+				msg.SessionID,
+			)
+			if err != nil {
+				return mapSQLiteErr("bind attachment to message", err)
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("bind attachment rows affected: %w", err)
+			}
+			if affected != 1 {
+				return fmt.Errorf("attachment %q bind conflict: %w", att.ID, ErrAttachmentBound)
+			}
+			att.MessageID = &msgIDCopy
+			att.BoundAt = &boundTimeCopy
+		}
+
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, boundMS, msg.SessionID); err != nil {
+			return fmt.Errorf("touch session updated_at: %w", err)
+		}
+
+		bound = loaded
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return bound, nil
+}
+
+func (r *sqliteAttachmentRepo) DeleteDraft(ctx context.Context, sessionID, id string) (*SessionAttachment, error) {
+	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(id) == "" {
+		return nil, fmt.Errorf("delete draft attachment: %w", ErrInvalidInput)
+	}
+	var deleted *SessionAttachment
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		row := tx.QueryRowContext(
+			ctx,
+			`SELECT `+attachmentSelectCols+` FROM session_attachments WHERE id = ? AND session_id = ?`,
+			id,
+			sessionID,
+		)
+		att, scanErr := scanAttachment(row)
+		if scanErr != nil {
+			return mapSQLiteErr("load draft attachment", scanErr)
+		}
+		if att.MessageID != nil {
+			return fmt.Errorf("delete attachment %q bound to %q: %w", att.ID, *att.MessageID, ErrAttachmentBound)
+		}
+
+		res, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM session_attachments WHERE id = ? AND session_id = ? AND message_id IS NULL`,
+			id,
+			sessionID,
+		)
+		if err != nil {
+			return mapSQLiteErr("delete draft attachment", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("delete draft attachment rows affected: %w", err)
+		}
+		if affected != 1 {
+			return fmt.Errorf("delete draft attachment %q: %w", id, ErrAttachmentBound)
+		}
+		deleted = att
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return deleted, nil
+}
+
+func (r *sqliteAttachmentRepo) DeleteDraftByID(ctx context.Context, id string) (bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return false, fmt.Errorf("delete draft attachment by id: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`DELETE FROM session_attachments WHERE id = ? AND message_id IS NULL`,
+		id,
+	)
+	if err != nil {
+		return false, mapSQLiteErr("delete draft attachment by id", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("delete draft attachment by id rows affected: %w", err)
+	}
+	return affected > 0, nil
+}
+
+func (r *sqliteAttachmentRepo) ListExpiredDrafts(ctx context.Context, cutoff time.Time, limit int) ([]*SessionAttachment, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := r.store.db.QueryContext(
+		ctx,
+		`SELECT `+attachmentSelectCols+`
+		FROM session_attachments
+		WHERE message_id IS NULL AND created_at < ?
+		ORDER BY created_at ASC, id ASC
+		LIMIT ?`,
+		cutoff.UTC().UnixMilli(),
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list expired draft attachments: %w", err)
+	}
+	defer rows.Close()
+
+	var result []*SessionAttachment
+	for rows.Next() {
+		att, err := scanAttachment(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan expired draft attachment: %w", err)
+		}
+		result = append(result, att)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate expired draft attachments: %w", err)
+	}
+	return result, nil
+}
+
+func (r *sqliteAttachmentRepo) DeleteByIDs(ctx context.Context, ids []string) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`DELETE FROM session_attachments WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
+		args...,
+	)
+	if err != nil {
+		return 0, mapSQLiteErr("delete attachments by ids", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete attachments by ids rows affected: %w", err)
+	}
+	return affected, nil
+}
+
+func (r *sqliteAttachmentRepo) SessionStats(ctx context.Context, sessionID string) (int, int64, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return 0, 0, fmt.Errorf("session attachment stats: %w", ErrInvalidInput)
+	}
+	var (
+		count      int
+		totalBytes int64
+	)
+	err := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(1), COALESCE(SUM(size_bytes), 0) FROM session_attachments WHERE session_id = ?`,
+		sessionID,
+	).Scan(&count, &totalBytes)
+	if err != nil {
+		return 0, 0, fmt.Errorf("session attachment stats: %w", err)
+	}
+	return count, totalBytes, nil
+}
+
+func (r *sqliteAttachmentRepo) GlobalTotalBytes(ctx context.Context) (int64, error) {
+	var totalBytes int64
+	if err := r.store.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(size_bytes), 0) FROM session_attachments`).Scan(&totalBytes); err != nil {
+		return 0, fmt.Errorf("global attachment total bytes: %w", err)
+	}
+	return totalBytes, nil
+}

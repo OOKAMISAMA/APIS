@@ -1,10 +1,13 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -635,4 +638,179 @@ func TestApprovalWarmerGuardrailsAndInstantCancel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApprovalWarmer_PayloadSizeCapAndSnapshotRelease(t *testing.T) {
+	// 1. Verify estimateWarmingPayloadBytes accounts for ImageBase64 and default 8 MiB cap.
+	// Reuse one 1 MiB chunk across 9 blocks so total estimated payload exceeds 8 MiB
+	// without triggering a large contiguous allocation under Windows -race TSan.
+	oneMiBChunk := strings.Repeat("A", 1024*1024)
+	bigBlocks := make([]wire.ContentBlock, 9)
+	for i := range bigBlocks {
+		bigBlocks[i] = wire.ContentBlock{
+			Type:        wire.BlockTypeImage,
+			ImageBase64: oneMiBChunk,
+		}
+	}
+	bigReq := wire.ChatRequest{
+		Model:        "claude-sonnet-4-6",
+		SystemPrompt: "sys",
+		Messages: []wire.UnifiedMessage{{
+			Role:   wire.RoleUser,
+			Blocks: bigBlocks,
+		}},
+	}
+	if est := estimateWarmingPayloadBytes(bigReq); est <= DefaultCacheWarmingMaxPayloadBytes {
+		t.Fatalf("estimateWarmingPayloadBytes = %d, want > %d", est, DefaultCacheWarmingMaxPayloadBytes)
+	}
+
+	// 2. End-to-end: oversized warmingSnapshot (> threshold) skips warming and logs Debug;
+	// and once approval finishes, activeSessionRun.warmingSnap is immediately released to nil.
+	ctx := context.Background()
+	st := openRollupTestStore(t)
+	disp := newMockDispatcher()
+	disp.SetNodeOnline("node-1", "")
+	_ = st.Nodes().Create(ctx, &store.Node{
+		ID: "node-1", Name: "web-01", SecretHash: store.HashNodeSecret("s"),
+		Status: store.NodeStatusOnline, ConnectMode: protocol.ConnectModeDirect,
+	})
+	prov := &store.LLMProvider{
+		ID: "prov-warm-cap", Name: "Claude", ProviderType: store.ProviderTypeClaude,
+		WireAPI: store.WireAPIAnthropicMessages, AuthType: store.AuthTypeAPIKey,
+		BaseURL: "https://api.anthropic.com", ModelID: "claude-sonnet-4-6",
+		ExtraConfigJSON: `{"cache_ttl":"5m"}`, IsDefault: true,
+	}
+	_ = st.LLMProviders().Create(ctx, prov)
+	sess := &store.Session{ID: "sess_warm_cap", Title: "Warm Cap", LLMProviderID: &prov.ID}
+	_ = st.Sessions().Create(ctx, sess)
+	_ = st.Sessions().AddNode(ctx, &store.SessionNode{SessionID: sess.ID, NodeID: "node-1", ColorToken: "blue", AddedAt: time.Now().UTC()})
+	setWarmingEnabledSetting(t, st, true)
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	var warmCalls atomic.Int32
+	var mainCalls atomic.Int32
+	approvalCh := make(chan PendingApproval, 1)
+	cmdRunning := make(chan struct{})
+	releaseCmd := make(chan struct{})
+
+	disp.handlerFn = func(ctx context.Context, nodeID string, req protocol.ExecReqPayload, handler hub.TaskHandler) execBehavior {
+		close(cmdRunning)
+		<-releaseCmd
+		return execBehavior{
+			result: hub.TaskResult{TaskID: req.TaskID, NodeID: "node-1", Status: "completed", ExitCode: 0},
+		}
+	}
+
+	mockLLM := &affinityMockClient{
+		vision: true,
+		handler: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			if req.MaxTokens == 1 {
+				warmCalls.Add(1)
+				return &wire.ChatResponse{Model: req.Model, StopReason: wire.StopReasonStop}, nil
+			}
+			if mainCalls.Add(1) == 1 {
+				return &wire.ChatResponse{
+					Model: req.Model, StopReason: wire.StopReasonToolUse,
+					Blocks: []wire.ContentBlock{{
+						Type: wire.BlockTypeToolCall, ToolCallID: "tc_cap", ToolName: ExecuteCommandToolName,
+						Arguments: `{"node_id":"node-1","command":"systemctl restart nginx","reason":"restart"}`,
+					}},
+					Usage: &wire.TokenUsage{InputTokens: 2000, CacheReadTokens: 18000, OutputTokens: 30, TotalTokens: 20030},
+				}, nil
+			}
+			return &wire.ChatResponse{
+				Model: req.Model, StopReason: wire.StopReasonStop,
+				Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "done"}},
+			}, nil
+		},
+	}
+
+	// Set a small max payload threshold (1024 bytes) so the request easily exceeds it without allocating 8 MiB in unit tests.
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:                       st,
+		Dispatcher:                  disp,
+		Guard:                       guard.NewDefault(),
+		UnifiedLLMClient:            mockLLM,
+		CacheWarmingInterval:        15 * time.Millisecond,
+		CacheWarmingMaxPayloadBytes: 1024,
+		Logger:                      logger,
+		EventSink: func(ev Event) {
+			if ev.Type == EventApprovalRequired && ev.Approval != nil {
+				approvalCh <- *ev.Approval
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	doneCh := make(chan error, 1)
+	go func() {
+		_, rerr := orch.RunTurn(ctx, sess.ID, strings.Repeat("Z", 2048), RunOptions{})
+		doneCh <- rerr
+	}()
+
+	var pending PendingApproval
+	select {
+	case pending = <-approvalCh:
+	case rerr := <-doneCh:
+		t.Fatalf("RunTurn exited before approval: %v", rerr)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for approval")
+	}
+
+	// Wait 4x warming interval: warming MUST be skipped because payload > 1024 bytes.
+	time.Sleep(80 * time.Millisecond)
+	if warmCalls.Load() != 0 {
+		t.Fatalf("expected 0 warming calls when payload exceeds max threshold, got %d", warmCalls.Load())
+	}
+
+	// Approve command; once command begins executing, warmingSnap MUST already be nil (released immediately after approval ends).
+	if err := orch.SubmitApproval(ctx, ApprovalDecision{TaskID: pending.TaskID, Action: ApprovalActionApprove}); err != nil {
+		t.Fatalf("SubmitApproval: %v", err)
+	}
+	select {
+	case <-cmdRunning:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for approved command to start")
+	}
+
+	orch.mu.Lock()
+	activeRun := orch.activeRuns[sess.ID]
+	orch.mu.Unlock()
+	if activeRun != nil {
+		activeRun.mu.Lock()
+		snapAfterApproval := activeRun.warmingSnap
+		activeRun.mu.Unlock()
+		if snapAfterApproval != nil {
+			t.Fatalf("expected warmingSnap to be immediately cleared to nil after approval completed")
+		}
+	}
+
+	close(releaseCmd)
+	if err := <-doneCh; err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logs, "payload exceeds max threshold") {
+		t.Fatalf("expected debug log about payload threshold skip, got: %s", logs)
+	}
+}
+
+type syncWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
 }

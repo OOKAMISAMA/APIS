@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -67,6 +69,9 @@ type ServerConfig struct {
 	SSEPingInterval       time.Duration
 	HeartbeatPollInterval time.Duration
 
+	// Session image attachments storage, quotas, and GC.
+	Attachments AttachmentConfig
+
 	// Multi-protocol LLM components (optional; sensible defaults constructed when nil).
 	NetGuardConfig    netguard.Config
 	LLMClientFactory  *providers.ClientFactory
@@ -99,6 +104,9 @@ type Server struct {
 	auth          *authManager
 	sse           *SSEBroker
 	ownsSSE       bool
+	attachments   attachments.AttachmentStore
+	ownedAttDir   string
+	uploadSem     chan struct{}
 	nowFn         func() time.Time
 
 	baseCtx    context.Context
@@ -254,6 +262,38 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 
+	attStore := cfg.Attachments.Store
+	ownedAttDir := ""
+	if attStore == nil && cfg.Attachments.Dir == "" && cfg.Orchestrator != nil && cfg.Orchestrator.AttachmentStore() != nil {
+		attStore = cfg.Orchestrator.AttachmentStore()
+	}
+	if attStore == nil {
+		attDir := cfg.Attachments.Dir
+		if attDir == "" {
+			tmpDir, mkErr := os.MkdirTemp("", "apis-attachments-*")
+			if mkErr != nil {
+				cleanupOnErrFull()
+				return nil, fmt.Errorf("new api server create temp attachments dir: %w", mkErr)
+			}
+			attDir = tmpDir
+			ownedAttDir = tmpDir
+		}
+		var stErr error
+		attStore, stErr = attachments.NewLocalStore(attDir)
+		if stErr != nil {
+			if ownedAttDir != "" {
+				_ = os.RemoveAll(ownedAttDir)
+			}
+			cleanupOnErrFull()
+			return nil, fmt.Errorf("new api server init attachments store: %w", stErr)
+		}
+	}
+
+	uploadConc := cfg.Attachments.MaxUploadConcurrency
+	if uploadConc <= 0 {
+		uploadConc = attachments.DefaultMaxUploadConcurrency
+	}
+
 	s := &Server{
 		cfg:            cfg,
 		store:          cfg.Store,
@@ -269,27 +309,50 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		auth:           authMgr,
 		sse:            broker,
 		ownsSSE:        ownsSSE,
+		attachments:    attStore,
+		ownedAttDir:    ownedAttDir,
+		uploadSem:      make(chan struct{}, uploadConc),
 		nowFn:          nowFn,
 		baseCtx:        baseCtx,
 		baseCancel:     baseCancel,
 		sessionRuns:    make(map[string]struct{}),
 		lastHeartbeats: make(map[string]time.Time),
 	}
+	if s.cfg.Attachments.VisionSupportChecker == nil {
+		s.cfg.Attachments.VisionSupportChecker = s.defaultSessionVisionSupport
+	}
 
 	// Hydrate persisted L1 guard policy if present in settings.
 	hydrateCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 	if err := s.hydrateGuardPolicy(hydrateCtx); err != nil {
-		baseCancel()
-		if ownsSSE {
-			broker.Close()
+		if ownedAttDir != "" {
+			_ = os.RemoveAll(ownedAttDir)
 		}
+		cleanupOnErrFull()
 		return nil, fmt.Errorf("new api server hydrate guard policy: %w", err)
 	}
 
 	if s.hub != nil && cfg.HeartbeatPollInterval > 0 {
 		s.bgWG.Add(1)
 		go s.pollHubHeartbeats(cfg.HeartbeatPollInterval)
+	}
+
+	if s.attachments != nil && !cfg.Attachments.DisableBackgroundGC {
+		gc := attachments.NewGarbageCollector(attachments.GCConfig{
+			DB:           s.store,
+			BlobStore:    s.attachments,
+			DraftTTL:     cfg.Attachments.DraftTTL,
+			Interval:     cfg.Attachments.GCInterval,
+			StartupDelay: cfg.Attachments.GCStartupDelay,
+			Now:          nowFn,
+		})
+		s.bgWG.Add(1)
+		doneCh := gc.Start(baseCtx)
+		go func() {
+			defer s.bgWG.Done()
+			<-doneCh
+		}()
 	}
 
 	return s, nil
@@ -387,6 +450,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}/nodes/{nodeId}", s.handleRemoveSessionNode)
 	mux.HandleFunc("GET /api/v1/sessions/{id}/messages", s.handleListSessionMessages)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/messages", s.handlePostSessionMessage)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/attachments", s.handleUploadSessionAttachment)
+	mux.HandleFunc("GET /api/v1/sessions/{id}/attachments/{attachmentId}", s.handleGetSessionAttachment)
+	mux.HandleFunc("DELETE /api/v1/sessions/{id}/attachments/{attachmentId}", s.handleDeleteSessionAttachment)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/continue", s.handleContinueSession)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/summarize", s.handleSummarizeSession)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/abort", s.handleAbortSession)
@@ -459,6 +525,9 @@ func (s *Server) Close() error {
 		s.ownedPool.Close()
 	}
 	s.bgWG.Wait()
+	if s.ownedAttDir != "" {
+		_ = os.RemoveAll(s.ownedAttDir)
+	}
 	return nil
 }
 

@@ -49,6 +49,7 @@ const (
 	BlockTypeThinking   = wire.BlockTypeThinking
 	BlockTypeToolCall   = wire.BlockTypeToolCall
 	BlockTypeToolResult = wire.BlockTypeToolResult
+	BlockTypeImage      = wire.BlockTypeImage
 )
 
 // Canonical unified message roles.

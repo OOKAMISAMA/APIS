@@ -180,6 +180,7 @@ server {
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers off;
 
+    # 默认 8m 满足单图 5 MiB 上传上限（含 multipart 开销）；若调大 APIS_ATTACHMENT_MAX_BYTES，请同步调大此处（至少 单图上限 + 2m）
     client_max_body_size 8m;
 
     # 1. Agent WSS 长连接入口
@@ -324,7 +325,7 @@ OpenAI Codex 公共 OAuth 客户端仅允许回调至 `http://localhost:1455/aut
    mkdir -p ./backups
    cp ./data/apis.db ./data/apis.db-wal ./data/apis.db-shm ./backups/ 2>/dev/null || cp ./data/apis.db ./backups/
    ```
-   务必同时备份 `.env`（含 `APIS_MASTER_KEY`）或 `./data/.master.key`。
+   务必同时备份 `.env`（含 `APIS_MASTER_KEY`）或 `./data/.master.key`；若会话包含上传的图片附件，建议一并备份 `./data/attachments`（直接备份整个 `./data` 目录即可同时包含 SQLite、密钥与附件）。
 2. **安全检查清单**：
    - 保持 `APIS_BIND_ADDR=127.0.0.1:8080` 与 `APIS_COOKIE_SECURE=true`，仅通过 TLS 反代对外暴露。
    - 被管端确认 `stat -c '%a' /etc/apis-agent/config.yaml` 输出 `600`。

@@ -60,6 +60,21 @@ type oaiChatWireToolCallFunc struct {
 	Arguments string `json:"arguments"`
 }
 
+type oaiChatTextPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type oaiChatImageURL struct {
+	URL    string `json:"url"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type oaiChatImagePart struct {
+	Type     string          `json:"type"`
+	ImageURL oaiChatImageURL `json:"image_url"`
+}
+
 type oaiChatStreamChunk struct {
 	ID      string              `json:"id"`
 	Model   string              `json:"model"`
@@ -707,6 +722,7 @@ func oaiChatBuildWireMessages(cfg DriverConfig, req ChatRequest, model string) [
 		ProviderType:                          cfg.ProviderType,
 		WireAPI:                               store.WireAPIOpenAIChat,
 		ModelID:                               model,
+		SupportsVision:                        cfg.transformSupportsVision(),
 		RequiresReasoningContentOnCurrentTurn: cfg.Compat.RequiresReasoningContentOnCurrentTurn,
 		StripReasoningOnHistoricalTurns:       cfg.Compat.StripReasoningOnHistoricalTurns,
 	})
@@ -736,12 +752,21 @@ func oaiChatBuildWireMessages(cfg DriverConfig, req ChatRequest, model string) [
 			}
 
 		case RoleUser:
-			var textParts []string
-			var toolResults []ContentBlock
+			var (
+				textParts   []string
+				toolResults []ContentBlock
+				hasImages   bool
+			)
 			for _, b := range msg.Blocks {
 				switch b.Type {
 				case BlockTypeText:
-					textParts = append(textParts, b.Text)
+					if b.Text != "" {
+						textParts = append(textParts, b.Text)
+					}
+				case BlockTypeImage:
+					if imageDataURI(b) != "" {
+						hasImages = true
+					}
 				case BlockTypeToolResult:
 					toolResults = append(toolResults, b)
 				}
@@ -753,7 +778,36 @@ func oaiChatBuildWireMessages(cfg DriverConfig, req ChatRequest, model string) [
 					"content":      tr.ToolResultText,
 				})
 			}
-			if len(textParts) > 0 || len(toolResults) == 0 {
+			if hasImages {
+				parts := make([]any, 0, len(msg.Blocks))
+				for _, b := range msg.Blocks {
+					switch b.Type {
+					case BlockTypeImage:
+						if uri := imageDataURI(b); uri != "" {
+							parts = append(parts, oaiChatImagePart{
+								Type: "image_url",
+								ImageURL: oaiChatImageURL{
+									URL:    uri,
+									Detail: imageDetailOrDefault(b),
+								},
+							})
+						}
+					case BlockTypeText:
+						if b.Text != "" {
+							parts = append(parts, oaiChatTextPart{
+								Type: "text",
+								Text: b.Text,
+							})
+						}
+					}
+				}
+				if len(parts) > 0 {
+					out = append(out, map[string]any{
+						"role":    "user",
+						"content": parts,
+					})
+				}
+			} else if len(textParts) > 0 || len(toolResults) == 0 {
 				out = append(out, map[string]any{
 					"role":    "user",
 					"content": strings.Join(textParts, "\n"),
@@ -796,10 +850,19 @@ func oaiChatBuildWireMessages(cfg DriverConfig, req ChatRequest, model string) [
 			last := out[len(out)-1]
 			lastRole, _ := last["role"].(string)
 			if lastRole == "user" || lastRole == "tool" {
-				existing, _ := last["content"].(string)
-				if existing != "" {
-					last["content"] = existing + "\n\n" + ephem
-				} else {
+				switch content := last["content"].(type) {
+				case []any:
+					last["content"] = append(content, oaiChatTextPart{
+						Type: "text",
+						Text: ephem,
+					})
+				case string:
+					if content != "" {
+						last["content"] = content + "\n\n" + ephem
+					} else {
+						last["content"] = ephem
+					}
+				default:
 					last["content"] = ephem
 				}
 			} else {

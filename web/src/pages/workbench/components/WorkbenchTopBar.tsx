@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   Cpu,
+  Eye,
   History,
   PanelRightClose,
   PanelRightOpen,
@@ -655,6 +656,13 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
             <span className="max-w-[115px] truncate font-mono">
               {activeProvider?.name || "未配置模型"}
             </span>
+            {activeProvider?.supports_vision && (
+              <Eye
+                className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                aria-label="支持视觉输入"
+                data-testid="active-model-vision-icon"
+              />
+            )}
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           </button>
 
@@ -738,6 +746,16 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
                               <span className="truncate font-mono text-[10px] text-muted-foreground">
                                 {provider.model_id}
                               </span>
+                              {provider.supports_vision && (
+                                <span
+                                  data-testid={`model-option-vision-${provider.id}`}
+                                  title="支持视觉图片输入"
+                                  className="inline-flex items-center gap-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-1 py-0.5 text-[10px] font-medium leading-none text-emerald-700 dark:text-emerald-300"
+                                >
+                                  <Eye className="h-2.5 w-2.5 shrink-0" />
+                                  <span>Vision</span>
+                                </span>
+                              )}
                               {(isCodexAuthIssue || isCodexExpiring) && (
                                 <span
                                   data-testid={`model-option-oauth-warn-${provider.id}`}

@@ -379,6 +379,18 @@ func BuildDriverConfig(
 	return buildDriverConfig(providerType, wireAPI, authType, baseURL, modelID, temperature, extra, httpClient)
 }
 
+// SupportsVisionForProvider reports whether provider's resolved configuration
+// supports vision/image inputs without decrypting secrets or building clients.
+func SupportsVisionForProvider(provider *store.LLMProvider) bool {
+	if provider == nil {
+		return false
+	}
+	cp := *provider
+	cp.ApplyDefaults()
+	extra, _ := ParseExtraConfig(cp.ExtraConfigJSON)
+	return ResolveSupportsVision(string(cp.ProviderType), strings.TrimSpace(cp.ModelID), &extra)
+}
+
 // SupportsAffinityRoutingForProvider reports whether provider's resolved configuration
 // actually transmits an affinity key/header upstream without decrypting secrets or building clients.
 func SupportsAffinityRoutingForProvider(provider *store.LLMProvider) bool {
@@ -483,6 +495,8 @@ func buildDriverConfig(
 		}
 	}
 
+	resolvedVision := ResolveSupportsVision(string(providerType), strings.TrimSpace(modelID), &extra)
+
 	cfg := wire.DriverConfig{
 		ProviderType:     providerType,
 		WireAPI:          wireAPI,
@@ -495,6 +509,7 @@ func buildDriverConfig(
 		ThinkingBudget:   extra.ThinkingBudget,
 		NumCtx:           extra.NumCtx,
 		PromptCaching:    promptCachingCopy,
+		SupportsVision:   boolPtr(resolvedVision),
 		ReasoningSummary: strings.TrimSpace(extra.ReasoningSummary),
 		ExtraHeaders:     headersCopy,
 		HTTPClient:       httpClient,
@@ -623,10 +638,15 @@ type driverLLMClient struct {
 var (
 	_ wire.LLMClient       = (*driverLLMClient)(nil)
 	_ wire.AffinityCapable = (*driverLLMClient)(nil)
+	_ wire.VisionCapable   = (*driverLLMClient)(nil)
 )
 
 func (c *driverLLMClient) SupportsAffinityRouting() bool {
 	return c.cfg.SupportsAffinityRouting()
+}
+
+func (c *driverLLMClient) SupportsVision() bool {
+	return c.cfg.SupportsVisionEnabled()
 }
 
 func (c *driverLLMClient) StreamChat(
@@ -653,10 +673,15 @@ type codexLLMClient struct {
 var (
 	_ wire.LLMClient       = (*codexLLMClient)(nil)
 	_ wire.AffinityCapable = (*codexLLMClient)(nil)
+	_ wire.VisionCapable   = (*codexLLMClient)(nil)
 )
 
 func (c *codexLLMClient) SupportsAffinityRouting() bool {
 	return c.baseCfg.SupportsAffinityRouting()
+}
+
+func (c *codexLLMClient) SupportsVision() bool {
+	return c.baseCfg.SupportsVisionEnabled()
 }
 
 func (c *codexLLMClient) StreamChat(

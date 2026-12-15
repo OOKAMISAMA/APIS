@@ -1,14 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, Loader2, X } from "lucide-react";
+import { Link } from "react-router-dom";
+import { AlertCircle, AlertTriangle, Info, Loader2, X } from "lucide-react";
 import { AutoModeBanner } from "@/pages/workbench/components/AutoModeBanner";
 import { ChatComposer } from "@/pages/workbench/components/ChatComposer";
 import { ChatStream } from "@/pages/workbench/components/ChatStream";
 import { ConversationTimeline } from "@/pages/workbench/components/ConversationTimeline";
+import {
+  ImageLightbox,
+  type LightboxImageItem,
+} from "@/pages/workbench/components/ImageLightbox";
 import { MobilePendingBar } from "@/pages/workbench/components/MobilePendingBar";
 import { NodeContextPanel } from "@/pages/workbench/components/NodeContextPanel";
 import { ScrollToBottomButton } from "@/pages/workbench/components/ScrollToBottomButton";
 import { SessionSidebar } from "@/pages/workbench/components/SessionSidebar";
 import { WorkbenchTopBar } from "@/pages/workbench/components/WorkbenchTopBar";
+import type { DraftAttachment } from "@/pages/workbench/types";
 import { useWorkbenchController } from "@/pages/workbench/useWorkbenchController";
 import { useWorkbenchScrollNavigation } from "@/pages/workbench/useWorkbenchScrollNavigation";
 
@@ -27,6 +33,48 @@ export const WorkbenchPage: React.FC = () => {
     null
   );
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [lightboxState, setLightboxState] = useState<{
+    open: boolean;
+    items: LightboxImageItem[];
+    initialIndex: number;
+  }>({ open: false, items: [], initialIndex: 0 });
+
+  const handleOpenLightbox = useCallback(
+    (items: LightboxImageItem[], initialIndex: number) => {
+      if (items.length === 0) return;
+      setLightboxState({ open: true, items, initialIndex });
+    },
+    []
+  );
+
+  const handleCloseLightbox = useCallback(() => {
+    setLightboxState((prev) => ({ ...prev, open: false }));
+  }, []);
+
+  const handlePreviewDraft = useCallback(
+    (draft: DraftAttachment) => {
+      const readyDrafts = ctrl.draftAttachments.filter(
+        (d) => d.status === "ready"
+      );
+      if (readyDrafts.length === 0) return;
+      const idx = Math.max(
+        0,
+        readyDrafts.findIndex((d) => d.localId === draft.localId)
+      );
+      const items: LightboxImageItem[] = readyDrafts.map((d) => ({
+        id: d.attachment?.id || d.localId,
+        src: d.previewUrl || d.attachment?.url || "",
+        downloadUrl: d.attachment?.url || d.previewUrl,
+        filename: d.filename,
+        mimeType: d.mimeType,
+        width: d.width || d.attachment?.width,
+        height: d.height || d.attachment?.height,
+        sizeBytes: d.sizeBytes || d.attachment?.size_bytes,
+      }));
+      handleOpenLightbox(items, idx);
+    },
+    [ctrl.draftAttachments, handleOpenLightbox]
+  );
 
   const nav = useWorkbenchScrollNavigation({
     activeSessionId: ctrl.activeSessionId,
@@ -186,6 +234,48 @@ export const WorkbenchPage: React.FC = () => {
         </div>
       )}
 
+      {/* Non-blocking Workbench Toast */}
+      {ctrl.toast && (
+        <div
+          role="status"
+          data-testid="workbench-toast"
+          className={
+            ctrl.toast.tone === "error"
+              ? "flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
+              : ctrl.toast.tone === "warning"
+                ? "flex items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200"
+                : "flex items-center justify-between gap-2 border-b border-blue-500/35 bg-blue-500/10 px-4 py-2 text-xs text-blue-800 dark:text-blue-200"
+          }
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            {ctrl.toast.tone === "error" ? (
+              <AlertCircle className="h-4 w-4 shrink-0" />
+            ) : ctrl.toast.tone === "warning" ? (
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+            ) : (
+              <Info className="h-4 w-4 shrink-0" />
+            )}
+            <span className="min-w-0 break-words">{ctrl.toast.message}</span>
+            {ctrl.toast.actionLabel && ctrl.toast.actionTo && (
+              <Link
+                to={ctrl.toast.actionTo}
+                className="shrink-0 font-semibold underline underline-offset-2 hover:opacity-80"
+              >
+                {ctrl.toast.actionLabel}
+              </Link>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={ctrl.dismissToast}
+            aria-label="关闭提示"
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded hover:bg-background/30"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Three-Column Main Workspace */}
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {/* Left Column: Historical Sessions (240px desktop / slide-out drawer mobile) */}
@@ -227,6 +317,11 @@ export const WorkbenchPage: React.FC = () => {
                   rollupState={ctrl.activeSession?.rollupState ?? null}
                   reasoningExpandedById={ctrl.reasoningExpandedById}
                   onToggleReasoning={ctrl.toggleReasoningPanel}
+                  localPreviewUrlByAttachmentId={
+                    ctrl.localPreviewUrlByAttachmentId
+                  }
+                  onRemotePreviewLoaded={ctrl.handleRemotePreviewLoaded}
+                  onOpenLightbox={handleOpenLightbox}
                   onSubmitApproval={ctrl.submitApproval}
                   onSubmitBatchL2={ctrl.submitBatchL2}
                   onCancelTask={ctrl.cancelTask}
@@ -266,15 +361,23 @@ export const WorkbenchPage: React.FC = () => {
 
           {/* Bottom Composer / Running Emergency Stop */}
           <ChatComposer
-            disabled={!ctrl.activeSessionId && ctrl.sessions.length === 0}
+            disabled={ctrl.loading}
             isRunning={ctrl.isRunning}
+            isSending={ctrl.isSendingMessage}
             boundNodeCount={ctrl.boundNodes.length}
+            supportsVision={ctrl.supportsVision}
+            activeProviderLabel={
+              ctrl.activeProvider
+                ? `${ctrl.activeProvider.name} (${ctrl.activeProvider.model_id})`
+                : undefined
+            }
+            draftAttachments={ctrl.draftAttachments}
+            onAddFiles={(files) => void ctrl.addDraftFiles(files)}
+            onRemoveDraft={(localId) => void ctrl.removeDraftAttachment(localId)}
+            onRetryDraft={(localId) => ctrl.retryDraftAttachment(localId)}
+            onPreviewDraft={handlePreviewDraft}
             onSend={(content) => {
               nav.notifyUserSentMessage();
-              if (!ctrl.activeSessionId) {
-                void ctrl.createSession().then(() => ctrl.sendMessage(content));
-                return;
-              }
               void ctrl.sendMessage(content);
             }}
             onAbort={() => void ctrl.abortRun()}
@@ -291,6 +394,13 @@ export const WorkbenchPage: React.FC = () => {
           onUpdateNodeContext={ctrl.updateNodeContext}
         />
       </div>
+      {/* Image Lightbox Modal (Portal) */}
+      <ImageLightbox
+        items={lightboxState.items}
+        initialIndex={lightboxState.initialIndex}
+        open={lightboxState.open}
+        onClose={handleCloseLightbox}
+      />
     </section>
   );
 };

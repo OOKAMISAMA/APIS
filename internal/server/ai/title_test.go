@@ -13,6 +13,7 @@ import (
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
+	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -665,6 +666,153 @@ func TestAutoTitle_SilentDegradation(t *testing.T) {
 			}
 			if sess.Title != store.DefaultSessionTitle || sess.TitleSource != store.SessionTitleSourceDefault {
 				t.Fatalf("expected default title preserved on degradation, got (%q, %q)", sess.Title, sess.TitleSource)
+			}
+		})
+	}
+}
+
+type visionTitleTestClient struct {
+	fn func(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error)
+}
+
+func (c *visionTitleTestClient) SupportsVision() bool { return true }
+func (c *visionTitleTestClient) StreamChat(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+	return c.fn(ctx, req, onEvent)
+}
+func (c *visionTitleTestClient) TestConnection(_ context.Context) (*wire.ConnectionTestResult, error) {
+	return &wire.ConnectionTestResult{OK: true}, nil
+}
+
+func TestAutoTitle_ImageOnlyAndMultimodalFirstTurn(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name           string
+		userText       string
+		imageCount     int
+		wantUserPrefix string
+		wantTitle      string
+	}{
+		{
+			name:           "image_only_first_turn",
+			userText:       "",
+			imageCount:     2,
+			wantUserPrefix: "[用户上传了 2 张排障截图]",
+			wantTitle:      "Grafana CPU 飙升排障",
+		},
+		{
+			name:           "image_plus_text_first_turn",
+			userText:       "帮我看看 14:20 内存曲线",
+			imageCount:     1,
+			wantUserPrefix: "[附 1 张图] 帮我看看 14:20 内存曲线",
+			wantTitle:      "内存曲线异常排查",
+		},
+	}
+
+	st, err := store.OpenSQLite(ctx, filepath.Join(t.TempDir(), "title_mm.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	attStore, err := attachments.NewLocalStore(filepath.Join(t.TempDir(), "att"))
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu            sync.Mutex
+				titleReqSeen  *wire.ChatRequest
+				titleEventCh  = make(chan Event, 2)
+			)
+
+			client := &visionTitleTestClient{
+				fn: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+					if req.SystemPrompt == autoTitleSystemPrompt {
+						cp := req
+						mu.Lock()
+						titleReqSeen = &cp
+						mu.Unlock()
+						return &wire.ChatResponse{
+							Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: tc.wantTitle}},
+							StopReason: wire.StopReasonStop,
+						}, nil
+					}
+					return &wire.ChatResponse{
+						Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "从截图可以看到 14:20 web-01 CPU 飙升至 98%，疑似 JVM Full GC。"}},
+						StopReason: wire.StopReasonStop,
+					}, nil
+				},
+			}
+
+			orch, err := NewOrchestrator(OrchestratorConfig{
+				Store:            st,
+				Attachments:      attStore,
+				Dispatcher:       newMockDispatcher(),
+				Guard:            guard.NewDefault(),
+				UnifiedLLMClient: client,
+				AutoTitleTimeout: 5 * time.Second,
+				EventSink: func(ev Event) {
+					if ev.Type == EventSessionTitleUpdated {
+						titleEventCh <- ev
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewOrchestrator: %v", err)
+			}
+
+			sessID := "sess_" + tc.name
+			seedTitleSession(t, st, sessID, store.DefaultSessionTitle, store.SessionTitleSourceDefault)
+
+			attIDs := make([]string, 0, tc.imageCount)
+			for i := 0; i < tc.imageCount; i++ {
+				att, _ := seedDraftAttachment(t, st, attStore, sessID, "att_"+tc.name+"_"+string(rune('a'+i)), "shot.png", 32, 24)
+				attIDs = append(attIDs, att.ID)
+			}
+
+			res, err := orch.RunTurn(ctx, sessID, tc.userText, RunOptions{
+				AttachmentIDs: attIDs,
+			})
+			if err != nil || res.Status != RunStatusCompleted {
+				t.Fatalf("RunTurn failed: res=%+v err=%v", res, err)
+			}
+
+			select {
+			case ev := <-titleEventCh:
+				if ev.Title != tc.wantTitle || ev.TitleSource != store.SessionTitleSourceAuto {
+					t.Fatalf("unexpected title event: %+v", ev)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for auto-title on %s", tc.name)
+			}
+			_ = orch.Close()
+
+			mu.Lock()
+			req := titleReqSeen
+			mu.Unlock()
+			if req == nil {
+				t.Fatalf("expected sidecar title request")
+			}
+
+			// Verify ZERO image blocks or binary payloads in sidecar request, and exact text prefix + assistant hint.
+			var combined strings.Builder
+			for _, m := range req.Messages {
+				for _, b := range m.Blocks {
+					if b.Type == wire.BlockTypeImage || b.ImageBase64 != "" || len(b.ImageData) > 0 {
+						t.Fatalf("auto-title sidecar MUST NOT carry image payload: %+v", b)
+					}
+					combined.WriteString(b.Text)
+				}
+			}
+			gotPrompt := combined.String()
+			if !strings.Contains(gotPrompt, tc.wantUserPrefix) {
+				t.Fatalf("title prompt missing %q: %s", tc.wantUserPrefix, gotPrompt)
+			}
+			if !strings.Contains(gotPrompt, "CPU 飙升至 98%") {
+				t.Fatalf("title prompt missing first assistant visual diagnosis summary: %s", gotPrompt)
 			}
 		})
 	}

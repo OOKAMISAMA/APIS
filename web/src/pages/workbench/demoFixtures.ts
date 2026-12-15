@@ -172,6 +172,9 @@ export function createDemoWorkbenchDataset(): DemoWorkbenchDataset {
       oauth_account_masked: "",
       oauth_status: "disconnected",
       extra_config: {},
+      supports_vision: false,
+      supports_vision_override: null,
+      supports_vision_detected: false,
     },
     {
       id: "llm_gpt4o",
@@ -190,6 +193,9 @@ export function createDemoWorkbenchDataset(): DemoWorkbenchDataset {
       oauth_account_masked: "",
       oauth_status: "disconnected",
       extra_config: {},
+      supports_vision: true,
+      supports_vision_override: null,
+      supports_vision_detected: true,
     },
   ];
 

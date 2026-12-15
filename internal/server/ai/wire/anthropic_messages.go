@@ -67,6 +67,23 @@ func (b *anthTextBlock) anthMarkCacheable(cc *anthCacheControl) bool {
 	return true
 }
 
+type anthImageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
+type anthImageBlock struct {
+	Type         string            `json:"type"`
+	Source       anthImageSource   `json:"source"`
+	CacheControl *anthCacheControl `json:"cache_control,omitempty"`
+}
+
+func (b *anthImageBlock) anthMarkCacheable(cc *anthCacheControl) bool {
+	b.CacheControl = cc
+	return true
+}
+
 type anthThinkingBlock struct {
 	Type      string `json:"type"`
 	Thinking  string `json:"thinking"`
@@ -594,9 +611,10 @@ func anthDefaultThinkingBudget(level ThinkingLevel) int {
 
 func anthBuildMessages(cfg DriverConfig, req ChatRequest, model string) []anthMessage {
 	transformed := TransformMessages(req.Messages, TransformTarget{
-		ProviderType: cfg.ProviderType,
-		WireAPI:      store.WireAPIAnthropicMessages,
-		ModelID:      model,
+		ProviderType:   cfg.ProviderType,
+		WireAPI:        store.WireAPIAnthropicMessages,
+		ModelID:        model,
+		SupportsVision: cfg.transformSupportsVision(),
 	})
 
 	out := make([]anthMessage, 0, len(transformed))
@@ -616,6 +634,24 @@ func anthBuildMessages(cfg DriverConfig, req ChatRequest, model string) []anthMe
 				blocks = append(blocks, &anthTextBlock{
 					Type: "text",
 					Text: b.Text,
+				})
+
+			case BlockTypeImage:
+				b64 := encodeImageBase64(b)
+				if b64 == "" {
+					continue
+				}
+				mediaType := strings.TrimSpace(b.MIMEType)
+				if mediaType == "" {
+					mediaType = "image/png"
+				}
+				blocks = append(blocks, &anthImageBlock{
+					Type: "image",
+					Source: anthImageSource{
+						Type:      "base64",
+						MediaType: mediaType,
+						Data:      b64,
+					},
 				})
 
 			case BlockTypeThinking:
@@ -736,7 +772,7 @@ func anthApplyPromptCaching(payload *anthRequest, cfg DriverConfig) {
 		used++
 	}
 
-	// 3. Last persisted cacheable block (text or tool_result, skipping ephemeral tail blocks)
+	// 3. Last persisted cacheable block (text, image, or tool_result, skipping ephemeral tail blocks)
 	// of the LAST role=="user" message only.
 	if used < maxBP {
 		for i := len(payload.Messages) - 1; i >= 0; i-- {

@@ -331,6 +331,38 @@ type Message struct {
 	CreatedAt     time.Time
 }
 
+// AttachmentKind classifies the media type of a session attachment.
+type AttachmentKind string
+
+const (
+	AttachmentKindImage AttachmentKind = "image"
+)
+
+// SessionAttachment maps to the `session_attachments` table (persisted metadata only;
+// raw image bytes live on disk under the attachment root directory).
+type SessionAttachment struct {
+	ID               string
+	SessionID        string
+	MessageID        *string
+	Kind             AttachmentKind
+	MIMEType         string
+	OriginalFilename string
+	StorageKey       string
+	SizeBytes        int64
+	Width            int
+	Height           int
+	SHA256           string
+	CreatedAt        time.Time
+	BoundAt          *time.Time
+}
+
+// AttachmentQuotaLimits defines optional upper bounds enforced atomically on insert.
+// Zero or negative values disable the respective limit.
+type AttachmentQuotaLimits struct {
+	MaxPerSession int
+	MaxTotalBytes int64
+}
+
 // CommandExecution maps to the `command_executions` table (execution state and audit log).
 type CommandExecution struct {
 	ID              string

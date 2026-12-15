@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   api,
+  formatAttachmentAPIError,
   type ApprovalDecisionRequest,
   type LLMProviderDTO,
+  type MessageAttachment,
   type MessageDTO,
   type NodeDTO,
   type SessionDTO,
@@ -38,11 +40,16 @@ import {
   mergeLoadedSessionTitle,
 } from "@/pages/workbench/sessionTitle";
 import {
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  prepareImageForUpload,
+} from "@/pages/workbench/imageUpload";
+import {
   approvalToToolCard,
   executionToToolCard,
   extractMetrics,
   normalizeWorkbenchMessage,
   type BackendSessionNodeBinding,
+  type DraftAttachment,
   type StepLimitState,
   type TimelineItem,
   type ToolCardItem,
@@ -50,6 +57,16 @@ import {
   type WorkbenchNode,
   type WorkbenchSessionItem,
 } from "@/pages/workbench/types";
+
+export interface WorkbenchToast {
+  id: number;
+  tone: "info" | "warning" | "error";
+  message: string;
+  actionLabel?: string;
+  actionTo?: string;
+}
+
+const PENDING_DRAFT_SESSION_KEY = "__pending__";
 
 const MAX_SESSION_NODES = 10;
 const MAX_FRONTEND_OUTPUT_BYTES = 1024 * 1024; // 1MB cap per UI spec
@@ -112,6 +129,99 @@ export function useWorkbenchController() {
   const [loading, setLoading] = useState(!isDemoMode);
   const [sessionLoading, setSessionLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<WorkbenchToast | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback(
+    (
+      message: string,
+      tone: WorkbenchToast["tone"] = "warning",
+      options?: { actionLabel?: string; actionTo?: string; durationMs?: number }
+    ) => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+      const next: WorkbenchToast = {
+        id: Date.now() + Math.floor(Math.random() * 1000),
+        tone,
+        message,
+        actionLabel: options?.actionLabel,
+        actionTo: options?.actionTo,
+      };
+      setToast(next);
+      toastTimerRef.current = setTimeout(() => {
+        setToast((curr) => (curr?.id === next.id ? null : curr));
+        toastTimerRef.current = null;
+      }, options?.durationMs ?? 5500);
+    },
+    []
+  );
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  }, []);
+
+  // Per-session isolated draft attachment queues & optimistic local blob previews
+  const [draftsBySession, setDraftsBySession] = useState<
+    Record<string, DraftAttachment[]>
+  >({});
+  const draftsBySessionRef = useRef<Record<string, DraftAttachment[]>>({});
+  const [localPreviewUrlByAttachmentId, setLocalPreviewUrlByAttachmentId] =
+    useState<Record<string, string>>({});
+  const localPreviewUrlByAttachmentIdRef = useRef<Record<string, string>>({});
+  const uploadAbortControllersRef = useRef<Map<string, AbortController>>(
+    new Map()
+  );
+  const creatingSessionPromiseRef = useRef<Promise<string | null> | null>(null);
+  const [isSendingMessage, setIsSendingMessage] = useState(false);
+
+  useEffect(() => {
+    draftsBySessionRef.current = draftsBySession;
+  }, [draftsBySession]);
+
+  useEffect(() => {
+    localPreviewUrlByAttachmentIdRef.current = localPreviewUrlByAttachmentId;
+  }, [localPreviewUrlByAttachmentId]);
+
+  const safeRevokeObjectUrl = useCallback((url?: string | null) => {
+    if (!url || !url.startsWith("blob:")) return;
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore revoke errors
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+      for (const controller of uploadAbortControllersRef.current.values()) {
+        controller.abort();
+      }
+      uploadAbortControllersRef.current.clear();
+      const seen = new Set<string>();
+      for (const list of Object.values(draftsBySessionRef.current)) {
+        for (const item of list) {
+          if (item.previewUrl && !seen.has(item.previewUrl)) {
+            seen.add(item.previewUrl);
+            safeRevokeObjectUrl(item.previewUrl);
+          }
+        }
+      }
+      for (const url of Object.values(localPreviewUrlByAttachmentIdRef.current)) {
+        if (url && !seen.has(url)) {
+          seen.add(url);
+          safeRevokeObjectUrl(url);
+        }
+      }
+    };
+  }, [safeRevokeObjectUrl]);
 
   const [allNodes, setAllNodes] = useState<NodeDTO[]>(() =>
     demoRef.current ? demoRef.current.nodes : []
@@ -289,6 +399,31 @@ export function useWorkbenchController() {
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? null,
     [sessions, activeSessionId]
+  );
+
+  const activeProvider = useMemo(() => {
+    const pid = activeSession?.llmProviderId ?? null;
+    return (
+      providers.find((p) => p.id === pid) ??
+      providers.find((p) => p.is_default) ??
+      providers[0] ??
+      null
+    );
+  }, [providers, activeSession?.llmProviderId]);
+
+  const supportsVision = activeProvider
+    ? Boolean(activeProvider.supports_vision)
+    : false;
+
+  const activeDraftKey = activeSessionId ?? PENDING_DRAFT_SESSION_KEY;
+  const activeDraftAttachments = useMemo(
+    () => draftsBySession[activeDraftKey] ?? [],
+    [draftsBySession, activeDraftKey]
+  );
+
+  const sessionHasImageMessages = useMemo(
+    () => messages.some((m) => (m.attachments?.length ?? 0) > 0),
+    [messages]
   );
 
   // Merge live SSE node telemetry into node catalog (isolated in ?demo=1 mode)
@@ -1049,78 +1184,96 @@ export function useWorkbenchController() {
     [activeSessionId, loadSessionDetail]
   );
 
-  const createSession = useCallback(async () => {
-    const defaultProvider =
-      providers.find((p) => p.is_default)?.id ?? providers[0]?.id;
-    const defaultNodeIds = mergedAllNodes
-      .filter((n) => n.status === "online")
-      .slice(0, 1)
-      .map((n) => n.id);
-
-    if (isDemoMode) {
-      const id = `sess_demo_${Date.now()}`;
-      const now = new Date().toISOString();
-      const newSess: WorkbenchSessionItem = {
-        id,
-        title: "新排障会话",
-        llmProviderId: defaultProvider ?? null,
-        autoModeUntil: null,
-        affinityEpoch: 0,
-        affinityKey: `${id}-e0`,
-        supportsAffinityRouting: true,
-        promptFrozen: false,
-        cacheStats: null,
-        contextBudget: {
-          context_window: 128000,
-          high_watermark_tokens: 96000,
-          keep_recent_tokens: 44800,
-          estimated_tokens: 0,
-          usage_ratio: 0,
-          has_rollup: false,
-          auto_rollup_eligible: true,
-        },
-        rollupState: null,
-        createdAt: now,
-        updatedAt: now,
-        pendingApprovalsCount: 0,
-        nodeCount: defaultNodeIds.length,
-      };
-      setSessions((prev) => [newSess, ...prev]);
-      setActiveSessionId(id);
-      const bindings: BackendSessionNodeBinding[] = defaultNodeIds.map(
-        (nid, i) => ({
-          session_id: id,
-          node_id: nid,
-          name: mergedNodesMap[nid]?.name || nid,
-          status: mergedNodesMap[nid]?.status || "online",
-          connect_mode: mergedNodesMap[nid]?.connect_mode || "direct",
-          color_token: NODE_COLOR_TOKENS[i % NODE_COLOR_TOKENS.length],
-          added_at: now,
-        })
-      );
-      setSessionBindings(bindings);
-      setMessages([]);
-      setReasoningExpandedById({});
-      setToolCards([]);
-      setAutoModeUntil(null);
-      setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
-      return;
+  const createSession = useCallback(async (): Promise<string | null> => {
+    if (creatingSessionPromiseRef.current) {
+      return creatingSessionPromiseRef.current;
     }
 
+    const task = (async (): Promise<string | null> => {
+      const defaultProvider =
+        providers.find((p) => p.is_default)?.id ?? providers[0]?.id;
+      const defaultNodeIds = mergedAllNodes
+        .filter((n) => n.status === "online")
+        .slice(0, 1)
+        .map((n) => n.id);
+
+      if (isDemoMode) {
+        const id = `sess_demo_${Date.now()}`;
+        const now = new Date().toISOString();
+        const newSess: WorkbenchSessionItem = {
+          id,
+          title: "新排障会话",
+          llmProviderId: defaultProvider ?? null,
+          autoModeUntil: null,
+          affinityEpoch: 0,
+          affinityKey: `${id}-e0`,
+          supportsAffinityRouting: true,
+          promptFrozen: false,
+          cacheStats: null,
+          contextBudget: {
+            context_window: 128000,
+            high_watermark_tokens: 96000,
+            keep_recent_tokens: 44800,
+            estimated_tokens: 0,
+            usage_ratio: 0,
+            has_rollup: false,
+            auto_rollup_eligible: true,
+          },
+          rollupState: null,
+          createdAt: now,
+          updatedAt: now,
+          pendingApprovalsCount: 0,
+          nodeCount: defaultNodeIds.length,
+        };
+        setSessions((prev) => [newSess, ...prev]);
+        activeSessionIdRef.current = id;
+        setActiveSessionId(id);
+        const bindings: BackendSessionNodeBinding[] = defaultNodeIds.map(
+          (nid, i) => ({
+            session_id: id,
+            node_id: nid,
+            name: mergedNodesMap[nid]?.name || nid,
+            status: mergedNodesMap[nid]?.status || "online",
+            connect_mode: mergedNodesMap[nid]?.connect_mode || "direct",
+            color_token: NODE_COLOR_TOKENS[i % NODE_COLOR_TOKENS.length],
+            added_at: now,
+          })
+        );
+        setSessionBindings(bindings);
+        setMessages([]);
+        setReasoningExpandedById({});
+        setToolCards([]);
+        setAutoModeUntil(null);
+        setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
+        return id;
+      }
+
+      try {
+        const created = await api.sessions.create({
+          title: "新排障会话",
+          llm_provider_id: defaultProvider,
+          node_ids: defaultNodeIds,
+        });
+        const item = normalizeSessionItem(created);
+        setSessions((prev) => [item, ...prev]);
+        activeSessionIdRef.current = item.id;
+        setActiveSessionId(item.id);
+        setReasoningExpandedById({});
+        await loadSessionDetail(item.id, { silent: true });
+        return item.id;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "新建会话失败");
+        return null;
+      }
+    })();
+
+    creatingSessionPromiseRef.current = task;
     try {
-      const created = await api.sessions.create({
-        title: "新排障会话",
-        llm_provider_id: defaultProvider,
-        node_ids: defaultNodeIds,
-      });
-      const item = normalizeSessionItem(created);
-      setSessions((prev) => [item, ...prev]);
-      activeSessionIdRef.current = item.id;
-      setActiveSessionId(item.id);
-      setReasoningExpandedById({});
-      await loadSessionDetail(item.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "新建会话失败");
+      return await task;
+    } finally {
+      if (creatingSessionPromiseRef.current === task) {
+        creatingSessionPromiseRef.current = null;
+      }
     }
   }, [
     isDemoMode,
@@ -1129,6 +1282,13 @@ export function useWorkbenchController() {
     mergedNodesMap,
     providers,
   ]);
+
+  const ensureActiveSession = useCallback(async (): Promise<string | null> => {
+    if (activeSessionIdRef.current) {
+      return activeSessionIdRef.current;
+    }
+    return createSession();
+  }, [createSession]);
 
   const deleteSession = useCallback(
     async (sessionId: string) => {
@@ -1140,6 +1300,21 @@ export function useWorkbenchController() {
           return;
         }
       }
+      const removedDrafts = draftsBySessionRef.current[sessionId] ?? [];
+      for (const draft of removedDrafts) {
+        const controller = uploadAbortControllersRef.current.get(draft.localId);
+        if (controller) {
+          controller.abort();
+          uploadAbortControllersRef.current.delete(draft.localId);
+        }
+        safeRevokeObjectUrl(draft.previewUrl);
+      }
+      setDraftsBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
       setSessions((prev) => {
         const remaining = prev.filter((s) => s.id !== sessionId);
         if (activeSessionId === sessionId) {
@@ -1159,7 +1334,7 @@ export function useWorkbenchController() {
         return remaining;
       });
     },
-    [activeSessionId, isDemoMode, loadSessionDetail]
+    [activeSessionId, isDemoMode, loadSessionDetail, safeRevokeObjectUrl]
   );
 
   const renameSession = useCallback(
@@ -1200,11 +1375,14 @@ export function useWorkbenchController() {
   const setSessionModel = useCallback(
     async (providerId: string) => {
       if (!activeSessionId) return;
+      const targetProvider = providers.find((p) => p.id === providerId) ?? null;
+      const prevProviderId = activeSession?.llmProviderId ?? null;
       setSessions((prev) =>
         prev.map((s) =>
           s.id === activeSessionId ? { ...s, llmProviderId: providerId } : s
         )
       );
+      let succeeded = true;
       if (!isDemoMode) {
         try {
           const updated = await api.sessions.update(activeSessionId, {
@@ -1226,11 +1404,38 @@ export function useWorkbenchController() {
             );
           }
         } catch (err) {
+          succeeded = false;
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === activeSessionId
+                ? { ...s, llmProviderId: prevProviderId }
+                : s
+            )
+          );
           setError(err instanceof Error ? err.message : "切换模型失败");
         }
       }
+      if (
+        succeeded &&
+        targetProvider &&
+        !targetProvider.supports_vision &&
+        sessionHasImageMessages
+      ) {
+        showToast(
+          "已切换为纯文本模型，历史截图将自动降级为文本占位，后续暂不可继续上传新图片。",
+          "info",
+          { durationMs: 6500 }
+        );
+      }
     },
-    [activeSessionId, isDemoMode]
+    [
+      activeSession?.llmProviderId,
+      activeSessionId,
+      isDemoMode,
+      providers,
+      sessionHasImageMessages,
+      showToast,
+    ]
   );
 
   const rotateSessionAffinity = useCallback(async () => {
@@ -1695,19 +1900,411 @@ export function useWorkbenchController() {
   );
 
   // =========================================================================
+  // Multimodal Draft Attachments & Optimistic Preview Handoff
+  // =========================================================================
+
+  const updateDraftItem = useCallback(
+    (
+      sessionKey: string,
+      localId: string,
+      updater: (item: DraftAttachment) => DraftAttachment
+    ) => {
+      setDraftsBySession((prev) => {
+        const list = prev[sessionKey];
+        if (!list) return prev;
+        let changed = false;
+        const nextList = list.map((item) => {
+          if (item.localId !== localId) return item;
+          changed = true;
+          return updater(item);
+        });
+        if (!changed) return prev;
+        return { ...prev, [sessionKey]: nextList };
+      });
+    },
+    []
+  );
+
+  const runDraftUpload = useCallback(
+    async (
+      sessionKey: string,
+      localId: string,
+      rawFile: File,
+      existingPreparedFile?: File
+    ) => {
+      const stillExists = () =>
+        (draftsBySessionRef.current[sessionKey] ?? []).some(
+          (d) => d.localId === localId
+        );
+
+      let uploadFile = existingPreparedFile;
+      let width = 0;
+      let height = 0;
+      let mimeType = rawFile.type || "image/png";
+
+      if (!uploadFile) {
+        updateDraftItem(sessionKey, localId, (item) => ({
+          ...item,
+          status: "preparing",
+          error: undefined,
+        }));
+        try {
+          const prepared = await prepareImageForUpload(rawFile);
+          if (!stillExists()) return;
+          uploadFile = prepared.file;
+          width = prepared.width;
+          height = prepared.height;
+          mimeType = prepared.mimeType;
+          updateDraftItem(sessionKey, localId, (item) => ({
+            ...item,
+            preparedFile: prepared.file,
+            filename: prepared.file.name || item.filename,
+            mimeType: prepared.mimeType,
+            sizeBytes: prepared.sizeBytes,
+            width: prepared.width,
+            height: prepared.height,
+            status: "uploading",
+            error: undefined,
+          }));
+        } catch (err) {
+          if (!stillExists()) return;
+          updateDraftItem(sessionKey, localId, (item) => ({
+            ...item,
+            status: "error",
+            error:
+              err instanceof Error
+                ? err.message
+                : "图片预处理失败，请检查文件格式",
+          }));
+          return;
+        }
+      } else {
+        updateDraftItem(sessionKey, localId, (item) => ({
+          ...item,
+          status: "uploading",
+          error: undefined,
+        }));
+      }
+
+      if (isDemoMode) {
+        const demoAttId = `att_demo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const currentDraft = (draftsBySessionRef.current[sessionKey] ?? []).find(
+          (d) => d.localId === localId
+        );
+        if (!currentDraft) return;
+        const att: MessageAttachment = {
+          id: demoAttId,
+          session_id: sessionKey,
+          mime_type: mimeType,
+          filename: uploadFile.name || currentDraft.filename,
+          size_bytes: uploadFile.size,
+          width: width || currentDraft.width || 1280,
+          height: height || currentDraft.height || 720,
+          url: currentDraft.previewUrl,
+          created_at: new Date().toISOString(),
+        };
+        updateDraftItem(sessionKey, localId, (item) => ({
+          ...item,
+          status: "ready",
+          attachment: att,
+          error: undefined,
+        }));
+        return;
+      }
+
+      const controller = new AbortController();
+      uploadAbortControllersRef.current.set(localId, controller);
+      try {
+        const uploaded = await api.sessions.uploadAttachment(
+          sessionKey,
+          uploadFile,
+          controller.signal
+        );
+        if (!stillExists()) {
+          // User removed while uploading — best-effort server draft cleanup
+          void api.sessions
+            .deleteAttachment(sessionKey, uploaded.id)
+            .catch(() => {});
+          return;
+        }
+        updateDraftItem(sessionKey, localId, (item) => ({
+          ...item,
+          status: "ready",
+          filename: uploaded.filename || item.filename,
+          mimeType: uploaded.mime_type || item.mimeType,
+          sizeBytes: uploaded.size_bytes || item.sizeBytes,
+          width: uploaded.width || item.width,
+          height: uploaded.height || item.height,
+          attachment: uploaded,
+          error: undefined,
+        }));
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (!stillExists()) return;
+        updateDraftItem(sessionKey, localId, (item) => ({
+          ...item,
+          status: "error",
+          error: formatAttachmentAPIError(err, "图片上传失败，请点击重试"),
+        }));
+      } finally {
+        if (uploadAbortControllersRef.current.get(localId) === controller) {
+          uploadAbortControllersRef.current.delete(localId);
+        }
+      }
+    },
+    [isDemoMode, updateDraftItem]
+  );
+
+  const addDraftFiles = useCallback(
+    async (incomingFiles: File[]) => {
+      if (!incomingFiles || incomingFiles.length === 0) return;
+
+      if (!supportsVision) {
+        const modelLabel = activeProvider
+          ? `${activeProvider.name} (${activeProvider.model_id})`
+          : "当前未配置模型";
+        showToast(
+          `当前模型 ${modelLabel} 不支持视觉输入，请切换视觉模型或在设置中手动开启视觉能力。`,
+          "warning",
+          {
+            actionLabel: "前往设置",
+            actionTo: "/settings?tab=llm",
+            durationMs: 6500,
+          }
+        );
+        return;
+      }
+
+      // Ensure a session exists before uploading (seamless blank-workbench Ctrl+V UX)
+      let targetSessionId = activeSessionIdRef.current;
+      if (!targetSessionId) {
+        targetSessionId = await ensureActiveSession();
+        if (!targetSessionId) {
+          showToast("自动创建排障会话失败，请稍后重试", "error");
+          return;
+        }
+      }
+
+      const existing = draftsBySessionRef.current[targetSessionId] ?? [];
+      const remainingSlots = Math.max(
+        0,
+        MAX_ATTACHMENTS_PER_MESSAGE - existing.length
+      );
+      if (remainingSlots === 0) {
+        showToast(
+          `单条消息最多附加 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片，请先移除已有草稿后再添加。`,
+          "warning"
+        );
+        return;
+      }
+
+      const accepted = incomingFiles.slice(0, remainingSlots);
+      if (incomingFiles.length > remainingSlots) {
+        showToast(
+          `单条消息最多附加 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片，已自动取前 ${remainingSlots} 张，其余已忽略。`,
+          "warning"
+        );
+      }
+
+      const newDrafts: DraftAttachment[] = accepted.map((file, idx) => ({
+        localId: `draft-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+        filename: file.name || `screenshot-${idx + 1}.png`,
+        mimeType: file.type || "image/png",
+        sizeBytes: file.size,
+        width: 0,
+        height: 0,
+        status: "preparing",
+      }));
+
+      setDraftsBySession((prev) => ({
+        ...prev,
+        [targetSessionId!]: [...(prev[targetSessionId!] ?? []), ...newDrafts],
+      }));
+
+      // Keep draftsBySessionRef immediately in sync before starting async upload
+      draftsBySessionRef.current = {
+        ...draftsBySessionRef.current,
+        [targetSessionId]: [
+          ...(draftsBySessionRef.current[targetSessionId] ?? []),
+          ...newDrafts,
+        ],
+      };
+
+      // Upload with bounded concurrency (max 2 parallel)
+      const queue = [...newDrafts];
+      const workerCount = Math.min(2, queue.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (queue.length > 0) {
+          const item = queue.shift();
+          if (!item) break;
+          await runDraftUpload(targetSessionId!, item.localId, item.file);
+        }
+      });
+      await Promise.all(workers);
+    },
+    [
+      activeProvider,
+      ensureActiveSession,
+      runDraftUpload,
+      showToast,
+      supportsVision,
+    ]
+  );
+
+  const retryDraftAttachment = useCallback(
+    (localId: string) => {
+      const sessionKey = activeSessionIdRef.current;
+      if (!sessionKey) return;
+      const draft = (draftsBySessionRef.current[sessionKey] ?? []).find(
+        (d) => d.localId === localId
+      );
+      if (!draft) return;
+      void runDraftUpload(
+        sessionKey,
+        draft.localId,
+        draft.file,
+        draft.preparedFile
+      );
+    },
+    [runDraftUpload]
+  );
+
+  const removeDraftAttachment = useCallback(
+    async (localId: string) => {
+      const sessionKey = activeSessionIdRef.current ?? PENDING_DRAFT_SESSION_KEY;
+      const list = draftsBySessionRef.current[sessionKey] ?? [];
+      const target = list.find((d) => d.localId === localId);
+      if (!target) return;
+
+      const controller = uploadAbortControllersRef.current.get(localId);
+      if (controller) {
+        controller.abort();
+        uploadAbortControllersRef.current.delete(localId);
+      }
+
+      setDraftsBySession((prev) => ({
+        ...prev,
+        [sessionKey]: (prev[sessionKey] ?? []).filter(
+          (d) => d.localId !== localId
+        ),
+      }));
+      safeRevokeObjectUrl(target.previewUrl);
+
+      if (
+        !isDemoMode &&
+        target.status === "ready" &&
+        target.attachment?.id &&
+        sessionKey !== PENDING_DRAFT_SESSION_KEY
+      ) {
+        try {
+          await api.sessions.deleteAttachment(sessionKey, target.attachment.id);
+        } catch (err) {
+          // Best effort: ignore if already deleted/not found
+          const msg = formatAttachmentAPIError(err, "");
+          if (msg && !msg.includes("不存在")) {
+            showToast(msg, "warning");
+          }
+        }
+      }
+    },
+    [isDemoMode, safeRevokeObjectUrl, showToast]
+  );
+
+  const handleRemotePreviewLoaded = useCallback(
+    (attachmentId: string) => {
+      const existingUrl = localPreviewUrlByAttachmentIdRef.current[attachmentId];
+      if (!existingUrl) return;
+      setLocalPreviewUrlByAttachmentId((prev) => {
+        if (!(attachmentId in prev)) return prev;
+        const next = { ...prev };
+        delete next[attachmentId];
+        return next;
+      });
+      // Delay revoke slightly to ensure smooth opacity fade has completed
+      setTimeout(() => {
+        safeRevokeObjectUrl(existingUrl);
+      }, 300);
+    },
+    [safeRevokeObjectUrl]
+  );
+
+  // =========================================================================
   // Chat, Approval & Step-Limit Actions
   // =========================================================================
 
   const sendMessage = useCallback(
     async (content: string) => {
       const trimmed = content.trim();
-      if (!trimmed || !activeSessionId) return;
+      let targetSessionId = activeSessionIdRef.current;
+      if (!targetSessionId) {
+        if (!trimmed) return;
+        targetSessionId = await ensureActiveSession();
+        if (!targetSessionId) return;
+      }
 
+      const currentDrafts = draftsBySessionRef.current[targetSessionId] ?? [];
+      const hasUploading = currentDrafts.some(
+        (d) => d.status === "preparing" || d.status === "uploading"
+      );
+      const hasFailed = currentDrafts.some((d) => d.status === "error");
+      if (hasUploading || hasFailed) {
+        showToast(
+          hasUploading
+            ? "请等待图片上传完成后再发送"
+            : "存在上传失败的图片，请重试或移除后再发送",
+          "warning"
+        );
+        return;
+      }
+
+      const readyDrafts = currentDrafts.filter(
+        (d) => d.status === "ready" && Boolean(d.attachment)
+      );
+      if (!trimmed && readyDrafts.length === 0) return;
+
+      if (readyDrafts.length > 0 && !supportsVision) {
+        showToast(
+          "当前模型不支持图片输入，请切换视觉模型或移除待发图片后再发送。",
+          "warning",
+          { actionLabel: "前往设置", actionTo: "/settings?tab=llm" }
+        );
+        return;
+      }
+
+      const readyAttachments = readyDrafts.map((d) => d.attachment!);
+      const attachmentIds = readyAttachments.map((a) => a.id);
+
+      // Transfer local blob preview URLs to message-stream handoff map (zero flicker!)
+      if (readyDrafts.length > 0) {
+        const previewPatch: Record<string, string> = {};
+        for (const d of readyDrafts) {
+          if (d.attachment?.id && d.previewUrl) {
+            previewPatch[d.attachment.id] = d.previewUrl;
+          }
+        }
+        if (Object.keys(previewPatch).length > 0) {
+          setLocalPreviewUrlByAttachmentId((prev) => ({
+            ...prev,
+            ...previewPatch,
+          }));
+        }
+        setDraftsBySession((prev) => ({
+          ...prev,
+          [targetSessionId!]: [],
+        }));
+      }
+
+      const optimisticId = `msg-user-${Date.now()}`;
       const optimisticMsg: MessageDTO = {
-        id: `msg-user-${Date.now()}`,
-        session_id: activeSessionId,
+        id: optimisticId,
+        session_id: targetSessionId,
         role: "user",
         content: trimmed,
+        attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
         created_at: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, optimisticMsg]);
@@ -1717,13 +2314,14 @@ export function useWorkbenchController() {
         clearDemoStreamTimers();
         setIsRunning(true);
         const startedIso = new Date().toISOString();
-        const targetSessionId = activeSessionId;
+        const demoPromptLabel =
+          trimmed || `[${readyAttachments.length} 张排障截图]`;
         const reasoningChunks = [
           "1. 正在读取当前会话已绑定节点的拓扑与指标快照...\n",
           "2. 结合历史排障上下文检查最新命令执行结果与待审批任务...\n",
         ];
         const contentChunks = [
-          `已收到指令「${trimmed}」，正在演练模式下流式输出分析结论：\n\n`,
+          `已收到指令「${demoPromptLabel}」，正在演练模式下流式输出分析结论：\n\n`,
           "- **链路检查**：`app-01 -> gw-01 -> db-01` 中继隧道延迟正常（2.4ms）；\n",
           "- **配置核查**：`pg_hba.conf` 已备份，待执行 L2 平滑重载；\n",
           "- **风险拦截**：L3 危险清理命令已强制锁定，需显式拒绝或取消；\n\n",
@@ -1773,7 +2371,7 @@ export function useWorkbenchController() {
             ...prev,
             normalizeWorkbenchMessage({
               id: `msg-ai-demo-${Date.now()}`,
-              session_id: targetSessionId,
+              session_id: targetSessionId!,
               role: "assistant",
               content: accContent,
               reasoning_content: accReasoning,
@@ -1784,8 +2382,9 @@ export function useWorkbenchController() {
         return;
       }
 
+      setIsSendingMessage(true);
       sseRunStateUpdatedAtRef.current = {
-        sessionId: activeSessionId,
+        sessionId: targetSessionId,
         at: Date.now(),
       };
       setIsRunning(true);
@@ -1796,18 +2395,57 @@ export function useWorkbenchController() {
         createdAt: new Date().toISOString(),
       });
       try {
-        await api.sessions.sendMessage(activeSessionId, { content: trimmed });
+        const res = await api.sessions.sendMessage(targetSessionId, {
+          content: trimmed,
+          ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
+        });
+        if (res?.message_id) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === optimisticId
+                ? {
+                    ...m,
+                    id: res.message_id!,
+                    attachments:
+                      res.attachments && res.attachments.length > 0
+                        ? res.attachments
+                        : m.attachments,
+                  }
+                : m
+            )
+          );
+        }
       } catch (err) {
         sseRunStateUpdatedAtRef.current = {
-          sessionId: activeSessionId,
+          sessionId: targetSessionId,
           at: Date.now(),
         };
         setIsRunning(false);
         resetStreamingDraft(null);
-        setError(err instanceof Error ? err.message : "发送消息失败");
+        // Roll back optimistic message and restore ready drafts so user doesn't lose uploads
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+        if (readyDrafts.length > 0) {
+          setDraftsBySession((prev) => ({
+            ...prev,
+            [targetSessionId!]: [
+              ...readyDrafts,
+              ...(prev[targetSessionId!] ?? []),
+            ],
+          }));
+        }
+        setError(formatAttachmentAPIError(err, "发送消息失败"));
+      } finally {
+        setIsSendingMessage(false);
       }
     },
-    [activeSessionId, clearDemoStreamTimers, isDemoMode, resetStreamingDraft]
+    [
+      clearDemoStreamTimers,
+      ensureActiveSession,
+      isDemoMode,
+      resetStreamingDraft,
+      showToast,
+      supportsVision,
+    ]
   );
 
   const submitApproval = useCallback(
@@ -2077,15 +2715,22 @@ export function useWorkbenchController() {
     sessionLoading,
     error,
     clearError: () => setError(null),
+    toast,
+    dismissToast,
     sseStatus,
     sessions,
     activeSessionId,
     activeSession,
+    activeProvider,
+    supportsVision,
     allNodes: mergedAllNodes,
     boundNodes,
     boundNodeById,
     providers,
     timeline,
+    draftAttachments: activeDraftAttachments,
+    localPreviewUrlByAttachmentId,
+    isSendingMessage,
     reasoningExpandedById,
     toggleReasoningPanel,
     pendingApprovalCards,
@@ -2113,6 +2758,10 @@ export function useWorkbenchController() {
     abortRun,
     emergencyAbort,
     cancelTask,
+    addDraftFiles,
+    retryDraftAttachment,
+    removeDraftAttachment,
+    handleRemotePreviewLoaded,
     sendMessage,
     submitApproval,
     submitBatchL2,

@@ -60,9 +60,33 @@ type LLMProviderResponse struct {
 	APIKeyMasked       string                        `json:"api_key_masked"`
 	OAuthConnected     bool                          `json:"oauth_connected"`
 	OAuthAccountMasked string                        `json:"oauth_account_masked"`
-	OAuthExpiresAt     *time.Time                    `json:"oauth_expires_at,omitempty"`
-	OAuthStatus        oauth.OAuthStatus             `json:"oauth_status"`
-	ExtraConfig        providers.ProviderExtraConfig `json:"extra_config"`
+	OAuthExpiresAt         *time.Time                    `json:"oauth_expires_at,omitempty"`
+	OAuthStatus            oauth.OAuthStatus             `json:"oauth_status"`
+	ExtraConfig            providers.ProviderExtraConfig `json:"extra_config"`
+	SupportsVision         bool                          `json:"supports_vision"`
+	SupportsVisionOverride *bool                         `json:"supports_vision_override"`
+	SupportsVisionDetected bool                          `json:"supports_vision_detected"`
+}
+
+// triStateBool distinguishes an omitted JSON field from explicit null, true, or false.
+type triStateBool struct {
+	Set   bool
+	Value *bool
+}
+
+func (t *triStateBool) UnmarshalJSON(data []byte) error {
+	t.Set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "null" {
+		t.Value = nil
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	t.Value = &v
+	return nil
 }
 
 // CodexOAuthExchangeResponse is the strictly redacted HTTP response for OAuth exchange & refresh.
@@ -104,25 +128,29 @@ type createLLMProviderRequest struct {
 	Temperature     *float64                       `json:"temperature,omitempty"`
 	MaxToolSteps    int                            `json:"max_tool_steps,omitempty"`
 	IsDefault       bool                           `json:"is_default,omitempty"`
-	ExtraConfig     *providers.ProviderExtraConfig `json:"extra_config,omitempty"`
-	ExtraConfigJSON string                         `json:"extra_config_json,omitempty"`
+	ExtraConfig            *providers.ProviderExtraConfig `json:"extra_config,omitempty"`
+	ExtraConfigJSON        string                         `json:"extra_config_json,omitempty"`
+	SupportsVision         triStateBool                   `json:"supports_vision"`
+	SupportsVisionOverride triStateBool                   `json:"supports_vision_override"`
 }
 
 type updateLLMProviderRequest struct {
-	Name            *string                        `json:"name,omitempty"`
-	ProviderType    *store.ProviderType            `json:"provider_type,omitempty"`
-	WireAPI         *store.WireAPI                 `json:"wire_api,omitempty"`
-	AuthType        *store.AuthType                `json:"auth_type,omitempty"`
-	BaseURL         *string                        `json:"base_url,omitempty"`
-	APIKey          *string                        `json:"api_key,omitempty"`
-	ClearAPIKey     bool                           `json:"clear_api_key,omitempty"`
-	PendingOAuthID  *string                        `json:"pending_oauth_id,omitempty"`
-	ModelID         *string                        `json:"model_id,omitempty"`
-	Temperature     *float64                       `json:"temperature,omitempty"`
-	MaxToolSteps    *int                           `json:"max_tool_steps,omitempty"`
-	IsDefault       *bool                          `json:"is_default,omitempty"`
-	ExtraConfig     *providers.ProviderExtraConfig `json:"extra_config,omitempty"`
-	ExtraConfigJSON *string                        `json:"extra_config_json,omitempty"`
+	Name                   *string                        `json:"name,omitempty"`
+	ProviderType           *store.ProviderType            `json:"provider_type,omitempty"`
+	WireAPI                *store.WireAPI                 `json:"wire_api,omitempty"`
+	AuthType               *store.AuthType                `json:"auth_type,omitempty"`
+	BaseURL                *string                        `json:"base_url,omitempty"`
+	APIKey                 *string                        `json:"api_key,omitempty"`
+	ClearAPIKey            bool                           `json:"clear_api_key,omitempty"`
+	PendingOAuthID         *string                        `json:"pending_oauth_id,omitempty"`
+	ModelID                *string                        `json:"model_id,omitempty"`
+	Temperature            *float64                       `json:"temperature,omitempty"`
+	MaxToolSteps           *int                           `json:"max_tool_steps,omitempty"`
+	IsDefault              *bool                          `json:"is_default,omitempty"`
+	ExtraConfig            *providers.ProviderExtraConfig `json:"extra_config,omitempty"`
+	ExtraConfigJSON        *string                        `json:"extra_config_json,omitempty"`
+	SupportsVision         triStateBool                   `json:"supports_vision"`
+	SupportsVisionOverride triStateBool                   `json:"supports_vision_override"`
 }
 
 type testRawLLMProviderRequest struct {
@@ -672,25 +700,35 @@ func (s *Server) toLLMProviderResponse(p *store.LLMProvider) LLMProviderResponse
 	oauthStatus := computeOAuthStatusAt(s.now(), oauthExpiresAt, oauthConnected)
 
 	extraCfg, _ := providers.ParseExtraConfig(cp.ExtraConfigJSON)
+	detectedVision := providers.DetectSupportsVision(string(cp.ProviderType), cp.ModelID)
+	effectiveVision := providers.ResolveSupportsVision(string(cp.ProviderType), cp.ModelID, &extraCfg)
+	var visionOverride *bool
+	if extraCfg.SupportsVision != nil {
+		v := *extraCfg.SupportsVision
+		visionOverride = &v
+	}
 
 	return LLMProviderResponse{
-		ID:                 cp.ID,
-		Name:               cp.Name,
-		ProviderType:       cp.ProviderType,
-		WireAPI:            cp.WireAPI,
-		AuthType:           cp.AuthType,
-		BaseURL:            cp.BaseURL,
-		ModelID:            cp.ModelID,
-		Temperature:        cp.Temperature,
-		MaxToolSteps:       cp.MaxToolSteps,
-		IsDefault:          cp.IsDefault,
-		APIKeySet:          apiKeySet,
-		APIKeyMasked:       masked,
-		OAuthConnected:     oauthConnected,
-		OAuthAccountMasked: oauthAccountMasked,
-		OAuthExpiresAt:     oauthExpiresAt,
-		OAuthStatus:        oauthStatus,
-		ExtraConfig:        extraCfg,
+		ID:                     cp.ID,
+		Name:                   cp.Name,
+		ProviderType:           cp.ProviderType,
+		WireAPI:                cp.WireAPI,
+		AuthType:               cp.AuthType,
+		BaseURL:                cp.BaseURL,
+		ModelID:                cp.ModelID,
+		Temperature:            cp.Temperature,
+		MaxToolSteps:           cp.MaxToolSteps,
+		IsDefault:              cp.IsDefault,
+		APIKeySet:              apiKeySet,
+		APIKeyMasked:           masked,
+		OAuthConnected:         oauthConnected,
+		OAuthAccountMasked:     oauthAccountMasked,
+		OAuthExpiresAt:         oauthExpiresAt,
+		OAuthStatus:            oauthStatus,
+		ExtraConfig:            extraCfg,
+		SupportsVision:         effectiveVision,
+		SupportsVisionOverride: visionOverride,
+		SupportsVisionDetected: detectedVision,
 	}
 }
 
@@ -755,6 +793,29 @@ func encodeExtraConfigInput(cfg *providers.ProviderExtraConfig, rawJSON string) 
 		return "{}", nil
 	}
 	return trimmed, nil
+}
+
+func applyVisionOverrideToExtraConfigJSON(rawJSON string, override, fallback triStateBool) (string, error) {
+	var selected *triStateBool
+	if override.Set {
+		selected = &override
+	} else if fallback.Set {
+		selected = &fallback
+	}
+	if selected == nil {
+		return rawJSON, nil
+	}
+	cfg, err := providers.ParseExtraConfig(rawJSON)
+	if err != nil {
+		return "", err
+	}
+	if selected.Value == nil {
+		cfg.SupportsVision = nil
+	} else {
+		v := *selected.Value
+		cfg.SupportsVision = &v
+	}
+	return encodeExtraConfigInput(&cfg, "")
 }
 
 func (s *Server) handleListLLMProviders(w http.ResponseWriter, r *http.Request) {
@@ -840,6 +901,11 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request)
 	}
 
 	extraConfigJSON, err := encodeExtraConfigInput(req.ExtraConfig, req.ExtraConfigJSON)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(err))
+		return
+	}
+	extraConfigJSON, err = applyVisionOverrideToExtraConfigJSON(extraConfigJSON, req.SupportsVisionOverride, req.SupportsVision)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(err))
 		return
@@ -1089,6 +1155,12 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 			trimmed = "{}"
 		}
 		existing.ExtraConfigJSON = trimmed
+	}
+	if updatedExtra, vErr := applyVisionOverrideToExtraConfigJSON(existing.ExtraConfigJSON, req.SupportsVisionOverride, req.SupportsVision); vErr != nil {
+		writeAPIError(w, http.StatusBadRequest, sanitizeProviderSpecError(vErr))
+		return
+	} else {
+		existing.ExtraConfigJSON = updatedExtra
 	}
 
 	if err := providers.ValidateProviderSpec(existing.ProviderType, existing.WireAPI, existing.AuthType, existing.ExtraConfigJSON); err != nil {

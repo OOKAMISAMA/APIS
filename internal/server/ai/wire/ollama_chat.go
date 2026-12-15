@@ -75,6 +75,7 @@ type ollamaToolFunction struct {
 type ollamaMessage struct {
 	Role       string           `json:"role"`
 	Content    string           `json:"content"`
+	Images     []string         `json:"images,omitempty"`
 	Thinking   string           `json:"thinking,omitempty"`
 	ToolCalls  []ollamaToolCall `json:"tool_calls,omitempty"`
 	ToolName   string           `json:"tool_name,omitempty"`
@@ -587,9 +588,10 @@ func ollamaBuildRequest(cfg DriverConfig, req ChatRequest, model string) ollamaC
 
 func ollamaSerializeMessages(cfg DriverConfig, req ChatRequest, model string) []ollamaMessage {
 	transformed := TransformMessages(req.Messages, TransformTarget{
-		ProviderType: cfg.ProviderType,
-		WireAPI:      store.WireAPIOllamaChat,
-		ModelID:      model,
+		ProviderType:   cfg.ProviderType,
+		WireAPI:        store.WireAPIOllamaChat,
+		ModelID:        model,
+		SupportsVision: cfg.transformSupportsVision(),
 	})
 
 	out := make([]ollamaMessage, 0, len(transformed)+1)
@@ -613,10 +615,25 @@ func ollamaSerializeMessages(cfg DriverConfig, req ChatRequest, model string) []
 
 		case RoleUser:
 			text := ollamaJoinTextBlocks(msg.Blocks, "\n")
-			out = append(out, ollamaMessage{
-				Role:    "user",
-				Content: text,
-			})
+			images := ollamaCollectImageBlocks(msg.Blocks)
+			if n := len(out); n > 0 && out[n-1].Role == "user" {
+				if text != "" {
+					if out[n-1].Content != "" {
+						out[n-1].Content += "\n" + text
+					} else {
+						out[n-1].Content = text
+					}
+				}
+				if len(images) > 0 {
+					out[n-1].Images = append(out[n-1].Images, images...)
+				}
+			} else {
+				out = append(out, ollamaMessage{
+					Role:    "user",
+					Content: text,
+					Images:  images,
+				})
+			}
 
 		case RoleAssistant:
 			var (
@@ -697,6 +714,19 @@ func ollamaJoinTextBlocks(blocks []ContentBlock, sep string) string {
 		}
 	}
 	return strings.Join(parts, sep)
+}
+
+func ollamaCollectImageBlocks(blocks []ContentBlock) []string {
+	var images []string
+	for _, b := range blocks {
+		if b.Type != BlockTypeImage {
+			continue
+		}
+		if b64 := encodeImageBase64(b); b64 != "" {
+			images = append(images, b64)
+		}
+	}
+	return images
 }
 
 // ollamaArgsToJSONObject converts a ContentBlock.Arguments string into a canonical

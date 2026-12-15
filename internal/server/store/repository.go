@@ -10,6 +10,7 @@ type Store interface {
 	Nodes() NodeRepository
 	Sessions() SessionRepository
 	Messages() MessageRepository
+	Attachments() AttachmentRepository
 	CommandExecutions() CommandExecutionRepository
 	LLMProviders() LLMProviderRepository
 	Settings() SettingRepository
@@ -53,6 +54,22 @@ type MessageRepository interface {
 	GetByID(ctx context.Context, id string) (*Message, error)
 	ListBySession(ctx context.Context, sessionID string) ([]*Message, error)
 	DeleteBySession(ctx context.Context, sessionID string) error
+}
+
+// AttachmentRepository manages session attachment metadata and atomic message bindings.
+type AttachmentRepository interface {
+	Create(ctx context.Context, att *SessionAttachment) error
+	CreateWithQuota(ctx context.Context, att *SessionAttachment, limits AttachmentQuotaLimits) error
+	GetByID(ctx context.Context, id string) (*SessionAttachment, error)
+	ListBySession(ctx context.Context, sessionID string) ([]*SessionAttachment, error)
+	ListByIDs(ctx context.Context, sessionID string, ids []string) ([]*SessionAttachment, error)
+	CreateMessageWithAttachments(ctx context.Context, msg *Message, attachmentIDs []string, boundAt time.Time) ([]*SessionAttachment, error)
+	DeleteDraft(ctx context.Context, sessionID, id string) (*SessionAttachment, error)
+	DeleteDraftByID(ctx context.Context, id string) (bool, error)
+	ListExpiredDrafts(ctx context.Context, cutoff time.Time, limit int) ([]*SessionAttachment, error)
+	DeleteByIDs(ctx context.Context, ids []string) (int64, error)
+	SessionStats(ctx context.Context, sessionID string) (count int, totalBytes int64, err error)
+	GlobalTotalBytes(ctx context.Context) (int64, error)
 }
 
 // CommandExecutionRepository manages command state transitions and audit queries.

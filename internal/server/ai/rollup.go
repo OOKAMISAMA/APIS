@@ -18,6 +18,19 @@ const (
 	// MinRollupContextWindow is the minimum model context window eligible for automatic Rollup.
 	MinRollupContextWindow = 8192
 
+	// DefaultRollupImageMaxBytes triggers proactive image-offload Rollup when the
+	// total raw byte size of active unarchived images exceeds 16 MiB (provided at
+	// least 1 image resides in the archivable prefix before the protected tail).
+	DefaultRollupImageMaxBytes int64 = 16 * 1024 * 1024
+
+	// DefaultRollupImageMaxCount triggers proactive image-offload Rollup when the
+	// number of active unarchived images exceeds 12 (with the same archivable guard).
+	DefaultRollupImageMaxCount = 12
+
+	// DefaultRollupImageKeepRecentTurns protects the most recent user turns during
+	// proactive image-driven Rollup so immediate follow-up turns retain image context.
+	DefaultRollupImageKeepRecentTurns = 2
+
 	rollupMinArchivedMessages = 2
 	rollupToolResultMaxChars  = 2000
 	rollupSummaryMaxTokens    = 3072
@@ -104,17 +117,50 @@ func EstimateTextTokens(text string) int {
 	return int(math.Ceil(est))
 }
 
+// EstimateImageTokens conservatively estimates the input token cost of a single
+// image using a deterministic tile model (mirroring OpenAI/Anthropic high-watermark
+// tiling), clamped to [256, 2048] with a 1024-token fallback for invalid dimensions.
+func EstimateImageTokens(width, height int) int {
+	const (
+		minImageTokens = 256
+		maxImageTokens = 2048
+		baseTokens     = 85
+		tileSize       = 512
+		tokensPerTile  = 170
+	)
+	if width <= 0 || height <= 0 {
+		return 1024
+	}
+	w, h := float64(width), float64(height)
+	if maxSide := math.Max(w, h); maxSide > 2048 {
+		scale := 2048.0 / maxSide
+		w *= scale
+		h *= scale
+	}
+	if minSide := math.Min(w, h); minSide > 768 {
+		scale := 768.0 / minSide
+		w *= scale
+		h *= scale
+	}
+	tilesX := int(math.Ceil(w / tileSize))
+	tilesY := int(math.Ceil(h / tileSize))
+	est := baseTokens + tilesX*tilesY*tokensPerTile
+	if est < minImageTokens {
+		return minImageTokens
+	}
+	if est > maxImageTokens {
+		return maxImageTokens
+	}
+	return est
+}
+
 // EstimateStoreMessageTokens estimates the token footprint of a persisted store.Message.
 func EstimateStoreMessageTokens(m *store.Message) int {
 	if m == nil {
 		return 0
 	}
-	var msg wire.UnifiedMessage
-	if reconstructed, ok := reconstructUnifiedMessageFromBlocks(m); ok {
-		msg = reconstructed
-	} else if legacy, ok := reconstructLegacyMessage(m); ok {
-		msg = legacy
-	} else {
+	msg, ok := parseStoredMessageBlocks(m)
+	if !ok {
 		return 4 + EstimateTextTokens(m.Content)
 	}
 	return EstimateUnifiedMessageTokens(msg)
@@ -133,6 +179,8 @@ func EstimateUnifiedMessageTokens(msg wire.UnifiedMessage) int {
 			tokens += 8 + EstimateTextTokens(blk.ToolName) + EstimateTextTokens(blk.Arguments)
 		case wire.BlockTypeToolResult:
 			tokens += 6 + EstimateTextTokens(blk.ToolName) + EstimateTextTokens(blk.ToolResultText)
+		case wire.BlockTypeImage:
+			tokens += EstimateImageTokens(blk.Width, blk.Height)
 		}
 	}
 	return tokens
@@ -393,9 +441,176 @@ func selectSafeRollupCut(activeMessages []*store.Message, keepRecentTokens int) 
 	return 0, ErrNoSafeRollupCut
 }
 
+func computeSafeCutPredicate(activeMessages []*store.Message) func(int) bool {
+	n := len(activeMessages)
+	callDefinedAt := make(map[string]int)
+	lastAsstBefore := make([]int, n)
+	lastAsst := -1
+	for i, m := range activeMessages {
+		lastAsstBefore[i] = lastAsst
+		if m == nil {
+			continue
+		}
+		if m.Role == store.RoleAssistant {
+			lastAsst = i
+			for _, id := range extractStoreMessageToolCallIDs(m) {
+				if _, exists := callDefinedAt[id]; !exists {
+					callDefinedAt[id] = i
+				}
+			}
+		}
+	}
+
+	minOwnerInSuffix := make([]int, n+1)
+	minOwnerInSuffix[n] = n
+	for i := n - 1; i >= 0; i-- {
+		minOwner := minOwnerInSuffix[i+1]
+		m := activeMessages[i]
+		if m != nil && m.Role == store.RoleTool {
+			owner := -1
+			for _, id := range extractStoreMessageToolResultCallIDs(m) {
+				if defIdx, ok := callDefinedAt[id]; ok {
+					if owner == -1 || defIdx < owner {
+						owner = defIdx
+					}
+				}
+			}
+			if owner == -1 {
+				owner = lastAsstBefore[i]
+			}
+			if owner < minOwner {
+				minOwner = owner
+			}
+		}
+		minOwnerInSuffix[i] = minOwner
+	}
+
+	nonNilPrefix := make([]int, n+1)
+	for i := 0; i < n; i++ {
+		nonNilPrefix[i+1] = nonNilPrefix[i]
+		if activeMessages[i] != nil {
+			nonNilPrefix[i+1]++
+		}
+	}
+
+	return func(i int) bool {
+		if i < rollupMinArchivedMessages || i >= n {
+			return false
+		}
+		if nonNilPrefix[i] < rollupMinArchivedMessages {
+			return false
+		}
+		m := activeMessages[i]
+		if m == nil {
+			return false
+		}
+		if m.Role != store.RoleUser && m.Role != store.RoleAssistant {
+			return false
+		}
+		return minOwnerInSuffix[i] >= i
+	}
+}
+
+// countActiveWindowImages counts BlockTypeImage blocks and sums their raw SizeBytes
+// across msgs without touching disk.
+func countActiveWindowImages(msgs []*store.Message) (count int, totalBytes int64) {
+	for _, m := range msgs {
+		if m == nil || strings.TrimSpace(m.BlocksJSON) == "" {
+			continue
+		}
+		u, ok := reconstructUnifiedMessageFromBlocks(m)
+		if !ok {
+			continue
+		}
+		for _, blk := range u.Blocks {
+			if blk.Type == wire.BlockTypeImage {
+				count++
+				if blk.SizeBytes > 0 {
+					totalBytes += blk.SizeBytes
+				}
+			}
+		}
+	}
+	return count, totalBytes
+}
+
+// selectSafeImageRollupCut selects a tool-group-safe archive boundary protecting
+// the most recent keepRecentTurns user turns. It guarantees the archived prefix
+// has >= rollupMinArchivedMessages and preserves atomic tool-call groups.
+func selectSafeImageRollupCut(activeMessages []*store.Message, keepRecentTurns int) (int, error) {
+	n := len(activeMessages)
+	if n < rollupMinArchivedMessages+1 {
+		return 0, ErrNoSafeRollupCut
+	}
+	if keepRecentTurns <= 0 {
+		keepRecentTurns = DefaultRollupImageKeepRecentTurns
+	}
+
+	tailStart := -1
+	userTurnsSeen := 0
+	for i := n - 1; i >= 0; i-- {
+		if activeMessages[i] != nil && activeMessages[i].Role == store.RoleUser {
+			userTurnsSeen++
+			if userTurnsSeen == keepRecentTurns {
+				tailStart = i
+				break
+			}
+		}
+	}
+	if tailStart < rollupMinArchivedMessages {
+		return 0, ErrNoSafeRollupCut
+	}
+
+	isSafeCut := computeSafeCutPredicate(activeMessages)
+	for i := tailStart; i >= rollupMinArchivedMessages; i-- {
+		if isSafeCut(i) {
+			return i, nil
+		}
+	}
+	return 0, ErrNoSafeRollupCut
+}
+
+// hasArchivableImagesInRange reports whether the archivable prefix (before the
+// protected keepRecentTurns tail) contains at least 1 image block.
+func hasArchivableImagesInRange(activeMessages []*store.Message, keepRecentTurns int) (bool, int) {
+	cutIdx, err := selectSafeImageRollupCut(activeMessages, keepRecentTurns)
+	if err != nil {
+		return false, 0
+	}
+	archivedImgs, _ := countActiveWindowImages(activeMessages[:cutIdx])
+	if archivedImgs <= 0 {
+		return false, 0
+	}
+	return true, cutIdx
+}
+
+// shouldTriggerImageRollup checks the active-window image count/byte guardrails
+// (> 16 MiB raw bytes or > 12 images) AND enforces the anti-loop invariant:
+// at least 1 image must live in the archivable prefix before the protected tail.
+func shouldTriggerImageRollup(activeHistory []*store.Message, keepRecentTurns int) (trigger bool, cutIdx int, imgCount int, imgBytes int64) {
+	imgCount, imgBytes = countActiveWindowImages(activeHistory)
+	if imgBytes <= DefaultRollupImageMaxBytes && imgCount <= DefaultRollupImageMaxCount {
+		return false, 0, imgCount, imgBytes
+	}
+	hasArchivable, cut := hasArchivableImagesInRange(activeHistory, keepRecentTurns)
+	if !hasArchivable {
+		return false, 0, imgCount, imgBytes
+	}
+	return true, cut, imgCount, imgBytes
+}
+
+func formatRollupImagePlaceholder(blk wire.ContentBlock) string {
+	fn := strings.TrimSpace(blk.Filename)
+	if fn != "" {
+		return fmt.Sprintf("[用户上传图片: %s, %dx%d]", fn, blk.Width, blk.Height)
+	}
+	return fmt.Sprintf("[用户上传图片: %dx%d]", blk.Width, blk.Height)
+}
+
 // buildRollupSummarizationInput formats the optional previous summary plus the archived
-// message slice into a compact transcript: thinking blocks are stripped and every
-// tool_result payload is pre-truncated to <= rollupToolResultMaxChars (2000) runes.
+// message slice into a compact transcript: thinking blocks are stripped, BlockTypeImage
+// blocks are deterministically offloaded to text metadata placeholders (zero raw images
+// are ever sent to the summarizer), and tool_result payloads are pre-truncated.
 func buildRollupSummarizationInput(prevSummary string, toArchive []*store.Message) string {
 	var b strings.Builder
 
@@ -410,12 +625,8 @@ func buildRollupSummarizationInput(prevSummary string, toArchive []*store.Messag
 		if m == nil {
 			continue
 		}
-		var msg wire.UnifiedMessage
-		if u, ok := reconstructUnifiedMessageFromBlocks(m); ok {
-			msg = u
-		} else if leg, ok := reconstructLegacyMessage(m); ok {
-			msg = leg
-		} else {
+		msg, ok := parseStoredMessageBlocks(m)
+		if !ok {
 			continue
 		}
 
@@ -429,6 +640,8 @@ func buildRollupSummarizationInput(prevSummary string, toArchive []*store.Messag
 				if t := strings.TrimSpace(blk.Text); t != "" {
 					parts = append(parts, t)
 				}
+			case wire.BlockTypeImage:
+				parts = append(parts, formatRollupImagePlaceholder(blk))
 			case wire.BlockTypeToolCall:
 				parts = append(parts, fmt.Sprintf("[TOOL_CALL id=%s name=%s args=%s]",
 					blk.ToolCallID, blk.ToolName, truncateRollupText(blk.Arguments, rollupToolResultMaxChars)))
@@ -511,6 +724,27 @@ func (o *Orchestrator) CompactSession(ctx context.Context, sessionID string, opt
 	return o.executeRollup(runCtx, sessionID, resolved, keepTarget, true, opt.EventSink)
 }
 
+func (o *Orchestrator) hasArchivableImagesForRollup(
+	ctx context.Context,
+	sessionID string,
+	keepRecentTurns int,
+) (bool, error) {
+	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	history, err := o.store.Messages().ListBySession(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	activeHistory, anchorActive, _ := sliceActiveHistory(history, sess.RollupAnchorMessageID)
+	if !anchorActive {
+		activeHistory = skipLeadingSystemMessages(activeHistory)
+	}
+	ok, _ := hasArchivableImagesInRange(activeHistory, keepRecentTurns)
+	return ok, nil
+}
+
 func (o *Orchestrator) maybeProactiveRollup(
 	runCtx context.Context,
 	sessionID string,
@@ -538,21 +772,32 @@ func (o *Orchestrator) maybeProactiveRollup(
 	}
 	stats := store.ParseSessionCacheStats(sess.CacheStatsJSON)
 	estimated := EstimateHybridContextTokens(sess.SystemPromptSnapshot, sess, activeHistory, anchorActive, stats)
-	if estimated < highWatermark {
+
+	if estimated >= highWatermark {
+		if o.logger != nil {
+			o.logger.Info("proactive rollup triggered at high watermark",
+				slog.String("session_id", sessionID),
+				slog.Int("estimated_tokens", estimated),
+				slog.Int("high_watermark", highWatermark),
+				slog.Int("keep_recent_tokens", keepRecent),
+				slog.Int("context_window", ctxWindow),
+			)
+		}
+		_, err = o.executeRollup(runCtx, sessionID, resolved, keepRecent, false, sink)
+	} else if triggerImg, _, imgCount, imgBytes := shouldTriggerImageRollup(activeHistory, DefaultRollupImageKeepRecentTurns); triggerImg {
+		if o.logger != nil {
+			o.logger.Info("proactive image-offload rollup triggered",
+				slog.String("session_id", sessionID),
+				slog.Int("active_image_count", imgCount),
+				slog.Int64("active_image_bytes", imgBytes),
+				slog.Int("keep_recent_turns", DefaultRollupImageKeepRecentTurns),
+			)
+		}
+		_, err = o.executeImageRollup(runCtx, sessionID, resolved, DefaultRollupImageKeepRecentTurns, sink)
+	} else {
 		return false, nil
 	}
 
-	if o.logger != nil {
-		o.logger.Info("proactive rollup triggered at high watermark",
-			slog.String("session_id", sessionID),
-			slog.Int("estimated_tokens", estimated),
-			slog.Int("high_watermark", highWatermark),
-			slog.Int("keep_recent_tokens", keepRecent),
-			slog.Int("context_window", ctxWindow),
-		)
-	}
-
-	_, err = o.executeRollup(runCtx, sessionID, resolved, keepRecent, false, sink)
 	if err != nil {
 		if errors.Is(err, ErrNoSafeRollupCut) || errors.Is(err, ErrRollupNotEligible) {
 			if o.logger != nil {
@@ -586,6 +831,51 @@ func (o *Orchestrator) executeRollup(
 	allowRelaxedKeep bool,
 	sink func(Event),
 ) (*RollupResult, error) {
+	return o.executeRollupWithCutSelector(ctx, sessionID, resolved, sink, func(activeHistory []*store.Message) (int, error) {
+		cutIdx, err := selectSafeRollupCut(activeHistory, keepRecentTokens)
+		if errors.Is(err, ErrNoSafeRollupCut) && allowRelaxedKeep && len(activeHistory) >= rollupMinArchivedMessages+1 {
+			activeMsgTokens := 0
+			for _, m := range activeHistory {
+				activeMsgTokens += EstimateStoreMessageTokens(m)
+			}
+			if relaxed := activeMsgTokens / 2; relaxed < keepRecentTokens {
+				cutIdx, err = selectSafeRollupCut(activeHistory, relaxed)
+			}
+			if errors.Is(err, ErrNoSafeRollupCut) {
+				cutIdx, err = selectSafeRollupCut(activeHistory, 0)
+			}
+		}
+		return cutIdx, err
+	})
+}
+
+func (o *Orchestrator) executeImageRollup(
+	ctx context.Context,
+	sessionID string,
+	resolved resolvedLLM,
+	keepRecentTurns int,
+	sink func(Event),
+) (*RollupResult, error) {
+	return o.executeRollupWithCutSelector(ctx, sessionID, resolved, sink, func(activeHistory []*store.Message) (int, error) {
+		cutIdx, err := selectSafeImageRollupCut(activeHistory, keepRecentTurns)
+		if err != nil {
+			return 0, err
+		}
+		archivedImgs, _ := countActiveWindowImages(activeHistory[:cutIdx])
+		if archivedImgs <= 0 {
+			return 0, ErrNoSafeRollupCut
+		}
+		return cutIdx, nil
+	})
+}
+
+func (o *Orchestrator) executeRollupWithCutSelector(
+	ctx context.Context,
+	sessionID string,
+	resolved resolvedLLM,
+	sink func(Event),
+	selectCut func(activeHistory []*store.Message) (int, error),
+) (*RollupResult, error) {
 	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -613,19 +903,7 @@ func (o *Orchestrator) executeRollup(
 	stats := store.ParseSessionCacheStats(sess.CacheStatsJSON)
 	beforeTokens := EstimateHybridContextTokens(sess.SystemPromptSnapshot, sess, activeHistory, anchorActive, stats)
 
-	cutIdx, err := selectSafeRollupCut(activeHistory, keepRecentTokens)
-	if errors.Is(err, ErrNoSafeRollupCut) && allowRelaxedKeep && len(activeHistory) >= rollupMinArchivedMessages+1 {
-		activeMsgTokens := 0
-		for _, m := range activeHistory {
-			activeMsgTokens += EstimateStoreMessageTokens(m)
-		}
-		if relaxed := activeMsgTokens / 2; relaxed < keepRecentTokens {
-			cutIdx, err = selectSafeRollupCut(activeHistory, relaxed)
-		}
-		if errors.Is(err, ErrNoSafeRollupCut) {
-			cutIdx, err = selectSafeRollupCut(activeHistory, 0)
-		}
-	}
+	cutIdx, err := selectCut(activeHistory)
 	if err != nil {
 		return nil, err
 	}

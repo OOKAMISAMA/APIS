@@ -9,6 +9,15 @@ import type {
   WireAPI,
 } from "@/lib/api";
 import { SEMANTIC_STYLES, type SemanticTone } from "@/lib/semantics";
+export {
+  detectModelSupportsVision,
+  resolveEffectiveVisionStatus,
+  serializeVisionOverrideForProviderPayload,
+  VISION_OVERRIDE_OPTIONS,
+  visionModeToOverride,
+  visionOverrideToMode,
+  type VisionOverrideMode,
+} from "./visionConfig";
 
 export const OLLAMA_CLOUD_BASE_URL = "https://ollama.com";
 export const OLLAMA_SELF_HOSTED_BASE_URL = "http://127.0.0.1:11434";
@@ -326,10 +335,10 @@ export const FALLBACK_PRESET_CATALOG: ProviderCatalogDTO = {
       allowed_auth_types: ["api_key", "none"],
       default_model_id: "gpt-4o",
       recommended_models: [
-        { id: "gpt-4o", label: "gpt-4o" },
-        { id: "gpt-5.4", label: "gpt-5.4" },
-        { id: "gpt-4.1", label: "gpt-4.1" },
-        { id: "o4-mini", label: "o4-mini" },
+        { id: "gpt-4o", label: "gpt-4o", supports_vision: true },
+        { id: "gpt-5.4", label: "gpt-5.4", supports_vision: true },
+        { id: "gpt-4.1", label: "gpt-4.1", supports_vision: true },
+        { id: "o4-mini", label: "o4-mini", supports_vision: true },
       ],
       default_temperature: 0.1,
       default_max_tool_steps: 15,
@@ -348,9 +357,9 @@ export const FALLBACK_PRESET_CATALOG: ProviderCatalogDTO = {
       allowed_auth_types: ["api_key"],
       default_model_id: "claude-sonnet-4-6",
       recommended_models: [
-        { id: "claude-sonnet-4-6", label: "claude-sonnet-4-6" },
-        { id: "claude-opus-4-6", label: "claude-opus-4-6" },
-        { id: "claude-3-7-sonnet-latest", label: "claude-3-7-sonnet-latest" },
+        { id: "claude-sonnet-4-6", label: "claude-sonnet-4-6", supports_vision: true },
+        { id: "claude-opus-4-6", label: "claude-opus-4-6", supports_vision: true },
+        { id: "claude-3-7-sonnet-latest", label: "claude-3-7-sonnet-latest", supports_vision: true },
       ],
       default_temperature: 0.1,
       default_max_tool_steps: 15,
@@ -372,9 +381,9 @@ export const FALLBACK_PRESET_CATALOG: ProviderCatalogDTO = {
       allowed_auth_types: ["api_key"],
       default_model_id: "gemini-2.5-pro",
       recommended_models: [
-        { id: "gemini-2.5-pro", label: "gemini-2.5-pro" },
-        { id: "gemini-3-flash-preview", label: "gemini-3-flash-preview" },
-        { id: "gemini-2.5-flash", label: "gemini-2.5-flash" },
+        { id: "gemini-2.5-pro", label: "gemini-2.5-pro", supports_vision: true },
+        { id: "gemini-3-flash-preview", label: "gemini-3-flash-preview", supports_vision: true },
+        { id: "gemini-2.5-flash", label: "gemini-2.5-flash", supports_vision: true },
       ],
       default_temperature: 0.1,
       default_max_tool_steps: 15,
@@ -393,8 +402,8 @@ export const FALLBACK_PRESET_CATALOG: ProviderCatalogDTO = {
       allowed_auth_types: ["api_key"],
       default_model_id: "deepseek-chat",
       recommended_models: [
-        { id: "deepseek-chat", label: "deepseek-chat" },
-        { id: "deepseek-reasoner", label: "deepseek-reasoner" },
+        { id: "deepseek-chat", label: "deepseek-chat", supports_vision: false },
+        { id: "deepseek-reasoner", label: "deepseek-reasoner", supports_vision: false },
       ],
       default_temperature: 0.1,
       default_max_tool_steps: 15,
@@ -418,12 +427,12 @@ export const FALLBACK_PRESET_CATALOG: ProviderCatalogDTO = {
       allowed_auth_types: ["api_key"],
       default_model_id: "deepseek-v4.1-flash",
       recommended_models: [
-        { id: "deepseek-v4.1-flash", label: "deepseek-v4.1-flash" },
-        { id: "qwen3.5-plus", label: "qwen3.5-plus" },
-        { id: "qwen3.6-plus", label: "qwen3.6-plus" },
-        { id: "claude-sonnet-4-6", label: "claude-sonnet-4-6" },
-        { id: "gpt-5.4", label: "gpt-5.4" },
-        { id: "gemini-2.5-pro", label: "gemini-2.5-pro" },
+        { id: "deepseek-v4.1-flash", label: "deepseek-v4.1-flash", supports_vision: false },
+        { id: "qwen3.5-plus", label: "qwen3.5-plus", supports_vision: false },
+        { id: "qwen3.6-plus", label: "qwen3.6-plus", supports_vision: false },
+        { id: "claude-sonnet-4-6", label: "claude-sonnet-4-6", supports_vision: true },
+        { id: "gpt-5.4", label: "gpt-5.4", supports_vision: true },
+        { id: "gemini-2.5-pro", label: "gemini-2.5-pro", supports_vision: true },
       ],
       default_temperature: 0.1,
       default_max_tool_steps: 15,
@@ -442,9 +451,9 @@ export const FALLBACK_PRESET_CATALOG: ProviderCatalogDTO = {
       allowed_auth_types: ["api_key", "none"],
       default_model_id: "qwen3-coder",
       recommended_models: [
-        { id: "qwen3-coder", label: "qwen3-coder" },
-        { id: "deepseek-r1", label: "deepseek-r1" },
-        { id: "llama3.3", label: "llama3.3" },
+        { id: "qwen3-coder", label: "qwen3-coder", supports_vision: false },
+        { id: "deepseek-r1", label: "deepseek-r1", supports_vision: false },
+        { id: "llama3.3", label: "llama3.3", supports_vision: false },
       ],
       default_temperature: 0.1,
       default_max_tool_steps: 15,
@@ -465,9 +474,9 @@ export const FALLBACK_PRESET_CATALOG: ProviderCatalogDTO = {
       allowed_auth_types: ["oauth_codex"],
       default_model_id: "gpt-5.4",
       recommended_models: [
-        { id: "gpt-5.4", label: "gpt-5.4" },
-        { id: "gpt-5.3-codex", label: "gpt-5.3-codex" },
-        { id: "gpt-6-sol", label: "gpt-6-sol" },
+        { id: "gpt-5.4", label: "gpt-5.4", supports_vision: true },
+        { id: "gpt-5.3-codex", label: "gpt-5.3-codex", supports_vision: true },
+        { id: "gpt-6-sol", label: "gpt-6-sol", supports_vision: true },
       ],
       default_temperature: 0.1,
       default_max_tool_steps: 15,

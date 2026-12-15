@@ -17,6 +17,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
+	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
@@ -24,11 +25,13 @@ import (
 type affinityMockClient struct {
 	mu       sync.Mutex
 	affinity bool
+	vision   bool
 	handler  func(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error)
 	reqs     []wire.ChatRequest
 }
 
 func (m *affinityMockClient) SupportsAffinityRouting() bool { return m.affinity }
+func (m *affinityMockClient) SupportsVision() bool          { return m.vision }
 
 func (m *affinityMockClient) StreamChat(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error) {
 	m.mu.Lock()
@@ -877,4 +880,293 @@ func TestRollupRefreshesStaticSnapshotAndBumpsAffinityEpoch(t *testing.T) {
 
 	t.Run("affinity_capable_channel", func(t *testing.T) { runCase(t, "affinity", true) })
 	t.Run("direct_no_affinity_channel", func(t *testing.T) { runCase(t, "direct", false) })
+}
+
+func TestEstimateImageTokens_ResolutionsAndHybridContext(t *testing.T) {
+	// Invalid / non-positive dimensions fall back conservatively to 1024.
+	for _, tc := range [][2]int{{0, 0}, {-100, 500}, {500, 0}, {-1, -1}} {
+		if got := EstimateImageTokens(tc[0], tc[1]); got != 1024 {
+			t.Fatalf("EstimateImageTokens(%d,%d) = %d, want 1024", tc[0], tc[1], got)
+		}
+	}
+
+	// Verify expected tile calculations & bounds across common screenshot resolutions.
+	cases := []struct {
+		name string
+		w, h int
+		want int
+	}{
+		{"small_dialog_400x300", 400, 300, 256},
+		{"hd_720p_1280x720", 1280, 720, 1105},
+		{"fhd_1080p_1920x1080", 1920, 1080, 1105},
+		{"uhd_4k_3840x2160", 3840, 2160, 1105},
+		{"tall_terminal_1080x4000", 1080, 4000, 1445},
+		{"extreme_panorama_8000x800", 8000, 800, 765},
+		{"square_2048x2048", 2048, 2048, 765},
+	}
+	for _, tc := range cases {
+		got := EstimateImageTokens(tc.w, tc.h)
+		if got < 256 || got > 2048 {
+			t.Fatalf("%s (%dx%d): EstimateImageTokens = %d outside [256, 2048]", tc.name, tc.w, tc.h, got)
+		}
+		if got != tc.want {
+			t.Fatalf("%s (%dx%d): EstimateImageTokens = %d, want %d", tc.name, tc.w, tc.h, got, tc.want)
+		}
+	}
+
+	// Monotonicity on increasing square / landscape dimensions within standard range.
+	if !(EstimateImageTokens(300, 300) <= EstimateImageTokens(1024, 768) &&
+		EstimateImageTokens(1024, 768) <= EstimateImageTokens(1920, 1080)) {
+		t.Fatalf("expected non-decreasing token estimates across 300x300 -> 1024x768 -> 1920x1080")
+	}
+
+	// Verify integration in EstimateUnifiedMessageTokens & EstimateHybridContextTokens
+	// BEFORE upstream PromptTokens is received on first turn.
+	blocksJSON, err := marshalMessageBlocks([]wire.ContentBlock{
+		{Type: wire.BlockTypeImage, AttachmentID: "att_1", MIMEType: "image/png", Width: 1920, Height: 1080, SizeBytes: 400_000, Filename: "cpu.png"},
+		{Type: wire.BlockTypeImage, AttachmentID: "att_2", MIMEType: "image/png", Width: 1280, Height: 720, SizeBytes: 300_000, Filename: "mem.png"},
+		{Type: wire.BlockTypeText, Text: "分析截图"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("marshalMessageBlocks: %v", err)
+	}
+	userMsg := &store.Message{
+		ID:         "msg_img_1",
+		SessionID:  "sess_tok",
+		Role:       store.RoleUser,
+		Content:    "分析截图",
+		BlocksJSON: blocksJSON,
+		CreatedAt:  time.Now().UTC(),
+	}
+	wantImgTokens := EstimateImageTokens(1920, 1080) + EstimateImageTokens(1280, 720)
+	msgTokens := EstimateStoreMessageTokens(userMsg)
+	if msgTokens < wantImgTokens {
+		t.Fatalf("EstimateStoreMessageTokens = %d, want >= %d (image tokens)", msgTokens, wantImgTokens)
+	}
+
+	hybridFirstTurn := EstimateHybridContextTokens("system prompt", &store.Session{ID: "sess_tok"}, []*store.Message{userMsg}, false, store.SessionCacheStats{})
+	if hybridFirstTurn < wantImgTokens {
+		t.Fatalf("EstimateHybridContextTokens (first turn before PromptTokens) = %d, want >= %d", hybridFirstTurn, wantImgTokens)
+	}
+}
+
+func TestRollupImageOffload_TriggersAndPreventsTailLoop(t *testing.T) {
+	ctx := context.Background()
+
+	mkImageUserMsg := func(t *testing.T, id, sessID, text string, imgCount int, sizePerImg int64, filenamePrefix string, ts time.Time) *store.Message {
+		t.Helper()
+		blocks := make([]wire.ContentBlock, 0, imgCount+1)
+		for i := 0; i < imgCount; i++ {
+			fn := ""
+			if filenamePrefix != "" {
+				fn = fmt.Sprintf("%s_%d.png", filenamePrefix, i+1)
+			}
+			blocks = append(blocks, wire.ContentBlock{
+				Type:         wire.BlockTypeImage,
+				AttachmentID: fmt.Sprintf("att_%s_%d", id, i+1),
+				MIMEType:     "image/png",
+				Width:        1920,
+				Height:       1080,
+				SizeBytes:    sizePerImg,
+				Filename:     fn,
+			})
+		}
+		if text != "" {
+			blocks = append(blocks, wire.ContentBlock{Type: wire.BlockTypeText, Text: text})
+		}
+		raw, err := marshalMessageBlocks(blocks, nil)
+		if err != nil {
+			t.Fatalf("marshal blocks: %v", err)
+		}
+		return &store.Message{
+			ID:         id,
+			SessionID:  sessID,
+			Role:       store.RoleUser,
+			Content:    text,
+			BlocksJSON: raw,
+			CreatedAt:  ts,
+		}
+	}
+
+	stShared := openRollupTestStore(t)
+
+	t.Run("anti_loop_all_images_in_protected_tail_never_triggers_rollup", func(t *testing.T) {
+		st := stShared
+		disp := newMockDispatcher()
+		sess := &store.Session{ID: "sess_tail_loop", Title: "Anti Loop"}
+		if err := st.Sessions().Create(ctx, sess); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+
+		// Turn 1 & Turn 2 are pure text (archivable prefix has 0 images).
+		// Turn 3 (recent tail) holds 4 * 5 MiB = 20 MiB > 16 MiB images.
+		base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+		_ = st.Messages().Create(ctx, &store.Message{ID: "m_u1", SessionID: sess.ID, Role: store.RoleUser, Content: "hello 1", CreatedAt: base})
+		_ = st.Messages().Create(ctx, &store.Message{ID: "m_a1", SessionID: sess.ID, Role: store.RoleAssistant, Content: "reply 1", CreatedAt: base.Add(time.Second)})
+		_ = st.Messages().Create(ctx, &store.Message{ID: "m_u2", SessionID: sess.ID, Role: store.RoleUser, Content: "hello 2", CreatedAt: base.Add(2 * time.Second)})
+		_ = st.Messages().Create(ctx, &store.Message{ID: "m_a2", SessionID: sess.ID, Role: store.RoleAssistant, Content: "reply 2", CreatedAt: base.Add(3 * time.Second)})
+		_ = st.Messages().Create(ctx, mkImageUserMsg(t, "m_u3", sess.ID, "4张大图", 4, 5*1024*1024, "tail", base.Add(4*time.Second)))
+
+		history, _ := st.Messages().ListBySession(ctx, sess.ID)
+		if trig, _, cnt, totalB := shouldTriggerImageRollup(history, DefaultRollupImageKeepRecentTurns); trig {
+			t.Fatalf("expected anti-loop guard to block image rollup when all %d images (%d bytes) are in protected tail", cnt, totalB)
+		}
+
+		// Also verify end-to-end inside maybeProactiveRollup: ZERO summarizer calls!
+		summaryCalls := 0
+		mockLLM := &affinityMockClient{
+			vision: true,
+			handler: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if req.PromptCaching != nil && !*req.PromptCaching {
+					summaryCalls++
+				}
+				return &wire.ChatResponse{
+					Model: "gpt-4o", StopReason: wire.StopReasonStop,
+					Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "ok"}},
+				}, nil
+			},
+		}
+		orch, err := NewOrchestrator(OrchestratorConfig{
+			Store: st, Dispatcher: disp, Guard: guard.NewDefault(), UnifiedLLMClient: mockLLM,
+		})
+		if err != nil {
+			t.Fatalf("NewOrchestrator: %v", err)
+		}
+		defer orch.Close()
+
+		rolled, err := orch.maybeProactiveRollup(ctx, sess.ID, resolvedLLM{client: mockLLM, modelID: "gpt-4o", contextWindow: 128_000}, nil)
+		if err != nil {
+			t.Fatalf("maybeProactiveRollup: %v", err)
+		}
+		if rolled || summaryCalls != 0 {
+			t.Fatalf("anti-loop violated: rolled=%v summaryCalls=%d, want false / 0", rolled, summaryCalls)
+		}
+	})
+
+	t.Run("image_bytes_threshold_offloads_old_images_and_skips_hydration_after_anchor", func(t *testing.T) {
+		st := stShared
+		disp := newMockDispatcher()
+		rawAttStore, err := attachments.NewLocalStore(filepath.Join(t.TempDir(), "att"))
+		if err != nil {
+			t.Fatalf("NewLocalStore: %v", err)
+		}
+		countingStore := &countingAttachmentStore{inner: rawAttStore}
+
+		sess := &store.Session{ID: "sess_img_offload", Title: "Image Offload"}
+		if err := st.Sessions().Create(ctx, sess); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+
+		// Seed real disk files for Turn 1 (old, archivable) and Turn 3 (recent, kept).
+		oldAtt1, _ := seedDraftAttachment(t, st, countingStore, sess.ID, "att_old_1", "grafana-cpu.png", 1920, 1080)
+		oldAtt2, _ := seedDraftAttachment(t, st, countingStore, sess.ID, "att_old_2", "", 1280, 720)
+		keepAtt, _ := seedDraftAttachment(t, st, countingStore, sess.ID, "att_keep_1", "latest-log.png", 1024, 768)
+
+		base := time.Now().UTC().Add(-10 * time.Minute)
+		// Turn 1: 2 images (labeled as 5 MiB each in block metadata -> 10 MiB total) + assistant diagnosis.
+		t1Blocks, _ := marshalMessageBlocks([]wire.ContentBlock{
+			{Type: wire.BlockTypeImage, AttachmentID: oldAtt1.ID, MIMEType: "image/png", Width: 1920, Height: 1080, SizeBytes: 5 * 1024 * 1024, Filename: "grafana-cpu.png"},
+			{Type: wire.BlockTypeImage, AttachmentID: oldAtt2.ID, MIMEType: "image/png", Width: 1280, Height: 720, SizeBytes: 5 * 1024 * 1024, Filename: ""},
+			{Type: wire.BlockTypeText, Text: "第一轮监控截图"},
+		}, nil)
+		_ = st.Messages().Create(ctx, &store.Message{ID: "off_u1", SessionID: sess.ID, Role: store.RoleUser, Content: "第一轮监控截图", BlocksJSON: t1Blocks, CreatedAt: base})
+		_ = st.Messages().Create(ctx, &store.Message{ID: "off_a1", SessionID: sess.ID, Role: store.RoleAssistant, Content: "截图显示 14:20 CPU 飙升至 98%", CreatedAt: base.Add(time.Second)})
+
+		// Turn 2: 2 images (4 MiB each -> 8 MiB, cumulative 18 MiB > 16 MiB).
+		t2Blocks, _ := marshalMessageBlocks([]wire.ContentBlock{
+			{Type: wire.BlockTypeImage, AttachmentID: keepAtt.ID, MIMEType: "image/png", Width: 1024, Height: 768, SizeBytes: 8 * 1024 * 1024, Filename: "latest-log.png"},
+			{Type: wire.BlockTypeText, Text: "第二轮日志截图"},
+		}, nil)
+		_ = st.Messages().Create(ctx, &store.Message{ID: "off_u2", SessionID: sess.ID, Role: store.RoleUser, Content: "第二轮日志截图", BlocksJSON: t2Blocks, CreatedAt: base.Add(2 * time.Second)})
+		_ = st.Messages().Create(ctx, &store.Message{ID: "off_a2", SessionID: sess.ID, Role: store.RoleAssistant, Content: "日志显示连接池耗尽", CreatedAt: base.Add(3 * time.Second)})
+
+		var summaryReqs []wire.ChatRequest
+		var mainReqs []wire.ChatRequest
+		mockLLM := &affinityMockClient{
+			vision: true,
+			handler: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if req.PromptCaching != nil && !*req.PromptCaching {
+					summaryReqs = append(summaryReqs, req)
+					return &wire.ChatResponse{
+						Model: "gpt-4o", StopReason: wire.StopReasonStop,
+						Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "## 1. 排查目标与故障现象\nCPU 98% 飙升\n## 2. 当前作用域节点与拓扑状态\n无\n## 3. 已确认事实与关键证据\n14:20 CPU 飙升至 98%\n## 4. 已执行的变更操作（L2/L3）与结果\n无\n## 5. 已排除的假设\n无\n## 6. 待办排查/修复下一步\n检查连接池"}},
+					}, nil
+				}
+				mainReqs = append(mainReqs, req)
+				return &wire.ChatResponse{
+					Model: "gpt-4o", StopReason: wire.StopReasonStop,
+					Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "收到，基于检查点继续分析。"}},
+				}, nil
+			},
+		}
+
+		orch, err := NewOrchestrator(OrchestratorConfig{
+			Store: st, Attachments: countingStore, Dispatcher: disp, Guard: guard.NewDefault(), UnifiedLLMClient: mockLLM,
+		})
+		if err != nil {
+			t.Fatalf("NewOrchestrator: %v", err)
+		}
+		defer orch.Close()
+
+		// Turn 3 text turn triggers proactive image-offload Rollup (18 MiB > 16 MiB, Turn 1 is archivable!).
+		if _, err := orch.RunTurn(ctx, sess.ID, "第三轮继续分析", RunOptions{}); err != nil {
+			t.Fatalf("Turn 3 RunTurn: %v", err)
+		}
+
+		if len(summaryReqs) != 1 {
+			t.Fatalf("expected exactly 1 proactive image-offload rollup summarization call, got %d", len(summaryReqs))
+		}
+		// Verify summarizer received text metadata placeholders and ZERO raw image blocks!
+		sumReq := summaryReqs[0]
+		sumText := ""
+		for _, m := range sumReq.Messages {
+			for _, b := range m.Blocks {
+				if b.Type == wire.BlockTypeImage || b.ImageBase64 != "" || len(b.ImageData) > 0 {
+					t.Fatalf("rollup summarizer MUST NOT receive raw image blocks: %+v", b)
+				}
+				sumText += b.Text
+			}
+		}
+		if !strings.Contains(sumText, "[用户上传图片: grafana-cpu.png, 1920x1080]") {
+			t.Fatalf("summarizer input missing named image placeholder: %s", sumText)
+		}
+		if !strings.Contains(sumText, "[用户上传图片: 1280x720]") {
+			t.Fatalf("summarizer input missing unnamed image placeholder: %s", sumText)
+		}
+
+		// Verify anchor advanced to off_u2, old Turn 1 files were NEVER opened for hydration,
+		// kept Turn 2 image WAS hydrated, and old disk files remain intact for UI history viewing!
+		updatedSess, _ := st.Sessions().GetByID(ctx, sess.ID)
+		if updatedSess.RollupAnchorMessageID != "off_u2" {
+			t.Fatalf("RollupAnchorMessageID = %q, want off_u2", updatedSess.RollupAnchorMessageID)
+		}
+		if countingStore.OpenCountFor(oldAtt1.StorageKey) != 0 || countingStore.OpenCountFor(oldAtt2.StorageKey) != 0 {
+			t.Fatalf("archived Turn 1 images must NOT be hydrated from disk after rollup: old1=%d old2=%d",
+				countingStore.OpenCountFor(oldAtt1.StorageKey), countingStore.OpenCountFor(oldAtt2.StorageKey))
+		}
+		if countingStore.OpenCountFor(keepAtt.StorageKey) != 1 {
+			t.Fatalf("active Turn 2 image should be hydrated exactly once, got %d", countingStore.OpenCountFor(keepAtt.StorageKey))
+		}
+		if rc, openErr := rawAttStore.Open(ctx, oldAtt1.StorageKey); openErr != nil {
+			t.Fatalf("archived image file must remain on disk for history replay: %v", openErr)
+		} else {
+			_ = rc.Close()
+		}
+	})
+
+	t.Run("image_count_over_12_triggers_rollup", func(t *testing.T) {
+		base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		// 4 turns * 4 tiny images = 16 images (> 12), total bytes tiny (< 16 MiB).
+		var hist []*store.Message
+		for turn := 1; turn <= 4; turn++ {
+			hist = append(hist,
+				mkImageUserMsg(t, fmt.Sprintf("cnt_u%d", turn), "sess_cnt", "check", 4, 10*1024, "tiny", base.Add(time.Duration(turn*2)*time.Second)),
+				&store.Message{ID: fmt.Sprintf("cnt_a%d", turn), SessionID: "sess_cnt", Role: store.RoleAssistant, Content: "ok", CreatedAt: base.Add(time.Duration(turn*2+1) * time.Second)},
+			)
+		}
+		trig, cutIdx, cnt, _ := shouldTriggerImageRollup(hist, DefaultRollupImageKeepRecentTurns)
+		if !trig || cnt != 16 || cutIdx <= 0 {
+			t.Fatalf("expected >12 images across 4 turns to trigger image rollup: trig=%v cutIdx=%d cnt=%d", trig, cutIdx, cnt)
+		}
+	})
 }

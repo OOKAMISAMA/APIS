@@ -21,11 +21,13 @@ const (
 // Sentinel error categories wrapped by *APIError via Unwrap().
 // Callers should inspect error classes with errors.Is(err, wire.ErrAuth) etc.
 var (
-	ErrAuth           = errors.New("wire: authentication or authorization failed")
-	ErrRateLimit      = errors.New("wire: rate limit or quota exceeded")
-	ErrContextLength  = errors.New("wire: context length exceeded")
-	ErrInvalidRequest = errors.New("wire: invalid request")
-	ErrUpstream       = errors.New("wire: upstream provider error")
+	ErrAuth               = errors.New("wire: authentication or authorization failed")
+	ErrRateLimit          = errors.New("wire: rate limit or quota exceeded")
+	ErrContextLength      = errors.New("wire: context length exceeded")
+	ErrVisionNotSupported = errors.New("wire: model does not support vision or image input")
+	ErrPayloadTooLarge    = errors.New("wire: request payload or image exceeds size limit")
+	ErrInvalidRequest     = errors.New("wire: invalid request")
+	ErrUpstream           = errors.New("wire: upstream provider error")
 )
 
 // APIError represents a normalized, redacted error returned by an upstream LLM API.
@@ -54,7 +56,8 @@ func (e *APIError) Error() string {
 }
 
 // Unwrap returns the sentinel error category (ErrAuth, ErrRateLimit, ErrContextLength,
-// ErrInvalidRequest, or ErrUpstream) so errors.Is checks work across layers.
+// ErrVisionNotSupported, ErrPayloadTooLarge, ErrInvalidRequest, or ErrUpstream) so
+// errors.Is checks work across layers.
 func (e *APIError) Unwrap() error {
 	if e == nil {
 		return nil
@@ -204,7 +207,7 @@ func stringifyCode(code any) string {
 }
 
 // ClassifyAPIError maps HTTP status codes and provider error metadata into one
-// of the 5 canonical sentinel categories.
+// of the canonical sentinel categories.
 func ClassifyAPIError(statusCode int, errType, errCode, message string) error {
 	t := strings.ToLower(strings.TrimSpace(errType))
 	c := strings.ToLower(strings.TrimSpace(errCode))
@@ -222,18 +225,35 @@ func ClassifyAPIError(statusCode int, errType, errCode, message string) error {
 		return ErrRateLimit
 	}
 
-	// 3. Context length overflow (must precede generic 400 invalid_request).
-	if statusCode == http.StatusRequestEntityTooLarge ||
-		isContextLengthError(t, c, m) {
+	// 3. Vision / multimodal unsupported (must precede context length and generic 400).
+	if isVisionNotSupportedError(t, c, m) {
+		return ErrVisionNotSupported
+	}
+
+	// 4. Explicit image / HTTP payload size limits (must precede context length so
+	// "image exceeds 5 MB maximum" or HTTP 413 payload limits are not misclassified
+	// as token-window ErrContextLength).
+	if isExplicitPayloadTooLargeError(t, c, m) {
+		return ErrPayloadTooLarge
+	}
+
+	// 5. Context length / token window overflow (must precede generic 400 invalid_request).
+	if isContextLengthError(t, c, m) {
 		return ErrContextLength
 	}
 
-	// 4. Upstream / transient server errors (including Anthropic 529 overloaded & 408 timeout).
+	// 6. Remaining HTTP 413 responses (e.g. reverse proxy or upstream body size cap)
+	// classify as ErrPayloadTooLarge rather than token-window ErrContextLength.
+	if statusCode == http.StatusRequestEntityTooLarge {
+		return ErrPayloadTooLarge
+	}
+
+	// 7. Upstream / transient server errors (including Anthropic 529 overloaded & 408 timeout).
 	if statusCode >= 500 || statusCode == http.StatusRequestTimeout {
 		return ErrUpstream
 	}
 
-	// 5. Client / invalid request errors (400, 404, 422, etc.).
+	// 8. Client / invalid request errors (400, 404, 422, etc.).
 	if (statusCode >= 400 && statusCode < 500) || isInvalidRequestToken(t) || isInvalidRequestToken(c) {
 		return ErrInvalidRequest
 	}
@@ -268,6 +288,101 @@ func isInvalidRequestToken(s string) bool {
 	default:
 		return false
 	}
+}
+
+func isVisionNotSupportedError(errType, errCode, msg string) bool {
+	for _, token := range []string{errType, errCode} {
+		if strings.Contains(token, "vision_not_supported") ||
+			strings.Contains(token, "image_not_supported") ||
+			strings.Contains(token, "unsupported_image") {
+			return true
+		}
+	}
+
+	directPhrases := []string{
+		"does not support image",
+		"doesn't support image",
+		"do not support image",
+		"not support image",
+		"does not support vision",
+		"doesn't support vision",
+		"vision not supported",
+		"vision is not supported",
+		"no vision support",
+		"image input is not supported",
+		"image inputs are not supported",
+		"images are not supported",
+		"image is not supported",
+		"does not support multimodal",
+		"doesn't support multimodal",
+		"multimodal is not supported",
+		"multimodal input is not supported",
+		"model is not multimodal",
+		"unsupported content type: image",
+		"unsupported block type: image",
+		"cannot read image",
+		"不支持视觉",
+		"不支持图片",
+		"不支持图像",
+		"不支持多模态",
+	}
+	for _, phrase := range directPhrases {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+
+	imageKeywords := []string{"image_url", "input_image", "inline_data", "inlinedata"}
+	unsupportedHints := []string{"not support", "unsupported", "not allowed", "unknown variant", "invalid content type", "invalid type"}
+	for _, kw := range imageKeywords {
+		if !strings.Contains(msg, kw) {
+			continue
+		}
+		for _, hint := range unsupportedHints {
+			if strings.Contains(msg, hint) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func isExplicitPayloadTooLargeError(errType, errCode, msg string) bool {
+	// If the error explicitly mentions tokens or context window, let isContextLengthError handle it.
+	if strings.Contains(msg, "token") || strings.Contains(msg, "context length") || strings.Contains(msg, "context window") {
+		return false
+	}
+	for _, token := range []string{errType, errCode} {
+		if token == "request_too_large" ||
+			token == "payload_too_large" ||
+			token == "entity_too_large" ||
+			strings.Contains(token, "image_too_large") {
+			return true
+		}
+	}
+	payloadPhrases := []string{
+		"image exceeds",
+		"image is too large",
+		"image too large",
+		"image size exceeds",
+		"image data exceeds",
+		"payload too large",
+		"payload size exceeds",
+		"request entity too large",
+		"request body too large",
+		"body too large",
+		"file too large",
+		"exceeds the maximum size",
+		"request exceeds maximum size",
+		"request size exceeds",
+	}
+	for _, phrase := range payloadPhrases {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func isContextLengthError(errType, errCode, msg string) bool {

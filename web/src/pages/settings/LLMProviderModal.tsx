@@ -50,9 +50,14 @@ import {
   PROVIDER_BADGE_META,
   PROVIDER_ORDER,
   REASONING_SUMMARY_OPTIONS,
+  resolveEffectiveVisionStatus,
   resolveOpenCodeGoRule,
+  serializeVisionOverrideForProviderPayload,
   THINKING_LEVEL_OPTIONS,
+  VISION_OVERRIDE_OPTIONS,
+  visionOverrideToMode,
   WIRE_API_META,
+  type VisionOverrideMode,
 } from "./providerMeta";
 import {
   fetchLLMProviderModels,
@@ -177,6 +182,8 @@ export function LLMProviderModal({
   const [reasoningSummary, setReasoningSummary] = useState<
     ReasoningSummaryLevel | ""
   >("");
+  const [visionOverrideMode, setVisionOverrideMode] =
+    useState<VisionOverrideMode>("auto");
   const [preservedCustomHeaders, setPreservedCustomHeaders] = useState<
     Record<string, string> | undefined
   >(undefined);
@@ -257,6 +264,7 @@ export function LLMProviderModal({
     setReasoningSummary(
       (cfg?.reasoning_summary as ReasoningSummaryLevel | "") || ""
     );
+    setVisionOverrideMode(visionOverrideToMode(cfg?.supports_vision));
     setPreservedCustomHeaders(cfg?.custom_headers);
   }, []);
 
@@ -347,6 +355,12 @@ export function LLMProviderModal({
       setMaxToolSteps(String(editingProvider.max_tool_steps || 15));
       setIsDefault(Boolean(editingProvider.is_default));
       applyExtraConfigToForm(editingProvider.extra_config);
+      setVisionOverrideMode(
+        visionOverrideToMode(
+          editingProvider.supports_vision_override ??
+            editingProvider.extra_config?.supports_vision
+        )
+      );
 
       setOAuthState({
         connected: Boolean(editingProvider.oauth_connected),
@@ -577,6 +591,7 @@ export function LLMProviderModal({
   const buildExtraConfig = (): {
     ok: boolean;
     extraConfig?: ProviderExtraConfig;
+    supportsVisionOverride: boolean | null;
     extraErrors: FormErrors;
   } => {
     const extraErrors: FormErrors = {};
@@ -616,7 +631,7 @@ export function LLMProviderModal({
     }
 
     if (Object.keys(extraErrors).length > 0) {
-      return { ok: false, extraErrors };
+      return { ok: false, supportsVisionOverride: null, extraErrors };
     }
 
     const cfg: ProviderExtraConfig = {};
@@ -657,7 +672,17 @@ export function LLMProviderModal({
       cfg.custom_headers = preservedCustomHeaders;
     }
 
-    return { ok: true, extraConfig: cfg, extraErrors: {} };
+    const serializedVision = serializeVisionOverrideForProviderPayload(
+      visionOverrideMode,
+      cfg
+    );
+
+    return {
+      ok: true,
+      extraConfig: serializedVision.extra_config,
+      supportsVisionOverride: serializedVision.supports_vision_override,
+      extraErrors: {},
+    };
   };
 
   const isCrossOriginEdit = Boolean(
@@ -775,6 +800,7 @@ export function LLMProviderModal({
     ok: boolean;
     parsedSteps: number;
     extraConfig?: ProviderExtraConfig;
+    supportsVisionOverride: boolean | null;
   } => {
     const nextErrors: FormErrors = {};
     if (!name.trim()) {
@@ -811,6 +837,7 @@ export function LLMProviderModal({
       ok: Object.keys(nextErrors).length === 0,
       parsedSteps,
       extraConfig: extraRes.extraConfig,
+      supportsVisionOverride: extraRes.supportsVisionOverride,
     };
   };
 
@@ -864,7 +891,8 @@ export function LLMProviderModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError(null);
-    const { ok, parsedSteps, extraConfig } = validateForSave();
+    const { ok, parsedSteps, extraConfig, supportsVisionOverride } =
+      validateForSave();
     if (!ok) return;
 
     setSaving(true);
@@ -882,6 +910,7 @@ export function LLMProviderModal({
           max_tool_steps: parsedSteps,
           is_default: isDefault,
           extra_config: extraConfig ?? {},
+          supports_vision_override: supportsVisionOverride,
         };
 
         if (effectiveAuthType === "oauth_codex") {
@@ -910,6 +939,7 @@ export function LLMProviderModal({
           max_tool_steps: parsedSteps,
           is_default: isDefault,
           extra_config: extraConfig ?? {},
+          supports_vision_override: supportsVisionOverride,
         };
 
         if (effectiveAuthType === "oauth_codex") {
@@ -941,6 +971,27 @@ export function LLMProviderModal({
         ? "********"
         : "未设置"
     : null;
+
+  const availableModelsForVision =
+    fetchedModels && fetchedModels.length > 0
+      ? [...fetchedModels, ...currentPreset.recommended_models]
+      : currentPreset.recommended_models;
+
+  const matchesSavedVisionModel = Boolean(
+    editingProvider &&
+      editingProvider.provider_type === providerType &&
+      editingProvider.model_id.trim().toLowerCase() ===
+        modelId.trim().toLowerCase()
+  );
+
+  const visionStatus = resolveEffectiveVisionStatus({
+    mode: visionOverrideMode,
+    providerType,
+    modelId,
+    recommendedModels: availableModelsForVision,
+    serverDetected: editingProvider?.supports_vision_detected,
+    matchesSavedModel: matchesSavedVisionModel,
+  });
 
   const advancedSummaryChips: string[] = [wireApi];
   if (thinkingLevel) advancedSummaryChips.push(`think:${thinkingLevel}`);
@@ -1265,6 +1316,87 @@ export function LLMProviderModal({
                   )}
                 </div>
               )}
+
+              {/* Vision Input Capability Tri-State Selector */}
+              <div
+                data-testid="llm-vision-capability-section"
+                className="space-y-2 rounded-lg border border-border bg-background/60 p-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Eye className="h-3.5 w-3.5 shrink-0 text-primary" />
+                    <span className="text-xs font-medium text-foreground">
+                      视觉输入能力（Vision）
+                    </span>
+                  </div>
+                  {visionOverrideMode === "auto" ? (
+                    <span
+                      data-testid="llm-vision-detected-badge"
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium",
+                        visionStatus.detected
+                          ? "border border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                          : "border border-border bg-muted text-muted-foreground"
+                      )}
+                    >
+                      {visionStatus.detected
+                        ? "自动识别：支持视觉"
+                        : "自动识别：纯文本"}
+                    </span>
+                  ) : (
+                    <span
+                      data-testid="llm-vision-override-badge"
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium",
+                        visionOverrideMode === "force_on"
+                          ? "border border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                          : "border border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                      )}
+                    >
+                      {visionOverrideMode === "force_on"
+                        ? "已手动覆盖：支持视觉"
+                        : "已手动覆盖：禁用视觉"}
+                    </span>
+                  )}
+                </div>
+
+                <div
+                  role="radiogroup"
+                  aria-label="视觉输入能力设置"
+                  className="grid grid-cols-3 gap-1.5"
+                >
+                  {VISION_OVERRIDE_OPTIONS.map((opt) => {
+                    const selected = visionOverrideMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        disabled={saving}
+                        onClick={() => setVisionOverrideMode(opt.value)}
+                        data-testid={`llm-vision-mode-${opt.value}`}
+                        className={cn(
+                          "inline-flex min-h-[44px] items-center justify-center rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors md:min-h-[34px]",
+                          selected
+                            ? "border-primary bg-primary/15 text-primary dark:text-blue-200"
+                            : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {
+                    VISION_OVERRIDE_OPTIONS.find(
+                      (o) => o.value === visionOverrideMode
+                    )?.description
+                  }
+                </p>
+              </div>
             </div>
 
             {/* 5. Base URL */}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
+	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -281,14 +282,24 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+// sqliteTestSem bounds the number of simultaneously open modernc.org/sqlite
+// databases across parallel tests in this package to prevent Windows Go -race
+// ThreadSanitizer VirtualAlloc shadow-region exhaustion under high GOMAXPROCS.
+var sqliteTestSem = make(chan struct{}, 2)
+
 func setupTestStore(t *testing.T) *store.SQLiteStore {
 	t.Helper()
+	sqliteTestSem <- struct{}{}
 	dbPath := filepath.Join(t.TempDir(), "apis-ai-test.db")
 	st, err := store.OpenSQLite(context.Background(), dbPath)
 	if err != nil {
+		<-sqliteTestSem
 		t.Fatalf("OpenSQLite failed: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		_ = st.Close()
+		<-sqliteTestSem
+	})
 	return st
 }
 
@@ -1826,5 +1837,439 @@ func TestOrchestrator_LegacyHistoryWithoutBlocksJSON_BackwardCompatible(t *testi
 	}
 	if msgs[4].Role != wire.RoleUser || msgs[4].Blocks[0].Text != "接着看看数据库" {
 		t.Fatalf("unexpected msg[4]: %+v", msgs[4])
+	}
+}
+
+func TestOrchestrator_ReserveSessionRun_ConcurrentDoubleSubmitNoDanglingMessage(t *testing.T) {
+	ctx := context.Background()
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+
+	llmEntered := make(chan struct{})
+	releaseLLM := make(chan struct{})
+	client := &affinityMockClient{
+		vision: true,
+		handler: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			select {
+			case <-llmEntered:
+			default:
+				close(llmEntered)
+			}
+			<-releaseLLM
+			return &wire.ChatResponse{
+				Model:      "gpt-4o",
+				StopReason: wire.StopReasonStop,
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "reply ok"}},
+			}, nil
+		},
+	}
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:            st,
+		Dispatcher:       disp,
+		Guard:            guard.NewDefault(),
+		UnifiedLLMClient: client,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	// Launch 8 concurrent double-submit contenders: reserve -> prepare -> run.
+	const contenders = 8
+	var (
+		wonCount  atomic.Int32
+		busyCount atomic.Int32
+		wg        sync.WaitGroup
+		startCh   = make(chan struct{})
+	)
+	for i := 0; i < contenders; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			res, rerr := orch.ReserveSessionRun(sessionID)
+			if errors.Is(rerr, ErrSessionBusy) {
+				busyCount.Add(1)
+				return
+			}
+			if rerr != nil {
+				t.Errorf("contender %d unexpected reserve error: %v", idx, rerr)
+				return
+			}
+			wonCount.Add(1)
+			msg, _, perr := orch.PrepareUserMessage(ctx, sessionID, fmt.Sprintf("msg-%d", idx), nil, 4, nil)
+			if perr != nil {
+				orch.ReleaseSessionRun(res)
+				t.Errorf("PrepareUserMessage failed: %v", perr)
+				return
+			}
+			if _, runErr := orch.RunPreparedTurn(ctx, res, sessionID, msg.ID, RunOptions{}); runErr != nil {
+				t.Errorf("RunPreparedTurn failed: %v", runErr)
+			}
+		}(i)
+	}
+
+	close(startCh)
+	select {
+	case <-llmEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for winning contender to enter LLM")
+	}
+	close(releaseLLM)
+	wg.Wait()
+
+	if wonCount.Load() != 1 || busyCount.Load() != contenders-1 {
+		t.Fatalf("expected exactly 1 winner and %d busy rejections, got won=%d busy=%d", contenders-1, wonCount.Load(), busyCount.Load())
+	}
+
+	// Verify strictly 1 user message + 1 assistant message persisted (zero dangling duplicate user messages).
+	msgs, err := st.Messages().ListBySession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("ListBySession: %v", err)
+	}
+	userMsgs := 0
+	for _, m := range msgs {
+		if m.Role == store.RoleUser {
+			userMsgs++
+		}
+	}
+	if userMsgs != 1 {
+		t.Fatalf("expected strictly 1 user message, got %d (dangling message leaked!)", userMsgs)
+	}
+
+	// Verify slot is cleanly released after RunPreparedTurn finishes.
+	res2, err := orch.ReserveSessionRun(sessionID)
+	if err != nil {
+		t.Fatalf("expected session slot released after completion, got %v", err)
+	}
+	orch.ReleaseSessionRun(res2)
+}
+
+func TestOrchestrator_HydrateActiveImages_MissingFileDegradesGracefully(t *testing.T) {
+	ctx := context.Background()
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+
+	attStore, err := attachments.NewLocalStore(filepath.Join(t.TempDir(), "att"))
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	att, _ := seedDraftAttachment(t, st, attStore, sessionID, "att_missing_01", "vanished.png", 640, 480)
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	var capturedReqs []wire.ChatRequest
+	client := &affinityMockClient{
+		vision: true,
+		handler: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			capturedReqs = append(capturedReqs, req)
+			return &wire.ChatResponse{
+				Model:      "gpt-4o",
+				StopReason: wire.StopReasonStop,
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "继续分析"}},
+			}, nil
+		},
+	}
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:            st,
+		Attachments:      attStore,
+		Dispatcher:       disp,
+		Guard:            guard.NewDefault(),
+		UnifiedLLMClient: client,
+		Logger:           logger,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	// Turn 1 binds attachment normally while file exists.
+	if _, err := orch.RunTurn(ctx, sessionID, "先看图", RunOptions{AttachmentIDs: []string{att.ID}}); err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	// Simulate manual file deletion on disk before Turn 2.
+	if err := attStore.Delete(ctx, att.StorageKey); err != nil {
+		t.Fatalf("Delete attachment file: %v", err)
+	}
+
+	// Turn 2 must NOT crash; missing file must degrade to placeholder text and log a warning.
+	res, err := orch.RunTurn(ctx, sessionID, "再看下", RunOptions{})
+	if err != nil || res.Status != RunStatusCompleted {
+		t.Fatalf("Turn 2 with missing historical image file failed: res=%+v err=%v", res, err)
+	}
+
+	if len(capturedReqs) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(capturedReqs))
+	}
+	var turn2Text strings.Builder
+	for _, m := range capturedReqs[1].Messages {
+		for _, b := range m.Blocks {
+			if b.Type == wire.BlockTypeImage {
+				t.Fatalf("missing file block should have degraded to text, found BlockTypeImage: %+v", b)
+			}
+			turn2Text.WriteString(b.Text)
+		}
+	}
+	wantPlaceholder := "[历史图片文件已丢失 (vanished.png, 640x480)]"
+	if !strings.Contains(turn2Text.String(), wantPlaceholder) {
+		t.Fatalf("Turn 2 missing degraded placeholder %q in %q", wantPlaceholder, turn2Text.String())
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logs, "active image attachment file missing") || !strings.Contains(logs, att.ID) {
+		t.Fatalf("expected slog.Warn mentioning missing file & attachment_id, got: %s", logs)
+	}
+}
+
+func TestOrchestrator_VisionErrorAndPayloadTooLargePolicy(t *testing.T) {
+	ctx := context.Background()
+	stShared := setupTestStore(t)
+	attStoreShared, err := attachments.NewLocalStore(filepath.Join(t.TempDir(), "att"))
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	createSubSession := func(t *testing.T, id string) string {
+		t.Helper()
+		now := time.Now().UTC()
+		if err := stShared.Sessions().Create(ctx, &store.Session{
+			ID: id, Title: id, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("create session %s: %v", id, err)
+		}
+		return id
+	}
+
+	t.Run("ErrVisionNotSupported_fails_immediately_with_zero_rollup", func(t *testing.T) {
+		st := stShared
+		disp := newMockDispatcher()
+		sessionID := createSubSession(t, "sess_err_vision")
+
+		summaryCalls := 0
+		mainCalls := 0
+		var errEvents []Event
+		client := &affinityMockClient{
+			vision: true,
+			handler: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if req.PromptCaching != nil && !*req.PromptCaching {
+					summaryCalls++
+					return &wire.ChatResponse{Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "summary"}}}, nil
+				}
+				mainCalls++
+				return nil, wire.NewAPIError(400, "invalid_request_error", "vision_not_supported", "model does not support image input")
+			},
+		}
+
+		orch, err := NewOrchestrator(OrchestratorConfig{
+			Store: st, Dispatcher: disp, Guard: guard.NewDefault(), UnifiedLLMClient: client,
+			EventSink: func(ev Event) {
+				if ev.Type == EventRunError {
+					errEvents = append(errEvents, ev)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewOrchestrator: %v", err)
+		}
+		defer orch.Close()
+
+		_, runErr := orch.RunTurn(ctx, sessionID, "看图", RunOptions{})
+		if !errors.Is(runErr, wire.ErrVisionNotSupported) {
+			t.Fatalf("expected wire.ErrVisionNotSupported, got %v", runErr)
+		}
+		if summaryCalls != 0 || mainCalls != 1 {
+			t.Fatalf("ErrVisionNotSupported must NEVER trigger Rollup or retry: summary=%d main=%d", summaryCalls, mainCalls)
+		}
+		if len(errEvents) != 1 || !strings.Contains(errEvents[0].Error, "不支持图片") {
+			t.Fatalf("expected clear user-facing vision error event, got %+v", errEvents)
+		}
+	})
+
+	t.Run("ErrPayloadTooLarge_without_archivable_old_images_fails_without_rollup", func(t *testing.T) {
+		st := stShared
+		disp := newMockDispatcher()
+		sessionID := createSubSession(t, "sess_err_413_no_old")
+		attStore := attStoreShared
+		att, _ := seedDraftAttachment(t, st, attStore, sessionID, "att_cur_only", "huge.png", 100, 100)
+
+		// Turn 1 is pure text (no archivable images).
+		base := time.Now().UTC().Add(-10 * time.Minute)
+		_ = st.Messages().Create(ctx, &store.Message{ID: "p_u1", SessionID: sessionID, Role: store.RoleUser, Content: "纯文本1", CreatedAt: base})
+		_ = st.Messages().Create(ctx, &store.Message{ID: "p_a1", SessionID: sessionID, Role: store.RoleAssistant, Content: "回复1", CreatedAt: base.Add(time.Second)})
+
+		summaryCalls := 0
+		mainCalls := 0
+		client := &affinityMockClient{
+			vision: true,
+			handler: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if req.PromptCaching != nil && !*req.PromptCaching {
+					summaryCalls++
+					return &wire.ChatResponse{Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "summary"}}}, nil
+				}
+				mainCalls++
+				return nil, wire.NewAPIError(413, "request_too_large", "payload_too_large", "image exceeds 5 MB maximum")
+			},
+		}
+
+		orch, err := NewOrchestrator(OrchestratorConfig{
+			Store: st, Attachments: attStore, Dispatcher: disp, Guard: guard.NewDefault(), UnifiedLLMClient: client,
+		})
+		if err != nil {
+			t.Fatalf("NewOrchestrator: %v", err)
+		}
+		defer orch.Close()
+
+		_, runErr := orch.RunTurn(ctx, sessionID, "大图超限", RunOptions{AttachmentIDs: []string{att.ID}})
+		if !errors.Is(runErr, wire.ErrPayloadTooLarge) {
+			t.Fatalf("expected wire.ErrPayloadTooLarge, got %v", runErr)
+		}
+		if summaryCalls != 0 || mainCalls != 1 {
+			t.Fatalf("ErrPayloadTooLarge with zero archivable old images must NOT trigger Rollup: summary=%d main=%d", summaryCalls, mainCalls)
+		}
+	})
+
+	t.Run("ErrPayloadTooLarge_with_archivable_old_images_triggers_one_rollup_and_retries", func(t *testing.T) {
+		st := stShared
+		disp := newMockDispatcher()
+		sessionID := createSubSession(t, "sess_err_413_with_old")
+		attStore := attStoreShared
+		oldAtt, _ := seedDraftAttachment(t, st, attStore, sessionID, "att_old_413", "old.png", 100, 100)
+		newAtt, _ := seedDraftAttachment(t, st, attStore, sessionID, "att_new_413", "new.png", 100, 100)
+
+		// Turn 1 had an old image (archivable!).
+		base := time.Now().UTC().Add(-10 * time.Minute)
+		oldBlocks, _ := marshalMessageBlocks([]wire.ContentBlock{
+			{Type: wire.BlockTypeImage, AttachmentID: oldAtt.ID, MIMEType: "image/png", Width: 100, Height: 100, SizeBytes: oldAtt.SizeBytes, Filename: "old.png"},
+			{Type: wire.BlockTypeText, Text: "旧图"},
+		}, nil)
+		_ = st.Messages().Create(ctx, &store.Message{ID: "r_u1", SessionID: sessionID, Role: store.RoleUser, Content: "旧图", BlocksJSON: oldBlocks, CreatedAt: base})
+		_ = st.Messages().Create(ctx, &store.Message{ID: "r_a1", SessionID: sessionID, Role: store.RoleAssistant, Content: "旧图分析结论", CreatedAt: base.Add(time.Second)})
+
+		summaryCalls := 0
+		mainCalls := 0
+		client := &affinityMockClient{
+			vision: true,
+			handler: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if req.PromptCaching != nil && !*req.PromptCaching {
+					summaryCalls++
+					return &wire.ChatResponse{
+						Model: "gpt-4o", StopReason: wire.StopReasonStop,
+						Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "## 1. 排查目标与故障现象\n已归档旧图"}},
+					}, nil
+				}
+				mainCalls++
+				if mainCalls == 1 {
+					return nil, wire.NewAPIError(413, "request_too_large", "payload_too_large", "request body too large")
+				}
+				// Second attempt after Rollup must only carry newAtt, NOT oldAtt!
+				for _, m := range req.Messages {
+					for _, b := range m.Blocks {
+						if b.Type == wire.BlockTypeImage && b.AttachmentID == oldAtt.ID {
+							t.Errorf("retried request after image-offload rollup still contained archived image %s", oldAtt.ID)
+						}
+					}
+				}
+				return &wire.ChatResponse{
+					Model: "gpt-4o", StopReason: wire.StopReasonStop,
+					Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "卸荷旧图后分析成功"}},
+				}, nil
+			},
+		}
+
+		orch, err := NewOrchestrator(OrchestratorConfig{
+			Store: st, Attachments: attStore, Dispatcher: disp, Guard: guard.NewDefault(), UnifiedLLMClient: client,
+		})
+		if err != nil {
+			t.Fatalf("NewOrchestrator: %v", err)
+		}
+		defer orch.Close()
+
+		res, runErr := orch.RunTurn(ctx, sessionID, "新图", RunOptions{AttachmentIDs: []string{newAtt.ID}})
+		if runErr != nil || res.Status != RunStatusCompleted || res.FinalContent != "卸荷旧图后分析成功" {
+			t.Fatalf("expected recovery after passive image rollup, got res=%+v err=%v", res, runErr)
+		}
+		if summaryCalls != 1 || mainCalls != 2 {
+			t.Fatalf("expected 1 rollup summary + 2 main calls, got summary=%d main=%d", summaryCalls, mainCalls)
+		}
+	})
+}
+
+func TestOrchestrator_SummarizeTurn_DowngradesImagesZeroDiskHydration(t *testing.T) {
+	ctx := context.Background()
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+
+	rawAttStore, err := attachments.NewLocalStore(filepath.Join(t.TempDir(), "att"))
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	countingStore := &countingAttachmentStore{inner: rawAttStore}
+	att, _ := seedDraftAttachment(t, st, countingStore, sessionID, "att_sum_01", "metrics.png", 800, 600)
+
+	blocks, _ := marshalMessageBlocks([]wire.ContentBlock{
+		{Type: wire.BlockTypeImage, AttachmentID: att.ID, MIMEType: "image/png", Width: 800, Height: 600, SizeBytes: att.SizeBytes, Filename: "metrics.png"},
+		{Type: wire.BlockTypeText, Text: "看看监控"},
+	}, nil)
+	base := time.Date(2026, 12, 15, 15, 0, 0, 0, time.UTC)
+	_ = st.Messages().Create(ctx, &store.Message{ID: "sum_u1", SessionID: sessionID, Role: store.RoleUser, Content: "看看监控", BlocksJSON: blocks, CreatedAt: base})
+	_ = st.Messages().Create(ctx, &store.Message{ID: "sum_a1", SessionID: sessionID, Role: store.RoleAssistant, Content: "监控显示磁盘 IOPS 打满", CreatedAt: base.Add(time.Second)})
+
+	var capturedReq *wire.ChatRequest
+	client := &affinityMockClient{
+		vision: true,
+		handler: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			cp := req
+			capturedReq = &cp
+			return &wire.ChatResponse{
+				Model:      "gpt-4o",
+				StopReason: wire.StopReasonStop,
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "最终根因总结：磁盘 IOPS 打满。"}},
+			}, nil
+		},
+	}
+
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:            st,
+		Attachments:      countingStore,
+		Dispatcher:       disp,
+		Guard:            guard.NewDefault(),
+		UnifiedLLMClient: client,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	res, err := orch.SummarizeTurn(ctx, sessionID, RunOptions{})
+	if err != nil || res.Status != RunStatusCompleted {
+		t.Fatalf("SummarizeTurn failed: res=%+v err=%v", res, err)
+	}
+	if countingStore.openCalls.Load() != 0 {
+		t.Fatalf("SummarizeTurn MUST NOT open/hydrate image files from disk, got %d opens", countingStore.openCalls.Load())
+	}
+	if capturedReq == nil {
+		t.Fatalf("expected SummarizeTurn LLM request")
+	}
+	foundPlaceholder := false
+	for _, m := range capturedReq.Messages {
+		for _, b := range m.Blocks {
+			if b.Type == wire.BlockTypeImage || b.ImageBase64 != "" || len(b.ImageData) > 0 {
+				t.Fatalf("SummarizeTurn MUST downgrade historical images to text, got %+v", b)
+			}
+			if strings.Contains(b.Text, "metrics.png") && strings.Contains(b.Text, "历史图片已省略") {
+				foundPlaceholder = true
+			}
+		}
+	}
+	if !foundPlaceholder {
+		t.Fatalf("SummarizeTurn request missing downgraded image placeholder")
 	}
 }

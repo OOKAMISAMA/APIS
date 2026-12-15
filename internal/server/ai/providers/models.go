@@ -315,7 +315,11 @@ func (f *ModelFetcher) fetchOllamaTagsModels(
 			continue
 		}
 		seen[name] = struct{}{}
-		models = append(models, RecommendedModel{ID: name, Label: name})
+		models = append(models, RecommendedModel{
+			ID:             name,
+			Label:          name,
+			SupportsVision: boolPtr(DetectSupportsVision(string(req.ProviderType), name)),
+		})
 	}
 
 	if len(models) == 0 {
@@ -369,7 +373,11 @@ func (f *ModelFetcher) fetchOpenAICompatModels(
 			continue
 		}
 		seen[id] = struct{}{}
-		models = append(models, RecommendedModel{ID: id, Label: id})
+		models = append(models, RecommendedModel{
+			ID:             id,
+			Label:          id,
+			SupportsVision: boolPtr(DetectSupportsVision(string(req.ProviderType), id)),
+		})
 	}
 
 	if len(models) == 0 {
@@ -501,4 +509,241 @@ func sanitizeFetchErr(err error) string {
 		return ""
 	}
 	return netguard.RedactAndTruncate(err.Error(), 180)
+}
+
+// ResolveSupportsVision resolves the effective vision capability for a provider+model
+// using strict priority:
+//  1. User manual override (extra != nil && extra.SupportsVision != nil)
+//  2. Built-in deterministic provider/model catalog (DetectSupportsVision)
+//  3. Conservative fallback false for unrecognized models.
+func ResolveSupportsVision(providerType, modelID string, extra *ProviderExtraConfig) bool {
+	if extra != nil && extra.SupportsVision != nil {
+		return *extra.SupportsVision
+	}
+	return DetectSupportsVision(providerType, modelID)
+}
+
+// DetectSupportsVision deterministically classifies whether a known provider+model
+// accepts image inputs based on built-in model family rules (docs/design-multimodal-vision.md §5.1).
+// Unrecognized models conservatively return false.
+func DetectSupportsVision(providerType, modelID string) bool {
+	pt := strings.ToLower(strings.TrimSpace(providerType))
+	rawModel := strings.ToLower(strings.TrimSpace(modelID))
+	if rawModel == "" {
+		return false
+	}
+
+	// Normalize common prefixes such as "models/gemini-2.5-pro" or gateway vendor prefixes
+	// like "openai/gpt-4o", "anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro".
+	baseModel := rawModel
+	if idx := strings.LastIndex(baseModel, "/"); idx >= 0 && idx+1 < len(baseModel) {
+		baseModel = baseModel[idx+1:]
+	}
+
+	// Reject non-chat / non-vision specialized model classes regardless of provider.
+	if isNonVisionSpecializedModel(baseModel) {
+		return false
+	}
+
+	switch pt {
+	case string(store.ProviderTypeOpenAI), "openai_responses", "openai_compatible", "openai_chat":
+		return detectOpenAICompatVision(baseModel)
+
+	case string(store.ProviderTypeCodex), "openai_codex":
+		return detectCodexVision(baseModel)
+
+	case string(store.ProviderTypeClaude), "anthropic", "anthropic_messages":
+		return detectAnthropicVision(baseModel)
+
+	case string(store.ProviderTypeGemini), "gemini_generate":
+		return detectGeminiVision(baseModel)
+
+	case string(store.ProviderTypeDeepSeek):
+		// Official DeepSeek primary API models (deepseek-chat, deepseek-reasoner) default to false.
+		return false
+
+	case string(store.ProviderTypeOpenCodeGo):
+		return detectOpenCodeGoVision(baseModel)
+
+	case string(store.ProviderTypeOllamaPro), "ollama", "ollama_chat":
+		return detectOllamaVision(rawModel, baseModel)
+
+	default:
+		return false
+	}
+}
+
+func isNonVisionSpecializedModel(m string) bool {
+	return strings.Contains(m, "embedding") ||
+		strings.Contains(m, "embed-") ||
+		strings.HasPrefix(m, "whisper") ||
+		strings.HasPrefix(m, "tts-") ||
+		strings.Contains(m, "moderation") ||
+		strings.HasPrefix(m, "dall-e") ||
+		strings.HasPrefix(m, "aqa")
+}
+
+func detectOpenAICompatVision(m string) bool {
+	// Explicit non-vision exclusions.
+	if strings.HasPrefix(m, "gpt-3.5") ||
+		m == "o1-mini" || strings.HasPrefix(m, "o1-mini-") ||
+		m == "o1-preview" || strings.HasPrefix(m, "o1-preview-") ||
+		strings.HasPrefix(m, "deepseek-") ||
+		strings.HasPrefix(m, "qwen3-coder") {
+		return false
+	}
+
+	// OpenAI native vision families.
+	if strings.HasPrefix(m, "gpt-4o") ||
+		strings.HasPrefix(m, "chatgpt-4o") ||
+		strings.HasPrefix(m, "gpt-4.1") ||
+		strings.HasPrefix(m, "gpt-4.5") ||
+		strings.HasPrefix(m, "gpt-5") ||
+		strings.HasPrefix(m, "gpt-6") ||
+		m == "o1" || strings.HasPrefix(m, "o1-") ||
+		m == "o3" || strings.HasPrefix(m, "o3-") ||
+		m == "o4-mini" || strings.HasPrefix(m, "o4-mini-") ||
+		strings.HasPrefix(m, "gpt-4-turbo") ||
+		strings.HasPrefix(m, "gpt-4-vision") ||
+		strings.HasPrefix(m, "gpt-4-1106-vision") {
+		return true
+	}
+
+	// Multi-vendor vision families accessed via OpenAI-compatible gateways (OpenRouter / OneAPI / vLLM).
+	if detectAnthropicVision(m) || detectGeminiVision(m) {
+		return true
+	}
+
+	return detectOpenSourceVLModel(m)
+}
+
+func detectCodexVision(m string) bool {
+	if strings.HasPrefix(m, "gpt-3.5") ||
+		m == "o1-mini" || strings.HasPrefix(m, "o1-mini-") ||
+		m == "o1-preview" || strings.HasPrefix(m, "o1-preview-") ||
+		strings.HasPrefix(m, "code-davinci") ||
+		strings.HasPrefix(m, "text-davinci") {
+		return false
+	}
+	return strings.HasPrefix(m, "gpt-5") ||
+		strings.HasPrefix(m, "gpt-6") ||
+		strings.HasPrefix(m, "codex-mini")
+}
+
+func detectAnthropicVision(m string) bool {
+	if strings.HasPrefix(m, "claude-2") ||
+		strings.HasPrefix(m, "claude-instant") ||
+		strings.HasPrefix(m, "claude-1") {
+		return false
+	}
+	return strings.HasPrefix(m, "claude-3-") ||
+		strings.HasPrefix(m, "claude-3.5-") ||
+		strings.HasPrefix(m, "claude-3.7-") ||
+		strings.HasPrefix(m, "claude-4") ||
+		strings.HasPrefix(m, "claude-5") ||
+		strings.HasPrefix(m, "claude-sonnet-") ||
+		strings.HasPrefix(m, "claude-opus-") ||
+		strings.HasPrefix(m, "claude-haiku-")
+}
+
+func detectGeminiVision(m string) bool {
+	if strings.HasPrefix(m, "text-embedding") || strings.Contains(m, "embedding") {
+		return false
+	}
+	return strings.HasPrefix(m, "gemini-1.5-") ||
+		strings.HasPrefix(m, "gemini-2.") ||
+		strings.HasPrefix(m, "gemini-2-") ||
+		strings.HasPrefix(m, "gemini-3.") ||
+		strings.HasPrefix(m, "gemini-3-") ||
+		strings.HasPrefix(m, "gemini-4.") ||
+		strings.HasPrefix(m, "gemini-4-") ||
+		strings.HasPrefix(m, "gemini-pro-vision")
+}
+
+func detectOpenCodeGoVision(m string) bool {
+	// Explicit text-only or conservative-false catalog entries on OpenCode Go.
+	if strings.HasPrefix(m, "deepseek-") ||
+		strings.HasPrefix(m, "glm-5") ||
+		strings.HasPrefix(m, "minimax-m2.") ||
+		strings.HasPrefix(m, "mimo-v2-") ||
+		strings.HasPrefix(m, "qwen3.5-plus") ||
+		strings.HasPrefix(m, "qwen3.6-plus") {
+		return false
+	}
+	if m == "kimi-k2.5" || strings.HasPrefix(m, "kimi-k2.5-") {
+		return true
+	}
+	// Models routed by OpenCode Go to Claude / OpenAI / Gemini native sub-endpoints or VL families.
+	if detectAnthropicVision(m) || detectGeminiVision(m) {
+		return true
+	}
+	if strings.HasPrefix(m, "gpt-4o") ||
+		strings.HasPrefix(m, "gpt-4.1") ||
+		strings.HasPrefix(m, "gpt-4.5") ||
+		strings.HasPrefix(m, "gpt-5") ||
+		strings.HasPrefix(m, "gpt-6") ||
+		m == "o3" || strings.HasPrefix(m, "o3-") ||
+		m == "o4-mini" || strings.HasPrefix(m, "o4-mini-") {
+		return true
+	}
+	return detectOpenSourceVLModel(m)
+}
+
+func detectOpenSourceVLModel(m string) bool {
+	if strings.HasPrefix(m, "qwen") && (strings.Contains(m, "-vl") || strings.Contains(m, "2.5vl") || strings.Contains(m, "3vl") || strings.Contains(m, "2vl")) {
+		return true
+	}
+	if strings.HasPrefix(m, "glm-4v") ||
+		strings.HasPrefix(m, "glm-4.5v") ||
+		strings.HasPrefix(m, "glm-4.6v") ||
+		strings.HasPrefix(m, "kimi-vl") ||
+		strings.HasPrefix(m, "kimi-k2.5") ||
+		strings.HasPrefix(m, "internvl") ||
+		strings.HasPrefix(m, "pixtral") ||
+		strings.HasPrefix(m, "gemma-3") ||
+		strings.HasPrefix(m, "gemma3") ||
+		strings.HasPrefix(m, "minicpm-v") ||
+		strings.HasPrefix(m, "llama-4") ||
+		strings.HasPrefix(m, "llama4") {
+		return true
+	}
+	if (strings.HasPrefix(m, "llama-3.2") || strings.HasPrefix(m, "llama3.2")) && strings.Contains(m, "vision") {
+		return true
+	}
+	return false
+}
+
+func detectOllamaVision(rawModel, baseModel string) bool {
+	// Strip tag suffix (e.g. ":7b", ":latest") when checking prefixes, while also inspecting baseModel.
+	nameOnly := baseModel
+	if idx := strings.IndexByte(nameOnly, ':'); idx >= 0 {
+		nameOnly = nameOnly[:idx]
+	}
+
+	visionSubstrings := []string{
+		"-vl",
+		"qwen2.5vl",
+		"qwen3vl",
+		"qwen2vl",
+		"llava",
+		"bakllava",
+		"moondream",
+		"minicpm-v",
+		"llama3.2-vision",
+		"llama-3.2-vision",
+		"llama4",
+		"llama-4",
+		"gemma3",
+		"gemma-3",
+		"pixtral",
+		"mistral-small3.1",
+		"mistral-small-3.1",
+		"internvl",
+	}
+	for _, sub := range visionSubstrings {
+		if strings.Contains(nameOnly, sub) || strings.Contains(rawModel, sub) {
+			return true
+		}
+	}
+	return false
 }

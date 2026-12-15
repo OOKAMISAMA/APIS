@@ -142,6 +142,30 @@ var schemaMigrations = []migration{
 			`UPDATE sessions SET title_source = 'manual' WHERE TRIM(title) != '' AND title != '新排障会话';`,
 		},
 	},
+	{
+		version: 6,
+		name:    "006_session_attachments",
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS session_attachments (
+				id                TEXT PRIMARY KEY,
+				session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+				message_id        TEXT REFERENCES messages(id) ON DELETE CASCADE,
+				kind              TEXT NOT NULL DEFAULT 'image',
+				mime_type         TEXT NOT NULL,
+				original_filename TEXT NOT NULL DEFAULT '',
+				storage_key       TEXT NOT NULL UNIQUE,
+				size_bytes        INTEGER NOT NULL CHECK (size_bytes >= 0),
+				width             INTEGER NOT NULL CHECK (width > 0),
+				height            INTEGER NOT NULL CHECK (height > 0),
+				sha256            TEXT NOT NULL,
+				created_at        INTEGER NOT NULL,
+				bound_at          INTEGER
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_session_attachments_session ON session_attachments(session_id, created_at);`,
+			`CREATE INDEX IF NOT EXISTS idx_session_attachments_message ON session_attachments(message_id) WHERE message_id IS NOT NULL;`,
+			`CREATE INDEX IF NOT EXISTS idx_session_attachments_orphans ON session_attachments(created_at) WHERE message_id IS NULL;`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

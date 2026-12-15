@@ -9,6 +9,7 @@ package wire
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/url"
 	"strings"
@@ -32,6 +33,7 @@ const (
 	BlockTypeThinking   BlockType = "thinking"
 	BlockTypeToolCall   BlockType = "tool_call"
 	BlockTypeToolResult BlockType = "tool_result"
+	BlockTypeImage      BlockType = "image"
 )
 
 // ContentBlock is the ordered, protocol-agnostic content unit within a UnifiedMessage.
@@ -74,6 +76,56 @@ type ContentBlock struct {
 	// --- BlockTypeToolResult ---
 	ToolResultText string `json:"tool_result_text,omitempty"`
 	IsError        bool   `json:"is_error,omitempty"`
+
+	// --- BlockTypeImage ---
+	// Persisted metadata written to messages.blocks_json.
+	AttachmentID string `json:"attachment_id,omitempty"`
+	MIMEType     string `json:"mime_type,omitempty"`
+	Width        int    `json:"width,omitempty"`
+	Height       int    `json:"height,omitempty"`
+	SizeBytes    int64  `json:"size_bytes,omitempty"`
+	Filename     string `json:"filename,omitempty"`
+	ImageDetail  string `json:"image_detail,omitempty"` // optional; empty defaults to "auto"
+
+	// Runtime hydrated payloads (strictly excluded from JSON serialization to prevent
+	// binary or base64 blobs from ever leaking into SQLite or structured logs).
+	ImageData   []byte `json:"-"`
+	ImageBase64 string `json:"-"`
+}
+
+// encodeImageBase64 returns the raw base64 payload for a BlockTypeImage block.
+// It reuses ImageBase64 when already populated; otherwise it deterministically
+// encodes ImageData using standard base64 encoding.
+func encodeImageBase64(blk ContentBlock) string {
+	if blk.ImageBase64 != "" {
+		return blk.ImageBase64
+	}
+	if len(blk.ImageData) > 0 {
+		return base64.StdEncoding.EncodeToString(blk.ImageData)
+	}
+	return ""
+}
+
+// imageDataURI returns a deterministic data URI ("data:<mime>;base64,<b64>")
+// for a BlockTypeImage block, or "" when no image payload is hydrated.
+func imageDataURI(blk ContentBlock) string {
+	b64 := encodeImageBase64(blk)
+	if b64 == "" {
+		return ""
+	}
+	mime := strings.TrimSpace(blk.MIMEType)
+	if mime == "" {
+		mime = "image/png"
+	}
+	return "data:" + mime + ";base64," + b64
+}
+
+// imageDetailOrDefault returns blk.ImageDetail if set, otherwise "auto".
+func imageDetailOrDefault(blk ContentBlock) string {
+	if d := strings.TrimSpace(blk.ImageDetail); d != "" {
+		return d
+	}
+	return "auto"
 }
 
 // MessageOrigin identifies which provider, wire protocol, and model generated an
@@ -292,6 +344,12 @@ type AffinityCapable interface {
 	SupportsAffinityRouting() bool
 }
 
+// VisionCapable is an optional capability interface implemented by wire.LLMClient
+// wrappers to report whether the resolved provider+model accepts image inputs.
+type VisionCapable interface {
+	SupportsVision() bool
+}
+
 // ThinkingFormat identifies how an OpenAI Chat-compatible endpoint toggles thinking mode.
 type ThinkingFormat string
 
@@ -394,10 +452,27 @@ type DriverConfig struct {
 	ThinkingBudget   int
 	NumCtx           int               // Ollama options.num_ctx
 	PromptCaching    *bool             // default true for Claude/OpenAI when nil
+	SupportsVision   *bool             // nil=unspecified (drivers preserve images); non-nil=resolved model vision capability
 	ReasoningSummary string            // OpenAI Responses: "auto"|"concise"|"detailed"
 	ExtraHeaders     map[string]string // sanitized custom headers
 	Compat           CompatFlags
 	HTTPClient       *http.Client // injectable HTTP client (SafeHTTPClient in prod, httptest in tests)
+}
+
+// transformSupportsVision reports whether a driver's internal TransformMessages call
+// should preserve BlockTypeImage blocks. When SupportsVision is explicitly configured
+// (always true for ClientFactory-built configs), its resolved value is strictly enforced;
+// when nil (direct low-level driver calls), image blocks are preserved.
+func (cfg DriverConfig) transformSupportsVision() bool {
+	if cfg.SupportsVision != nil {
+		return *cfg.SupportsVision
+	}
+	return true
+}
+
+// SupportsVisionEnabled reports whether this resolved DriverConfig explicitly supports vision.
+func (cfg DriverConfig) SupportsVisionEnabled() bool {
+	return cfg.SupportsVision != nil && *cfg.SupportsVision
 }
 
 // SupportsAffinityRouting reports whether this resolved DriverConfig actually writes

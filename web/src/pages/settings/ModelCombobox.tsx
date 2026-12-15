@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   ChevronDown,
+  Eye,
   Loader2,
   RefreshCw,
   XCircle,
@@ -54,7 +55,11 @@ export function ModelCombobox({
       const id = item.id.trim();
       if (!id || seen.has(id)) continue;
       seen.add(id);
-      merged.push({ id, label: item.label || id });
+      merged.push({
+        id,
+        label: item.label || id,
+        supports_vision: item.supports_vision,
+      });
     }
     return merged;
   }, [fetchedModels, presetModels]);
@@ -197,8 +202,19 @@ export function ModelCombobox({
                       : "text-foreground hover:bg-accent"
                   )}
                 >
-                  <span className="truncate">{item.label}</span>
-                  {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {item.supports_vision && (
+                      <span
+                        data-testid={`model-combobox-vision-${item.id}`}
+                        className="inline-flex items-center gap-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-sans text-[10px] font-medium leading-none text-emerald-700 dark:text-emerald-300"
+                      >
+                        <Eye className="h-2.5 w-2.5 shrink-0" />
+                        <span>Vision</span>
+                      </span>
+                    )}
+                    {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  </div>
                 </button>
               );
             })}

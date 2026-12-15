@@ -55,6 +55,12 @@ var (
 	ErrAffinityNotSupported   = errors.New("ai: active provider does not support affinity routing")
 	ErrNoSafeRollupCut        = errors.New("ai: no safe rollup cut point found")
 	ErrRollupNotEligible      = errors.New("ai: context window too small or insufficient history for rollup")
+	ErrTooManyAttachments     = errors.New("ai: too many attachments for a single message")
+	ErrDuplicateAttachmentID  = errors.New("ai: empty or duplicate attachment id")
+	ErrVisionNotSupported     = errors.New("ai: active model does not support vision or image input")
+	ErrAttachmentNotFound     = errors.New("ai: attachment not found")
+	ErrAttachmentAlreadyBound = errors.New("ai: attachment already bound to a message")
+	ErrAttachmentFileMissing  = errors.New("ai: attachment file is missing on storage")
 )
 
 // ChatMessage represents a message in the OpenAI Chat Completions protocol.
@@ -255,6 +261,7 @@ type RunResult struct {
 // RunOptions overrides per-turn execution settings.
 type RunOptions struct {
 	MaxSteps         int
+	AttachmentIDs    []string
 	EventSink        func(Event)
 	LLMClient        LLMClient
 	UnifiedLLMClient UnifiedLLMClient

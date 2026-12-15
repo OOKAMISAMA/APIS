@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -24,6 +25,11 @@ const (
 
 	// DefaultCacheWarmingMaxRefreshes caps warming refreshes to 3 (~13.5-15 min window).
 	DefaultCacheWarmingMaxRefreshes = 3
+
+	// DefaultCacheWarmingMaxPayloadBytes skips approval-time cache warming when the
+	// estimated request payload (including hydrated ImageBase64 bytes) exceeds 8 MiB
+	// to avoid repeatedly uploading large multimodal payloads while awaiting approval.
+	DefaultCacheWarmingMaxPayloadBytes int64 = 8 * 1024 * 1024
 )
 
 // warmingSnapshot captures the exact replayable request state from the immediately
@@ -175,6 +181,36 @@ func isCacheWarmingReplayable(resolved resolvedLLM, req wire.ChatRequest) (bool,
 	}
 }
 
+// estimateWarmingPayloadBytes estimates the serialized outbound payload size of req
+// (counting static prompt, ephemeral tail, message text/tool payloads, and active-window
+// hydrated ImageBase64 bytes) so approval warming skips oversized multimodal requests.
+func estimateWarmingPayloadBytes(req wire.ChatRequest) int64 {
+	total := int64(len(req.SystemPrompt)) + int64(len(req.EphemeralTail))
+	for _, msg := range req.Messages {
+		for _, blk := range msg.Blocks {
+			switch blk.Type {
+			case wire.BlockTypeText:
+				total += int64(len(blk.Text))
+			case wire.BlockTypeThinking:
+				total += int64(len(blk.Thinking)) + int64(len(blk.ThinkingSignature))
+			case wire.BlockTypeToolCall:
+				total += int64(len(blk.ToolName)) + int64(len(blk.Arguments))
+			case wire.BlockTypeToolResult:
+				total += int64(len(blk.ToolResultText))
+			case wire.BlockTypeImage:
+				if len(blk.ImageBase64) > 0 {
+					total += int64(len(blk.ImageBase64))
+				} else if len(blk.ImageData) > 0 {
+					total += int64(base64.StdEncoding.EncodedLen(len(blk.ImageData)))
+				} else if blk.SizeBytes > 0 {
+					total += int64(base64.StdEncoding.EncodedLen(int(blk.SizeBytes)))
+				}
+			}
+		}
+	}
+	return total
+}
+
 // buildWarmingReplayRequest clones the exact last LLM ChatRequest so every cache-relevant
 // field (SystemPrompt, Tools, ToolChoice, Messages, Model, AffinityKey, EphemeralTail, etc.)
 // matches byte-for-byte, overriding ONLY MaxTokens = 1.
@@ -232,6 +268,22 @@ func (o *Orchestrator) startApprovalWarmer(
 				slog.String("session_id", snap.sessionID),
 				slog.Int("last_context_tokens", snap.lastContextTokens),
 				slog.Int("min_context_tokens", DefaultCacheWarmingMinContextTokens),
+			)
+		}
+		return nil
+	}
+	// Guardrail #3: Estimated request payload size cap (default 8 MiB) to avoid
+	// repeatedly re-uploading large hydrated image Base64 payloads during approval wait.
+	maxPayloadBytes := o.warmingMaxPayloadBytes
+	if maxPayloadBytes <= 0 {
+		maxPayloadBytes = DefaultCacheWarmingMaxPayloadBytes
+	}
+	if payloadBytes := estimateWarmingPayloadBytes(snap.request); payloadBytes > maxPayloadBytes {
+		if o.logger != nil {
+			o.logger.Debug("approval cache warming skipped: payload exceeds max threshold",
+				slog.String("session_id", snap.sessionID),
+				slog.Int64("estimated_payload_bytes", payloadBytes),
+				slog.Int64("max_payload_bytes", maxPayloadBytes),
 			)
 		}
 		return nil

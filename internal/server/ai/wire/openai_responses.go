@@ -81,13 +81,19 @@ type oaiRespSystemMessage struct {
 }
 
 type oaiRespUserMessage struct {
-	Role    string             `json:"role"`
-	Content []oaiRespInputText `json:"content"`
+	Role    string `json:"role"`
+	Content []any  `json:"content"`
 }
 
 type oaiRespInputText struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
+}
+
+type oaiRespInputImage struct {
+	Type     string `json:"type"`
+	ImageURL string `json:"image_url"`
+	Detail   string `json:"detail,omitempty"`
 }
 
 type oaiRespAssistantMessage struct {
@@ -436,9 +442,10 @@ func oaiRespBuildRequest(
 	codexMode bool,
 ) (oaiRespRequest, string, bool) {
 	transformed := TransformMessages(req.Messages, TransformTarget{
-		ProviderType: cfg.ProviderType,
-		WireAPI:      store.WireAPIOpenAIResponses,
-		ModelID:      model,
+		ProviderType:   cfg.ProviderType,
+		WireAPI:        store.WireAPIOpenAIResponses,
+		ModelID:        model,
+		SupportsVision: cfg.transformSupportsVision(),
 	})
 
 	sysRole := "system"
@@ -469,7 +476,7 @@ func oaiRespBuildRequest(
 			}
 
 		case RoleUser:
-			var parts []oaiRespInputText
+			var parts []any
 			for _, b := range msg.Blocks {
 				switch b.Type {
 				case BlockTypeText:
@@ -477,6 +484,14 @@ func oaiRespBuildRequest(
 						parts = append(parts, oaiRespInputText{
 							Type: "input_text",
 							Text: b.Text,
+						})
+					}
+				case BlockTypeImage:
+					if uri := imageDataURI(b); uri != "" {
+						parts = append(parts, oaiRespInputImage{
+							Type:     "input_image",
+							ImageURL: uri,
+							Detail:   imageDetailOrDefault(b),
 						})
 					}
 				case BlockTypeToolResult:

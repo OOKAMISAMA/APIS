@@ -54,10 +54,16 @@ type geminiReqContent struct {
 
 type geminiReqPart struct {
 	Text             *string                    `json:"text,omitempty"`
+	InlineData       *geminiReqInlineData       `json:"inlineData,omitempty"`
 	Thought          bool                       `json:"thought,omitempty"`
 	ThoughtSignature string                     `json:"thoughtSignature,omitempty"`
 	FunctionCall     *geminiReqFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiReqFunctionResponse `json:"functionResponse,omitempty"`
+}
+
+type geminiReqInlineData struct {
+	MIMEType string `json:"mimeType"`
+	Data     string `json:"data"`
 }
 
 type geminiReqFunctionCall struct {
@@ -368,9 +374,10 @@ func geminiBuildRequest(model string, cfg DriverConfig, req ChatRequest) geminiR
 	}
 
 	transformed := TransformMessages(req.Messages, TransformTarget{
-		ProviderType: cfg.ProviderType,
-		WireAPI:      store.WireAPIGeminiGenerate,
-		ModelID:      model,
+		ProviderType:   cfg.ProviderType,
+		WireAPI:        store.WireAPIGeminiGenerate,
+		ModelID:        model,
+		SupportsVision: cfg.transformSupportsVision(),
 	})
 
 	for _, msg := range transformed {
@@ -401,6 +408,22 @@ func geminiBuildRequest(model string, cfg DriverConfig, req ChatRequest) geminiR
 				parts = append(parts, geminiReqPart{
 					Text:             geminiStringPtr(b.Text),
 					ThoughtSignature: validSig,
+				})
+
+			case BlockTypeImage:
+				b64 := encodeImageBase64(b)
+				if b64 == "" {
+					continue
+				}
+				mime := strings.TrimSpace(b.MIMEType)
+				if mime == "" {
+					mime = "image/png"
+				}
+				parts = append(parts, geminiReqPart{
+					InlineData: &geminiReqInlineData{
+						MIMEType: mime,
+						Data:     b64,
+					},
 				})
 
 			case BlockTypeToolCall:

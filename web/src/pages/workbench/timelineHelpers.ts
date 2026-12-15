@@ -1,3 +1,5 @@
+import type { MessageAttachment } from "@/lib/api";
+
 export const STREAMING_DRAFT_ID = "streaming-draft";
 
 export interface TimelineSourceMessage {
@@ -6,6 +8,7 @@ export interface TimelineSourceMessage {
   content: string;
   reasoningContent?: string;
   reasoning_content?: string;
+  attachments?: MessageAttachment[];
   created_at: string;
   isError?: boolean;
   errorMessage?: string;
@@ -24,6 +27,7 @@ export interface TimelineMessageOutput {
   role: "user" | "assistant" | "system";
   content: string;
   reasoningContent?: string;
+  attachments?: MessageAttachment[];
   createdAt: string;
   isStreaming?: boolean;
   isError?: boolean;
@@ -177,6 +181,7 @@ export function assembleWorkbenchTimeline<TCard extends TimelineToolCardLike>(
         role: msg.role,
         content: msg.content,
         reasoningContent,
+        attachments: msg.attachments,
         createdAt: msg.created_at,
         isError: msg.isError,
         errorMessage: msg.errorMessage,

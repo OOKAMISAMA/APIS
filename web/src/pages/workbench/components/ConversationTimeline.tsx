@@ -7,6 +7,7 @@ import React, {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { Image as ImageIcon } from "lucide-react";
 import { isRectClippedByContainer } from "@/components/ui/portal-position";
 import { cn } from "@/lib/utils";
 import {
@@ -395,7 +396,7 @@ export const ConversationTimeline: React.FC<ConversationTimelineProps> = ({
                   >
                     <span
                       className={cn(
-                        "min-w-0 flex-1 truncate text-[13px] leading-5 transition-colors",
+                        "inline-flex min-w-0 flex-1 items-center justify-end gap-1 text-[13px] leading-5 transition-colors",
                         isActive
                           ? "font-medium text-foreground"
                           : isHovered
@@ -403,7 +404,14 @@ export const ConversationTimeline: React.FC<ConversationTimelineProps> = ({
                             : "text-muted-foreground"
                       )}
                     >
-                      {turn.summary}
+                      {turn.attachmentsCount > 0 && (
+                        <ImageIcon
+                          aria-hidden="true"
+                          data-testid={`timeline-turn-image-icon-${turn.id}`}
+                          className="h-3 w-3 shrink-0 text-primary/80 dark:text-blue-400/90"
+                        />
+                      )}
+                      <span className="min-w-0 truncate">{turn.summary}</span>
                     </span>
                     <span
                       aria-hidden="true"

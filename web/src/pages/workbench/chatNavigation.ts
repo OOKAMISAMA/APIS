@@ -10,11 +10,18 @@ export const TURN_JUMP_TOP_OFFSET_PX = 20;
 export const TURN_HIGHLIGHT_DURATION_MS = 1250;
 export const TIMELINE_MAX_HEIGHT_RATIO = 0.58;
 
+export interface TurnAttachmentLike {
+  filename?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface TimelineLikeMessageItem {
   kind: "message";
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
+  attachments?: ReadonlyArray<TurnAttachmentLike>;
   createdAt?: string;
 }
 
@@ -32,6 +39,7 @@ export interface ConversationTurnItem {
   index: number;
   summary: string;
   fullText: string;
+  attachmentsCount: number;
   createdAt?: string;
 }
 
@@ -67,13 +75,38 @@ function roundHalfPixel(value: number): number {
   return Math.round(value * 2) / 2;
 }
 
+function resolveAttachmentsInfo(
+  attachments?: ReadonlyArray<TurnAttachmentLike> | number
+): { count: number; first?: TurnAttachmentLike } {
+  if (typeof attachments === "number") {
+    return { count: Math.max(0, Math.floor(attachments)) };
+  }
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    return { count: attachments.length, first: attachments[0] };
+  }
+  return { count: 0 };
+}
+
+function imageTagForCount(count: number): string {
+  if (count <= 0) return "";
+  return count === 1 ? "[图片]" : `[图片 ×${count}]`;
+}
+
 /**
  * Collapses multiline / irregular whitespace into a crisp single-line summary
  * suitable for the timeline directory list (paired with CSS `truncate`).
  */
-export function normalizeTurnSummary(content: string): string {
+export function normalizeTurnSummary(
+  content: string,
+  attachments?: ReadonlyArray<TurnAttachmentLike> | number
+): string {
   const collapsed = content.replace(/\s+/g, " ").trim();
-  return collapsed.length > 0 ? collapsed : "（空白提问）";
+  const { count } = resolveAttachmentsInfo(attachments);
+  if (count <= 0) {
+    return collapsed.length > 0 ? collapsed : "（空白提问）";
+  }
+  const tag = imageTagForCount(count);
+  return collapsed.length > 0 ? `${tag} ${collapsed}` : tag;
 }
 
 /**
@@ -81,7 +114,10 @@ export function normalizeTurnSummary(content: string): string {
  * preserves meaningful line breaks while removing excessive blank lines and
  * redundant inline spaces so up to 3 lines show maximum useful context.
  */
-export function normalizeTurnTooltipText(content: string): string {
+export function normalizeTurnTooltipText(
+  content: string,
+  attachments?: ReadonlyArray<TurnAttachmentLike> | number
+): string {
   const normalized = content
     .replace(/\r\n?/g, "\n")
     .split("\n")
@@ -89,7 +125,41 @@ export function normalizeTurnTooltipText(content: string): string {
     .filter((line) => line.length > 0)
     .join("\n")
     .trim();
-  return normalized.length > 0 ? normalized : "（空白提问）";
+
+  const { count, first } = resolveAttachmentsInfo(attachments);
+  if (count <= 0) {
+    return normalized.length > 0 ? normalized : "（空白提问）";
+  }
+
+  const tag = imageTagForCount(count);
+  if (normalized.length > 0) {
+    return `${tag} ${normalized}`;
+  }
+
+  const firstName = first?.filename?.trim() || "";
+  if (count === 1) {
+    const hasDims =
+      typeof first?.width === "number" &&
+      first.width > 0 &&
+      typeof first?.height === "number" &&
+      first.height > 0;
+    const dimsText = hasDims ? `(${first!.width}×${first!.height})` : "";
+    if (firstName && dimsText) {
+      return `${tag} ${firstName} ${dimsText}`;
+    }
+    if (firstName) {
+      return `${tag} ${firstName}`;
+    }
+    if (dimsText) {
+      return `${tag} ${dimsText}`;
+    }
+    return tag;
+  }
+
+  if (firstName) {
+    return `${tag} ${firstName} 等 ${count} 张截图`;
+  }
+  return `${tag} 共 ${count} 张截图`;
 }
 
 /**
@@ -104,11 +174,13 @@ export function extractConversationTurns(
     if (item.kind !== "message" || item.role !== "user") {
       continue;
     }
+    const attachmentsCount = item.attachments?.length ?? 0;
     turns.push({
       id: item.id,
       index: turns.length,
-      summary: normalizeTurnSummary(item.content),
-      fullText: normalizeTurnTooltipText(item.content),
+      summary: normalizeTurnSummary(item.content, item.attachments),
+      fullText: normalizeTurnTooltipText(item.content, item.attachments),
+      attachmentsCount,
       createdAt: item.createdAt,
     });
   }

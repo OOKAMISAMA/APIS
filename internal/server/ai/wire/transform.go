@@ -20,14 +20,23 @@ const (
 
 	// DeepSeekReasoningSignature marks synthesized or normalized DeepSeek reasoning blocks.
 	DeepSeekReasoningSignature = "reasoning_content"
+
+	// DefaultImageOnlyUserPrompt is deterministically injected when a vision-capable
+	// target receives a user message with only image blocks and no non-empty text.
+	DefaultImageOnlyUserPrompt = "请分析我上传的图片内容，结合当前会话上下文与可用节点信息协助排查问题。"
 )
 
-// TransformTarget describes the destination provider, wire protocol, model, and
-// reasoning-replay requirements for TransformMessages.
+// TransformTarget describes the destination provider, wire protocol, model,
+// vision capability, and reasoning-replay requirements for TransformMessages.
 type TransformTarget struct {
 	ProviderType store.ProviderType
 	WireAPI      store.WireAPI
 	ModelID      string
+
+	// SupportsVision indicates whether the target model accepts BlockTypeImage blocks.
+	// When false, all BlockTypeImage blocks are deterministically downgraded to
+	// BlockTypeText placeholders on cloned messages without mutating caller input.
+	SupportsVision bool
 
 	// RequiresReasoningContentOnCurrentTurn, when true, ensures every assistant
 	// message after the last non-empty user message includes a BlockTypeThinking
@@ -144,6 +153,13 @@ func TransformMessages(messages []UnifiedMessage, target TransformTarget) []Unif
 			}
 			for _, b := range msg.Blocks {
 				bc := b
+				if bc.Type == BlockTypeImage && !target.SupportsVision {
+					cloned.Blocks = append(cloned.Blocks, ContentBlock{
+						Type: BlockTypeText,
+						Text: formatDowngradedImageBlock(bc),
+					})
+					continue
+				}
 				if bc.Type == BlockTypeToolResult {
 					if mapped, ok := idMap[bc.ToolCallID]; ok {
 						bc.ToolCallID = mapped
@@ -203,6 +219,16 @@ func TransformMessages(messages []UnifiedMessage, target TransformTarget) []Unif
 					blocks = append(blocks, bc)
 					pendingCalls = append(pendingCalls, bc)
 
+				case BlockTypeImage:
+					if !target.SupportsVision {
+						blocks = append(blocks, ContentBlock{
+							Type: BlockTypeText,
+							Text: formatDowngradedImageBlock(bc),
+						})
+					} else {
+						blocks = append(blocks, bc)
+					}
+
 				default:
 					blocks = append(blocks, bc)
 				}
@@ -237,17 +263,65 @@ func TransformMessages(messages []UnifiedMessage, target TransformTarget) []Unif
 			// If a user message already carries embedded ToolResult blocks (e.g.
 			// idempotent re-transformation of Anthropic/Gemini history), rewrite
 			// and satisfy matching pending calls before flushing any truly missing ones.
-			blocks := make([]ContentBlock, 0, len(msg.Blocks))
+			blocks := make([]ContentBlock, 0, len(msg.Blocks)+1)
+			hasImage := false
+			hasNonEmptyText := false
+			firstImageIdx := -1
+
 			for _, b := range msg.Blocks {
 				bc := b
-				if bc.Type == BlockTypeToolResult {
+				switch bc.Type {
+				case BlockTypeImage:
+					if !target.SupportsVision {
+						blocks = append(blocks, ContentBlock{
+							Type: BlockTypeText,
+							Text: formatDowngradedImageBlock(bc),
+						})
+						hasNonEmptyText = true
+						continue
+					}
+					hasImage = true
+					if firstImageIdx < 0 {
+						firstImageIdx = len(blocks)
+					}
+					blocks = append(blocks, bc)
+
+				case BlockTypeText:
+					if strings.TrimSpace(bc.Text) != "" {
+						hasNonEmptyText = true
+					}
+					blocks = append(blocks, bc)
+
+				case BlockTypeToolResult:
 					if mapped, ok := idMap[bc.ToolCallID]; ok {
 						bc.ToolCallID = mapped
 					}
 					markSatisfied(bc.ToolCallID)
+					blocks = append(blocks, bc)
+
+				default:
+					blocks = append(blocks, bc)
 				}
-				blocks = append(blocks, bc)
 			}
+
+			// For vision-capable targets receiving an image-only user turn, inject
+			// a deterministic guiding text block right before the first image block
+			// (keeping any leading tool_result blocks first and keeping the final
+			// static image block at the tail for Anthropic BP3 cache anchoring).
+			if target.SupportsVision && hasImage && !hasNonEmptyText {
+				guide := ContentBlock{
+					Type: BlockTypeText,
+					Text: DefaultImageOnlyUserPrompt,
+				}
+				if firstImageIdx >= 0 && firstImageIdx <= len(blocks) {
+					blocks = append(blocks, ContentBlock{})
+					copy(blocks[firstImageIdx+1:], blocks[firstImageIdx:])
+					blocks[firstImageIdx] = guide
+				} else {
+					blocks = append(blocks, guide)
+				}
+			}
+
 			flushOrphans()
 			out = append(out, UnifiedMessage{
 				Role:   RoleUser,
@@ -256,8 +330,17 @@ func TransformMessages(messages []UnifiedMessage, target TransformTarget) []Unif
 
 		default:
 			flushOrphans()
-			blocks := make([]ContentBlock, len(msg.Blocks))
-			copy(blocks, msg.Blocks)
+			blocks := make([]ContentBlock, 0, len(msg.Blocks))
+			for _, b := range msg.Blocks {
+				if b.Type == BlockTypeImage && !target.SupportsVision {
+					blocks = append(blocks, ContentBlock{
+						Type: BlockTypeText,
+						Text: formatDowngradedImageBlock(b),
+					})
+					continue
+				}
+				blocks = append(blocks, b)
+			}
 			out = append(out, UnifiedMessage{
 				Role:   msg.Role,
 				Blocks: blocks,
@@ -291,20 +374,35 @@ func findLastNonEmptyUserIdx(messages []UnifiedMessage) int {
 		if messages[i].Role != RoleUser {
 			continue
 		}
-		if hasNonEmptyTextBlock(messages[i].Blocks) {
+		if hasNonEmptyUserContent(messages[i].Blocks) {
 			return i
 		}
 	}
 	return -1
 }
 
-func hasNonEmptyTextBlock(blocks []ContentBlock) bool {
+func hasNonEmptyUserContent(blocks []ContentBlock) bool {
 	for _, b := range blocks {
 		if b.Type == BlockTypeText && strings.TrimSpace(b.Text) != "" {
 			return true
 		}
+		if b.Type == BlockTypeImage {
+			return true
+		}
 	}
 	return false
+}
+
+func formatDowngradedImageBlock(b ContentBlock) string {
+	mime := strings.TrimSpace(b.MIMEType)
+	if mime == "" {
+		mime = "image/*"
+	}
+	fn := strings.TrimSpace(b.Filename)
+	if fn != "" {
+		return fmt.Sprintf("[历史图片已省略：当前模型不支持视觉输入 (%s, %s, %dx%d)]", fn, mime, b.Width, b.Height)
+	}
+	return fmt.Sprintf("[历史图片已省略：当前模型不支持视觉输入 (%s, %dx%d)]", mime, b.Width, b.Height)
 }
 
 // normalizeAndMergeForAlternatingRoles applies rules (d) and (e) for Anthropic

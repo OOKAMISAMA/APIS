@@ -2,6 +2,7 @@ import type {
   CommandExecutionDTO,
   ContextBudgetDTO,
   LLMProviderDTO,
+  MessageAttachment,
   MessageDTO,
   NodeDTO,
   NodeMetrics,
@@ -87,12 +88,30 @@ export interface ToolCardItem {
   isPendingApproval: boolean;
 }
 
+export type DraftAttachmentStatus = "preparing" | "uploading" | "ready" | "error";
+
+export interface DraftAttachment {
+  localId: string;
+  file: File;
+  preparedFile?: File;
+  previewUrl: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  width: number;
+  height: number;
+  status: DraftAttachmentStatus;
+  error?: string;
+  attachment?: MessageAttachment;
+}
+
 export interface TimelineMessageItem {
   kind: "message";
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
   reasoningContent?: string;
+  attachments?: MessageAttachment[];
   createdAt: string;
   isStreaming?: boolean;
   isError?: boolean;

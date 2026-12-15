@@ -1,23 +1,29 @@
-import React, { memo, useCallback, useState } from "react";
+import React, { memo, useCallback, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Archive,
   Bot,
   ChevronDown,
   ChevronUp,
+  ImageOff,
   Loader2,
+  RotateCcw,
   Sparkles,
   User,
+  ZoomIn,
 } from "lucide-react";
 import { SafeMarkdown } from "@/components/SafeMarkdown";
 import { cn } from "@/lib/utils";
 import type {
   ApprovalDecisionRequest,
+  MessageAttachment,
   SessionRollupStateDTO,
 } from "@/lib/api";
+import type { LightboxImageItem } from "@/pages/workbench/components/ImageLightbox";
 import { ReasoningPanel } from "@/pages/workbench/components/ReasoningPanel";
 import { StepLimitCard } from "@/pages/workbench/components/StepLimitCard";
 import { ToolCallGroup } from "@/pages/workbench/components/ToolCallGroup";
+import { computeImageBoxSize } from "@/pages/workbench/imageUpload";
 import type { ReasoningExpandedMap } from "@/pages/workbench/timelineHelpers";
 import type {
   StepLimitState,
@@ -38,6 +44,9 @@ interface ChatStreamProps {
   rollupState?: SessionRollupStateDTO | null;
   reasoningExpandedById?: ReasoningExpandedMap;
   onToggleReasoning?: (messageId: string) => void;
+  localPreviewUrlByAttachmentId?: Record<string, string>;
+  onRemotePreviewLoaded?: (attachmentId: string) => void;
+  onOpenLightbox?: (items: LightboxImageItem[], initialIndex: number) => void;
   onSubmitApproval: (
     taskId: string,
     decision: ApprovalDecisionRequest
@@ -59,13 +68,162 @@ const QUICK_PROMPTS = [
   "查看最近 50 行系统服务报错日志并给出修复建议",
 ];
 
+interface AttachmentTileProps {
+  attachment: MessageAttachment;
+  localPreviewUrl?: string;
+  isSingle: boolean;
+  onRemoteLoaded?: (attachmentId: string) => void;
+  onClick: () => void;
+}
+
+const AttachmentTile: React.FC<AttachmentTileProps> = memo(
+  ({ attachment, localPreviewUrl, isSingle, onRemoteLoaded, onClick }) => {
+    const [remoteLoaded, setRemoteLoaded] = useState(false);
+    const [loadError, setLoadError] = useState(false);
+    const [retryNonce, setRetryNonce] = useState(0);
+
+    const singleBox = useMemo(
+      () =>
+        isSingle
+          ? computeImageBoxSize(attachment.width, attachment.height)
+          : null,
+      [attachment.height, attachment.width, isSingle]
+    );
+
+    const remoteSrc =
+      retryNonce > 0 ? `${attachment.url}?_r=${retryNonce}` : attachment.url;
+    const hasLocalFallback = Boolean(localPreviewUrl) && !remoteLoaded && !loadError;
+
+    const handleLoad = useCallback(() => {
+      setRemoteLoaded(true);
+      setLoadError(false);
+      onRemoteLoaded?.(attachment.id);
+    }, [attachment.id, onRemoteLoaded]);
+
+    const handleError = useCallback(() => {
+      setLoadError(true);
+    }, []);
+
+    const handleRetry = useCallback((e: React.MouseEvent) => {
+      e.stopPropagation();
+      setLoadError(false);
+      setRemoteLoaded(false);
+      setRetryNonce((n) => n + 1);
+    }, []);
+
+    const containerStyle: React.CSSProperties | undefined = singleBox
+      ? {
+          width: `${singleBox.width}px`,
+          maxWidth: "100%",
+          aspectRatio: `${singleBox.width} / ${singleBox.height}`,
+        }
+      : undefined;
+
+    return (
+      <div
+        data-testid={`message-attachment-${attachment.id}`}
+        data-attachment-loaded={remoteLoaded || hasLocalFallback ? "true" : "false"}
+        style={containerStyle}
+        className={cn(
+          "group relative overflow-hidden rounded-xl border border-border/80 bg-muted/60",
+          !isSingle && "aspect-[4/3] w-full"
+        )}
+      >
+        {loadError ? (
+          <div
+            data-testid={`message-attachment-error-${attachment.id}`}
+            className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-muted/80 p-2.5 text-center text-muted-foreground"
+          >
+            <ImageOff className="h-5 w-5 shrink-0 opacity-75" />
+            <span className="text-[11px] font-medium text-foreground">
+              图片无法加载
+            </span>
+            {attachment.filename && (
+              <span className="max-w-full truncate font-mono text-[10px]">
+                {attachment.filename}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={handleRetry}
+              className="mt-0.5 inline-flex min-h-[32px] items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>重试</span>
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={onClick}
+            aria-label={`放大查看图片 ${attachment.filename || attachment.id}`}
+            className="relative block h-full w-full cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {/* Zero-CLS Pulsing Skeleton (hidden immediately when optimistic local blob is available) */}
+            {!remoteLoaded && !hasLocalFallback && (
+              <div
+                aria-hidden="true"
+                className="absolute inset-0 animate-pulse bg-muted"
+              />
+            )}
+
+            {/* Optimistic Local Blob Preview Layer (prevents post-send skeleton flicker) */}
+            {hasLocalFallback && localPreviewUrl && (
+              <img
+                src={localPreviewUrl}
+                alt={attachment.filename || "排障截图"}
+                className="absolute inset-0 h-full w-full object-cover"
+              />
+            )}
+
+            {/* Remote Authenticated Image Layer */}
+            <img
+              key={`${attachment.id}-${retryNonce}`}
+              src={remoteSrc}
+              alt={attachment.filename || "排障截图"}
+              loading="lazy"
+              decoding="async"
+              onLoad={handleLoad}
+              onError={handleError}
+              className={cn(
+                "h-full w-full object-cover transition-opacity duration-200",
+                remoteLoaded ? "opacity-100" : "opacity-0"
+              )}
+            />
+
+            {/* Hover Zoom Indicator & Resolution Badge */}
+            <div className="pointer-events-none absolute inset-0 flex items-end justify-between bg-gradient-to-t from-slate-950/45 via-transparent to-transparent p-1.5 opacity-0 transition-opacity group-hover:opacity-100">
+              {attachment.width > 0 && attachment.height > 0 ? (
+                <span className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-100">
+                  {attachment.width}×{attachment.height}
+                </span>
+              ) : (
+                <span />
+              )}
+              <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-slate-950/70 text-white">
+                <ZoomIn className="h-3.5 w-3.5" />
+              </span>
+            </div>
+          </button>
+        )}
+      </div>
+    );
+  }
+);
+
+AttachmentTile.displayName = "AttachmentTile";
+
 interface ChatMessageBubbleProps {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
+  attachments?: MessageAttachment[];
   reasoningContent?: string;
   reasoningExpanded: boolean;
   onToggleReasoning?: (messageId: string) => void;
+  localPreviewUrlByAttachmentId?: Record<string, string>;
+  onRemotePreviewLoaded?: (attachmentId: string) => void;
+  onOpenLightbox?: (items: LightboxImageItem[], initialIndex: number) => void;
   isHighlighted?: boolean;
   isStreaming?: boolean;
   isError?: boolean;
@@ -81,9 +239,13 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
     id,
     role,
     content,
+    attachments,
     reasoningContent,
     reasoningExpanded,
     onToggleReasoning,
+    localPreviewUrlByAttachmentId,
+    onRemotePreviewLoaded,
+    onOpenLightbox,
     isHighlighted = false,
     isStreaming,
     isError,
@@ -92,6 +254,24 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
     const handleToggleReasoning = useCallback(() => {
       onToggleReasoning?.(id);
     }, [id, onToggleReasoning]);
+
+    const handleOpenAttachment = useCallback(
+      (index: number) => {
+        if (!attachments || attachments.length === 0 || !onOpenLightbox) return;
+        const lightboxItems: LightboxImageItem[] = attachments.map((att) => ({
+          id: att.id,
+          src: localPreviewUrlByAttachmentId?.[att.id] || att.url,
+          downloadUrl: att.url,
+          filename: att.filename,
+          mimeType: att.mime_type,
+          width: att.width,
+          height: att.height,
+          sizeBytes: att.size_bytes,
+        }));
+        onOpenLightbox(lightboxItems, index);
+      },
+      [attachments, localPreviewUrlByAttachmentId, onOpenLightbox]
+    );
 
     // System Scope-Change / Auto-mode Divider
     if (role === "system") {
@@ -111,6 +291,10 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
 
     // User Bubble
     if (role === "user") {
+      const hasAttachments = Boolean(attachments && attachments.length > 0);
+      const hasText = content.trim().length > 0;
+      const attCount = attachments?.length ?? 0;
+
       return (
         <div
           data-turn-id={id}
@@ -120,13 +304,39 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
         >
           <div
             className={cn(
-              "min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 px-3.5 py-2.5 text-sm leading-relaxed text-foreground transition-shadow duration-300",
+              "min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 text-sm leading-relaxed text-foreground transition-shadow duration-300",
+              hasAttachments && !hasText ? "p-2" : "space-y-2 px-3.5 py-2.5",
               isHighlighted && "apis-turn-highlight"
             )}
           >
-            <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-              {content}
-            </div>
+            {hasAttachments && attachments && (
+              <div
+                data-testid={`chat-user-attachments-${id}`}
+                className={cn(
+                  attCount === 1
+                    ? "max-w-full"
+                    : attCount === 2
+                      ? "grid w-[340px] max-w-full grid-cols-2 gap-1.5"
+                      : "grid w-[380px] max-w-full grid-cols-2 gap-1.5"
+                )}
+              >
+                {attachments.map((att, idx) => (
+                  <AttachmentTile
+                    key={att.id}
+                    attachment={att}
+                    localPreviewUrl={localPreviewUrlByAttachmentId?.[att.id]}
+                    isSingle={attCount === 1}
+                    onRemoteLoaded={onRemotePreviewLoaded}
+                    onClick={() => handleOpenAttachment(idx)}
+                  />
+                ))}
+              </div>
+            )}
+            {hasText && (
+              <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                {content}
+              </div>
+            )}
           </div>
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-muted-foreground">
             <User className="h-3.5 w-3.5" />
@@ -226,6 +436,9 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   rollupState = null,
   reasoningExpandedById = {},
   onToggleReasoning,
+  localPreviewUrlByAttachmentId,
+  onRemotePreviewLoaded,
+  onOpenLightbox,
   onSubmitApproval,
   onSubmitBatchL2,
   onCancelTask,
@@ -356,9 +569,13 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   id={item.id}
                   role={item.role}
                   content={item.content}
+                  attachments={item.attachments}
                   reasoningContent={item.reasoningContent}
                   reasoningExpanded={Boolean(reasoningExpandedById[item.id])}
                   onToggleReasoning={onToggleReasoning}
+                  localPreviewUrlByAttachmentId={localPreviewUrlByAttachmentId}
+                  onRemotePreviewLoaded={onRemotePreviewLoaded}
+                  onOpenLightbox={onOpenLightbox}
                   isHighlighted={
                     item.role === "user" && highlightedTurnId === item.id
                   }

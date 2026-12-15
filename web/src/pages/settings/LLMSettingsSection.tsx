@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Cpu,
+  Eye,
   KeyRound,
   Loader2,
   Pencil,
@@ -376,6 +377,16 @@ export function LLMSettingsSection() {
                       >
                         {wireApi}
                       </code>
+
+                      {provider.supports_vision && (
+                        <span
+                          data-testid={`llm-vision-badge-${provider.id}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                        >
+                          <Eye className="h-3 w-3 shrink-0" />
+                          Vision
+                        </span>
+                      )}
 
                       {provider.is_default && (
                         <span

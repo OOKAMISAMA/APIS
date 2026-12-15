@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"slices"
@@ -196,6 +197,37 @@ func hasMeaningfulTitleRune(s string) bool {
 	return false
 }
 
+// formatAutoTitleUserText builds the text-only user request representation for
+// sidecar auto-title generation, ensuring image-only and multimodal first turns
+// trigger naming without ever transmitting raw image bytes to the sidecar LLM.
+func formatAutoTitleUserText(userText string, imageCount int) string {
+	trimmed := strings.TrimSpace(userText)
+	if imageCount <= 0 {
+		return trimmed
+	}
+	if trimmed == "" {
+		return fmt.Sprintf("[用户上传了 %d 张排障截图]", imageCount)
+	}
+	return fmt.Sprintf("[附 %d 张图] %s", imageCount, trimmed)
+}
+
+func countMessageImageBlocks(m *store.Message) int {
+	if m == nil || strings.TrimSpace(m.BlocksJSON) == "" {
+		return 0
+	}
+	msg, ok := reconstructUnifiedMessageFromBlocks(m)
+	if !ok {
+		return 0
+	}
+	count := 0
+	for _, blk := range msg.Blocks {
+		if blk.Type == wire.BlockTypeImage {
+			count++
+		}
+	}
+	return count
+}
+
 // buildAutoTitleInput produces a tightly bounded, ANSI-stripped, secret-redacted
 // prompt input containing only the first user turn, optional bound node names, and
 // optional short assistant text (never command execution stdout/stderr logs).
@@ -370,6 +402,7 @@ func (o *Orchestrator) maybeTriggerAutoTitle(
 	var (
 		userCount          int
 		firstUserText      string
+		firstUserImages    int
 		firstAssistantText string
 	)
 	for _, m := range history {
@@ -381,6 +414,7 @@ func (o *Orchestrator) maybeTriggerAutoTitle(
 			userCount++
 			if userCount == 1 {
 				firstUserText = m.Content
+				firstUserImages = countMessageImageBlocks(m)
 			}
 		case store.RoleAssistant:
 			if firstAssistantText == "" && strings.TrimSpace(m.Content) != "" {
@@ -396,7 +430,8 @@ func (o *Orchestrator) maybeTriggerAutoTitle(
 		}
 		return
 	}
-	if strings.TrimSpace(firstUserText) == "" {
+	formattedUserText := formatAutoTitleUserText(firstUserText, firstUserImages)
+	if formattedUserText == "" {
 		return
 	}
 	if strings.TrimSpace(firstAssistantText) == "" {
@@ -421,7 +456,7 @@ func (o *Orchestrator) maybeTriggerAutoTitle(
 		slices.Sort(nodeNames)
 	}
 
-	promptInput := buildAutoTitleInput(firstUserText, nodeNames, firstAssistantText)
+	promptInput := buildAutoTitleInput(formattedUserText, nodeNames, firstAssistantText)
 	if promptInput == "" {
 		return
 	}

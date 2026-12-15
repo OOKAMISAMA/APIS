@@ -8,14 +8,21 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"hash/crc32"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"net/url"
 	"os"
 	"os/exec"
@@ -34,6 +41,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/api"
+	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -1623,5 +1631,761 @@ func TestSecurityRegression_LLM_EndToEndCredentialRedaction(t *testing.T) {
 		if strings.Contains(capturedLogs, f.secret) {
 			t.Errorf("SECURITY FAILURE: slog output leaked %s (%q)\nlogs:\n%s", f.label, f.secret, capturedLogs)
 		}
+	}
+}
+
+// =============================================================================
+// Phase 1 Multimodal Vision Attachment Security Red-Team Regression Suite
+// =============================================================================
+
+type attachmentRegressionHarness struct {
+	handler http.Handler
+	store   *store.SQLiteStore
+	attDir  string
+	token   string
+}
+
+func newAttachmentRegressionHarness(t *testing.T, attCfg api.AttachmentConfig) *attachmentRegressionHarness {
+	t.Helper()
+
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "apis.db")
+	attDir := filepath.Join(tmpDir, "attachments")
+	if attCfg.Dir == "" {
+		attCfg.Dir = attDir
+	} else {
+		attDir = attCfg.Dir
+	}
+	attCfg.DisableBackgroundGC = true
+
+	ctx := context.Background()
+	masterKey, err := resolveMasterKey(dbPath)
+	if err != nil {
+		t.Fatalf("resolveMasterKey: %v", err)
+	}
+	st, err := store.OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// Seed a default vision-capable provider so attachment security tests exercise
+	// the live ResolveSupportsVision gate while verifying upload/download/quota defenses.
+	if err := st.LLMProviders().Create(ctx, &store.LLMProvider{
+		ID:           "llm_vision_default",
+		Name:         "Default Vision Model",
+		ProviderType: store.ProviderTypeOpenAI,
+		WireAPI:      store.WireAPIOpenAIChat,
+		AuthType:     store.AuthTypeNone,
+		BaseURL:      "https://api.openai.com/v1",
+		ModelID:      "gpt-4o",
+		Temperature:  0.1,
+		MaxToolSteps: 10,
+		IsDefault:    true,
+	}); err != nil {
+		t.Fatalf("seed default vision provider: %v", err)
+	}
+
+	attStore, err := attachments.NewLocalStore(attDir)
+	if err != nil {
+		t.Fatalf("attachments.NewLocalStore: %v", err)
+	}
+	attCfg.Store = attStore
+
+	orch, err := ai.NewOrchestrator(ai.OrchestratorConfig{
+		Store:       st,
+		Attachments: attStore,
+		Dispatcher:  noopRegressionDispatcher{},
+		Guard:       guard.NewDefault(),
+	})
+	if err != nil {
+		t.Fatalf("ai.NewOrchestrator: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Close() })
+
+	srv, err := api.NewServer(api.ServerConfig{
+		Store:                st,
+		Orchestrator:         orch,
+		MasterKey:            masterKey,
+		InitialAdminPassword: testRegressionAdminPassword,
+		CookieSecure:         false,
+		TrustProxyHeaders:    false,
+		Attachments:          attCfg,
+	})
+	if err != nil {
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	handler := srv.AuthMiddleware(mux)
+
+	h := &attachmentRegressionHarness{
+		handler: handler,
+		store:   st,
+		attDir:  attDir,
+	}
+
+	// Authenticate admin and store Bearer token.
+	loginBody, _ := json.Marshal(map[string]string{
+		"username": "admin",
+		"password": testRegressionAdminPassword,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(loginBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin login failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &loginResp); err != nil || loginResp.Token == "" {
+		t.Fatalf("parse login token failed: %v body=%s", err, rec.Body.String())
+	}
+	h.token = loginResp.Token
+	return h
+}
+
+func (h *attachmentRegressionHarness) createSession(t *testing.T, id string) {
+	t.Helper()
+	now := time.Now().UTC()
+	if err := h.store.Sessions().Create(context.Background(), &store.Session{
+		ID:        id,
+		Title:     "Test " + id,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create session %s: %v", id, err)
+	}
+}
+
+func (h *attachmentRegressionHarness) uploadFile(
+	t *testing.T,
+	sessionID string,
+	filename string,
+	claimedContentType string,
+	payload []byte,
+	withAuth bool,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+
+	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	hdr := make(textproto.MIMEHeader)
+	hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, esc.Replace(filename)))
+	if claimedContentType != "" {
+		hdr.Set("Content-Type", claimedContentType)
+	}
+	pw, err := mw.CreatePart(hdr)
+	if err != nil {
+		t.Fatalf("create multipart part: %v", err)
+	}
+	if _, err := pw.Write(payload); err != nil {
+		t.Fatalf("write multipart payload: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+sessionID+"/attachments", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if withAuth {
+		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	rec := httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func (h *attachmentRegressionHarness) doRequest(
+	method, target string,
+	withAuth bool,
+	extraHeaders map[string]string,
+) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, nil)
+	if withAuth {
+		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func (h *attachmentRegressionHarness) doJSON(
+	t *testing.T,
+	method, target string,
+	payload any,
+	withAuth bool,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	var body bytes.Buffer
+	if payload != nil {
+		if err := json.NewEncoder(&body).Encode(payload); err != nil {
+			t.Fatalf("encode json: %v", err)
+		}
+	}
+	req := httptest.NewRequest(method, target, &body)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if withAuth {
+		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	rec := httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func makeSecurityTestPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{R: 16, G: 180, B: 120, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode test png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeSecurityTestPNGBomb(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	writeChunk := func(typ string, data []byte) {
+		_ = binary.Write(&buf, binary.BigEndian, uint32(len(data)))
+		buf.WriteString(typ)
+		buf.Write(data)
+		crc := crc32.NewIEEE()
+		_, _ = crc.Write([]byte(typ))
+		_, _ = crc.Write(data)
+		_ = binary.Write(&buf, binary.BigEndian, crc.Sum32())
+	}
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], w)
+	binary.BigEndian.PutUint32(ihdr[4:8], h)
+	ihdr[8] = 8
+	ihdr[9] = 6
+	writeChunk("IHDR", ihdr)
+	writeChunk("IEND", nil)
+	return buf.Bytes()
+}
+
+func makeSecurityAnimatedWebP() []byte {
+	vp8xPayload := make([]byte, 10)
+	vp8xPayload[0] = 0x02 // Animation bit set
+	vp8xPayload[4] = 15   // width = 16
+	vp8xPayload[7] = 15   // height = 16
+	vp8lPayload := []byte{0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0xfe, 0x8f, 0xfe, 0x07, 0x00, 0x00}
+
+	var body bytes.Buffer
+	body.WriteString("WEBP")
+	body.WriteString("VP8X")
+	_ = binary.Write(&body, binary.LittleEndian, uint32(len(vp8xPayload)))
+	body.Write(vp8xPayload)
+	body.WriteString("VP8L")
+	_ = binary.Write(&body, binary.LittleEndian, uint32(len(vp8lPayload)))
+	body.Write(vp8lPayload)
+
+	var out bytes.Buffer
+	out.WriteString("RIFF")
+	_ = binary.Write(&out, binary.LittleEndian, uint32(body.Len()))
+	out.Write(body.Bytes())
+	return out.Bytes()
+}
+
+func TestSecurity_AttachmentAuthRequired(t *testing.T) {
+	h := newAttachmentRegressionHarness(t, api.AttachmentConfig{})
+	h.createSession(t, "sess_auth_check")
+	pngBytes := makeSecurityTestPNG(t, 16, 16)
+
+	// Upload one valid attachment with auth so GET and DELETE target a real record.
+	upRec := h.uploadFile(t, "sess_auth_check", "ok.png", "image/png", pngBytes, true)
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("authed upload failed: status=%d body=%s", upRec.Code, upRec.Body.String())
+	}
+	var uploaded api.AttachmentUploadResponse
+	if err := json.Unmarshal(upRec.Body.Bytes(), &uploaded); err != nil {
+		t.Fatalf("unmarshal upload response: %v", err)
+	}
+
+	// Unauthenticated POST, GET, DELETE must all fail with 401.
+	if rec := h.uploadFile(t, "sess_auth_check", "unauth.png", "image/png", pngBytes, false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST got %d, want 401", rec.Code)
+	}
+	if rec := h.doRequest(http.MethodGet, uploaded.URL, false, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET got %d, want 401", rec.Code)
+	}
+	if rec := h.doRequest(http.MethodDelete, uploaded.URL, false, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated DELETE got %d, want 401", rec.Code)
+	}
+}
+
+func TestSecurity_AttachmentRejectsSVGAndHTMLSpoof(t *testing.T) {
+	h := newAttachmentRegressionHarness(t, api.AttachmentConfig{})
+	h.createSession(t, "sess_spoof")
+
+	spoofs := []struct {
+		name    string
+		payload []byte
+	}{
+		{"svg_script.png", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)},
+		{"html_xss.png", []byte(`<!DOCTYPE html><html><body><script>alert(document.cookie)</script></body></html>`)},
+		{"xml_xxe.jpg", []byte(`<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><foo>&xxe;</foo>`)},
+	}
+
+	for _, tc := range spoofs {
+		rec := h.uploadFile(t, "sess_spoof", tc.name, "image/png", tc.payload, true)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: got status %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "unsupported_media_type") {
+			t.Fatalf("%s: expected unsupported_media_type code, got %s", tc.name, rec.Body.String())
+		}
+	}
+
+	// Assert zero files were persisted to disk.
+	entries, err := os.ReadDir(filepath.Join(h.attDir, "sess_spoof"))
+	if err == nil && len(entries) > 0 {
+		t.Fatalf("spoofed uploads left %d files on disk", len(entries))
+	}
+}
+
+func TestSecurity_AttachmentRejectsAnimatedWebP(t *testing.T) {
+	h := newAttachmentRegressionHarness(t, api.AttachmentConfig{})
+	h.createSession(t, "sess_anim_webp")
+
+	rec := h.uploadFile(t, "sess_anim_webp", "anim.webp", "image/webp", makeSecurityAnimatedWebP(), true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("animated webp got status %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "unsupported_media_type") {
+		t.Fatalf("expected unsupported_media_type code, got %s", rec.Body.String())
+	}
+	entries, err := os.ReadDir(filepath.Join(h.attDir, "sess_anim_webp"))
+	if err == nil && len(entries) > 0 {
+		t.Fatalf("animated webp left %d files on disk", len(entries))
+	}
+}
+
+func TestSecurity_AttachmentRejectsDecompressionBomb(t *testing.T) {
+	h := newAttachmentRegressionHarness(t, api.AttachmentConfig{})
+	h.createSession(t, "sess_bomb")
+
+	bomb := makeSecurityTestPNGBomb(50000, 50000)
+	start := time.Now()
+	rec := h.uploadFile(t, "sess_bomb", "bomb.png", "image/png", bomb, true)
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("decompression bomb got status %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "image_dimensions_exceeded") {
+		t.Fatalf("expected image_dimensions_exceeded code, got %s", rec.Body.String())
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("decompression bomb check took too long (%v)", elapsed)
+	}
+}
+
+func TestSecurity_AttachmentEnforcesSizeAndQuotaLimits(t *testing.T) {
+	pngSmall := makeSecurityTestPNG(t, 16, 16)
+	smallSize := int64(len(pngSmall))
+
+	// Configure tight byte limit, per-session limit = 2, and global limit = 2.5 * smallSize.
+	h := newAttachmentRegressionHarness(t, api.AttachmentConfig{
+		MaxBytes:         smallSize + 64,
+		MaxPerSession:    2,
+		MaxTotalBytes:    smallSize*2 + smallSize/2,
+		MaxTotalBytesSet: true,
+	})
+	h.createSession(t, "sess_q1")
+	h.createSession(t, "sess_q2")
+
+	// Oversized file -> 413 Request Entity Too Large.
+	bigPNG := makeSecurityTestPNG(t, 256, 256)
+	if int64(len(bigPNG)) <= smallSize+64 {
+		// Add padding chunk if needed so bigPNG deterministically exceeds smallSize+64.
+		bigPNG = append(bigPNG, bytes.Repeat([]byte{0x00}, int(smallSize+128))...)
+	}
+	recBig := h.uploadFile(t, "sess_q1", "big.png", "image/png", bigPNG, true)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized upload got %d, want 413 (body=%s)", recBig.Code, recBig.Body.String())
+	}
+
+	// Upload 2 valid attachments to sess_q1 -> succeeds.
+	for i := 0; i < 2; i++ {
+		rec := h.uploadFile(t, "sess_q1", fmt.Sprintf("ok_%d.png", i), "image/png", pngSmall, true)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("upload %d failed: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3rd attachment in sess_q1 hits session quota (429).
+	recSessQuota := h.uploadFile(t, "sess_q1", "third.png", "image/png", pngSmall, true)
+	if recSessQuota.Code != http.StatusTooManyRequests {
+		t.Fatalf("session quota exceeded got %d, want 429 (body=%s)", recSessQuota.Code, recSessQuota.Body.String())
+	}
+
+	// Upload into sess_q2 would push global total to 3*smallSize > 2.5*smallSize -> 507 Insufficient Storage.
+	recGlobalQuota := h.uploadFile(t, "sess_q2", "global_over.png", "image/png", pngSmall, true)
+	if recGlobalQuota.Code != http.StatusInsufficientStorage {
+		t.Fatalf("global quota exceeded got %d, want 507 (body=%s)", recGlobalQuota.Code, recGlobalQuota.Body.String())
+	}
+
+	// Attempting to bind > 4 attachments in a single message must be rejected with 400 too_many_attachments.
+	recTooMany := h.doJSON(t, http.MethodPost, "/api/v1/sessions/sess_q1/messages", map[string]any{
+		"content":        "5 attachments",
+		"attachment_ids": []string{"att_1", "att_2", "att_3", "att_4", "att_5"},
+	}, true)
+	if recTooMany.Code != http.StatusBadRequest || !strings.Contains(recTooMany.Body.String(), "too_many_attachments") {
+		t.Fatalf("over-4 message attachments got %d %s, want 400 too_many_attachments", recTooMany.Code, recTooMany.Body.String())
+	}
+}
+
+func TestSecurity_AttachmentPathTraversalBlocked(t *testing.T) {
+	h := newAttachmentRegressionHarness(t, api.AttachmentConfig{})
+	h.createSession(t, "sess_trav")
+	pngBytes := makeSecurityTestPNG(t, 12, 12)
+
+	// Upload with path-traversal filename; server must sanitize filename and store strictly inside sess_trav.
+	rec := h.uploadFile(t, "sess_trav", "../../.master.key", "image/png", pngBytes, true)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload with traversal filename failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var uploaded api.AttachmentUploadResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &uploaded); err != nil {
+		t.Fatalf("unmarshal upload response: %v", err)
+	}
+	if strings.Contains(uploaded.Filename, "..") || strings.ContainsAny(uploaded.Filename, `/\`) {
+		t.Fatalf("uploaded filename was not sanitized: %q", uploaded.Filename)
+	}
+
+	// Verify file exists strictly under <attDir>/sess_trav/<id>.png.
+	storedPath := filepath.Join(h.attDir, "sess_trav", uploaded.ID+".png")
+	if _, err := os.Stat(storedPath); err != nil {
+		t.Fatalf("expected stored attachment at %q: %v", storedPath, err)
+	}
+	// Verify no file escaped into parent dir.
+	if _, err := os.Stat(filepath.Join(filepath.Dir(h.attDir), ".master.key.png")); err == nil {
+		t.Fatal("attachment escaped attachment root directory")
+	}
+
+	// Traversal attempts in URL path parameters must be rejected (400 or 404, never 200).
+	badTargets := []string{
+		"/api/v1/sessions/sess_trav/attachments/..%2F..%2Fapis.db",
+		"/api/v1/sessions/..%2Fsess_trav/attachments/" + uploaded.ID,
+		"/api/v1/sessions/sess_trav/attachments/att_bad.png",
+	}
+	for _, target := range badTargets {
+		rGet := h.doRequest(http.MethodGet, target, true, nil)
+		if rGet.Code != http.StatusBadRequest && rGet.Code != http.StatusNotFound {
+			t.Fatalf("GET traversal target %q got %d, want 400 or 404", target, rGet.Code)
+		}
+		rDel := h.doRequest(http.MethodDelete, target, true, nil)
+		if rDel.Code != http.StatusBadRequest && rDel.Code != http.StatusNotFound {
+			t.Fatalf("DELETE traversal target %q got %d, want 400 or 404", target, rDel.Code)
+		}
+	}
+
+	// Deleting session must cascade clean disk directory as well.
+	delSessRec := h.doRequest(http.MethodDelete, "/api/v1/sessions/sess_trav", true, nil)
+	if delSessRec.Code != http.StatusOK {
+		t.Fatalf("DELETE session failed: %d %s", delSessRec.Code, delSessRec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(h.attDir, "sess_trav")); !os.IsNotExist(err) {
+		t.Fatalf("session attachment directory should be removed on session delete")
+	}
+}
+
+func TestSecurity_AttachmentCrossSessionIDORBlocked(t *testing.T) {
+	h := newAttachmentRegressionHarness(t, api.AttachmentConfig{})
+	h.createSession(t, "sess_owner")
+	h.createSession(t, "sess_other")
+
+	rec := h.uploadFile(t, "sess_owner", "secret_topology.png", "image/png", makeSecurityTestPNG(t, 16, 16), true)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var uploaded api.AttachmentUploadResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &uploaded); err != nil {
+		t.Fatalf("unmarshal upload: %v", err)
+	}
+
+	// Cross-session GET and DELETE must uniformly return 404 (no existence leak).
+	crossURL := "/api/v1/sessions/sess_other/attachments/" + uploaded.ID
+	if rGet := h.doRequest(http.MethodGet, crossURL, true, nil); rGet.Code != http.StatusNotFound {
+		t.Fatalf("cross-session GET got %d, want 404", rGet.Code)
+	}
+	if rDel := h.doRequest(http.MethodDelete, crossURL, true, nil); rDel.Code != http.StatusNotFound {
+		t.Fatalf("cross-session DELETE got %d, want 404", rDel.Code)
+	}
+
+	// Cross-session message binding at HTTP API layer must also fail with 404 (no existence leak).
+	recCrossMsg := h.doJSON(t, http.MethodPost, "/api/v1/sessions/sess_other/messages", map[string]any{
+		"content":        "steal attachment via API",
+		"attachment_ids": []string{uploaded.ID},
+	}, true)
+	if recCrossMsg.Code != http.StatusNotFound || !strings.Contains(recCrossMsg.Body.String(), "attachment_not_found") {
+		t.Fatalf("cross-session POST /messages got %d %s, want 404 attachment_not_found", recCrossMsg.Code, recCrossMsg.Body.String())
+	}
+
+	// Cross-session message binding at store layer must also fail with ErrNotFound.
+	msg := &store.Message{
+		ID:        "msg_cross_attempt",
+		SessionID: "sess_other",
+		Role:      store.RoleUser,
+		Content:   "steal attachment",
+		CreatedAt: time.Now().UTC(),
+	}
+	if _, err := h.store.Attachments().CreateMessageWithAttachments(context.Background(), msg, []string{uploaded.ID}, time.Now().UTC()); err == nil {
+		t.Fatal("expected cross-session binding to fail")
+	}
+}
+
+func TestSecurity_AttachmentImmutableOnceBound(t *testing.T) {
+	h := newAttachmentRegressionHarness(t, api.AttachmentConfig{})
+	h.createSession(t, "sess_bound")
+
+	rec := h.uploadFile(t, "sess_bound", "error.png", "image/png", makeSecurityTestPNG(t, 16, 16), true)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var uploaded api.AttachmentUploadResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &uploaded); err != nil {
+		t.Fatalf("unmarshal upload: %v", err)
+	}
+
+	// Bind attachment atomically to msg_1.
+	now := time.Now().UTC()
+	if _, err := h.store.Attachments().CreateMessageWithAttachments(context.Background(), &store.Message{
+		ID:        "msg_1",
+		SessionID: "sess_bound",
+		Role:      store.RoleUser,
+		Content:   "first bind",
+		CreatedAt: now,
+	}, []string{uploaded.ID}, now); err != nil {
+		t.Fatalf("bind attachment: %v", err)
+	}
+
+	// Re-binding to msg_2 must fail with store.ErrAttachmentBound.
+	if _, err := h.store.Attachments().CreateMessageWithAttachments(context.Background(), &store.Message{
+		ID:        "msg_2",
+		SessionID: "sess_bound",
+		Role:      store.RoleUser,
+		Content:   "duplicate bind",
+		CreatedAt: now.Add(time.Second),
+	}, []string{uploaded.ID}, now.Add(time.Second)); !strings.Contains(err.Error(), store.ErrAttachmentBound.Error()) {
+		t.Fatalf("rebind got err=%v, want ErrAttachmentBound", err)
+	}
+
+	// HTTP POST /messages re-binding an already bound attachment must return 409 Conflict.
+	recRebindMsg := h.doJSON(t, http.MethodPost, "/api/v1/sessions/sess_bound/messages", map[string]any{
+		"content":        "rebind via API",
+		"attachment_ids": []string{uploaded.ID},
+	}, true)
+	if recRebindMsg.Code != http.StatusConflict || !strings.Contains(recRebindMsg.Body.String(), "attachment_already_bound") {
+		t.Fatalf("POST /messages rebind got %d %s, want 409 attachment_already_bound", recRebindMsg.Code, recRebindMsg.Body.String())
+	}
+
+	// HTTP DELETE on bound attachment must return 409 Conflict.
+	rDel := h.doRequest(http.MethodDelete, uploaded.URL, true, nil)
+	if rDel.Code != http.StatusConflict {
+		t.Fatalf("DELETE bound attachment got %d, want 409 (body=%s)", rDel.Code, rDel.Body.String())
+	}
+	if !strings.Contains(rDel.Body.String(), "attachment_already_bound") {
+		t.Fatalf("expected attachment_already_bound code, got %s", rDel.Body.String())
+	}
+}
+
+func TestSecurity_AttachmentDownloadSecurityHeaders(t *testing.T) {
+	h := newAttachmentRegressionHarness(t, api.AttachmentConfig{})
+	h.createSession(t, "sess_headers")
+	pngBytes := makeSecurityTestPNG(t, 24, 16)
+
+	rec := h.uploadFile(t, "sess_headers", `evil"header.png`, "image/png", pngBytes, true)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var uploaded api.AttachmentUploadResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &uploaded); err != nil {
+		t.Fatalf("unmarshal upload: %v", err)
+	}
+
+	rGet := h.doRequest(http.MethodGet, uploaded.URL, true, nil)
+	if rGet.Code != http.StatusOK {
+		t.Fatalf("GET attachment failed: %d %s", rGet.Code, rGet.Body.String())
+	}
+	if !bytes.Equal(rGet.Body.Bytes(), pngBytes) {
+		t.Fatalf("downloaded bytes do not match uploaded PNG")
+	}
+
+	// Verify every mandatory security and caching header.
+	if ct := rGet.Header().Get("Content-Type"); ct != "image/png" {
+		t.Errorf("Content-Type = %q, want image/png", ct)
+	}
+	if xcto := rGet.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", xcto)
+	}
+	if csp := rGet.Header().Get("Content-Security-Policy"); csp != "default-src 'none'; sandbox" {
+		t.Errorf("Content-Security-Policy = %q, want default-src 'none'; sandbox", csp)
+	}
+	if cc := rGet.Header().Get("Cache-Control"); cc != "private, max-age=31536000, immutable" {
+		t.Errorf("Cache-Control = %q, want private, max-age=31536000, immutable", cc)
+	}
+	cd := rGet.Header().Get("Content-Disposition")
+	wantCD := fmt.Sprintf(`inline; filename="%s.png"`, uploaded.ID)
+	if cd != wantCD {
+		t.Errorf("Content-Disposition = %q, want %q", cd, wantCD)
+	}
+	etag := rGet.Header().Get("ETag")
+	if !strings.HasPrefix(etag, `"sha256-`) || !strings.HasSuffix(etag, `"`) {
+		t.Errorf("ETag = %q, want quoted sha256 digest", etag)
+	}
+
+	// Conditional request with matching ETag must return 304 Not Modified with empty body.
+	r304 := h.doRequest(http.MethodGet, uploaded.URL, true, map[string]string{
+		"If-None-Match": etag,
+	})
+	if r304.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET with If-None-Match got %d, want 304", r304.Code)
+	}
+	if r304.Body.Len() != 0 {
+		t.Fatalf("304 response must have empty body, got %d bytes", r304.Body.Len())
+	}
+	_ = attachments.DefaultMaxBytes
+}
+
+func TestSecurity_AttachmentVisionGateEnforcedOnAPI(t *testing.T) {
+	h := newAttachmentRegressionHarness(t, api.AttachmentConfig{})
+	ctx := context.Background()
+	pngBytes := makeSecurityTestPNG(t, 16, 16)
+
+	// 1. Session bound to a text-only DeepSeek model must reject attachment uploads with 400 vision_not_supported.
+	textProvID := "llm_deepseek_text_only"
+	if err := h.store.LLMProviders().Create(ctx, &store.LLMProvider{
+		ID:           textProvID,
+		Name:         "DeepSeek Text Only",
+		ProviderType: store.ProviderTypeDeepSeek,
+		WireAPI:      store.WireAPIOpenAIChat,
+		AuthType:     store.AuthTypeAPIKey,
+		BaseURL:      "https://api.deepseek.com",
+		ModelID:      "deepseek-chat",
+		Temperature:  0.1,
+		MaxToolSteps: 10,
+	}); err != nil {
+		t.Fatalf("create text-only provider: %v", err)
+	}
+
+	now := time.Now().UTC()
+	if err := h.store.Sessions().Create(ctx, &store.Session{
+		ID:            "sess_text_only",
+		Title:         "Text Only Session",
+		LLMProviderID: &textProvID,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("create text-only session: %v", err)
+	}
+
+	rec := h.uploadFile(t, "sess_text_only", "blocked.png", "image/png", pngBytes, true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("text-only session upload got status %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "vision_not_supported") {
+		t.Fatalf("expected vision_not_supported error code, got %s", rec.Body.String())
+	}
+	if entries, err := os.ReadDir(filepath.Join(h.attDir, "sess_text_only")); err == nil && len(entries) > 0 {
+		t.Fatalf("rejected upload persisted %d files on disk", len(entries))
+	}
+
+	// 2. Vision model manually overridden to supports_vision=false must also be blocked.
+	disabledVisionID := "llm_gpt4o_vision_off"
+	if err := h.store.LLMProviders().Create(ctx, &store.LLMProvider{
+		ID:              disabledVisionID,
+		Name:            "GPT-4o Vision Disabled",
+		ProviderType:    store.ProviderTypeOpenAI,
+		WireAPI:         store.WireAPIOpenAIChat,
+		AuthType:        store.AuthTypeNone,
+		BaseURL:         "https://api.openai.com/v1",
+		ModelID:         "gpt-4o",
+		Temperature:     0.1,
+		MaxToolSteps:    10,
+		ExtraConfigJSON: `{"supports_vision":false}`,
+	}); err != nil {
+		t.Fatalf("create disabled-vision provider: %v", err)
+	}
+	if err := h.store.Sessions().Create(ctx, &store.Session{
+		ID:            "sess_vision_disabled",
+		Title:         "Vision Disabled Session",
+		LLMProviderID: &disabledVisionID,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("create disabled-vision session: %v", err)
+	}
+
+	recDisabled := h.uploadFile(t, "sess_vision_disabled", "blocked_override.png", "image/png", pngBytes, true)
+	if recDisabled.Code != http.StatusBadRequest || !strings.Contains(recDisabled.Body.String(), "vision_not_supported") {
+		t.Fatalf("disabled-vision session upload got %d %s, want 400 vision_not_supported", recDisabled.Code, recDisabled.Body.String())
+	}
+
+	// Direct POST /messages with attachment_ids against text-only session must also be rejected with 400 vision_not_supported.
+	recTextMsg := h.doJSON(t, http.MethodPost, "/api/v1/sessions/sess_text_only/messages", map[string]any{
+		"content":        "bypass upload gate and attach image",
+		"attachment_ids": []string{"att_00000000000000000000000000000001"},
+	}, true)
+	if recTextMsg.Code != http.StatusBadRequest || !strings.Contains(recTextMsg.Body.String(), "vision_not_supported") {
+		t.Fatalf("text-only POST /messages with attachment_ids got %d %s, want 400 vision_not_supported", recTextMsg.Code, recTextMsg.Body.String())
+	}
+
+	// 3. Text-only model manually overridden to supports_vision=true must be allowed.
+	enabledOverrideID := "llm_deepseek_vision_on"
+	if err := h.store.LLMProviders().Create(ctx, &store.LLMProvider{
+		ID:              enabledOverrideID,
+		Name:            "DeepSeek Vision Override",
+		ProviderType:    store.ProviderTypeDeepSeek,
+		WireAPI:         store.WireAPIOpenAIChat,
+		AuthType:        store.AuthTypeAPIKey,
+		BaseURL:         "https://api.deepseek.com",
+		ModelID:         "deepseek-chat",
+		Temperature:     0.1,
+		MaxToolSteps:    10,
+		ExtraConfigJSON: `{"supports_vision":true}`,
+	}); err != nil {
+		t.Fatalf("create override-on provider: %v", err)
+	}
+	if err := h.store.Sessions().Create(ctx, &store.Session{
+		ID:            "sess_vision_override_on",
+		Title:         "Vision Override On",
+		LLMProviderID: &enabledOverrideID,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("create override-on session: %v", err)
+	}
+
+	recOK := h.uploadFile(t, "sess_vision_override_on", "allowed.png", "image/png", pngBytes, true)
+	if recOK.Code != http.StatusCreated {
+		t.Fatalf("override-enabled upload got %d %s, want 201", recOK.Code, recOK.Body.String())
+	}
+
+	// 4. Fail-closed: deleting default provider so a session has no resolved provider must reject with 400 vision_not_supported.
+	if err := h.store.LLMProviders().Delete(ctx, "llm_vision_default"); err != nil {
+		t.Fatalf("delete default provider: %v", err)
+	}
+	h.createSession(t, "sess_no_provider")
+	recNoProv := h.uploadFile(t, "sess_no_provider", "no_prov.png", "image/png", pngBytes, true)
+	if recNoProv.Code != http.StatusBadRequest || !strings.Contains(recNoProv.Body.String(), "vision_not_supported") {
+		t.Fatalf("session without provider got %d %s, want 400 vision_not_supported", recNoProv.Code, recNoProv.Body.String())
 	}
 }

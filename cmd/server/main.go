@@ -32,6 +32,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/api"
+	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -223,14 +224,48 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		return fmt.Errorf("init llm model fetcher: %w", err)
 	}
 
+	attCfg := resolveAttachmentConfig(opts.DBPath)
+	attDir := attCfg.Dir
+	var ownedTmpAttDir string
+	if attDir == "" {
+		tmpDir, mkErr := os.MkdirTemp("", "apis-attachments-*")
+		if mkErr != nil {
+			return fmt.Errorf("create temp attachments dir: %w", mkErr)
+		}
+		attDir = tmpDir
+		ownedTmpAttDir = tmpDir
+		defer func() {
+			if rmErr := os.RemoveAll(ownedTmpAttDir); rmErr != nil {
+				logger.Warn("cleanup temp attachments dir failed", "dir", ownedTmpAttDir, "err", rmErr)
+			}
+		}()
+	}
+	attStore, err := attachments.NewLocalStore(attDir)
+	if err != nil {
+		return fmt.Errorf("init attachment store: %w", err)
+	}
+	attCfg.Dir = attDir
+	attCfg.Store = attStore
+	logger.Info("session attachment storage configured",
+		"dir", attCfg.Dir,
+		"max_bytes", attCfg.MaxBytes,
+		"max_per_message", attCfg.MaxPerMessage,
+		"max_per_session", attCfg.MaxPerSession,
+		"max_total_bytes", attCfg.MaxTotalBytes,
+		"draft_ttl", attCfg.DraftTTL.String(),
+		"gc_interval", attCfg.GCInterval.String(),
+	)
+
 	orch, err := ai.NewOrchestrator(ai.OrchestratorConfig{
-		Store:           st,
-		Dispatcher:      ai.NewHubDispatcher(h),
-		Guard:           guardEngine,
-		ProviderFactory: llmClientFactory,
-		MasterKey:       masterKey,
-		EventSink:       broker.PublishAIEvent,
-		Logger:          logger.With("component", "ai"),
+		Store:                    st,
+		Attachments:              attStore,
+		Dispatcher:               ai.NewHubDispatcher(h),
+		Guard:                    guardEngine,
+		ProviderFactory:          llmClientFactory,
+		MasterKey:                masterKey,
+		MaxAttachmentsPerMessage: attCfg.MaxPerMessage,
+		EventSink:                broker.PublishAIEvent,
+		Logger:                   logger.With("component", "ai"),
 	})
 	if err != nil {
 		return fmt.Errorf("init ai orchestrator: %w", err)
@@ -254,6 +289,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		Guard:        guardEngine,
 		Orchestrator: orch,
 		SSEBroker:    broker,
+		Attachments:  attCfg,
 		RegisterConfig: api.RegisterConfig{
 			DefaultServerAddr: strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_ADDR")),
 			DefaultServerURL:  strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_URL")),
@@ -765,6 +801,70 @@ func parseBoolEnv(key string, fallback bool) bool {
 		return fallback
 	}
 	return v
+}
+
+func parseIntEnv(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	return v
+}
+
+func parseInt64Env(key string, fallback int64, allowZero bool) (int64, bool) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, false
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return fallback, false
+	}
+	if v < 0 || (!allowZero && v == 0) {
+		return fallback, false
+	}
+	return v, true
+}
+
+func parseDurationEnv(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
+}
+
+func resolveAttachmentConfig(dbPath string) api.AttachmentConfig {
+	attDir := strings.TrimSpace(os.Getenv("APIS_ATTACHMENTS_DIR"))
+	if attDir == "" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		baseDir := filepath.Dir(dbPath)
+		if baseDir == "" {
+			baseDir = "."
+		}
+		attDir = filepath.Join(baseDir, "attachments")
+	}
+
+	maxBytes, _ := parseInt64Env("APIS_ATTACHMENT_MAX_BYTES", attachments.DefaultMaxBytes, false)
+	maxTotalBytes, maxTotalSet := parseInt64Env("APIS_ATTACHMENT_MAX_TOTAL_BYTES", attachments.DefaultMaxTotalBytes, true)
+
+	return api.AttachmentConfig{
+		Dir:              attDir,
+		MaxBytes:         maxBytes,
+		MaxPerMessage:    parseIntEnv("APIS_ATTACHMENT_MAX_PER_MESSAGE", attachments.DefaultMaxPerMessage),
+		MaxPerSession:    parseIntEnv("APIS_ATTACHMENT_MAX_PER_SESSION", attachments.DefaultMaxPerSession),
+		MaxTotalBytes:    maxTotalBytes,
+		MaxTotalBytesSet: maxTotalSet,
+		DraftTTL:         parseDurationEnv("APIS_ATTACHMENT_DRAFT_TTL", attachments.DefaultDraftTTL),
+		GCInterval:       parseDurationEnv("APIS_ATTACHMENT_GC_INTERVAL", attachments.DefaultGCInterval),
+	}
 }
 
 func parseLogLevel(raw string) slog.Level {

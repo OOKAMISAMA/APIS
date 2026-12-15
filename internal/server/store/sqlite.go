@@ -17,6 +17,7 @@ type SQLiteStore struct {
 	nodes             *sqliteNodeRepo
 	sessions          *sqliteSessionRepo
 	messages          *sqliteMessageRepo
+	attachments       *sqliteAttachmentRepo
 	commandExecutions *sqliteCommandExecutionRepo
 	llmProviders      *sqliteLLMProviderRepo
 	settings          *sqliteSettingRepo
@@ -64,6 +65,7 @@ func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 	s.nodes = &sqliteNodeRepo{store: s}
 	s.sessions = &sqliteSessionRepo{store: s}
 	s.messages = &sqliteMessageRepo{store: s}
+	s.attachments = &sqliteAttachmentRepo{store: s}
 	s.commandExecutions = &sqliteCommandExecutionRepo{store: s}
 	s.llmProviders = &sqliteLLMProviderRepo{store: s}
 	s.settings = &sqliteSettingRepo{store: s}
@@ -110,6 +112,9 @@ func (s *SQLiteStore) Sessions() SessionRepository { return s.sessions }
 
 // Messages returns the MessageRepository.
 func (s *SQLiteStore) Messages() MessageRepository { return s.messages }
+
+// Attachments returns the AttachmentRepository.
+func (s *SQLiteStore) Attachments() AttachmentRepository { return s.attachments }
 
 // CommandExecutions returns the CommandExecutionRepository.
 func (s *SQLiteStore) CommandExecutions() CommandExecutionRepository { return s.commandExecutions }

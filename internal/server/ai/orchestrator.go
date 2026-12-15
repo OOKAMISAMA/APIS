@@ -3,11 +3,14 @@ package ai
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +21,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
+	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -26,27 +30,35 @@ import (
 const (
 	cancelCommandTimeout = 3 * time.Second
 	blocksEnvelopeVer    = 1
+
+	// DefaultMaxHydrationConcurrency bounds simultaneous active-window image
+	// disk-read + base64 encoding operations to avoid container memory spikes.
+	DefaultMaxHydrationConcurrency = 4
 )
 
 // OrchestratorConfig configures the multi-node ReAct AI orchestration engine.
 type OrchestratorConfig struct {
-	Store            store.Store
-	Dispatcher       CommandDispatcher
-	Guard            guard.Evaluator
-	LLMClient        LLMClient
-	UnifiedLLMClient wire.LLMClient
-	ClientFactory    LLMClientFactory
-	ProviderFactory  ProviderClientBuilder
-	MasterKey        []byte
-	TruncateConfig   TruncateConfig
-	DefaultMaxSteps  int
-	Now                     func() time.Time
-	SleepFn                 func(ctx context.Context, d time.Duration) error
-	CacheWarmingInterval    time.Duration
-	CacheWarmingMaxRefreshes int
-	AutoTitleTimeout        time.Duration
-	EventSink               func(Event)
-	Logger                  *slog.Logger
+	Store                       store.Store
+	Attachments                 attachments.AttachmentStore
+	Dispatcher                  CommandDispatcher
+	Guard                       guard.Evaluator
+	LLMClient                   LLMClient
+	UnifiedLLMClient            wire.LLMClient
+	ClientFactory               LLMClientFactory
+	ProviderFactory             ProviderClientBuilder
+	MasterKey                   []byte
+	TruncateConfig              TruncateConfig
+	DefaultMaxSteps             int
+	MaxHydrationConcurrency     int
+	MaxAttachmentsPerMessage    int
+	Now                         func() time.Time
+	SleepFn                     func(ctx context.Context, d time.Duration) error
+	CacheWarmingInterval        time.Duration
+	CacheWarmingMaxRefreshes    int
+	CacheWarmingMaxPayloadBytes int64
+	AutoTitleTimeout            time.Duration
+	EventSink                   func(Event)
+	Logger                      *slog.Logger
 }
 
 type activeSessionRun struct {
@@ -109,9 +121,10 @@ func (r *activeSessionRun) acquireApprovalWarmer(startFn func(snap *warmingSnaps
 				r.approvalWaiters--
 			}
 			var toStop *approvalWarmer
-			if r.approvalWaiters == 0 && r.warmer != nil {
+			if r.approvalWaiters == 0 {
 				toStop = r.warmer
 				r.warmer = nil
+				r.warmingSnap = nil
 			}
 			r.mu.Unlock()
 			if toStop != nil {
@@ -177,24 +190,28 @@ type autoTimerEntry struct {
 // Shell AST guard evaluation, human-in-the-loop approvals, temporary session
 // auto-mode expiry, step-limit circuit breaking, and one-click abort.
 type Orchestrator struct {
-	store                store.Store
-	dispatcher           CommandDispatcher
-	guard                guard.Evaluator
-	defaultClient        LLMClient
-	defaultUnifiedClient wire.LLMClient
-	clientFactory        LLMClientFactory
-	providerFactory      ProviderClientBuilder
-	masterKey            []byte
-	truncateCfg          TruncateConfig
-	defaultMaxSteps      int
-	nowFn                func() time.Time
-	sleepFn              func(ctx context.Context, d time.Duration) error
-	warmingInterval      time.Duration
-	warmingMaxRefreshes  int
-	autoTitleTimeout     time.Duration
-	breaker              *AffinityBreaker
-	globalSink           func(Event)
-	logger               *slog.Logger
+	store                    store.Store
+	attachments              attachments.AttachmentStore
+	hydrationSem             chan struct{}
+	maxAttachmentsPerMessage int
+	dispatcher               CommandDispatcher
+	guard                    guard.Evaluator
+	defaultClient            LLMClient
+	defaultUnifiedClient     wire.LLMClient
+	clientFactory            LLMClientFactory
+	providerFactory          ProviderClientBuilder
+	masterKey                []byte
+	truncateCfg              TruncateConfig
+	defaultMaxSteps          int
+	nowFn                    func() time.Time
+	sleepFn                  func(ctx context.Context, d time.Duration) error
+	warmingInterval          time.Duration
+	warmingMaxRefreshes      int
+	warmingMaxPayloadBytes   int64
+	autoTitleTimeout         time.Duration
+	breaker                  *AffinityBreaker
+	globalSink               func(Event)
+	logger                   *slog.Logger
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -266,34 +283,58 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 	if autoTitleTimeout <= 0 {
 		autoTitleTimeout = DefaultAutoTitleTimeout
 	}
+	hydrationConc := cfg.MaxHydrationConcurrency
+	if hydrationConc <= 0 {
+		hydrationConc = DefaultMaxHydrationConcurrency
+	}
+	maxAttPerMsg := cfg.MaxAttachmentsPerMessage
+	if maxAttPerMsg <= 0 {
+		maxAttPerMsg = attachments.DefaultMaxPerMessage
+	}
+	warmingMaxPayload := cfg.CacheWarmingMaxPayloadBytes
+	if warmingMaxPayload <= 0 {
+		warmingMaxPayload = DefaultCacheWarmingMaxPayloadBytes
+	}
 
 	return &Orchestrator{
-		store:                cfg.Store,
-		dispatcher:           cfg.Dispatcher,
-		guard:                cfg.Guard,
-		defaultClient:        cfg.LLMClient,
-		defaultUnifiedClient: cfg.UnifiedLLMClient,
-		clientFactory:        cfg.ClientFactory,
-		providerFactory:      provFactory,
-		masterKey:            keyCopy,
-		truncateCfg:          cfg.TruncateConfig.withDefaults(),
-		defaultMaxSteps:      maxSteps,
-		nowFn:                nowFn,
-		sleepFn:              sleepFn,
-		warmingInterval:      cfg.CacheWarmingInterval,
-		warmingMaxRefreshes:  cfg.CacheWarmingMaxRefreshes,
-		autoTitleTimeout:     autoTitleTimeout,
-		breaker:              NewAffinityBreaker(nowFn),
-		globalSink:           cfg.EventSink,
-		logger:               logger,
-		baseCtx:              baseCtx,
-		baseCancel:           baseCancel,
-		activeRuns:           make(map[string]*activeSessionRun),
-		pending:              make(map[string]*pendingEntry),
-		autoTimers:           make(map[string]*autoTimerEntry),
-		titleInFlight:        make(map[string]struct{}),
-		titleAttempted:       make(map[string]struct{}),
+		store:                    cfg.Store,
+		attachments:              cfg.Attachments,
+		hydrationSem:             make(chan struct{}, hydrationConc),
+		maxAttachmentsPerMessage: maxAttPerMsg,
+		dispatcher:               cfg.Dispatcher,
+		guard:                    cfg.Guard,
+		defaultClient:            cfg.LLMClient,
+		defaultUnifiedClient:     cfg.UnifiedLLMClient,
+		clientFactory:            cfg.ClientFactory,
+		providerFactory:          provFactory,
+		masterKey:                keyCopy,
+		truncateCfg:              cfg.TruncateConfig.withDefaults(),
+		defaultMaxSteps:          maxSteps,
+		nowFn:                    nowFn,
+		sleepFn:                  sleepFn,
+		warmingInterval:          cfg.CacheWarmingInterval,
+		warmingMaxRefreshes:      cfg.CacheWarmingMaxRefreshes,
+		warmingMaxPayloadBytes:   warmingMaxPayload,
+		autoTitleTimeout:         autoTitleTimeout,
+		breaker:                  NewAffinityBreaker(nowFn),
+		globalSink:               cfg.EventSink,
+		logger:                   logger,
+		baseCtx:                  baseCtx,
+		baseCancel:               baseCancel,
+		activeRuns:               make(map[string]*activeSessionRun),
+		pending:                  make(map[string]*pendingEntry),
+		autoTimers:               make(map[string]*autoTimerEntry),
+		titleInFlight:            make(map[string]struct{}),
+		titleAttempted:           make(map[string]struct{}),
 	}, nil
+}
+
+// AttachmentStore returns the configured AttachmentStore (may be nil in pure-text unit tests).
+func (o *Orchestrator) AttachmentStore() attachments.AttachmentStore {
+	if o == nil {
+		return nil
+	}
+	return o.attachments
 }
 
 // Close aborts all active orchestration runs and stops background auto-mode timers.
@@ -335,8 +376,288 @@ func (o *Orchestrator) Close() error {
 	return nil
 }
 
-// RunTurn persists a new user message in sessionID and executes the ReAct loop
-// until completion, step-limit circuit break, abort, or error.
+// SessionRunReservation is an opaque single-use token representing an atomically
+// reserved execution slot for a session. Callers MUST either hand it off to
+// RunPreparedTurn (which takes ownership and releases it on exit) or release it
+// via ReleaseSessionRun if preparation fails before starting the turn.
+type SessionRunReservation struct {
+	sessionID string
+	run       *activeSessionRun
+	runCtx    context.Context
+
+	mu       sync.Mutex
+	consumed bool
+	released bool
+}
+
+// ReserveSessionRun atomically reserves the single execution slot for sessionID
+// before any database writes occur, eliminating concurrent double-submit races.
+func (o *Orchestrator) ReserveSessionRun(sessionID string) (*SessionRunReservation, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, fmt.Errorf("reserve session run: empty session_id: %w", ErrInvalidConfig)
+	}
+	run, runCtx, err := o.acquireSessionRun(o.baseCtx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return &SessionRunReservation{
+		sessionID: sessionID,
+		run:       run,
+		runCtx:    runCtx,
+	}, nil
+}
+
+// ReleaseSessionRun releases an unconsumed SessionRunReservation. It is safe and
+// idempotent to call multiple times or on a nil / already-consumed reservation.
+func (o *Orchestrator) ReleaseSessionRun(res *SessionRunReservation) {
+	if o == nil || res == nil {
+		return
+	}
+	res.mu.Lock()
+	if res.consumed || res.released {
+		res.mu.Unlock()
+		return
+	}
+	res.released = true
+	res.mu.Unlock()
+
+	o.releaseSessionRun(res.sessionID, res.run)
+}
+
+// PrepareUserMessage validates optional attachment IDs (count, uniqueness,
+// session ownership, unbound draft status, and physical file readability),
+// builds the ordered MessageBlocksEnvelope, and persists the user message and
+// atomic attachment bindings in a single SQLite transaction.
+//
+// Plain-text messages (len(attachmentIDs) == 0) preserve BlocksJSON == "" for
+// full backwards compatibility. Image-only messages preserve Content == "".
+func (o *Orchestrator) PrepareUserMessage(
+	ctx context.Context,
+	sessionID string,
+	userContent string,
+	attachmentIDs []string,
+	maxPerMessage int,
+	attStore attachments.AttachmentStore,
+) (*store.Message, []*store.SessionAttachment, error) {
+	if ctx == nil {
+		return nil, nil, fmt.Errorf("prepare user message: nil context: %w", ErrInvalidConfig)
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, nil, fmt.Errorf("prepare user message: empty session_id: %w", ErrInvalidConfig)
+	}
+	content := strings.TrimSpace(userContent)
+	if content == "" && len(attachmentIDs) == 0 {
+		return nil, nil, fmt.Errorf("prepare user message: empty content and attachments: %w", ErrInvalidConfig)
+	}
+
+	if len(attachmentIDs) == 0 {
+		sess, err := o.store.Sessions().GetByID(ctx, sessionID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, nil, fmt.Errorf("prepare user message %q: %w", sessionID, ErrSessionNotFound)
+			}
+			return nil, nil, fmt.Errorf("prepare user message load session %q: %w", sessionID, err)
+		}
+		now := o.now()
+		userMsg := &store.Message{
+			ID:            newID("msg"),
+			SessionID:     sessionID,
+			Role:          store.RoleUser,
+			Content:       content,
+			ToolCallsJSON: "[]",
+			BlocksJSON:    "",
+			CreatedAt:     now,
+		}
+		if err := o.store.Messages().Create(ctx, userMsg); err != nil {
+			return nil, nil, fmt.Errorf("persist user message: %w", err)
+		}
+		sess.UpdatedAt = now
+		if err := o.store.Sessions().Update(ctx, sess); err != nil {
+			return nil, nil, fmt.Errorf("touch session updated_at: %w", err)
+		}
+		return userMsg, nil, nil
+	}
+
+	if maxPerMessage <= 0 {
+		maxPerMessage = o.maxAttachmentsPerMessage
+		if maxPerMessage <= 0 {
+			maxPerMessage = attachments.DefaultMaxPerMessage
+		}
+	}
+	if len(attachmentIDs) > maxPerMessage {
+		return nil, nil, fmt.Errorf("prepare user message: %d attachments exceeds limit %d: %w", len(attachmentIDs), maxPerMessage, ErrTooManyAttachments)
+	}
+
+	seen := make(map[string]struct{}, len(attachmentIDs))
+	for _, rawID := range attachmentIDs {
+		trimmed := strings.TrimSpace(rawID)
+		if trimmed == "" || trimmed != rawID {
+			return nil, nil, fmt.Errorf("prepare user message: invalid or empty attachment id %q: %w", rawID, ErrDuplicateAttachmentID)
+		}
+		if _, dup := seen[rawID]; dup {
+			return nil, nil, fmt.Errorf("prepare user message: duplicate attachment id %q: %w", rawID, ErrDuplicateAttachmentID)
+		}
+		seen[rawID] = struct{}{}
+	}
+
+	loaded, err := o.store.Attachments().ListByIDs(ctx, sessionID, attachmentIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("prepare user message list attachments: %w", err)
+	}
+	byID := make(map[string]*store.SessionAttachment, len(loaded))
+	for _, att := range loaded {
+		if att != nil {
+			byID[att.ID] = att
+		}
+	}
+
+	ordered := make([]*store.SessionAttachment, 0, len(attachmentIDs))
+	for _, id := range attachmentIDs {
+		att, ok := byID[id]
+		if !ok {
+			return nil, nil, fmt.Errorf("prepare user message attachment %q: %w", id, ErrAttachmentNotFound)
+		}
+		if att.MessageID != nil {
+			return nil, nil, fmt.Errorf("prepare user message attachment %q: %w", id, ErrAttachmentAlreadyBound)
+		}
+		ordered = append(ordered, att)
+	}
+
+	blobStore := attStore
+	if blobStore == nil {
+		blobStore = o.attachments
+	}
+	if blobStore != nil {
+		for _, att := range ordered {
+			rc, openErr := blobStore.Open(ctx, att.StorageKey)
+			if openErr != nil {
+				if errors.Is(openErr, attachments.ErrNotFound) || errors.Is(openErr, os.ErrNotExist) {
+					return nil, nil, fmt.Errorf("prepare user message attachment %q file missing: %w", att.ID, ErrAttachmentFileMissing)
+				}
+				return nil, nil, fmt.Errorf("prepare user message open attachment %q: %w", att.ID, openErr)
+			}
+			_ = rc.Close()
+		}
+	}
+
+	blocks := make([]wire.ContentBlock, 0, len(ordered)+1)
+	for _, att := range ordered {
+		blocks = append(blocks, wire.ContentBlock{
+			Type:         wire.BlockTypeImage,
+			AttachmentID: att.ID,
+			MIMEType:     att.MIMEType,
+			Width:        att.Width,
+			Height:       att.Height,
+			SizeBytes:    att.SizeBytes,
+			Filename:     att.OriginalFilename,
+		})
+	}
+	if content != "" {
+		blocks = append(blocks, wire.ContentBlock{
+			Type: wire.BlockTypeText,
+			Text: content,
+		})
+	}
+	blocksJSON, err := marshalMessageBlocks(blocks, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("prepare user message marshal blocks: %w", err)
+	}
+
+	now := o.now()
+	userMsg := &store.Message{
+		ID:            newID("msg"),
+		SessionID:     sessionID,
+		Role:          store.RoleUser,
+		Content:       content,
+		ToolCallsJSON: "[]",
+		BlocksJSON:    blocksJSON,
+		CreatedAt:     now,
+	}
+
+	bound, err := o.store.Attachments().CreateMessageWithAttachments(ctx, userMsg, attachmentIDs, now)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return nil, nil, fmt.Errorf("prepare user message bind: %w", ErrAttachmentNotFound)
+		case errors.Is(err, store.ErrAttachmentBound):
+			return nil, nil, fmt.Errorf("prepare user message bind: %w", ErrAttachmentAlreadyBound)
+		case errors.Is(err, store.ErrInvalidInput):
+			return nil, nil, fmt.Errorf("prepare user message bind: %w", ErrDuplicateAttachmentID)
+		default:
+			return nil, nil, fmt.Errorf("prepare user message atomic bind: %w", err)
+		}
+	}
+	return userMsg, bound, nil
+}
+
+// RunPreparedTurn takes ownership of an already-reserved session execution slot
+// (after PrepareUserMessage has synchronously persisted the user message and
+// bound any attachments) and runs the ReAct loop until completion, pause, abort,
+// or error, always releasing the slot before returning.
+func (o *Orchestrator) RunPreparedTurn(
+	ctx context.Context,
+	reservation *SessionRunReservation,
+	sessionID string,
+	userMessageID string,
+	opts RunOptions,
+) (*RunResult, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("run prepared turn: nil context: %w", ErrInvalidConfig)
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, fmt.Errorf("run prepared turn: empty session_id: %w", ErrInvalidConfig)
+	}
+	if reservation == nil {
+		return nil, fmt.Errorf("run prepared turn: nil reservation: %w", ErrInvalidConfig)
+	}
+
+	reservation.mu.Lock()
+	if reservation.sessionID != sessionID || reservation.consumed || reservation.released {
+		reservation.mu.Unlock()
+		return nil, fmt.Errorf("run prepared turn: invalid or already consumed reservation: %w", ErrInvalidConfig)
+	}
+	reservation.consumed = true
+	reservation.mu.Unlock()
+
+	defer o.releaseSessionRun(sessionID, reservation.run)
+
+	stopWatch := context.AfterFunc(ctx, reservation.run.cancel)
+	defer stopWatch()
+
+	runCtx := reservation.runCtx
+	if runCtx.Err() != nil {
+		o.emit(opts.EventSink, Event{
+			Type:      EventRunAborted,
+			SessionID: sessionID,
+			MessageID: userMessageID,
+			Timestamp: o.now(),
+		})
+		return &RunResult{SessionID: sessionID, Status: RunStatusAborted}, ErrAborted
+	}
+
+	sess, err := o.store.Sessions().GetByID(runCtx, sessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("run prepared turn %q: %w", sessionID, ErrSessionNotFound)
+		}
+		return nil, fmt.Errorf("run prepared turn load session %q: %w", sessionID, err)
+	}
+
+	resolved, err := o.resolveLLMClient(runCtx, sess, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	maxSteps := o.resolveMaxSteps(opts.MaxSteps, sess, runCtx)
+	return o.runLoop(runCtx, reservation.run, sessionID, resolved, maxSteps, opts.EventSink)
+}
+
+// RunTurn persists a new user message (with optional attachment bindings) in
+// sessionID and executes the ReAct loop until completion, step-limit circuit
+// break, abort, or error.
 func (o *Orchestrator) RunTurn(
 	ctx context.Context,
 	sessionID string,
@@ -351,7 +672,7 @@ func (o *Orchestrator) RunTurn(
 		return nil, fmt.Errorf("run turn: empty session_id: %w", ErrInvalidConfig)
 	}
 	userContent = strings.TrimSpace(userContent)
-	if userContent == "" {
+	if userContent == "" && len(opts.AttachmentIDs) == 0 {
 		return nil, fmt.Errorf("run turn: empty user content: %w", ErrInvalidConfig)
 	}
 
@@ -368,28 +689,18 @@ func (o *Orchestrator) RunTurn(
 		return nil, err
 	}
 
+	if len(opts.AttachmentIDs) > 0 && !resolved.supportsVision() {
+		return nil, fmt.Errorf("run turn %q: %w", sessionID, ErrVisionNotSupported)
+	}
+
 	run, runCtx, err := o.acquireSessionRun(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
 	defer o.releaseSessionRun(sessionID, run)
 
-	now := o.now()
-	userMsg := &store.Message{
-		ID:            newID("msg"),
-		SessionID:     sessionID,
-		Role:          store.RoleUser,
-		Content:       userContent,
-		ToolCallsJSON: "[]",
-		CreatedAt:     now,
-	}
-	if err := o.store.Messages().Create(runCtx, userMsg); err != nil {
-		return nil, fmt.Errorf("persist user message: %w", err)
-	}
-
-	sess.UpdatedAt = now
-	if err := o.store.Sessions().Update(runCtx, sess); err != nil {
-		return nil, fmt.Errorf("touch session updated_at: %w", err)
+	if _, _, err := o.PrepareUserMessage(runCtx, sessionID, userContent, opts.AttachmentIDs, o.maxAttachmentsPerMessage, o.attachments); err != nil {
+		return nil, err
 	}
 
 	maxSteps := o.resolveMaxSteps(opts.MaxSteps, sess, runCtx)
@@ -506,7 +817,9 @@ func (o *Orchestrator) SummarizeTurn(
 			},
 		},
 	})
-	msgs = o.transformMessagesForResolved(msgs, resolved)
+	// SummarizeTurn NEVER hydrates or uploads historical image bytes; downgrade
+	// all historical image blocks to deterministic text placeholders.
+	msgs = o.transformMessagesForResolvedWithVision(msgs, resolved, false)
 
 	baseReq := wire.ChatRequest{
 		SessionID:      sessionID,
@@ -875,6 +1188,7 @@ func (o *Orchestrator) runLoop(
 	turnRotations := 0
 	proactiveRollupDone := false
 	contextLengthRecovered := false
+	payloadTooLargeRecovered := false
 	var prevNodeStatuses map[string]store.NodeStatus
 	for stepsUsed < maxSteps {
 		if runCtx.Err() != nil {
@@ -935,7 +1249,31 @@ func (o *Orchestrator) runLoop(
 			return nil, err
 		}
 		prevNodeStatuses = nextNodeStatuses
-		msgs = o.transformMessagesForResolved(msgs, resolved)
+
+		supportsVision := resolved.supportsVision()
+		if err := o.hydrateActiveImages(runCtx, sessionID, msgs, supportsVision); err != nil {
+			if runCtx.Err() != nil {
+				o.emit(sink, Event{
+					Type:      EventRunAborted,
+					SessionID: sessionID,
+					Timestamp: o.now(),
+					StepsUsed: stepsUsed,
+				})
+				return &RunResult{
+					SessionID: sessionID,
+					Status:    RunStatusAborted,
+					StepsUsed: stepsUsed,
+				}, ErrAborted
+			}
+			o.emit(sink, Event{
+				Type:      EventRunError,
+				SessionID: sessionID,
+				Timestamp: o.now(),
+				Error:     netguard.RedactAndTruncate(err.Error(), netguard.DefaultMaxErrorMessageBytes),
+			})
+			return nil, fmt.Errorf("hydrate active images step %d: %w", stepsUsed+1, err)
+		}
+		msgs = o.transformMessagesForResolvedWithVision(msgs, resolved, supportsVision)
 
 		baseReq := wire.ChatRequest{
 			SessionID:      sessionID,
@@ -967,6 +1305,47 @@ func (o *Orchestrator) runLoop(
 					Status:    RunStatusAborted,
 					StepsUsed: stepsUsed,
 				}, ErrAborted
+			}
+			// Vision unsupported: fail immediately with clear guidance, NEVER trigger Rollup.
+			if errors.Is(err, wire.ErrVisionNotSupported) {
+				o.emit(sink, Event{
+					Type:      EventRunError,
+					SessionID: sessionID,
+					Timestamp: o.now(),
+					Error:     "当前模型不支持图片/视觉输入，请切换支持视觉的模型或在设置页开启视觉能力后重试。",
+				})
+				return nil, fmt.Errorf("llm stream chat step %d: %w", stepsUsed+1, err)
+			}
+			// Payload too large (e.g. HTTP 413 / image payload cap): only allow a single
+			// passive image-offload Rollup if the archivable range (between rollup anchor
+			// and the protected current turn) actually contains at least 1 older image.
+			if errors.Is(err, wire.ErrPayloadTooLarge) {
+				if !emittedStreamData && !payloadTooLargeRecovered {
+					payloadTooLargeRecovered = true
+					hasArchivable, archErr := o.hasArchivableImagesForRollup(runCtx, sessionID, 1)
+					if archErr == nil && hasArchivable {
+						if o.logger != nil {
+							o.logger.Warn("upstream payload too large; attempting passive image-offload rollup",
+								slog.String("session_id", sessionID),
+							)
+						}
+						if _, rollupErr := o.executeImageRollup(runCtx, sessionID, resolved, 1, sink); rollupErr == nil {
+							continue
+						} else if o.logger != nil {
+							o.logger.Warn("passive image-offload rollup failed",
+								slog.String("session_id", sessionID),
+								slog.Any("err", rollupErr),
+							)
+						}
+					}
+				}
+				o.emit(sink, Event{
+					Type:      EventRunError,
+					SessionID: sessionID,
+					Timestamp: o.now(),
+					Error:     "请求图片总体积或张数超出上游模型限制，请减小图片体积或减少单次上传张数后重试。",
+				})
+				return nil, fmt.Errorf("llm stream chat step %d: %w", stepsUsed+1, err)
 			}
 			// Passive self-healing: when upstream rejects with ErrContextLength before any
 			// streamed output reached the user, perform one forced Rollup (halving keepRecentTokens)
@@ -1098,6 +1477,10 @@ func (o *Orchestrator) runLoop(
 			request:           executedReq,
 			lastContextTokens: lastCtxTokens,
 		})
+		// Drop local references to hydrated ImageBase64 payloads so releasing
+		// warmingSnap after approval wait allows immediate garbage collection.
+		baseReq.Messages = nil
+		msgs = nil
 
 		// Execute all tool calls in this round concurrently and collect results
 		// in their original order.
@@ -1719,6 +2102,16 @@ func (r resolvedLLM) supportsAffinityRouting() bool {
 	return false
 }
 
+func (r resolvedLLM) supportsVision() bool {
+	if capClient, ok := r.client.(wire.VisionCapable); ok {
+		return capClient.SupportsVision()
+	}
+	if r.provider != nil {
+		return providers.SupportsVisionForProvider(r.provider)
+	}
+	return false
+}
+
 func (r resolvedLLM) providerID() string {
 	if r.provider != nil && strings.TrimSpace(r.provider.ID) != "" {
 		return strings.TrimSpace(r.provider.ID)
@@ -2084,12 +2477,7 @@ func (o *Orchestrator) buildPromptMessages(
 			}
 			seenNonSystem = true
 		}
-		if msg, ok := reconstructUnifiedMessageFromBlocks(m); ok {
-			msgs = append(msgs, msg)
-			continue
-		}
-		// Backwards-compatible fallback for historical rows where blocks_json == "".
-		if msg, ok := reconstructLegacyMessage(m); ok {
+		if msg, ok := parseStoredMessageBlocks(m); ok {
 			msgs = append(msgs, msg)
 		}
 	}
@@ -2350,6 +2738,20 @@ func (o *Orchestrator) recordSessionCacheUsage(
 	})
 }
 
+// parseStoredMessageBlocks reconstructs a canonical wire.UnifiedMessage from a
+// persisted store.Message. Legacy plain-text rows (blocks_json == "") map 100%
+// identically to BlockTypeText; multimodal user rows (blocks_json != "") preserve
+// the exact ordered [BlockTypeImage..., BlockTypeText?] sequence.
+func parseStoredMessageBlocks(m *store.Message) (wire.UnifiedMessage, bool) {
+	if m == nil {
+		return wire.UnifiedMessage{}, false
+	}
+	if msg, ok := reconstructUnifiedMessageFromBlocks(m); ok {
+		return msg, true
+	}
+	return reconstructLegacyMessage(m)
+}
+
 func reconstructUnifiedMessageFromBlocks(m *store.Message) (wire.UnifiedMessage, bool) {
 	raw := strings.TrimSpace(m.BlocksJSON)
 	if raw == "" {
@@ -2362,9 +2764,27 @@ func reconstructUnifiedMessageFromBlocks(m *store.Message) (wire.UnifiedMessage,
 
 	switch m.Role {
 	case store.RoleUser:
+		blocks := env.Blocks
+		// Defensive guard: if a stored user envelope holds only image blocks while
+		// m.Content is non-empty, append the text block without mutating order.
+		if strings.TrimSpace(m.Content) != "" {
+			hasText := false
+			for _, blk := range blocks {
+				if blk.Type == wire.BlockTypeText && strings.TrimSpace(blk.Text) != "" {
+					hasText = true
+					break
+				}
+			}
+			if !hasText {
+				blocks = append(append([]wire.ContentBlock(nil), blocks...), wire.ContentBlock{
+					Type: wire.BlockTypeText,
+					Text: m.Content,
+				})
+			}
+		}
 		return wire.UnifiedMessage{
 			Role:   wire.RoleUser,
-			Blocks: env.Blocks,
+			Blocks: blocks,
 		}, true
 	case store.RoleSystem:
 		return wire.UnifiedMessage{
@@ -2448,8 +2868,266 @@ func reconstructLegacyMessage(m *store.Message) (wire.UnifiedMessage, bool) {
 	}
 }
 
+// hydrateActiveImages streams base64 payloads directly from AttachmentStore into
+// active-window BlockTypeImage blocks (post rollup anchor) when supportsVision is true.
+//
+// Invariants:
+//   - supportsVision == false: skips all DB attachment lookups and disk I/O.
+//   - Single-pass streaming base64 into strings.Builder (never holds both raw []byte and base64).
+//   - Deduplicates repeated attachment_id reads within a single prompt build.
+//   - Bounded by o.hydrationSem (default 4 concurrent hydrations) to avoid OOM spikes.
+//   - Missing physical files degrade safely to a text placeholder without crashing the session.
+//   - Never logs ImageBase64 or raw image bytes.
+func (o *Orchestrator) hydrateActiveImages(
+	ctx context.Context,
+	sessionID string,
+	msgs []wire.UnifiedMessage,
+	supportsVision bool,
+) error {
+	if !supportsVision || len(msgs) == 0 {
+		return nil
+	}
+
+	var uniqueIDs []string
+	seenIDs := make(map[string]struct{})
+	for i := range msgs {
+		for j := range msgs[i].Blocks {
+			blk := &msgs[i].Blocks[j]
+			if blk.Type != wire.BlockTypeImage {
+				continue
+			}
+			if blk.ImageBase64 != "" || len(blk.ImageData) > 0 {
+				continue
+			}
+			id := strings.TrimSpace(blk.AttachmentID)
+			if id == "" {
+				continue
+			}
+			if _, ok := seenIDs[id]; !ok {
+				seenIDs[id] = struct{}{}
+				uniqueIDs = append(uniqueIDs, id)
+			}
+		}
+	}
+	if len(uniqueIDs) == 0 {
+		return nil
+	}
+
+	if o.hydrationSem != nil {
+		select {
+		case o.hydrationSem <- struct{}{}:
+			defer func() { <-o.hydrationSem }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	attByID := make(map[string]*store.SessionAttachment, len(uniqueIDs))
+	if o.store != nil && o.store.Attachments() != nil {
+		records, err := o.store.Attachments().ListByIDs(ctx, sessionID, uniqueIDs)
+		if err != nil {
+			return fmt.Errorf("hydrate active images load metadata: %w", err)
+		}
+		for _, rec := range records {
+			if rec != nil {
+				attByID[rec.ID] = rec
+			}
+		}
+	}
+
+	b64Cache := make(map[string]string, len(uniqueIDs))
+	missingCache := make(map[string]bool)
+
+	for i := range msgs {
+		for j := range msgs[i].Blocks {
+			blk := &msgs[i].Blocks[j]
+			if blk.Type != wire.BlockTypeImage {
+				continue
+			}
+			if blk.ImageBase64 != "" {
+				blk.ImageData = nil
+				continue
+			}
+			if len(blk.ImageData) > 0 {
+				continue
+			}
+
+			attID := strings.TrimSpace(blk.AttachmentID)
+			if attID == "" {
+				msgs[i].Blocks[j] = wire.ContentBlock{
+					Type: wire.BlockTypeText,
+					Text: formatMissingImagePlaceholder(*blk),
+				}
+				continue
+			}
+
+			if missingCache[attID] {
+				msgs[i].Blocks[j] = wire.ContentBlock{
+					Type: wire.BlockTypeText,
+					Text: formatMissingImagePlaceholder(*blk),
+				}
+				continue
+			}
+			if cachedB64, ok := b64Cache[attID]; ok {
+				blk.ImageBase64 = cachedB64
+				blk.ImageData = nil
+				continue
+			}
+
+			att := attByID[attID]
+			if att == nil || o.attachments == nil {
+				missingCache[attID] = true
+				o.logMissingImageWarning(sessionID, *blk)
+				msgs[i].Blocks[j] = wire.ContentBlock{
+					Type: wire.BlockTypeText,
+					Text: formatMissingImagePlaceholder(*blk),
+				}
+				continue
+			}
+
+			rc, err := o.attachments.Open(ctx, att.StorageKey)
+			if err != nil {
+				if errors.Is(err, attachments.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+					missingCache[attID] = true
+					o.logMissingImageWarning(sessionID, *blk)
+					msgs[i].Blocks[j] = wire.ContentBlock{
+						Type: wire.BlockTypeText,
+						Text: formatMissingImagePlaceholder(*blk),
+					}
+					continue
+				}
+				return fmt.Errorf("hydrate active image %q open: %w", attID, err)
+			}
+
+			b64, encErr := streamEncodeBase64(rc, att.SizeBytes)
+			_ = rc.Close()
+			if encErr != nil {
+				if errors.Is(encErr, os.ErrNotExist) || errors.Is(encErr, attachments.ErrNotFound) {
+					missingCache[attID] = true
+					o.logMissingImageWarning(sessionID, *blk)
+					msgs[i].Blocks[j] = wire.ContentBlock{
+						Type: wire.BlockTypeText,
+						Text: formatMissingImagePlaceholder(*blk),
+					}
+					continue
+				}
+				return fmt.Errorf("hydrate active image %q encode: %w", attID, encErr)
+			}
+
+			b64Cache[attID] = b64
+			blk.ImageBase64 = b64
+			blk.ImageData = nil
+		}
+	}
+
+	return nil
+}
+
+func (o *Orchestrator) logMissingImageWarning(sessionID string, blk wire.ContentBlock) {
+	if o.logger == nil {
+		return
+	}
+	o.logger.Warn("active image attachment file missing; downgrading to text placeholder",
+		slog.String("session_id", sessionID),
+		slog.String("attachment_id", blk.AttachmentID),
+		slog.String("mime_type", blk.MIMEType),
+		slog.Int("width", blk.Width),
+		slog.Int("height", blk.Height),
+		slog.Int64("size_bytes", blk.SizeBytes),
+	)
+}
+
+func streamEncodeBase64(r io.Reader, sizeHint int64) (string, error) {
+	var sb strings.Builder
+	if sizeHint > 0 {
+		encodedLen := base64.StdEncoding.EncodedLen(int(sizeHint))
+		if encodedLen > 0 {
+			sb.Grow(encodedLen)
+		}
+	}
+	enc := base64.NewEncoder(base64.StdEncoding, &sb)
+	if _, err := io.Copy(enc, r); err != nil {
+		_ = enc.Close()
+		return "", err
+	}
+	if err := enc.Close(); err != nil {
+		return "", err
+	}
+	return sb.String(), nil
+}
+
+func formatMissingImagePlaceholder(blk wire.ContentBlock) string {
+	fn := strings.TrimSpace(blk.Filename)
+	if fn != "" {
+		return fmt.Sprintf("[历史图片文件已丢失 (%s, %dx%d)]", fn, blk.Width, blk.Height)
+	}
+	return fmt.Sprintf("[历史图片文件已丢失 (%dx%d)]", blk.Width, blk.Height)
+}
+
+func formatDowngradedImagePlaceholder(blk wire.ContentBlock) string {
+	mime := strings.TrimSpace(blk.MIMEType)
+	if mime == "" {
+		mime = "image/*"
+	}
+	fn := strings.TrimSpace(blk.Filename)
+	if fn != "" {
+		return fmt.Sprintf("[历史图片已省略：当前模型不支持视觉输入 (%s, %s, %dx%d)]", fn, mime, blk.Width, blk.Height)
+	}
+	return fmt.Sprintf("[历史图片已省略：当前模型不支持视觉输入 (%s, %dx%d)]", mime, blk.Width, blk.Height)
+}
+
+func downgradeImageBlocksOnly(msgs []wire.UnifiedMessage) []wire.UnifiedMessage {
+	hasImages := false
+	for _, m := range msgs {
+		for _, b := range m.Blocks {
+			if b.Type == wire.BlockTypeImage {
+				hasImages = true
+				break
+			}
+		}
+		if hasImages {
+			break
+		}
+	}
+	if !hasImages {
+		return msgs
+	}
+	out := make([]wire.UnifiedMessage, len(msgs))
+	for i, m := range msgs {
+		cloned := m
+		blocks := make([]wire.ContentBlock, len(m.Blocks))
+		for j, b := range m.Blocks {
+			if b.Type == wire.BlockTypeImage {
+				blocks[j] = wire.ContentBlock{
+					Type: wire.BlockTypeText,
+					Text: formatDowngradedImagePlaceholder(b),
+				}
+			} else {
+				blocks[j] = b
+			}
+		}
+		cloned.Blocks = blocks
+		out[i] = cloned
+	}
+	return out
+}
+
 func (o *Orchestrator) transformMessagesForResolved(msgs []wire.UnifiedMessage, resolved resolvedLLM) []wire.UnifiedMessage {
-	if resolved.provider == nil || len(msgs) == 0 {
+	return o.transformMessagesForResolvedWithVision(msgs, resolved, resolved.supportsVision())
+}
+
+func (o *Orchestrator) transformMessagesForResolvedWithVision(
+	msgs []wire.UnifiedMessage,
+	resolved resolvedLLM,
+	allowVision bool,
+) []wire.UnifiedMessage {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	if resolved.provider == nil {
+		if !allowVision {
+			return downgradeImageBlocksOnly(msgs)
+		}
 		return msgs
 	}
 	extra, _ := providers.ParseExtraConfig(resolved.provider.ExtraConfigJSON)
@@ -2467,6 +3145,7 @@ func (o *Orchestrator) transformMessagesForResolved(msgs []wire.UnifiedMessage, 
 		ProviderType:                          resolved.provider.ProviderType,
 		WireAPI:                               resolved.provider.WireAPI,
 		ModelID:                               resolved.modelID,
+		SupportsVision:                        allowVision,
 		RequiresReasoningContentOnCurrentTurn: cfg.Compat.RequiresReasoningContentOnCurrentTurn,
 		StripReasoningOnHistoricalTurns:       cfg.Compat.StripReasoningOnHistoricalTurns,
 	})

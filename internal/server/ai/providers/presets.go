@@ -64,6 +64,7 @@ type ProviderExtraConfig struct {
 	SessionAffinityHeader string                  `json:"session_affinity_header,omitempty"`
 	ContextWindow         int                     `json:"context_window,omitempty"`
 	ReasoningSummary      string                  `json:"reasoning_summary,omitempty"`
+	SupportsVision        *bool                   `json:"supports_vision,omitempty"` // nil=auto-detect; true/false=manual override
 	CustomHeaders         map[string]string       `json:"custom_headers,omitempty"`
 }
 
@@ -175,8 +176,9 @@ func ComputeContextBudget(estimatedTokens, contextWindow, maxTokens int, hasRoll
 
 // RecommendedModel describes a suggested or remotely discovered model option.
 type RecommendedModel struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
+	ID             string `json:"id"`
+	Label          string `json:"label"`
+	SupportsVision *bool  `json:"supports_vision,omitempty"`
 }
 
 // OpenCodeGoPrefixRule describes one model-family prefix rule for OpenCode Go
@@ -284,10 +286,10 @@ var canonicalPresets = []ProviderPreset{
 		AllowedAuthTypes: []store.AuthType{store.AuthTypeAPIKey, store.AuthTypeNone},
 		DefaultModelID:   "gpt-4o",
 		RecommendedModels: []RecommendedModel{
-			{ID: "gpt-4o", Label: "gpt-4o"},
-			{ID: "gpt-5.4", Label: "gpt-5.4"},
-			{ID: "gpt-4.1", Label: "gpt-4.1"},
-			{ID: "o4-mini", Label: "o4-mini"},
+			{ID: "gpt-4o", Label: "gpt-4o", SupportsVision: boolPtr(true)},
+			{ID: "gpt-5.4", Label: "gpt-5.4", SupportsVision: boolPtr(true)},
+			{ID: "gpt-4.1", Label: "gpt-4.1", SupportsVision: boolPtr(true)},
+			{ID: "o4-mini", Label: "o4-mini", SupportsVision: boolPtr(true)},
 		},
 		DefaultTemperature: DefaultProviderTemperature,
 		DefaultMaxSteps:    DefaultProviderMaxToolSteps,
@@ -305,9 +307,9 @@ var canonicalPresets = []ProviderPreset{
 		AllowedAuthTypes: []store.AuthType{store.AuthTypeAPIKey},
 		DefaultModelID:   "claude-sonnet-4-6",
 		RecommendedModels: []RecommendedModel{
-			{ID: "claude-sonnet-4-6", Label: "claude-sonnet-4-6"},
-			{ID: "claude-opus-4-6", Label: "claude-opus-4-6"},
-			{ID: "claude-3-7-sonnet-latest", Label: "claude-3-7-sonnet-latest"},
+			{ID: "claude-sonnet-4-6", Label: "claude-sonnet-4-6", SupportsVision: boolPtr(true)},
+			{ID: "claude-opus-4-6", Label: "claude-opus-4-6", SupportsVision: boolPtr(true)},
+			{ID: "claude-3-7-sonnet-latest", Label: "claude-3-7-sonnet-latest", SupportsVision: boolPtr(true)},
 		},
 		DefaultTemperature: DefaultProviderTemperature,
 		DefaultMaxSteps:    DefaultProviderMaxToolSteps,
@@ -328,9 +330,9 @@ var canonicalPresets = []ProviderPreset{
 		AllowedAuthTypes: []store.AuthType{store.AuthTypeAPIKey},
 		DefaultModelID:   "gemini-2.5-pro",
 		RecommendedModels: []RecommendedModel{
-			{ID: "gemini-2.5-pro", Label: "gemini-2.5-pro"},
-			{ID: "gemini-3-flash-preview", Label: "gemini-3-flash-preview"},
-			{ID: "gemini-2.5-flash", Label: "gemini-2.5-flash"},
+			{ID: "gemini-2.5-pro", Label: "gemini-2.5-pro", SupportsVision: boolPtr(true)},
+			{ID: "gemini-3-flash-preview", Label: "gemini-3-flash-preview", SupportsVision: boolPtr(true)},
+			{ID: "gemini-2.5-flash", Label: "gemini-2.5-flash", SupportsVision: boolPtr(true)},
 		},
 		DefaultTemperature: DefaultProviderTemperature,
 		DefaultMaxSteps:    DefaultProviderMaxToolSteps,
@@ -348,8 +350,8 @@ var canonicalPresets = []ProviderPreset{
 		AllowedAuthTypes: []store.AuthType{store.AuthTypeAPIKey},
 		DefaultModelID:   "deepseek-chat",
 		RecommendedModels: []RecommendedModel{
-			{ID: "deepseek-chat", Label: "deepseek-chat"},
-			{ID: "deepseek-reasoner", Label: "deepseek-reasoner"},
+			{ID: "deepseek-chat", Label: "deepseek-chat", SupportsVision: boolPtr(false)},
+			{ID: "deepseek-reasoner", Label: "deepseek-reasoner", SupportsVision: boolPtr(false)},
 		},
 		DefaultTemperature: DefaultProviderTemperature,
 		DefaultMaxSteps:    DefaultProviderMaxToolSteps,
@@ -369,12 +371,12 @@ var canonicalPresets = []ProviderPreset{
 		},
 		DefaultModelID: "deepseek-v4.1-flash",
 		RecommendedModels: []RecommendedModel{
-			{ID: "deepseek-v4.1-flash", Label: "deepseek-v4.1-flash"},
-			{ID: "qwen3.5-plus", Label: "qwen3.5-plus"},
-			{ID: "qwen3.6-plus", Label: "qwen3.6-plus"},
-			{ID: "claude-sonnet-4-6", Label: "claude-sonnet-4-6"},
-			{ID: "gpt-5.4", Label: "gpt-5.4"},
-			{ID: "gemini-2.5-pro", Label: "gemini-2.5-pro"},
+			{ID: "deepseek-v4.1-flash", Label: "deepseek-v4.1-flash", SupportsVision: boolPtr(false)},
+			{ID: "qwen3.5-plus", Label: "qwen3.5-plus", SupportsVision: boolPtr(false)},
+			{ID: "qwen3.6-plus", Label: "qwen3.6-plus", SupportsVision: boolPtr(false)},
+			{ID: "claude-sonnet-4-6", Label: "claude-sonnet-4-6", SupportsVision: boolPtr(true)},
+			{ID: "gpt-5.4", Label: "gpt-5.4", SupportsVision: boolPtr(true)},
+			{ID: "gemini-2.5-pro", Label: "gemini-2.5-pro", SupportsVision: boolPtr(true)},
 		},
 		DefaultTemperature: DefaultProviderTemperature,
 		DefaultMaxSteps:    DefaultProviderMaxToolSteps,
@@ -392,9 +394,9 @@ var canonicalPresets = []ProviderPreset{
 		AllowedAuthTypes: []store.AuthType{store.AuthTypeAPIKey, store.AuthTypeNone},
 		DefaultModelID:   "qwen3-coder",
 		RecommendedModels: []RecommendedModel{
-			{ID: "qwen3-coder", Label: "qwen3-coder"},
-			{ID: "deepseek-r1", Label: "deepseek-r1"},
-			{ID: "llama3.3", Label: "llama3.3"},
+			{ID: "qwen3-coder", Label: "qwen3-coder", SupportsVision: boolPtr(false)},
+			{ID: "deepseek-r1", Label: "deepseek-r1", SupportsVision: boolPtr(false)},
+			{ID: "llama3.3", Label: "llama3.3", SupportsVision: boolPtr(false)},
 		},
 		DefaultTemperature: DefaultProviderTemperature,
 		DefaultMaxSteps:    DefaultProviderMaxToolSteps,
@@ -414,9 +416,9 @@ var canonicalPresets = []ProviderPreset{
 		AllowedAuthTypes: []store.AuthType{store.AuthTypeOAuthCodex},
 		DefaultModelID:   "gpt-5.4",
 		RecommendedModels: []RecommendedModel{
-			{ID: "gpt-5.4", Label: "gpt-5.4"},
-			{ID: "gpt-5.3-codex", Label: "gpt-5.3-codex"},
-			{ID: "gpt-6-sol", Label: "gpt-6-sol"},
+			{ID: "gpt-5.4", Label: "gpt-5.4", SupportsVision: boolPtr(true)},
+			{ID: "gpt-5.3-codex", Label: "gpt-5.3-codex", SupportsVision: boolPtr(true)},
+			{ID: "gpt-6-sol", Label: "gpt-6-sol", SupportsVision: boolPtr(true)},
 		},
 		DefaultTemperature: DefaultProviderTemperature,
 		DefaultMaxSteps:    DefaultProviderMaxToolSteps,
@@ -458,10 +460,23 @@ func clonePreset(p ProviderPreset) ProviderPreset {
 	cp := p
 	cp.AllowedWireAPIs = append([]store.WireAPI(nil), p.AllowedWireAPIs...)
 	cp.AllowedAuthTypes = append([]store.AuthType(nil), p.AllowedAuthTypes...)
-	cp.RecommendedModels = append([]RecommendedModel(nil), p.RecommendedModels...)
+	if len(p.RecommendedModels) > 0 {
+		cp.RecommendedModels = make([]RecommendedModel, len(p.RecommendedModels))
+		for i, rm := range p.RecommendedModels {
+			if rm.SupportsVision != nil {
+				v := *rm.SupportsVision
+				rm.SupportsVision = &v
+			}
+			cp.RecommendedModels[i] = rm
+		}
+	}
 	if p.DefaultExtraConfig.PromptCaching != nil {
 		v := *p.DefaultExtraConfig.PromptCaching
 		cp.DefaultExtraConfig.PromptCaching = &v
+	}
+	if p.DefaultExtraConfig.SupportsVision != nil {
+		v := *p.DefaultExtraConfig.SupportsVision
+		cp.DefaultExtraConfig.SupportsVision = &v
 	}
 	if len(p.DefaultExtraConfig.CustomHeaders) > 0 {
 		cp.DefaultExtraConfig.CustomHeaders = make(map[string]string, len(p.DefaultExtraConfig.CustomHeaders))

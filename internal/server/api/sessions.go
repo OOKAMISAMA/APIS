@@ -2,9 +2,11 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -81,15 +83,28 @@ type SessionResponse struct {
 	IsRunning               bool                     `json:"is_running"`
 }
 
+// MessageAttachmentDTO is the lightweight image attachment metadata embedded on
+// user messages returned by history endpoints and POST /sessions/{id}/messages.
+type MessageAttachmentDTO struct {
+	ID        string `json:"id"`
+	MIMEType  string `json:"mime_type"`
+	Filename  string `json:"filename,omitempty"`
+	SizeBytes int64  `json:"size_bytes"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	URL       string `json:"url"`
+}
+
 // MessageResponse is the HTTP representation of a persisted session message.
 type MessageResponse struct {
-	ID               string            `json:"id"`
-	SessionID        string            `json:"session_id"`
-	Role             store.MessageRole `json:"role"`
-	Content          string            `json:"content"`
-	ReasoningContent string            `json:"reasoning_content,omitempty"`
-	ToolCallsJSON    string            `json:"tool_calls_json"`
-	CreatedAt        time.Time         `json:"created_at"`
+	ID               string                 `json:"id"`
+	SessionID        string                 `json:"session_id"`
+	Role             store.MessageRole      `json:"role"`
+	Content          string                 `json:"content"`
+	ReasoningContent string                 `json:"reasoning_content,omitempty"`
+	ToolCallsJSON    string                 `json:"tool_calls_json"`
+	Attachments      []MessageAttachmentDTO `json:"attachments,omitempty"`
+	CreatedAt        time.Time              `json:"created_at"`
 }
 
 // CommandExecutionResponse is the HTTP representation of a command execution / audit record.
@@ -145,8 +160,9 @@ type addSessionNodesRequest struct {
 }
 
 type postMessageRequest struct {
-	Content  string `json:"content"`
-	MaxSteps int    `json:"max_steps,omitempty"`
+	Content       string   `json:"content"`
+	AttachmentIDs []string `json:"attachment_ids,omitempty"`
+	MaxSteps      int      `json:"max_steps,omitempty"`
 }
 
 type continueSessionRequest struct {
@@ -182,6 +198,53 @@ func extractMessageReasoningContent(m *store.Message) string {
 	return ai.ExtractReasoningFromBlocksJSON(m.BlocksJSON)
 }
 
+// extractMessageAttachments reads image attachment metadata directly from
+// msg.BlocksJSON without extra SQL JOINs, keeping history queries single-table.
+func extractMessageAttachments(m *store.Message) []MessageAttachmentDTO {
+	if m == nil || strings.TrimSpace(m.BlocksJSON) == "" {
+		return nil
+	}
+	var env wire.MessageBlocksEnvelope
+	if err := json.Unmarshal([]byte(m.BlocksJSON), &env); err != nil || len(env.Blocks) == 0 {
+		return nil
+	}
+	var out []MessageAttachmentDTO
+	for _, blk := range env.Blocks {
+		if blk.Type != wire.BlockTypeImage || strings.TrimSpace(blk.AttachmentID) == "" {
+			continue
+		}
+		out = append(out, MessageAttachmentDTO{
+			ID:        blk.AttachmentID,
+			MIMEType:  blk.MIMEType,
+			Filename:  blk.Filename,
+			SizeBytes: blk.SizeBytes,
+			Width:     blk.Width,
+			Height:    blk.Height,
+			URL:       attachmentDownloadURL(m.SessionID, blk.AttachmentID),
+		})
+	}
+	return out
+}
+
+func toMessageAttachmentDTOs(sessionID string, atts []*store.SessionAttachment) []MessageAttachmentDTO {
+	out := make([]MessageAttachmentDTO, 0, len(atts))
+	for _, att := range atts {
+		if att == nil {
+			continue
+		}
+		out = append(out, MessageAttachmentDTO{
+			ID:        att.ID,
+			MIMEType:  att.MIMEType,
+			Filename:  att.OriginalFilename,
+			SizeBytes: att.SizeBytes,
+			Width:     att.Width,
+			Height:    att.Height,
+			URL:       attachmentDownloadURL(sessionID, att.ID),
+		})
+	}
+	return out
+}
+
 func toMessageResponses(msgs []*store.Message) []MessageResponse {
 	out := make([]MessageResponse, 0, len(msgs))
 	for _, m := range msgs {
@@ -195,6 +258,7 @@ func toMessageResponses(msgs []*store.Message) []MessageResponse {
 			Content:          m.Content,
 			ReasoningContent: extractMessageReasoningContent(m),
 			ToolCallsJSON:    m.ToolCallsJSON,
+			Attachments:      extractMessageAttachments(m),
 			CreatedAt:        m.CreatedAt,
 		})
 	}
@@ -673,6 +737,15 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.attachments != nil {
+		if rmErr := s.attachments.DeleteSessionDir(context.Background(), id); rmErr != nil {
+			slog.Warn("delete session attachment directory failed; background gc will reconcile",
+				"session_id", id,
+				"err", rmErr,
+			)
+		}
+	}
+
 	writeAPIJSON(w, http.StatusOK, map[string]any{
 		"ok": true,
 		"id": id,
@@ -1080,6 +1153,41 @@ func (s *Server) turnEventSink() func(ai.Event) {
 	return nil
 }
 
+func (s *Server) reserveAsyncSessionSlot(sessionID string) (*ai.SessionRunReservation, error) {
+	s.runsMu.Lock()
+	if s.closing {
+		s.runsMu.Unlock()
+		return nil, ai.ErrAborted
+	}
+	if _, busy := s.sessionRuns[sessionID]; busy {
+		s.runsMu.Unlock()
+		return nil, ai.ErrSessionBusy
+	}
+	s.sessionRuns[sessionID] = struct{}{}
+	s.bgWG.Add(1)
+	s.runsMu.Unlock()
+
+	reservation, err := s.orchestrator.ReserveSessionRun(sessionID)
+	if err != nil {
+		s.runsMu.Lock()
+		delete(s.sessionRuns, sessionID)
+		s.runsMu.Unlock()
+		s.bgWG.Done()
+		return nil, err
+	}
+	return reservation, nil
+}
+
+func (s *Server) releaseAsyncSessionSlot(sessionID string, reservation *ai.SessionRunReservation) {
+	if s.orchestrator != nil && reservation != nil {
+		s.orchestrator.ReleaseSessionRun(reservation)
+	}
+	s.runsMu.Lock()
+	delete(s.sessionRuns, sessionID)
+	s.runsMu.Unlock()
+	s.bgWG.Done()
+}
+
 func (s *Server) handlePostSessionMessage(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
@@ -1099,9 +1207,30 @@ func (s *Server) handlePostSessionMessage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	content := strings.TrimSpace(req.Content)
-	if content == "" {
-		writeAPIError(w, http.StatusBadRequest, "message content is required")
+	if content == "" && len(req.AttachmentIDs) == 0 {
+		writeAPIError(w, http.StatusBadRequest, "message content or attachments is required")
 		return
+	}
+
+	maxPerMessage := s.attachmentMaxPerMessage()
+	if len(req.AttachmentIDs) > 0 {
+		if len(req.AttachmentIDs) > maxPerMessage {
+			writeAPIErrorCode(w, http.StatusBadRequest, "too_many_attachments", fmt.Sprintf("a message can include at most %d attachments", maxPerMessage))
+			return
+		}
+		seen := make(map[string]struct{}, len(req.AttachmentIDs))
+		for _, attID := range req.AttachmentIDs {
+			trimmed := strings.TrimSpace(attID)
+			if trimmed == "" || trimmed != attID {
+				writeAPIErrorCode(w, http.StatusBadRequest, "duplicate_attachment_id", "attachment_ids must not contain empty or invalid ids")
+				return
+			}
+			if _, dup := seen[attID]; dup {
+				writeAPIErrorCode(w, http.StatusBadRequest, "duplicate_attachment_id", "duplicate attachment id in attachment_ids")
+				return
+			}
+			seen[attID] = struct{}{}
+		}
 	}
 
 	sess, err := s.store.Sessions().GetByID(r.Context(), id)
@@ -1118,13 +1247,21 @@ func (s *Server) handlePostSessionMessage(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	err = s.tryStartAsyncSessionRun(id, func(runCtx context.Context) {
-		_, runErr := s.orchestrator.RunTurn(runCtx, id, content, ai.RunOptions{
-			MaxSteps:  req.MaxSteps,
-			EventSink: s.turnEventSink(),
-		})
-		s.publishPreLoopRunError(id, runErr)
-	})
+	// Synchronously verify model vision support before reserving slots or writing DB.
+	if len(req.AttachmentIDs) > 0 && s.cfg.Attachments.VisionSupportChecker != nil {
+		supported, verr := s.cfg.Attachments.VisionSupportChecker(r.Context(), sess)
+		if verr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to verify model vision capability")
+			return
+		}
+		if !supported {
+			writeAPIErrorCode(w, http.StatusBadRequest, "vision_not_supported", "active model does not support image input")
+			return
+		}
+	}
+
+	// Step 1: Atomically reserve the session execution slot BEFORE any DB write.
+	reservation, err := s.reserveAsyncSessionSlot(id)
 	if err != nil {
 		if errors.Is(err, ai.ErrSessionBusy) {
 			writeAPIError(w, http.StatusConflict, "session already has an active run")
@@ -1133,11 +1270,66 @@ func (s *Server) handlePostSessionMessage(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusServiceUnavailable, "server is shutting down")
 		return
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.releaseAsyncSessionSlot(id, reservation)
+		}
+	}()
+
+	// Step 2: Synchronously validate attachments, verify files on disk, and
+	// atomically insert the user message + bind attachments in one SQLite Tx.
+	userMsg, boundAtts, err := s.orchestrator.PrepareUserMessage(
+		r.Context(),
+		id,
+		content,
+		req.AttachmentIDs,
+		maxPerMessage,
+		s.attachments,
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, ai.ErrTooManyAttachments):
+			writeAPIErrorCode(w, http.StatusBadRequest, "too_many_attachments", fmt.Sprintf("a message can include at most %d attachments", maxPerMessage))
+		case errors.Is(err, ai.ErrDuplicateAttachmentID):
+			writeAPIErrorCode(w, http.StatusBadRequest, "duplicate_attachment_id", "attachment_ids contains empty or duplicate ids")
+		case errors.Is(err, ai.ErrSessionNotFound):
+			writeAPIError(w, http.StatusNotFound, "session not found")
+		case errors.Is(err, ai.ErrAttachmentNotFound):
+			writeAPIErrorCode(w, http.StatusNotFound, "attachment_not_found", "attachment not found")
+		case errors.Is(err, ai.ErrAttachmentAlreadyBound):
+			writeAPIErrorCode(w, http.StatusConflict, "attachment_already_bound", "attachment is already bound to another message")
+		case errors.Is(err, ai.ErrAttachmentFileMissing):
+			writeAPIErrorCode(w, http.StatusGone, "attachment_file_missing", "attachment file is no longer available on storage")
+		default:
+			writeAPIError(w, http.StatusInternalServerError, "failed to persist session message")
+		}
+		return
+	}
+
+	// Step 3: Hand off the reserved slot directly to the background goroutine
+	// with zero unlock/re-lock gap.
+	handedOff = true
+	go func() {
+		defer s.bgWG.Done()
+		defer func() {
+			s.runsMu.Lock()
+			delete(s.sessionRuns, id)
+			s.runsMu.Unlock()
+		}()
+		_, runErr := s.orchestrator.RunPreparedTurn(s.baseCtx, reservation, id, userMsg.ID, ai.RunOptions{
+			MaxSteps:  req.MaxSteps,
+			EventSink: s.turnEventSink(),
+		})
+		s.publishPreLoopRunError(id, runErr)
+	}()
 
 	writeAPIJSON(w, http.StatusAccepted, map[string]any{
-		"accepted":   true,
-		"session_id": id,
-		"status":     "running",
+		"accepted":    true,
+		"session_id":  id,
+		"status":      "running",
+		"message_id":  userMsg.ID,
+		"attachments": toMessageAttachmentDTOs(id, boundAtts),
 	})
 }
 

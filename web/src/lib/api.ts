@@ -96,12 +96,18 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     headers: customHeaders,
   } = options;
 
+  const isFormData =
+    typeof FormData !== "undefined" && body instanceof FormData;
+
   const headers: Record<string, string> = {
     Accept: "application/json",
     ...customHeaders,
   };
 
-  if (body !== undefined) {
+  if (isFormData) {
+    delete headers["Content-Type"];
+    delete headers["content-type"];
+  } else if (body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
 
@@ -114,7 +120,12 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     response = await fetch(buildURL(path, query), {
       method,
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body:
+        body === undefined
+          ? undefined
+          : isFormData
+            ? body
+            : JSON.stringify(body),
       credentials: "include",
       signal,
     });
@@ -416,6 +427,18 @@ export interface CreateSessionRequest {
   node_ids?: string[];
 }
 
+export interface MessageAttachment {
+  id: string;
+  session_id?: string;
+  mime_type: string;
+  filename?: string;
+  size_bytes: number;
+  width: number;
+  height: number;
+  url: string;
+  created_at?: string;
+}
+
 export interface MessageDTO {
   id: string;
   session_id: string;
@@ -423,7 +446,18 @@ export interface MessageDTO {
   content: string;
   reasoning_content?: string;
   tool_calls_json?: string;
+  attachments?: MessageAttachment[];
   created_at: string;
+}
+
+export type SessionMessage = MessageDTO;
+
+export interface PostSessionMessageResponse {
+  accepted?: boolean;
+  session_id?: string;
+  status?: string;
+  message_id?: string;
+  attachments?: MessageAttachment[];
 }
 
 export type TriggerType =
@@ -563,12 +597,14 @@ export interface ProviderExtraConfig {
   session_affinity_header?: string;
   context_window?: number;
   reasoning_summary?: ReasoningSummaryLevel | "";
+  supports_vision?: boolean | null;
   custom_headers?: Record<string, string>;
 }
 
 export interface RecommendedModelDTO {
   id: string;
   label: string;
+  supports_vision?: boolean;
 }
 
 export interface OpenCodeGoPrefixRuleDTO {
@@ -619,6 +655,9 @@ export interface LLMProviderDTO {
   oauth_expires_at?: string | null;
   oauth_status: OAuthStatus;
   extra_config: ProviderExtraConfig;
+  supports_vision: boolean;
+  supports_vision_override: boolean | null;
+  supports_vision_detected: boolean;
 }
 
 export interface CreateLLMProviderRequest {
@@ -635,6 +674,8 @@ export interface CreateLLMProviderRequest {
   is_default?: boolean;
   extra_config?: ProviderExtraConfig;
   extra_config_json?: string;
+  supports_vision?: boolean | null;
+  supports_vision_override?: boolean | null;
 }
 
 export interface UpdateLLMProviderRequest {
@@ -652,6 +693,8 @@ export interface UpdateLLMProviderRequest {
   is_default?: boolean;
   extra_config?: ProviderExtraConfig;
   extra_config_json?: string;
+  supports_vision?: boolean | null;
+  supports_vision_override?: boolean | null;
 }
 
 export type UpsertLLMProviderRequest = CreateLLMProviderRequest &
@@ -885,11 +928,43 @@ export const api = {
         { signal }
       ),
 
+    uploadAttachment: (
+      id: string,
+      file: File,
+      signal?: AbortSignal
+    ): Promise<MessageAttachment> => {
+      const formData = new FormData();
+      formData.append("file", file, file.name || "screenshot.png");
+      return request<MessageAttachment>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/attachments`,
+        {
+          method: "POST",
+          body: formData,
+          signal,
+        }
+      );
+    },
+
+    deleteAttachment: (
+      id: string,
+      attachmentId: string
+    ): Promise<{ ok: boolean; id: string }> =>
+      request<{ ok: boolean; id: string }>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachmentId)}`,
+        {
+          method: "DELETE",
+        }
+      ),
+
     sendMessage: (
       id: string,
-      payload: { content: string; max_steps?: number }
+      payload: {
+        content: string;
+        max_steps?: number;
+        attachment_ids?: string[];
+      }
     ) =>
-      request<{ status?: string; message_id?: string }>(
+      request<PostSessionMessageResponse>(
         `/api/v1/sessions/${encodeURIComponent(id)}/messages`,
         {
           method: "POST",
@@ -1125,3 +1200,76 @@ export const api = {
       }),
   },
 };
+
+export function uploadSessionAttachment(
+  sessionId: string,
+  file: File,
+  signal?: AbortSignal
+): Promise<MessageAttachment> {
+  return api.sessions.uploadAttachment(sessionId, file, signal);
+}
+
+export function deleteSessionAttachment(
+  sessionId: string,
+  attachmentId: string
+): Promise<{ ok: boolean; id: string }> {
+  return api.sessions.deleteAttachment(sessionId, attachmentId);
+}
+
+export function postSessionMessage(
+  sessionId: string,
+  content: string,
+  opts?: { maxSteps?: number; attachmentIds?: string[] }
+): Promise<PostSessionMessageResponse> {
+  return api.sessions.sendMessage(sessionId, {
+    content,
+    ...(opts?.maxSteps !== undefined ? { max_steps: opts.maxSteps } : {}),
+    ...(opts?.attachmentIds && opts.attachmentIds.length > 0
+      ? { attachment_ids: opts.attachmentIds }
+      : {}),
+  });
+}
+
+const ATTACHMENT_ERROR_CODE_MESSAGES: Record<string, string> = {
+  vision_not_supported:
+    "当前模型不支持图片输入，请切换视觉模型或在设置中开启视觉能力",
+  attachment_too_large:
+    "单张图片体积超过服务端 5 MiB 限制，请压缩或裁剪后重试",
+  unsupported_media_type:
+    "仅支持静态 PNG、JPEG、WebP 图片（不支持 SVG、GIF 或动态 WebP）",
+  image_dimensions_exceeded:
+    "图片分辨率超出上限（单边最大 8192px，总像素不超过 33MP）",
+  too_many_attachments: "单条消息最多附加 4 张图片",
+  duplicate_attachment_id: "存在重复的图片附件，请重新选择",
+  session_quota_exceeded:
+    "当前会话图片数量已达上限（50 张），请新建会话或清理未发送草稿",
+  storage_quota_exceeded:
+    "服务端图片存储空间已达配额上限，请清理历史会话后重试",
+  attachment_already_bound: "已发送的历史图片附件不可删除",
+  attachment_not_found: "图片附件不存在或已被清理，请重新上传",
+  attachment_file_missing: "图片附件文件已丢失，请重新上传",
+  session_not_found: "当前会话不存在，请刷新后重试",
+  invalid_multipart: "图片上传请求格式无效，请重试",
+  attachments_unavailable: "服务端暂未启用图片附件存储",
+};
+
+export function formatAttachmentAPIError(
+  err: unknown,
+  fallback = "图片操作失败，请稍后重试"
+): string {
+  if (err instanceof APIError) {
+    if (err.code && err.code in ATTACHMENT_ERROR_CODE_MESSAGES) {
+      return ATTACHMENT_ERROR_CODE_MESSAGES[err.code];
+    }
+    if (err.status === 413) {
+      return ATTACHMENT_ERROR_CODE_MESSAGES.attachment_too_large;
+    }
+    if (err.message) {
+      return err.message;
+    }
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return fallback;
+}

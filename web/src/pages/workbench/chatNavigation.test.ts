@@ -90,6 +90,74 @@ describe("workbench chatNavigation — turn extraction & timeline visibility", (
     assert.equal(turns.length, 1);
     assert.equal(turns[0].summary, veryLong);
     assert.equal(turns[0].fullText, veryLong);
+    assert.equal(turns[0].attachmentsCount, 0);
+  });
+
+  it("formats image-only, multi-image, and mixed text+image timeline summaries & tooltips", () => {
+    const singleImageOnly = [
+      { filename: "grafana-cpu-spike.png", width: 1920, height: 1080 },
+    ];
+    assert.equal(normalizeTurnSummary("", singleImageOnly), "[图片]");
+    assert.equal(
+      normalizeTurnTooltipText("", singleImageOnly),
+      "[图片] grafana-cpu-spike.png (1920×1080)"
+    );
+
+    const multiImagesOnly = [
+      { filename: "grafana.png", width: 1920, height: 1080 },
+      { filename: "nginx-err.png", width: 1280, height: 720 },
+      { filename: "top-cpu.png", width: 1440, height: 900 },
+    ];
+    assert.equal(normalizeTurnSummary("   ", multiImagesOnly), "[图片 ×3]");
+    assert.equal(
+      normalizeTurnTooltipText("   ", multiImagesOnly),
+      "[图片 ×3] grafana.png 等 3 张截图"
+    );
+
+    // Mixed single image + text
+    assert.equal(
+      normalizeTurnSummary("帮我看下这个报错", singleImageOnly),
+      "[图片] 帮我看下这个报错"
+    );
+    assert.equal(
+      normalizeTurnTooltipText("帮我看下这个报错", singleImageOnly),
+      "[图片] 帮我看下这个报错"
+    );
+
+    // Mixed multiple images + text
+    assert.equal(
+      normalizeTurnSummary("对比两张曲线图", multiImagesOnly.slice(0, 2)),
+      "[图片 ×2] 对比两张曲线图"
+    );
+    assert.equal(
+      normalizeTurnTooltipText("对比两张曲线图", multiImagesOnly.slice(0, 2)),
+      "[图片 ×2] 对比两张曲线图"
+    );
+
+    // Extract turns preserves attachmentsCount
+    const turns = extractConversationTurns([
+      {
+        kind: "message",
+        id: "u-img-1",
+        role: "user",
+        content: "",
+        attachments: singleImageOnly,
+      },
+      {
+        kind: "message",
+        id: "u-img-2",
+        role: "user",
+        content: "看下负载曲线",
+        attachments: multiImagesOnly,
+      },
+    ]);
+    assert.equal(turns.length, 2);
+    assert.equal(turns[0].attachmentsCount, 1);
+    assert.equal(turns[0].summary, "[图片]");
+    assert.equal(turns[0].fullText, "[图片] grafana-cpu-spike.png (1920×1080)");
+    assert.equal(turns[1].attachmentsCount, 3);
+    assert.equal(turns[1].summary, "[图片 ×3] 看下负载曲线");
+    assert.equal(turns[1].fullText, "[图片 ×3] 看下负载曲线");
   });
 
   it("hides timeline for empty/single-turn sessions, mobile viewports, or narrow chat areas", () => {
