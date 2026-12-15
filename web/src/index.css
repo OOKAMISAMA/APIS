@@ -100,10 +100,65 @@
   background-color: rgba(148, 163, 184, 0.6);
 }
 
+@keyframes apis-turn-focus-fade {
+  0% {
+    box-shadow: 0 0 0 2px hsl(var(--primary) / 0.65), 0 0 18px hsl(var(--primary) / 0.22);
+    background-color: hsl(var(--primary) / 0.28);
+  }
+  45% {
+    box-shadow: 0 0 0 2px hsl(var(--primary) / 0.42), 0 0 12px hsl(var(--primary) / 0.14);
+    background-color: hsl(var(--primary) / 0.22);
+  }
+  100% {
+    box-shadow: 0 0 0 0 hsl(var(--primary) / 0);
+    background-color: hsl(var(--primary) / 0.15);
+  }
+}
+
 @layer utilities {
   .apis-terminal-scroll {
     @apply overflow-x-auto font-mono;
     scrollbar-width: thin;
+  }
+
+  .apis-timeline-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.42) transparent;
+  }
+
+  .dark .apis-timeline-scroll {
+    scrollbar-color: rgba(100, 116, 139, 0.5) transparent;
+  }
+
+  .apis-timeline-scroll::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
+
+  .apis-timeline-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .apis-timeline-scroll::-webkit-scrollbar-thumb {
+    border-radius: 9999px;
+    background-color: rgba(148, 163, 184, 0.45);
+  }
+
+  .dark .apis-timeline-scroll::-webkit-scrollbar-thumb {
+    background-color: rgba(100, 116, 139, 0.52);
+  }
+
+  .apis-scrollbar-none {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .apis-scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+
+  .apis-turn-highlight {
+    animation: apis-turn-focus-fade 1.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
   }
 
   /* Inline streaming caret attached to the trailing block without adding a new line or height jump */

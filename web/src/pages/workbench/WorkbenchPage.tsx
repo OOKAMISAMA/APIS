@@ -3,11 +3,14 @@ import { AlertCircle, Loader2, X } from "lucide-react";
 import { AutoModeBanner } from "@/pages/workbench/components/AutoModeBanner";
 import { ChatComposer } from "@/pages/workbench/components/ChatComposer";
 import { ChatStream } from "@/pages/workbench/components/ChatStream";
+import { ConversationTimeline } from "@/pages/workbench/components/ConversationTimeline";
 import { MobilePendingBar } from "@/pages/workbench/components/MobilePendingBar";
 import { NodeContextPanel } from "@/pages/workbench/components/NodeContextPanel";
+import { ScrollToBottomButton } from "@/pages/workbench/components/ScrollToBottomButton";
 import { SessionSidebar } from "@/pages/workbench/components/SessionSidebar";
 import { WorkbenchTopBar } from "@/pages/workbench/components/WorkbenchTopBar";
 import { useWorkbenchController } from "@/pages/workbench/useWorkbenchController";
+import { useWorkbenchScrollNavigation } from "@/pages/workbench/useWorkbenchScrollNavigation";
 
 export const WorkbenchPage: React.FC = () => {
   const ctrl = useWorkbenchController();
@@ -16,12 +19,25 @@ export const WorkbenchPage: React.FC = () => {
   const [mobileSessionsOpen, setMobileSessionsOpen] = useState(false);
   const [mobileNodesOpen, setMobileNodesOpen] = useState(false);
 
+  const chatViewportRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
+  const chatContentRef = useRef<HTMLDivElement>(null);
   const [showMobilePendingBar, setShowMobilePendingBar] = useState(false);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(
     null
   );
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const nav = useWorkbenchScrollNavigation({
+    activeSessionId: ctrl.activeSessionId,
+    loading: ctrl.loading,
+    sessionLoading: ctrl.sessionLoading,
+    timeline: ctrl.timeline,
+    isRunning: ctrl.isRunning,
+    scrollContainerRef: chatScrollRef,
+    contentWrapperRef: chatContentRef,
+    chatViewportRef,
+  });
 
   // Determine whether any pending approval card is currently visible inside the scroll container.
   // If pending approvals exist and none are visible in the viewport, show the mobile sticky bar.
@@ -184,30 +200,60 @@ export const WorkbenchPage: React.FC = () => {
 
         {/* Center Column: Main Troubleshooting Stream + Mobile Pending Bar + Composer */}
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {ctrl.loading || ctrl.sessionLoading ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
-              <Loader2 className="h-5 w-5 animate-spin text-primary" />
-              <span>正在加载排障会话上下文...</span>
-            </div>
-          ) : (
-            <ChatStream
-              scrollContainerRef={chatScrollRef}
-              timeline={ctrl.timeline}
-              nodeById={ctrl.boundNodeById}
-              isRunning={ctrl.isRunning}
-              stepLimit={ctrl.stepLimit}
-              highlightedTaskId={highlightedTaskId}
-              rollupState={ctrl.activeSession?.rollupState ?? null}
-              reasoningExpandedById={ctrl.reasoningExpandedById}
-              onToggleReasoning={ctrl.toggleReasoningPanel}
-              onSubmitApproval={ctrl.submitApproval}
-              onSubmitBatchL2={ctrl.submitBatchL2}
-              onCancelTask={ctrl.cancelTask}
-              onContinueSteps={() => void ctrl.continueSteps(10)}
-              onSummarizeNow={() => void ctrl.summarizeNow()}
-              onQuickPrompt={(prompt) => void ctrl.sendMessage(prompt)}
-            />
-          )}
+          <div
+            ref={chatViewportRef}
+            data-testid="workbench-chat-viewport"
+            className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          >
+            {ctrl.loading || ctrl.sessionLoading ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                <span>正在加载排障会话上下文...</span>
+              </div>
+            ) : (
+              <>
+                <ChatStream
+                  scrollContainerRef={chatScrollRef}
+                  contentWrapperRef={chatContentRef}
+                  timeline={ctrl.timeline}
+                  nodeById={ctrl.boundNodeById}
+                  isRunning={ctrl.isRunning}
+                  stepLimit={ctrl.stepLimit}
+                  highlightedTaskId={highlightedTaskId}
+                  highlightedTurnId={nav.highlightedTurnId}
+                  reserveTimelineSpace={nav.showTimeline}
+                  rollupState={ctrl.activeSession?.rollupState ?? null}
+                  reasoningExpandedById={ctrl.reasoningExpandedById}
+                  onToggleReasoning={ctrl.toggleReasoningPanel}
+                  onSubmitApproval={ctrl.submitApproval}
+                  onSubmitBatchL2={ctrl.submitBatchL2}
+                  onCancelTask={ctrl.cancelTask}
+                  onContinueSteps={() => void ctrl.continueSteps(10)}
+                  onSummarizeNow={() => void ctrl.summarizeNow()}
+                  onQuickPrompt={(prompt) => {
+                    nav.notifyUserSentMessage();
+                    void ctrl.sendMessage(prompt);
+                  }}
+                />
+
+                {/* Right-side Multi-Turn Conversation Timeline (DeepSeek-style) */}
+                <ConversationTimeline
+                  turns={nav.turns}
+                  activeTurnId={nav.activeTurnId}
+                  visible={nav.showTimeline}
+                  maxPanelHeightPx={nav.timelineMaxHeightPx}
+                  onSelectTurn={nav.handleSelectTurn}
+                />
+
+                {/* Floating Jump-to-Latest Button */}
+                <ScrollToBottomButton
+                  visible={nav.showScrollToBottom}
+                  hasUnreadUpdate={nav.hasUnreadUpdate}
+                  onClick={nav.handleJumpToBottom}
+                />
+              </>
+            )}
+          </div>
 
           {/* Mobile (< 768px) Sticky Pending Approval Locator Bar */}
           <MobilePendingBar
@@ -222,6 +268,7 @@ export const WorkbenchPage: React.FC = () => {
             isRunning={ctrl.isRunning}
             boundNodeCount={ctrl.boundNodes.length}
             onSend={(content) => {
+              nav.notifyUserSentMessage();
               if (!ctrl.activeSessionId) {
                 void ctrl.createSession().then(() => ctrl.sendMessage(content));
                 return;

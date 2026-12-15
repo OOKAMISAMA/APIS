@@ -165,6 +165,14 @@ export function useWorkbenchController() {
     reasoning: "",
   });
   const deltaRafIdRef = useRef<number | null>(null);
+  const demoStreamTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+
+  const clearDemoStreamTimers = useCallback(() => {
+    for (const timer of demoStreamTimersRef.current) {
+      clearTimeout(timer);
+    }
+    demoStreamTimersRef.current = [];
+  }, []);
 
   const cancelPendingDeltaRaf = useCallback(() => {
     if (deltaRafIdRef.current !== null) {
@@ -233,8 +241,9 @@ export function useWorkbenchController() {
   useEffect(() => {
     return () => {
       cancelPendingDeltaRaf();
+      clearDemoStreamTimers();
     };
-  }, [cancelPendingDeltaRaf]);
+  }, [cancelPendingDeltaRaf, clearDemoStreamTimers]);
 
   const [isRunning, setIsRunning] = useState(false);
   const [rotatingAffinity, setRotatingAffinity] = useState(false);
@@ -424,6 +433,7 @@ export function useWorkbenchController() {
       options?: { preserveStoppedRunState?: boolean; silent?: boolean }
     ) => {
       if (isDemoMode && demoRef.current) {
+        clearDemoStreamTimers();
         const ds = demoRef.current;
         const sess = ds.sessions.find((s) => s.id === sessionId);
         setSessionBindings(ds.sessionNodesBySession[sessionId] ?? []);
@@ -535,7 +545,7 @@ export function useWorkbenchController() {
         }
       }
     },
-    [isDemoMode, resetStreamingDraft]
+    [clearDemoStreamTimers, isDemoMode, resetStreamingDraft]
   );
 
   // Initial bootstrap (real backend mode)
@@ -1580,6 +1590,7 @@ export function useWorkbenchController() {
 
   const abortRun = useCallback(async () => {
     if (!activeSessionId) return;
+    clearDemoStreamTimers();
     const now = Date.now();
     sseRunStateUpdatedAtRef.current = { sessionId: activeSessionId, at: now };
     setIsRunning(false);
@@ -1603,7 +1614,7 @@ export function useWorkbenchController() {
         setError(err instanceof Error ? err.message : "中止执行失败");
       }
     }
-  }, [activeSessionId, isDemoMode, resetStreamingDraft]);
+  }, [activeSessionId, clearDemoStreamTimers, isDemoMode, resetStreamingDraft]);
 
   const emergencyAbort = useCallback(async () => {
     if (!activeSessionId) return;
@@ -1676,26 +1687,73 @@ export function useWorkbenchController() {
       setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
 
       if (isDemoMode) {
+        clearDemoStreamTimers();
         setIsRunning(true);
+        const startedIso = new Date().toISOString();
+        const targetSessionId = activeSessionId;
+        const reasoningChunks = [
+          "1. 正在读取当前会话已绑定节点的拓扑与指标快照...\n",
+          "2. 结合历史排障上下文检查最新命令执行结果与待审批任务...\n",
+        ];
+        const contentChunks = [
+          `已收到指令「${trimmed}」，正在演练模式下流式输出分析结论：\n\n`,
+          "- **链路检查**：`app-01 -> gw-01 -> db-01` 中继隧道延迟正常（2.4ms）；\n",
+          "- **配置核查**：`pg_hba.conf` 已备份，待执行 L2 平滑重载；\n",
+          "- **风险拦截**：L3 危险清理命令已强制锁定，需显式拒绝或取消；\n\n",
+          "您可以继续测试右侧多轮时间线跳转、流式输出期间向上翻阅历史（不被强行拉回）以及点击底部回底按钮恢复自动跟随。",
+        ];
+
         resetStreamingDraft({
-          content: "正在结合当前绑定节点上下文分析您的问题...",
-          reasoning: "",
-          createdAt: new Date().toISOString(),
+          content: "",
+          reasoning: reasoningChunks[0],
+          createdAt: startedIso,
         });
-        setTimeout(() => {
+
+        let accReasoning = reasoningChunks[0];
+        let accContent = "";
+        const scheduleStep = (delayMs: number, fn: () => void) => {
+          const id = setTimeout(() => {
+            if (activeSessionIdRef.current !== targetSessionId) return;
+            fn();
+          }, delayMs);
+          demoStreamTimersRef.current.push(id);
+        };
+
+        scheduleStep(350, () => {
+          accReasoning += reasoningChunks[1];
+          resetStreamingDraft({
+            content: accContent,
+            reasoning: accReasoning,
+            createdAt: startedIso,
+          });
+        });
+
+        contentChunks.forEach((chunk, idx) => {
+          scheduleStep(750 + idx * 420, () => {
+            accContent += chunk;
+            resetStreamingDraft({
+              content: accContent,
+              reasoning: accReasoning,
+              createdAt: startedIso,
+            });
+          });
+        });
+
+        scheduleStep(750 + contentChunks.length * 420 + 250, () => {
           resetStreamingDraft(null);
           setIsRunning(false);
           setMessages((prev) => [
             ...prev,
-            {
+            normalizeWorkbenchMessage({
               id: `msg-ai-demo-${Date.now()}`,
-              session_id: activeSessionId,
+              session_id: targetSessionId,
               role: "assistant",
-              content: `已收到指令「${trimmed}」。当前处于演练模式，您可以直接测试上方多机并发卡片、L2 行内编辑审批、L3 勾选解锁以及临时全自动倒计时横幅。`,
+              content: accContent,
+              reasoning_content: accReasoning,
               created_at: new Date().toISOString(),
-            },
+            }),
           ]);
-        }, 650);
+        });
         return;
       }
 
@@ -1722,7 +1780,7 @@ export function useWorkbenchController() {
         setError(err instanceof Error ? err.message : "发送消息失败");
       }
     },
-    [activeSessionId, isDemoMode, resetStreamingDraft]
+    [activeSessionId, clearDemoStreamTimers, isDemoMode, resetStreamingDraft]
   );
 
   const submitApproval = useCallback(

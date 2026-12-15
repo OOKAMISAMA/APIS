@@ -10,6 +10,7 @@ import {
   User,
 } from "lucide-react";
 import { SafeMarkdown } from "@/components/SafeMarkdown";
+import { cn } from "@/lib/utils";
 import type {
   ApprovalDecisionRequest,
   SessionRollupStateDTO,
@@ -26,11 +27,14 @@ import type {
 
 interface ChatStreamProps {
   scrollContainerRef: React.RefObject<HTMLDivElement>;
+  contentWrapperRef?: React.RefObject<HTMLDivElement>;
   timeline: TimelineItem[];
   nodeById: Record<string, WorkbenchNode>;
   isRunning: boolean;
   stepLimit: StepLimitState;
   highlightedTaskId: string | null;
+  highlightedTurnId?: string | null;
+  reserveTimelineSpace?: boolean;
   rollupState?: SessionRollupStateDTO | null;
   reasoningExpandedById?: ReasoningExpandedMap;
   onToggleReasoning?: (messageId: string) => void;
@@ -62,6 +66,7 @@ interface ChatMessageBubbleProps {
   reasoningContent?: string;
   reasoningExpanded: boolean;
   onToggleReasoning?: (messageId: string) => void;
+  isHighlighted?: boolean;
   isStreaming?: boolean;
   isError?: boolean;
   errorMessage?: string;
@@ -79,6 +84,7 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
     reasoningContent,
     reasoningExpanded,
     onToggleReasoning,
+    isHighlighted = false,
     isStreaming,
     isError,
     errorMessage,
@@ -106,8 +112,18 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
     // User Bubble
     if (role === "user") {
       return (
-        <div className="flex min-w-0 items-start justify-end gap-2.5">
-          <div className="min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
+        <div
+          data-turn-id={id}
+          data-testid={`chat-user-turn-${id}`}
+          data-turn-highlighted={isHighlighted ? "true" : "false"}
+          className="flex min-w-0 scroll-mt-5 items-start justify-end gap-2.5"
+        >
+          <div
+            className={cn(
+              "min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 px-3.5 py-2.5 text-sm leading-relaxed text-foreground transition-shadow duration-300",
+              isHighlighted && "apis-turn-highlight"
+            )}
+          >
             <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
               {content}
             </div>
@@ -199,11 +215,14 @@ ChatMessageBubble.displayName = "ChatMessageBubble";
 
 export const ChatStream: React.FC<ChatStreamProps> = ({
   scrollContainerRef,
+  contentWrapperRef,
   timeline,
   nodeById,
   isRunning,
   stepLimit,
   highlightedTaskId,
+  highlightedTurnId = null,
+  reserveTimelineSpace = false,
   rollupState = null,
   reasoningExpandedById = {},
   onToggleReasoning,
@@ -223,9 +242,15 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
     <div
       ref={scrollContainerRef}
       data-testid="workbench-chat-stream"
-      className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-3 py-4 sm:px-5"
+      className={cn(
+        "min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden py-4 pl-3 sm:pl-5",
+        reserveTimelineSpace ? "pr-11 sm:pr-12" : "pr-3 sm:pr-5"
+      )}
     >
-      <div className="mx-auto flex w-full max-w-4xl min-w-0 flex-col gap-4">
+      <div
+        ref={contentWrapperRef}
+        className="mx-auto flex w-full max-w-4xl min-w-0 flex-col gap-4 pb-8"
+      >
         {timeline.length === 0 && !isRunning ? (
           <div className="my-10 flex flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-card/40 px-5 py-10 text-center">
             <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-primary/30 bg-primary/15 text-primary">
@@ -334,6 +359,9 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   reasoningContent={item.reasoningContent}
                   reasoningExpanded={Boolean(reasoningExpandedById[item.id])}
                   onToggleReasoning={onToggleReasoning}
+                  isHighlighted={
+                    item.role === "user" && highlightedTurnId === item.id
+                  }
                   isStreaming={item.isStreaming}
                   isError={item.isError}
                   errorMessage={item.errorMessage}

@@ -306,22 +306,138 @@ export function createDemoWorkbenchDataset(): DemoWorkbenchDataset {
         session_id: "sess_demo_db",
         role: "user",
         content: "app-01 报错连不上 db-01 的 5432 端口，帮我并发排查网络连通性与 PostgreSQL 监听配置。",
-        created_at: isoAgo(27),
+        created_at: isoAgo(58),
       },
       {
         id: "msg_sys1",
         session_id: "sess_demo_db",
         role: "system",
         content: "— 已将节点 gw-01 加入本次排障 —",
-        created_at: isoAgo(24),
+        created_at: isoAgo(56),
       },
       {
         id: "msg_a1",
         session_id: "sess_demo_db",
         role: "assistant",
+        reasoning_content:
+          "1. app-01 属于直连节点，db-01 通过 gw-01 L4 TLS 盲转发中继接入。\n2. 需要并发核查 app-01 的 5432 端口 TCP 状态、db-01 的 PostgreSQL 服务状态与日志，以及 gw-01 中继隧道状态。",
         content:
           "我将同时在 **app-01** 检查 5432 端口连接状态、在 **db-01** 检查 PostgreSQL 服务日志，并在 **gw-01** 探测中继链路健康度。",
+        created_at: isoAgo(55),
+      },
+      {
+        id: "msg_u2",
+        session_id: "sess_demo_db",
+        role: "user",
+        content: "gw-01 中继链路正常吗？内网路由有没有丢包或防火墙拦截？",
+        created_at: isoAgo(50),
+      },
+      {
+        id: "msg_a_u2",
+        session_id: "sess_demo_db",
+        role: "assistant",
+        content:
+          "已核实 `gw-01` 中继隧道 TLS 1.3 握手耗时仅 `2.4ms`，`10.0.0.10 -> 10.0.1.20:5432` TCP 三次握手可达，排除路由与防火墙拦截问题。报错源自 PostgreSQL 服务端主动拒绝认证。",
+        created_at: isoAgo(49),
+      },
+      {
+        id: "msg_u3",
+        session_id: "sess_demo_db",
+        role: "user",
+        content:
+          "请检查 db-01 的 pg_hba.conf 规则顺序\n顺便确认 app_rw 用户的加密方式是不是 scram-sha-256，以及 SSL 是否强制开启。",
+        created_at: isoAgo(44),
+      },
+      {
+        id: "msg_a_u3",
+        session_id: "sess_demo_db",
+        role: "assistant",
+        content:
+          "核查 `/etc/postgresql/16/main/pg_hba.conf` 结果：\n- `hostssl orders app_rw 10.0.0.0/24` 条目缺失，当前仅允许 `10.0.1.0/24` 网段；\n- `password_encryption = scram-sha-256` 且 `ssl = on`，因此需添加 `hostssl orders app_rw 10.0.0.10/32 scram-sha-256`。",
+        created_at: isoAgo(43),
+      },
+      {
+        id: "msg_u4",
+        session_id: "sess_demo_db",
+        role: "user",
+        content: "之前为什么 app-01 能连上？最近是不是迁移过子网或改过安全组策略？",
+        created_at: isoAgo(39),
+      },
+      {
+        id: "msg_a_u4",
+        session_id: "sess_demo_db",
+        role: "assistant",
+        content:
+          "对比配置备份时间戳发现，`pg_hba.conf` 在 6 小时前被自动化基线脚本覆盖，把原有 `10.0.0.10/32` 放行规则清除了；同时 `app-01` 仍沿用旧长连接直到刚才连接池重建才暴露报错。",
+        created_at: isoAgo(38),
+      },
+      {
+        id: "msg_u5",
+        session_id: "sess_demo_db",
+        role: "user",
+        content:
+          "帮我确认一下 orders-api 当前连接池占用率高不高，如果现在直接 reload PostgreSQL 会不会打断正在进行的订单写事务？",
+        created_at: isoAgo(34),
+      },
+      {
+        id: "msg_a_u5",
+        session_id: "sess_demo_db",
+        role: "assistant",
+        content:
+          "`orders-api` 当前活跃连接占比约 `82%`，大部分卡在重试建连阶段。PostgreSQL 的 `systemctl reload`（发送 `SIGHUP`）仅重新加载 `pg_hba.conf` 配置，**不会中断任何现有活跃连接或正在提交的事务**。",
+        created_at: isoAgo(33),
+      },
+      {
+        id: "msg_u6",
+        session_id: "sess_demo_db",
+        role: "user",
+        content: "好的，那先在 db-01 做好配置备份，顺便看下磁盘空间和 WAL 归档目录是否健康。",
+        created_at: isoAgo(29),
+      },
+      {
+        id: "msg_a_u6",
+        session_id: "sess_demo_db",
+        role: "assistant",
+        content:
+          "已完成 `pg_hba.conf` 时间戳备份（`4.2 KB`）。磁盘 `/var/lib/postgresql` 使用率 `71%`，WAL 归档队列积压为 `0`，节点存储状态健康。",
+        created_at: isoAgo(28),
+      },
+      {
+        id: "msg_u7",
+        session_id: "sess_demo_db",
+        role: "user",
+        content: "顺便排查一下 app-01 上的 Nginx upstream 超时参数配置，避免数据库恢复瞬间产生大量 502。",
+        created_at: isoAgo(24),
+      },
+      {
+        id: "msg_a_u7",
+        session_id: "sess_demo_db",
+        role: "assistant",
+        content:
+          "检查 `/etc/nginx/conf.d/orders.conf`：`proxy_connect_timeout` 为 `5s`，`proxy_read_timeout` 为 `30s`，`keepalive 64` 合理；建议在 PostgreSQL reload 后执行一次 `nginx -t && systemctl reload nginx` 刷新 upstream 失败计数。",
         created_at: isoAgo(23),
+      },
+      {
+        id: "msg_u8",
+        session_id: "sess_demo_db",
+        role: "user",
+        content: "如果这次恢复后还想防止下次基线脚本把 pg_hba.conf 覆盖掉，有什么稳妥的加固建议？",
+        created_at: isoAgo(19),
+      },
+      {
+        id: "msg_a_u8",
+        session_id: "sess_demo_db",
+        role: "assistant",
+        content:
+          "建议两步加固：\n1. 将应用网段授权拆分到独立文件并通过 `include_dir` 或 Ansible 变量模板纳管，避免手工条目被覆盖；\n2. 在发布流水线中加入 `psql -c 'SELECT 1'` 冒烟探针与 `pg_hba.conf` diff 告警。",
+        created_at: isoAgo(18),
+      },
+      {
+        id: "msg_u9",
+        session_id: "sess_demo_db",
+        role: "user",
+        content: "明白了。那现在把具体的复现验证、修复变更命令以及需要我审批的 L2/L3 清单都列出来吧。",
+        created_at: isoAgo(14),
       },
       {
         id: "msg_a2",
@@ -330,6 +446,14 @@ export function createDemoWorkbenchDataset(): DemoWorkbenchDataset {
         content:
           "已定位根因：`db-01` 的 `pg_hba.conf` 缺少 `10.0.0.10/32` 的认证规则，且验证连接返回 `Exit 2`。下方包含此前全自动放行的备份检查、超时/断联边界记录，以及待人工审批的修复变更与高危红线拦截示例：",
         created_at: isoAgo(12),
+      },
+      {
+        id: "msg_u10",
+        session_id: "sess_demo_db",
+        role: "user",
+        content:
+          "收到，我会先逐条核对下方的 PostgreSQL 重载和 Nginx 平滑重载审批卡片，高危清理 WAL 的红线命令先拒绝拦截，执行完再做全链路压测验证。",
+        created_at: isoAgo(3),
       },
     ],
     sess_demo_nginx: [
