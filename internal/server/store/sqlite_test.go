@@ -1501,3 +1501,89 @@ func TestUpdateRollupStateAtomicAndNonDestructive(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionTitleSourceAndAtomicUpdateAutoTitle(t *testing.T) {
+	ctx := context.Background()
+	s := openTestSQLite(t)
+	now := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+
+	// 1. Default placeholder title infers title_source = 'default'.
+	sessDefault := &Session{
+		ID:        "sess_title_default",
+		Title:     DefaultSessionTitle,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.Sessions().Create(ctx, sessDefault); err != nil {
+		t.Fatalf("create default session: %v", err)
+	}
+	if sessDefault.TitleSource != SessionTitleSourceDefault {
+		t.Fatalf("inferred title_source = %q, want %q", sessDefault.TitleSource, SessionTitleSourceDefault)
+	}
+
+	// 2. Explicit custom title infers title_source = 'manual' and rejects auto-title overwrite.
+	sessCustom := &Session{
+		ID:        "sess_title_custom",
+		Title:     "自定义数据库排障",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.Sessions().Create(ctx, sessCustom); err != nil {
+		t.Fatalf("create custom session: %v", err)
+	}
+	if sessCustom.TitleSource != SessionTitleSourceManual {
+		t.Fatalf("inferred custom title_source = %q, want %q", sessCustom.TitleSource, SessionTitleSourceManual)
+	}
+	updated, err := s.Sessions().UpdateAutoTitle(ctx, sessCustom.ID, "AI 不应覆盖", now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("UpdateAutoTitle(custom): %v", err)
+	}
+	if updated {
+		t.Fatalf("UpdateAutoTitle(custom) = true, want false")
+	}
+
+	// 3. Atomic CAS default -> auto succeeds once, second call is a no-op.
+	updated, err = s.Sessions().UpdateAutoTitle(ctx, sessDefault.ID, "Nginx 502 网关排查", now.Add(2*time.Second))
+	if err != nil || !updated {
+		t.Fatalf("UpdateAutoTitle(default) = (%v, %v), want (true, nil)", updated, err)
+	}
+	updatedAgain, err := s.Sessions().UpdateAutoTitle(ctx, sessDefault.ID, "第二次自动命名", now.Add(3*time.Second))
+	if err != nil || updatedAgain {
+		t.Fatalf("second UpdateAutoTitle = (%v, %v), want (false, nil)", updatedAgain, err)
+	}
+
+	// 4. Stale non-manual Session.Update (e.g. touching updated_at/auto_mode_until) must NOT clobber auto title.
+	autoUntil := now.Add(15 * time.Minute)
+	stale := &Session{
+		ID:            sessDefault.ID,
+		Title:         DefaultSessionTitle,
+		TitleSource:   SessionTitleSourceDefault,
+		AutoModeUntil: &autoUntil,
+		UpdatedAt:     now.Add(4 * time.Second),
+	}
+	if err := s.Sessions().Update(ctx, stale); err != nil {
+		t.Fatalf("stale Update: %v", err)
+	}
+	got, err := s.Sessions().GetByID(ctx, sessDefault.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if got.Title != "Nginx 502 网关排查" || got.TitleSource != SessionTitleSourceAuto || got.AutoModeUntil == nil {
+		t.Fatalf("stale Update clobbered auto title or missed auto_mode_until: %+v", got)
+	}
+
+	// 5. Explicit manual rename locks title_source = 'manual'.
+	got.Title = "人工最终标题"
+	got.TitleSource = SessionTitleSourceManual
+	got.UpdatedAt = now.Add(5 * time.Second)
+	if err := s.Sessions().Update(ctx, got); err != nil {
+		t.Fatalf("manual rename Update: %v", err)
+	}
+	final, err := s.Sessions().GetByID(ctx, sessDefault.ID)
+	if err != nil {
+		t.Fatalf("GetByID final: %v", err)
+	}
+	if final.Title != "人工最终标题" || final.TitleSource != SessionTitleSourceManual {
+		t.Fatalf("manual rename did not persist: %+v", final)
+	}
+}

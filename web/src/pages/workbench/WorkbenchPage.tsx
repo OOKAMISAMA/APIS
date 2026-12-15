@@ -120,6 +120,7 @@ export const WorkbenchPage: React.FC = () => {
     >
       {/* Top Bar: Session Title + Dynamic Multi-Node Capsules + Scope Picker + Model + Auto-Mode */}
       <WorkbenchTopBar
+        sessionId={ctrl.activeSessionId}
         sessionTitle={ctrl.activeSession?.title || "AI 排障工作台"}
         onRenameSession={(title) => void ctrl.renameSession(title)}
         allNodes={ctrl.allNodes}
@@ -194,6 +195,7 @@ export const WorkbenchPage: React.FC = () => {
           onSelect={(id) => void ctrl.selectSession(id)}
           onCreate={() => void ctrl.createSession()}
           onDelete={(id) => void ctrl.deleteSession(id)}
+          onRename={(id, title) => void ctrl.renameSession(title, id)}
           mobileOpen={mobileSessionsOpen}
           onCloseMobile={() => setMobileSessionsOpen(false)}
         />

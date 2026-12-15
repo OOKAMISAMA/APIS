@@ -159,11 +159,18 @@ func (b *SSEBroker) Publish(eventName, sessionID string, payload any) {
 }
 
 // PublishAIEvent publishes an ai.Event using its EventType as the SSE event name.
+// Session title updates are broadcast globally (empty session filter) so sidebar
+// lists stay synchronized even if the user switched to another session while
+// asynchronous title generation was in flight.
 func (b *SSEBroker) PublishAIEvent(ev ai.Event) {
 	if b == nil || ev.Type == "" {
 		return
 	}
-	b.Publish(string(ev.Type), ev.SessionID, ev)
+	sessionFilter := ev.SessionID
+	if ev.Type == ai.EventSessionTitleUpdated {
+		sessionFilter = ""
+	}
+	b.Publish(string(ev.Type), sessionFilter, ev)
 }
 
 // PublishNodeStatus publishes a hub.NodeStatusEvent as `event: node_status`.

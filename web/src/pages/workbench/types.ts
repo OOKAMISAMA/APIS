@@ -11,6 +11,7 @@ import type {
   SessionDTO,
   SessionNodeBinding,
   SessionRollupStateDTO,
+  SessionTitleSource,
   TriggerType,
 } from "@/lib/api";
 import type { NodeAvailability, NodeColorToken, RiskLevel } from "@/lib/semantics";
@@ -117,6 +118,7 @@ export interface StepLimitState {
 export interface WorkbenchSessionItem {
   id: string;
   title: string;
+  titleSource?: SessionTitleSource;
   llmProviderId: string | null;
   autoModeUntil: string | null;
   affinityEpoch: number;

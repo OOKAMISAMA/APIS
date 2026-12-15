@@ -4,6 +4,7 @@ import type {
   NodeStatus,
   PendingApprovalDTO,
   SessionCacheStatsDTO,
+  SessionTitleSource,
   TokenUsageDTO,
   TriggerType,
 } from "@/lib/api";
@@ -28,6 +29,7 @@ export const AI_SSE_EVENT_TYPES = [
   "session_cache_updated",
   "session_affinity_changed",
   "session_rollup_completed",
+  "session_title_updated",
   "run_completed",
   "run_aborted",
   "run_error",
@@ -108,6 +110,9 @@ export interface SSEAIEventPayload {
   rollup_count?: number;
   anchor_message_id?: string;
   saved_tokens?: number;
+  title?: string;
+  title_source?: SessionTitleSource;
+  updated_at?: string;
   error?: string;
 }
 

@@ -1,7 +1,8 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Clock,
   MessageSquare,
+  Pencil,
   Plus,
   Trash2,
   X,
@@ -16,6 +17,7 @@ interface SessionSidebarProps {
   onSelect: (id: string) => void;
   onCreate: () => void;
   onDelete: (id: string) => void;
+  onRename?: (id: string, title: string) => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -62,6 +64,7 @@ function SidebarContent({
   onSelect,
   onCreate,
   onDelete,
+  onRename,
   onAfterSelect,
 }: {
   sessions: WorkbenchSessionItem[];
@@ -69,9 +72,49 @@ function SidebarContent({
   onSelect: (id: string) => void;
   onCreate: () => void;
   onDelete: (id: string) => void;
+  onRename?: (id: string, title: string) => void;
   onAfterSelect?: () => void;
 }) {
   const groups = useMemo(() => groupSessionsByDate(sessions), [sessions]);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState("");
+  const cancellingEditRef = useRef(false);
+
+  // If the session currently being inline-renamed is deleted, exit edit mode cleanly.
+  // Never sync `editingDraft` from `sessions` updates so async SSE auto-title events
+  // cannot overwrite the user's in-progress draft text.
+  useEffect(() => {
+    if (editingSessionId && !sessions.some((s) => s.id === editingSessionId)) {
+      setEditingSessionId(null);
+      setEditingDraft("");
+    }
+  }, [editingSessionId, sessions]);
+
+  const startInlineRename = (session: WorkbenchSessionItem) => {
+    if (!onRename) return;
+    cancellingEditRef.current = false;
+    setEditingSessionId(session.id);
+    setEditingDraft(session.title);
+  };
+
+  const cancelInlineRename = () => {
+    cancellingEditRef.current = true;
+    setEditingSessionId(null);
+    setEditingDraft("");
+  };
+
+  const commitInlineRename = (session: WorkbenchSessionItem) => {
+    if (cancellingEditRef.current) {
+      cancellingEditRef.current = false;
+      return;
+    }
+    const trimmed = editingDraft.trim();
+    setEditingSessionId(null);
+    setEditingDraft("");
+    if (trimmed && trimmed !== session.title) {
+      onRename?.(session.id, trimmed);
+    }
+  };
 
   return (
     <div className="flex h-full flex-col">
@@ -112,59 +155,111 @@ function SidebarContent({
                 <ul className="space-y-1">
                   {group.items.map((session) => {
                     const isActive = session.id === activeSessionId;
+                    const isEditing = editingSessionId === session.id;
                     return (
                       <li key={session.id} className="group relative">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onSelect(session.id);
-                            onAfterSelect?.();
-                          }}
-                          data-testid={`session-item-${session.id}`}
-                          data-active={isActive ? "true" : "false"}
-                          className={cn(
-                            "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                            "min-h-[40px] md:min-h-[36px]",
-                            isActive
-                              ? "bg-primary/15 font-medium text-primary dark:bg-primary/20 dark:text-blue-200"
-                              : "text-muted-foreground hover:bg-accent hover:text-foreground"
-                          )}
-                        >
-                          <span
-                            className={cn(
-                              "h-1.5 w-1.5 shrink-0 rounded-full",
-                              isActive ? "bg-primary" : "bg-muted-foreground/40"
-                            )}
-                          />
-                          <span className="min-w-0 flex-1 truncate">
-                            {session.title}
-                          </span>
-                          {session.pendingApprovalsCount > 0 && (
-                            <span
-                              title={`${session.pendingApprovalsCount} 条待审批命令`}
-                              className="shrink-0 rounded-full bg-amber-500 px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-slate-950"
+                        {isEditing ? (
+                          <div className="flex min-h-[40px] items-center rounded-lg border border-primary bg-background px-2 py-1 md:min-h-[36px]">
+                            <input
+                              type="text"
+                              value={editingDraft}
+                              autoFocus
+                              aria-label={`重命名会话 ${session.title}`}
+                              data-testid={`session-rename-input-${session.id}`}
+                              onChange={(e) => setEditingDraft(e.target.value)}
+                              onBlur={() => commitInlineRename(session)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  commitInlineRename(session);
+                                }
+                                if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  cancelInlineRename();
+                                }
+                              }}
+                              className="min-w-0 flex-1 bg-transparent text-xs font-medium text-foreground focus:outline-none"
+                            />
+                          </div>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSelect(session.id);
+                                onAfterSelect?.();
+                              }}
+                              onDoubleClick={(e) => {
+                                if (!onRename) return;
+                                e.stopPropagation();
+                                startInlineRename(session);
+                              }}
+                              data-testid={`session-item-${session.id}`}
+                              data-active={isActive ? "true" : "false"}
+                              className={cn(
+                                "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                                "min-h-[40px] md:min-h-[36px]",
+                                isActive
+                                  ? "bg-primary/15 font-medium text-primary dark:bg-primary/20 dark:text-blue-200"
+                                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                              )}
                             >
-                              {session.pendingApprovalsCount}
-                            </span>
-                          )}
-                          <span className="w-5 shrink-0" />
-                        </button>
+                              <span
+                                className={cn(
+                                  "h-1.5 w-1.5 shrink-0 rounded-full",
+                                  isActive ? "bg-primary" : "bg-muted-foreground/40"
+                                )}
+                              />
+                              <span className="min-w-0 flex-1 truncate">
+                                {session.title}
+                              </span>
+                              {session.pendingApprovalsCount > 0 && (
+                                <span
+                                  title={`${session.pendingApprovalsCount} 条待审批命令`}
+                                  className="shrink-0 rounded-full bg-amber-500 px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-slate-950"
+                                >
+                                  {session.pendingApprovalsCount}
+                                </span>
+                              )}
+                              <span className={onRename ? "w-11 shrink-0" : "w-5 shrink-0"} />
+                            </button>
 
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDelete(session.id);
-                          }}
-                          title="删除会话"
-                          aria-label={`删除会话 ${session.title}`}
-                          className={cn(
-                            "absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground/70 opacity-0 transition-opacity hover:bg-rose-500/15 hover:text-rose-400 focus-visible:opacity-100 group-hover:opacity-100",
-                            isActive && "opacity-75"
-                          )}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                            <div
+                              className={cn(
+                                "absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100",
+                                isActive && "opacity-75"
+                              )}
+                            >
+                              {onRename && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    startInlineRename(session);
+                                  }}
+                                  title="重命名会话"
+                                  aria-label={`重命名会话 ${session.title}`}
+                                  data-testid={`session-rename-btn-${session.id}`}
+                                  className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground/70 hover:bg-accent hover:text-foreground"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDelete(session.id);
+                                }}
+                                title="删除会话"
+                                aria-label={`删除会话 ${session.title}`}
+                                className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground/70 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </>
+                        )}
                       </li>
                     );
                   })}
@@ -184,6 +279,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   onSelect,
   onCreate,
   onDelete,
+  onRename,
   mobileOpen,
   onCloseMobile,
 }) => {
@@ -201,6 +297,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
           onSelect={onSelect}
           onCreate={onCreate}
           onDelete={onDelete}
+          onRename={onRename}
         />
       </aside>
 
@@ -238,6 +335,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
                 onSelect={onSelect}
                 onCreate={onCreate}
                 onDelete={onDelete}
+                onRename={onRename}
                 onAfterSelect={onCloseMobile}
               />
             </div>

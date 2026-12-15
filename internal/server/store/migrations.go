@@ -134,6 +134,14 @@ var schemaMigrations = []migration{
 			`ALTER TABLE command_executions ADD COLUMN started_at INTEGER;`,
 		},
 	},
+	{
+		version: 5,
+		name:    "005_session_title_source",
+		stmts: []string{
+			`ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT 'default' CHECK (title_source IN ('default', 'auto', 'manual'));`,
+			`UPDATE sessions SET title_source = 'manual' WHERE TRIM(title) != '' AND title != '新排障会话';`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

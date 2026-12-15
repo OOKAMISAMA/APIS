@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  applySessionTitleUpdate,
+  mergeLoadedSessionTitle,
+  resolveTitleDraftSync,
+  type SessionTitlePatchTarget,
+} from "./sessionTitle.ts";
+
+describe("workbench sessionTitle helpers", () => {
+  it("updates matching session title in place without reordering sidebar items", () => {
+    const initial: SessionTitlePatchTarget[] = [
+      {
+        id: "sess_1",
+        title: "新排障会话",
+        titleSource: "default",
+        updatedAt: "2026-12-15T10:00:00Z",
+      },
+      {
+        id: "sess_2",
+        title: "历史数据库排障",
+        titleSource: "manual",
+        updatedAt: "2026-12-15T09:00:00Z",
+      },
+    ];
+
+    const updated = applySessionTitleUpdate(initial, {
+      session_id: "sess_1",
+      title: "Nginx 502 网关异常排查",
+      title_source: "auto",
+      updated_at: "2026-12-15T10:00:12Z",
+    });
+
+    assert.notEqual(updated, initial);
+    assert.deepEqual(
+      updated.map((s) => s.id),
+      ["sess_1", "sess_2"]
+    );
+    assert.equal(updated[0].title, "Nginx 502 网关异常排查");
+    assert.equal(updated[0].titleSource, "auto");
+    assert.equal(updated[0].updatedAt, "2026-12-15T10:00:12Z");
+    // Unrelated session preserves identity
+    assert.equal(updated[1], initial[1]);
+  });
+
+  it("updates non-active sidebar sessions seamlessly and skips no-op/invalid events", () => {
+    const initial: SessionTitlePatchTarget[] = [
+      {
+        id: "sess_active",
+        title: "当前会话",
+        titleSource: "manual",
+        updatedAt: "2026-12-15T10:05:00Z",
+      },
+      {
+        id: "sess_bg",
+        title: "新排障会话",
+        titleSource: "default",
+        updatedAt: "2026-12-15T10:04:00Z",
+      },
+    ];
+
+    const updated = applySessionTitleUpdate(initial, {
+      session_id: "sess_bg",
+      title: "Redis 连接池耗尽分析",
+      title_source: "auto",
+      timestamp: "2026-12-15T10:05:10Z",
+    });
+    assert.equal(updated[1].title, "Redis 连接池耗尽分析");
+    assert.equal(updated[1].titleSource, "auto");
+    assert.equal(updated[0], initial[0]);
+
+    // No-op when same payload arrives again
+    const deduped = applySessionTitleUpdate(updated, {
+      session_id: "sess_bg",
+      title: "Redis 连接池耗尽分析",
+      title_source: "auto",
+      updated_at: "2026-12-15T10:05:10Z",
+    });
+    assert.equal(deduped, updated);
+
+    // No-op on missing session_id or blank title
+    assert.equal(
+      applySessionTitleUpdate(updated, { session_id: "sess_bg", title: "   " }),
+      updated
+    );
+    assert.equal(
+      applySessionTitleUpdate(updated, { session_id: "sess_unknown", title: "Foo" }),
+      updated
+    );
+  });
+
+  it("protects inline rename draft from being overwritten while user is editing", () => {
+    const editingResult = resolveTitleDraftSync({
+      currentDraft: "我正准备输入的自定义名称",
+      incomingTitle: "AI 刚推送的标题",
+      isEditing: true,
+      sessionChanged: false,
+    });
+    assert.deepEqual(editingResult, {
+      nextDraft: "我正准备输入的自定义名称",
+      nextEditing: true,
+    });
+
+    const idleResult = resolveTitleDraftSync({
+      currentDraft: "新排障会话",
+      incomingTitle: "AI 刚推送的标题",
+      isEditing: false,
+      sessionChanged: false,
+    });
+    assert.deepEqual(idleResult, {
+      nextDraft: "AI 刚推送的标题",
+      nextEditing: false,
+    });
+
+    const switchedResult = resolveTitleDraftSync({
+      currentDraft: "编辑了一半的旧会话标题",
+      incomingTitle: "另一个会话的标题",
+      isEditing: true,
+      sessionChanged: true,
+    });
+    assert.deepEqual(switchedResult, {
+      nextDraft: "另一个会话的标题",
+      nextEditing: false,
+    });
+  });
+
+  it("prevents stale GET session responses from reverting newer auto/manual SSE titles", () => {
+    const sseAuto: SessionTitlePatchTarget = {
+      id: "sess_1",
+      title: "Nginx 502 故障排查",
+      titleSource: "auto",
+      updatedAt: "2026-12-15T10:00:12Z",
+    };
+    const staleDefault: SessionTitlePatchTarget = {
+      id: "sess_1",
+      title: "新排障会话",
+      titleSource: "default",
+      updatedAt: "2026-12-15T10:00:01Z",
+    };
+
+    const merged = mergeLoadedSessionTitle(sseAuto, staleDefault);
+    assert.equal(merged.title, "Nginx 502 故障排查");
+    assert.equal(merged.titleSource, "auto");
+
+    const manualLoaded: SessionTitlePatchTarget = {
+      id: "sess_1",
+      title: "人工重命名标题",
+      titleSource: "manual",
+      updatedAt: "2026-12-15T10:00:20Z",
+    };
+    const mergedManual = mergeLoadedSessionTitle(sseAuto, manualLoaded);
+    assert.equal(mergedManual.title, "人工重命名标题");
+    assert.equal(mergedManual.titleSource, "manual");
+  });
+});

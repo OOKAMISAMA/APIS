@@ -131,6 +131,11 @@ function summarizeEvent(envelope: APISSEEventEnvelope): {
         sessionId,
         summary: `上下文已归档为运维检查点（第 ${String(raw.rollup_count ?? "?")} 次）`,
       };
+    case "session_title_updated":
+      return {
+        sessionId,
+        summary: `会话标题已更新: ${String(raw.title ?? "")}`,
+      };
     default:
       return {
         sessionId,

@@ -34,6 +34,10 @@ import {
   type StreamingDraftInput,
 } from "@/pages/workbench/timelineHelpers";
 import {
+  applySessionTitleUpdate,
+  mergeLoadedSessionTitle,
+} from "@/pages/workbench/sessionTitle";
+import {
   approvalToToolCard,
   executionToToolCard,
   extractMetrics,
@@ -76,6 +80,7 @@ function normalizeSessionItem(s: SessionDTO): WorkbenchSessionItem {
   return {
     id: s.id,
     title: s.title || "新排障会话",
+    titleSource: s.title_source,
     llmProviderId: s.llm_provider_id ?? null,
     autoModeUntil: s.auto_mode_until ?? null,
     affinityEpoch: epoch,
@@ -528,7 +533,9 @@ export function useWorkbenchController() {
         resetStreamingDraft(null);
         setSessions((prev) =>
           prev.map((s) =>
-            s.id === sessionId ? normalizeSessionItem(detail.session) : s
+            s.id === sessionId
+              ? mergeLoadedSessionTitle(s, normalizeSessionItem(detail.session))
+              : s
           )
         );
         setError(null);
@@ -611,6 +618,11 @@ export function useWorkbenchController() {
     if (isDemoMode) return undefined;
 
     const unsubscribe = useSSEStore.getState().subscribeAIEvent((evt: SSEAIEventPayload) => {
+      if (evt.type === "session_title_updated") {
+        setSessions((prev) => applySessionTitleUpdate(prev, evt));
+        return;
+      }
+
       if (!activeSessionId || (evt.session_id && evt.session_id !== activeSessionId)) {
         return;
       }
@@ -1151,17 +1163,32 @@ export function useWorkbenchController() {
   );
 
   const renameSession = useCallback(
-    async (title: string) => {
+    async (title: string, targetSessionId?: string) => {
+      const sessionId = targetSessionId ?? activeSessionId;
       const trimmed = title.trim();
-      if (!activeSessionId || !trimmed) return;
+      if (!sessionId || !trimmed) return;
       setSessions((prev) =>
         prev.map((s) =>
-          s.id === activeSessionId ? { ...s, title: trimmed } : s
+          s.id === sessionId
+            ? { ...s, title: trimmed, titleSource: "manual" }
+            : s
         )
       );
       if (!isDemoMode) {
         try {
-          await api.sessions.update(activeSessionId, { title: trimmed });
+          const updated = await api.sessions.update(sessionId, {
+            title: trimmed,
+          });
+          if (updated && updated.id) {
+            setSessions((prev) =>
+              applySessionTitleUpdate(prev, {
+                session_id: updated.id,
+                title: updated.title,
+                title_source: updated.title_source ?? "manual",
+                updated_at: updated.updated_at,
+              })
+            );
+          }
         } catch (err) {
           setError(err instanceof Error ? err.message : "修改会话标题失败");
         }

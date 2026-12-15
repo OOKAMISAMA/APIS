@@ -44,6 +44,7 @@ type OrchestratorConfig struct {
 	SleepFn                 func(ctx context.Context, d time.Duration) error
 	CacheWarmingInterval    time.Duration
 	CacheWarmingMaxRefreshes int
+	AutoTitleTimeout        time.Duration
 	EventSink               func(Event)
 	Logger                  *slog.Logger
 }
@@ -57,6 +58,27 @@ type activeSessionRun struct {
 	warmingSnap     *warmingSnapshot
 	approvalWaiters int
 	warmer          *approvalWarmer
+	titleResolved   resolvedLLM
+	titleHint       string
+}
+
+func (r *activeSessionRun) setAutoTitleHint(resolved resolvedLLM, hint string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.titleResolved = resolved
+	r.titleHint = hint
+	r.mu.Unlock()
+}
+
+func (r *activeSessionRun) autoTitleHint() (resolvedLLM, string) {
+	if r == nil {
+		return resolvedLLM{}, ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.titleResolved, r.titleHint
 }
 
 func (r *activeSessionRun) setWarmingSnapshot(snap *warmingSnapshot) {
@@ -169,6 +191,7 @@ type Orchestrator struct {
 	sleepFn              func(ctx context.Context, d time.Duration) error
 	warmingInterval      time.Duration
 	warmingMaxRefreshes  int
+	autoTitleTimeout     time.Duration
 	breaker              *AffinityBreaker
 	globalSink           func(Event)
 	logger               *slog.Logger
@@ -176,12 +199,15 @@ type Orchestrator struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu         sync.Mutex
-	closed     bool
-	activeRuns map[string]*activeSessionRun
-	pending    map[string]*pendingEntry
-	autoTimers map[string]*autoTimerEntry
-	timerSeq   uint64
+	mu             sync.Mutex
+	closed         bool
+	activeRuns     map[string]*activeSessionRun
+	pending        map[string]*pendingEntry
+	autoTimers     map[string]*autoTimerEntry
+	titleInFlight  map[string]struct{}
+	titleAttempted map[string]struct{}
+	timerSeq       uint64
+	bgWG           sync.WaitGroup
 }
 
 // NewOrchestrator constructs a new AI Orchestrator.
@@ -236,6 +262,10 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
+	autoTitleTimeout := cfg.AutoTitleTimeout
+	if autoTitleTimeout <= 0 {
+		autoTitleTimeout = DefaultAutoTitleTimeout
+	}
 
 	return &Orchestrator{
 		store:                cfg.Store,
@@ -252,6 +282,7 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		sleepFn:              sleepFn,
 		warmingInterval:      cfg.CacheWarmingInterval,
 		warmingMaxRefreshes:  cfg.CacheWarmingMaxRefreshes,
+		autoTitleTimeout:     autoTitleTimeout,
 		breaker:              NewAffinityBreaker(nowFn),
 		globalSink:           cfg.EventSink,
 		logger:               logger,
@@ -260,6 +291,8 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		activeRuns:           make(map[string]*activeSessionRun),
 		pending:              make(map[string]*pendingEntry),
 		autoTimers:           make(map[string]*autoTimerEntry),
+		titleInFlight:        make(map[string]struct{}),
+		titleAttempted:       make(map[string]struct{}),
 	}, nil
 }
 
@@ -298,6 +331,7 @@ func (o *Orchestrator) Close() error {
 		}
 	}
 	o.baseCancel()
+	o.bgWG.Wait()
 	return nil
 }
 
@@ -544,6 +578,7 @@ func (o *Orchestrator) SummarizeTurn(
 		Content:   visibleContent,
 		Usage:     resp.Usage,
 	})
+	o.maybeTriggerAutoTitle(runCtx, sessionID, resolved, visibleContent, opts.EventSink)
 
 	return &RunResult{
 		SessionID:    sessionID,
@@ -1030,6 +1065,7 @@ func (o *Orchestrator) runLoop(
 				Content:   visibleContent,
 				Usage:     resp.Usage,
 			})
+			o.maybeTriggerAutoTitle(runCtx, sessionID, resolved, visibleContent, sink)
 			return &RunResult{
 				SessionID:    sessionID,
 				Status:       RunStatusCompleted,
@@ -1043,6 +1079,7 @@ func (o *Orchestrator) runLoop(
 		if err != nil {
 			return nil, err
 		}
+		run.setAutoTitleHint(resolved, visibleContent)
 
 		// Record exact replay snapshot for optional approval-scoped cache warming.
 		// Strictly scoped to this tool round and cleared immediately once tool calls finish.
@@ -1129,6 +1166,7 @@ func (o *Orchestrator) runLoop(
 		StepsUsed: stepsUsed,
 		MaxSteps:  maxSteps,
 	})
+	o.maybeTriggerAutoTitle(runCtx, sessionID, resolved, "", sink)
 	return &RunResult{
 		SessionID: sessionID,
 		Status:    RunStatusPausedStepLimit,
@@ -1501,6 +1539,10 @@ func (o *Orchestrator) waitForApproval(
 		Command:   info.Command,
 		RiskLevel: info.RiskLevel,
 	})
+
+	if titleResolved, hint := run.autoTitleHint(); titleResolved.client != nil {
+		o.maybeTriggerAutoTitle(runCtx, info.SessionID, titleResolved, hint, sink)
+	}
 
 	stopWarmer := run.acquireApprovalWarmer(func(snap *warmingSnapshot) *approvalWarmer {
 		return o.startApprovalWarmer(runCtx, snap, sink)

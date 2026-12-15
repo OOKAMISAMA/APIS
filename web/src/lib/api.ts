@@ -384,9 +384,12 @@ export interface RotateAffinityResponse {
   reason: string;
 }
 
+export type SessionTitleSource = "default" | "auto" | "manual";
+
 export interface SessionDTO {
   id: string;
   title: string;
+  title_source?: SessionTitleSource;
   llm_provider_id?: string | null;
   auto_mode_until?: string | null;
   affinity_epoch?: number;

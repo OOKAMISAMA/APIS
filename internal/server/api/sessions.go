@@ -23,7 +23,7 @@ const (
 	// MaxSessionNodes is the maximum number of nodes bound to a single troubleshooting session.
 	MaxSessionNodes = 10
 	// DefaultSessionTitle is used when creating a session without an explicit title.
-	DefaultSessionTitle = "新排障会话"
+	DefaultSessionTitle = store.DefaultSessionTitle
 )
 
 // sessionColorTokens defines the deterministic multi-node badge palette.
@@ -64,6 +64,7 @@ type SessionRollupState struct {
 type SessionResponse struct {
 	ID                      string                   `json:"id"`
 	Title                   string                   `json:"title"`
+	TitleSource             store.SessionTitleSource `json:"title_source,omitempty"`
 	LLMProviderID           *string                  `json:"llm_provider_id,omitempty"`
 	AutoModeUntil           *time.Time               `json:"auto_mode_until,omitempty"`
 	AffinityEpoch           int                      `json:"affinity_epoch"`
@@ -320,6 +321,7 @@ func (s *Server) buildSessionResponse(ctx context.Context, sess *store.Session) 
 	return SessionResponse{
 		ID:                      sess.ID,
 		Title:                   sess.Title,
+		TitleSource:             sess.TitleSource,
 		LLMProviderID:           sess.LLMProviderID,
 		AutoModeUntil:           sess.AutoModeUntil,
 		AffinityEpoch:           sess.AffinityEpoch,
@@ -448,8 +450,10 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	title := strings.TrimSpace(req.Title)
-	if title == "" {
+	titleSource := store.SessionTitleSourceManual
+	if title == "" || title == DefaultSessionTitle {
 		title = DefaultSessionTitle
+		titleSource = store.SessionTitleSourceDefault
 	}
 
 	sessID, err := generateResourceID("sess")
@@ -462,6 +466,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	sess := &store.Session{
 		ID:            sessID,
 		Title:         title,
+		TitleSource:   titleSource,
 		LLMProviderID: providerID,
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -575,6 +580,7 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	titleUpdated := false
 	if req.Title != nil {
 		title := strings.TrimSpace(*req.Title)
 		if title == "" {
@@ -582,6 +588,8 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sess.Title = title
+		sess.TitleSource = store.SessionTitleSourceManual
+		titleUpdated = true
 	}
 	if req.LLMProviderID != nil {
 		pid := strings.TrimSpace(*req.LLMProviderID)
@@ -605,13 +613,27 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sess.UpdatedAt = s.now()
+	now := s.now()
+	sess.UpdatedAt = now
 	if err := s.store.Sessions().Update(r.Context(), sess); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to update session")
 		return
 	}
 	if req.LLMProviderID != nil && s.orchestrator != nil {
 		s.orchestrator.ResetAffinityBreaker(id)
+	}
+	if titleUpdated {
+		updatedAt := now
+		s.sse.PublishAIEvent(ai.Event{
+			Type:        ai.EventSessionTitleUpdated,
+			SessionID:   id,
+			Timestamp:   now,
+			Title:       sess.Title,
+			TitleSource: store.SessionTitleSourceManual,
+			UpdatedAt:   &updatedAt,
+		})
+	} else if fresh, err := s.store.Sessions().GetByID(r.Context(), id); err == nil && fresh != nil {
+		sess = fresh
 	}
 
 	resp, err := s.buildSessionResponse(r.Context(), sess)

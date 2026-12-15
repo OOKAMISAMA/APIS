@@ -332,7 +332,7 @@ type sqliteSessionRepo struct {
 }
 
 const sessionSelectColumns = `
-	id, title, llm_provider_id, auto_mode_until,
+	id, title, title_source, llm_provider_id, auto_mode_until,
 	system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
 	cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
 	created_at, updated_at`
@@ -344,6 +344,20 @@ func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error 
 	if session.AffinityEpoch < 0 {
 		return fmt.Errorf("create session: negative affinity_epoch: %w", ErrInvalidInput)
 	}
+	titleSource := session.TitleSource
+	if titleSource == "" {
+		trimmedTitle := strings.TrimSpace(session.Title)
+		if trimmedTitle == "" || trimmedTitle == DefaultSessionTitle {
+			titleSource = SessionTitleSourceDefault
+		} else {
+			titleSource = SessionTitleSourceManual
+		}
+	}
+	if !titleSource.IsValid() {
+		return fmt.Errorf("create session: invalid title_source %q: %w", titleSource, ErrInvalidInput)
+	}
+	session.TitleSource = titleSource
+
 	now := time.Now().UTC()
 	createdAt := timeOrNowMillis(session.CreatedAt)
 	updatedAt := createdAt
@@ -356,13 +370,14 @@ func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error 
 	_, err := r.store.db.ExecContext(
 		ctx,
 		`INSERT INTO sessions (
-			id, title, llm_provider_id, auto_mode_until,
+			id, title, title_source, llm_provider_id, auto_mode_until,
 			system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
 			cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID,
 		session.Title,
+		string(titleSource),
 		nullableStringToSQL(session.LLMProviderID),
 		nullableTimeToSQL(session.AutoModeUntil),
 		session.SystemPromptSnapshot,
@@ -383,6 +398,7 @@ func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error 
 func scanSession(scanner rowScanner) (*Session, error) {
 	var (
 		s             Session
+		titleSource   string
 		llmProviderID sql.NullString
 		autoModeUntil sql.NullInt64
 		createdAt     int64
@@ -391,6 +407,7 @@ func scanSession(scanner rowScanner) (*Session, error) {
 	err := scanner.Scan(
 		&s.ID,
 		&s.Title,
+		&titleSource,
 		&llmProviderID,
 		&autoModeUntil,
 		&s.SystemPromptSnapshot,
@@ -405,6 +422,7 @@ func scanSession(scanner rowScanner) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.TitleSource = SessionTitleSource(defaultIfEmpty(titleSource, string(SessionTitleSourceDefault)))
 	s.LLMProviderID = nullableStringFromSQL(llmProviderID)
 	s.AutoModeUntil = nullableTimeFromSQL(autoModeUntil)
 	s.PromptSnapshotMetaJSON = defaultIfEmpty(s.PromptSnapshotMetaJSON, "{}")
@@ -455,15 +473,29 @@ func (r *sqliteSessionRepo) List(ctx context.Context) ([]*Session, error) {
 // Update updates only interactive user-facing session metadata (title, llm_provider_id,
 // auto_mode_until, updated_at) and never clobbers prompt snapshot, affinity_epoch,
 // cache_stats_json, or rollup columns managed by atomic column-level methods.
+// Non-manual updates (e.g. touching updated_at or auto_mode_until with a stale Session
+// struct) never overwrite a title that has already transitioned to 'auto' or 'manual'.
 func (r *sqliteSessionRepo) Update(ctx context.Context, session *Session) error {
 	if session == nil || session.ID == "" {
 		return fmt.Errorf("update session: %w", ErrInvalidInput)
 	}
+	if session.TitleSource != "" && !session.TitleSource.IsValid() {
+		return fmt.Errorf("update session: invalid title_source %q: %w", session.TitleSource, ErrInvalidInput)
+	}
+	isManual := boolToSQL(session.TitleSource == SessionTitleSourceManual)
 	updatedAt := timeOrNowMillis(session.UpdatedAt)
 	res, err := r.store.db.ExecContext(
 		ctx,
-		`UPDATE sessions SET title = ?, llm_provider_id = ?, auto_mode_until = ?, updated_at = ? WHERE id = ?`,
+		`UPDATE sessions
+		SET title = CASE WHEN ? = 1 OR title_source = 'default' THEN ? ELSE title END,
+			title_source = CASE WHEN ? = 1 THEN 'manual' ELSE title_source END,
+			llm_provider_id = ?,
+			auto_mode_until = ?,
+			updated_at = ?
+		WHERE id = ?`,
+		isManual,
 		session.Title,
+		isManual,
 		nullableStringToSQL(session.LLMProviderID),
 		nullableTimeToSQL(session.AutoModeUntil),
 		updatedAt,
@@ -473,6 +505,34 @@ func (r *sqliteSessionRepo) Update(ctx context.Context, session *Session) error 
 		return mapSQLiteErr("update session", err)
 	}
 	return ensureRowsAffected(res, "update session")
+}
+
+// UpdateAutoTitle atomically persists an LLM-generated session title ONLY if the
+// session still holds a 'default' title_source, guaranteeing manual renames and
+// prior auto-titles can never be overwritten under concurrent races.
+func (r *sqliteSessionRepo) UpdateAutoTitle(ctx context.Context, id, title string, updatedAt time.Time) (bool, error) {
+	id = strings.TrimSpace(id)
+	title = strings.TrimSpace(title)
+	if id == "" || title == "" {
+		return false, fmt.Errorf("update auto title: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE sessions
+		SET title = ?, title_source = 'auto', updated_at = ?
+		WHERE id = ? AND title_source = 'default'`,
+		title,
+		timeOrNowMillis(updatedAt),
+		id,
+	)
+	if err != nil {
+		return false, mapSQLiteErr("update auto title", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("update auto title rows affected: %w", err)
+	}
+	return affected > 0, nil
 }
 
 func (r *sqliteSessionRepo) FreezePromptSnapshot(ctx context.Context, id, snapshot, metaJSON string, updatedAt time.Time) error {

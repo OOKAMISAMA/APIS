@@ -281,6 +281,7 @@ const (
 	EventSessionCacheUpdated    EventType = "session_cache_updated"
 	EventSessionAffinityChanged EventType = "session_affinity_changed"
 	EventSessionRollupCompleted EventType = "session_rollup_completed"
+	EventSessionTitleUpdated    EventType = "session_title_updated"
 )
 
 // Event represents a structured real-time update emitted by the Orchestrator.
@@ -318,6 +319,9 @@ type Event struct {
 	RollupCount             int                      `json:"rollup_count,omitempty"`
 	RollupAnchorMessageID   string                   `json:"anchor_message_id,omitempty"`
 	SavedTokens             int                      `json:"saved_tokens,omitempty"`
+	Title                   string                   `json:"title,omitempty"`
+	TitleSource             store.SessionTitleSource `json:"title_source,omitempty"`
+	UpdatedAt               *time.Time               `json:"updated_at,omitempty"`
 	Error                   string                   `json:"error,omitempty"`
 }
 

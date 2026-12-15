@@ -36,6 +36,7 @@ import {
   getProviderBadgeMeta,
 } from "@/pages/settings/providerMeta";
 import { CacheAffinityBadge } from "@/pages/workbench/components/CacheAffinityBadge";
+import { resolveTitleDraftSync } from "@/pages/workbench/sessionTitle";
 import type { WorkbenchNode } from "@/pages/workbench/types";
 
 const MAX_SESSION_NODES = 10;
@@ -48,6 +49,7 @@ function formatCountdown(sec: number): string {
 }
 
 interface WorkbenchTopBarProps {
+  sessionId?: string | null;
   sessionTitle: string;
   onRenameSession: (title: string) => void;
   allNodes: NodeDTO[];
@@ -82,6 +84,7 @@ interface WorkbenchTopBarProps {
 }
 
 export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
+  sessionId,
   sessionTitle,
   onRenameSession,
   allNodes,
@@ -116,6 +119,12 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
 }) => {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(sessionTitle);
+  const editingTitleRef = useRef(editingTitle);
+  const titleDraftRef = useRef(titleDraft);
+  const prevSessionIdRef = useRef(sessionId);
+
+  editingTitleRef.current = editingTitle;
+  titleDraftRef.current = titleDraft;
 
   const [scopeOpen, setScopeOpen] = useState(false);
   const [nodeSearch, setNodeSearch] = useState("");
@@ -133,8 +142,21 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    setTitleDraft(sessionTitle);
-  }, [sessionTitle]);
+    const sessionChanged = prevSessionIdRef.current !== sessionId;
+    prevSessionIdRef.current = sessionId;
+    const synced = resolveTitleDraftSync({
+      currentDraft: titleDraftRef.current,
+      incomingTitle: sessionTitle,
+      isEditing: editingTitleRef.current,
+      sessionChanged,
+    });
+    if (synced.nextEditing !== editingTitleRef.current) {
+      setEditingTitle(synced.nextEditing);
+    }
+    if (synced.nextDraft !== titleDraftRef.current) {
+      setTitleDraft(synced.nextDraft);
+    }
+  }, [sessionId, sessionTitle]);
 
   const openScopePicker = () => {
     setDraftNodeIds(boundNodes.map((n) => n.nodeId));
@@ -279,7 +301,10 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setEditingTitle(true)}
+                  onClick={() => {
+                    setTitleDraft(sessionTitle);
+                    setEditingTitle(true);
+                  }}
                   title="点击修改会话标题"
                   data-testid="workbench-session-title"
                   className="block w-full truncate rounded px-1.5 py-0.5 text-left text-sm font-semibold text-foreground hover:bg-accent"

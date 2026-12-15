@@ -205,11 +205,35 @@ type Node struct {
 	CreatedAt       time.Time
 }
 
+// DefaultSessionTitle is the placeholder title assigned to new sessions when no explicit title is provided.
+const DefaultSessionTitle = "新排障会话"
+
+// SessionTitleSource tracks the provenance of a session's title so asynchronous
+// auto-naming can never overwrite a user-specified or already auto-named title.
+type SessionTitleSource string
+
+const (
+	SessionTitleSourceDefault SessionTitleSource = "default"
+	SessionTitleSourceAuto    SessionTitleSource = "auto"
+	SessionTitleSourceManual  SessionTitleSource = "manual"
+)
+
+// IsValid reports whether s is a recognized SessionTitleSource.
+func (s SessionTitleSource) IsValid() bool {
+	switch s {
+	case SessionTitleSourceDefault, SessionTitleSourceAuto, SessionTitleSourceManual:
+		return true
+	default:
+		return false
+	}
+}
+
 // Session maps to the `sessions` table (troubleshooting sessions, temporary auto mode,
 // frozen prompt prefix snapshots, channel affinity epoch, cache stats, and rollup anchor).
 type Session struct {
 	ID                     string
 	Title                  string
+	TitleSource            SessionTitleSource
 	LLMProviderID          *string
 	AutoModeUntil          *time.Time
 	SystemPromptSnapshot   string
