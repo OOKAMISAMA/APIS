@@ -934,6 +934,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
         <button
           type="button"
           onClick={onToggleRightPanel}
+          aria-expanded={rightPanelOpen}
           data-testid="toggle-node-context-panel"
           title={rightPanelOpen ? "折叠节点上下文面板" : "展开节点上下文面板"}
           aria-label={

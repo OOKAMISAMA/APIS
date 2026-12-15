@@ -278,6 +278,12 @@ export function validateCustomWhitelistCommand(
   return { ok: true, normalized: trimmed };
 }
 
+export function updateDefaultAgentServerUrl(
+  agentServerUrl: string
+): Promise<{ ok?: boolean; agent_server_url: string; updated_at?: string }> {
+  return api.settings.updateAgentServerUrl(agentServerUrl);
+}
+
 export function isValidHttpUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw.trim());

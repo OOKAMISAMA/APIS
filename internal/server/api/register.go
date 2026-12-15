@@ -369,10 +369,21 @@ func (s *RegistrationService) CreateOfflineNode(ctx context.Context, req Offline
 	}
 
 	serverURL := strings.TrimSpace(req.ServerURL)
+	serverAddr := strings.TrimSpace(req.ServerAddr)
+	if serverURL == "" && serverAddr == "" {
+		if persistedOrigin, perr := loadPersistedAgentServerURL(ctx, s.store); perr == nil && persistedOrigin != "" {
+			derivedURL, derivedAddr := deriveOfflineEndpointsFromAgentOrigin(persistedOrigin)
+			if derivedURL != "" {
+				serverURL = derivedURL
+			}
+			if derivedAddr != "" {
+				serverAddr = derivedAddr
+			}
+		}
+	}
 	if serverURL == "" {
 		serverURL = strings.TrimSpace(s.cfg.DefaultServerURL)
 	}
-	serverAddr := strings.TrimSpace(req.ServerAddr)
 	if serverAddr == "" {
 		serverAddr = strings.TrimSpace(s.cfg.DefaultServerAddr)
 	}

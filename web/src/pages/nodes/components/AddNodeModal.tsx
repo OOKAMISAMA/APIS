@@ -1,12 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
+  BookmarkCheck,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Copy,
   Download,
   FileText,
+  Globe,
   Loader2,
   Network,
   Play,
@@ -14,7 +19,9 @@ import {
   RefreshCw,
   Server,
   ShieldAlert,
+  SlidersHorizontal,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { api, APIError, type ConnectMode } from "@/lib/api";
@@ -23,7 +30,17 @@ import { cn } from "@/lib/utils";
 import { useSSEStore } from "@/stores/sseStore";
 import { Button } from "@/components/ui/button";
 import {
+  buildOfflineBinaryInstallCommand,
   buildOnlineInstallCommand,
+  buildUninstallCommand,
+  countActiveAdvancedInstallOptions,
+  deriveEndpointsFromAgentOrigin,
+  resolveDefaultAgentServerUrl,
+  validateAgentServerUrl,
+  validateOnlineInstallOptions,
+  type InstallArchOption,
+} from "@/pages/nodes/installCommand";
+import {
   buildSystemdSetupCommand,
   copyToClipboard,
   deriveDefaultServerEndpoints,
@@ -60,9 +77,36 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<ModalTab>("online");
 
+  const defaults = useMemo(() => deriveDefaultServerEndpoints(), []);
+
+  // --- Shared Agent Ingress URL & Defaults (Saved > Env > Browser Origin) ---
+  const [savedDefaultAgentUrl, setSavedDefaultAgentUrl] = useState("");
+  const [envDefaultAgentUrl, setEnvDefaultAgentUrl] = useState("");
+  const [agentServerUrl, setAgentServerUrl] = useState(defaults.httpOrigin);
+  const [savingDefaultUrl, setSavingDefaultUrl] = useState(false);
+  const [saveDefaultFeedback, setSaveDefaultFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+  const agentUrlTouchedRef = useRef(false);
+  const offlineEndpointTouchedRef = useRef(false);
+
   // --- Tab 1: Online One-Click Install ---
-  const [onlineArch, setOnlineArch] = useState<NodeArch>("amd64");
+  const [onlineArch, setOnlineArch] = useState<InstallArchOption>("auto");
+  const [onlineNodeName, setOnlineNodeName] = useState("");
   const [onlineTagsInput, setOnlineTagsInput] = useState("");
+  // Advanced install-agent.sh options
+  const [showAdvancedOptions, setShowAdvancedOptions] = useState(false);
+  const [downloadBaseInput, setDownloadBaseInput] = useState("");
+  const [caFileInput, setCaFileInput] = useState("");
+  const [runUserInput, setRunUserInput] = useState("");
+  const [signingPubkeyInput, setSigningPubkeyInput] = useState("");
+  const [allowHttp, setAllowHttp] = useState(false);
+  const [skipSigVerify, setSkipSigVerify] = useState(false);
+  const [skipSystemd, setSkipSystemd] = useState(false);
+  const [showUninstallSnippet, setShowUninstallSnippet] = useState(false);
+  const [copiedUninstallCmd, setCopiedUninstallCmd] = useState(false);
+
   const [issuingToken, setIssuingToken] = useState(false);
   const [onlineError, setOnlineError] = useState<string | null>(null);
   const [tokenInfo, setTokenInfo] = useState<RegisterTokenResponse | null>(
@@ -81,7 +125,6 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   const sseNodesById = useSSEStore((s) => s.nodesById);
 
   // --- Tab 2: Offline / Manual Setup ---
-  const defaults = useMemo(() => deriveDefaultServerEndpoints(), []);
   const [offlineName, setOfflineName] = useState("");
   const [offlineArch, setOfflineArch] = useState<NodeArch>("amd64");
   const [offlineTagsInput, setOfflineTagsInput] = useState("");
@@ -119,7 +162,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
     [relayCandidates]
   );
 
-  // Reset transient state when modal closes
+  // Reset transient state when modal closes; load server default Agent ingress URL when opening
   useEffect(() => {
     if (!open) {
       setOnlineError(null);
@@ -128,10 +171,44 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
       setRemainingSec(0);
       setDetectedNode(null);
       setCopiedCmd(false);
+      setCopiedUninstallCmd(false);
       setOfflineResult(null);
       setCopiedBlock(null);
+      setSaveDefaultFeedback(null);
+      agentUrlTouchedRef.current = false;
+      offlineEndpointTouchedRef.current = false;
       return undefined;
     }
+
+    const controller = new AbortController();
+    void api.settings
+      .get(controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const saved = (res.agent_server_url ?? "").trim();
+        const envDef = (res.env_default_agent_server_url ?? "").trim();
+        setSavedDefaultAgentUrl(saved);
+        setEnvDefaultAgentUrl(envDef);
+
+        if (!agentUrlTouchedRef.current) {
+          const resolved = resolveDefaultAgentServerUrl({
+            savedDefault: saved,
+            envDefault: envDef,
+            browserOrigin: defaults.httpOrigin,
+          });
+          setAgentServerUrl(resolved.url);
+          if (!offlineEndpointTouchedRef.current) {
+            const derived = deriveEndpointsFromAgentOrigin(resolved.url);
+            if (derived) {
+              setServerUrl(derived.serverUrl);
+              setServerAddr(derived.serverAddr);
+            }
+          }
+        }
+      })
+      .catch(() => {
+        // Fallback silently to browser origin when settings cannot be loaded.
+      });
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -139,8 +216,21 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+    return () => {
+      controller.abort();
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, onClose, defaults.httpOrigin]);
+
+  // Keep Tab 2 offline server endpoints synced with Agent ingress URL unless manually overridden
+  useEffect(() => {
+    if (!open || offlineEndpointTouchedRef.current) return;
+    const derived = deriveEndpointsFromAgentOrigin(agentServerUrl);
+    if (derived) {
+      setServerUrl(derived.serverUrl);
+      setServerAddr(derived.serverAddr);
+    }
+  }, [open, agentServerUrl]);
 
   // Auto-select first online relay node when switching to relay mode
   useEffect(() => {
@@ -292,16 +382,129 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   if (!open) return null;
 
   const onlineTags = parseTagsInput(onlineTagsInput);
-  const installCommand = tokenInfo
+
+  const serverUrlCheck = validateAgentServerUrl(agentServerUrl);
+  const normalizedAgentUrl =
+    serverUrlCheck.ok && serverUrlCheck.value
+      ? serverUrlCheck.value.normalized
+      : "";
+  const isAgentUrlHttp =
+    serverUrlCheck.ok && serverUrlCheck.value?.scheme === "http";
+
+  const agentUrlSourceBadge = (() => {
+    if (!normalizedAgentUrl) return null;
+    if (savedDefaultAgentUrl && normalizedAgentUrl === savedDefaultAgentUrl) {
+      return { label: "已保存默认", style: SEMANTIC_STYLES.emerald.badge };
+    }
+    if (envDefaultAgentUrl && normalizedAgentUrl === envDefaultAgentUrl) {
+      return { label: "环境变量默认", style: SEMANTIC_STYLES.blue.badge };
+    }
+    if (normalizedAgentUrl === defaults.httpOrigin.replace(/\/+$/, "").toLowerCase()) {
+      return { label: "当前浏览器", style: SEMANTIC_STYLES.slate.badge };
+    }
+    return { label: "自定义接入域名", style: SEMANTIC_STYLES.amber.badge };
+  })();
+
+  const onlineValidation = validateOnlineInstallOptions(
+    {
+      serverUrl: agentServerUrl,
+      token: tokenInfo?.register_token ?? "",
+      arch: onlineArch,
+      name: onlineNodeName,
+      tags: onlineTags,
+      downloadBase: downloadBaseInput,
+      caFile: caFileInput,
+      user: runUserInput,
+      signingPubkey: signingPubkeyInput,
+      allowHttp,
+      skipSigVerify,
+      skipSystemd,
+    },
+    { requireToken: false }
+  );
+
+  const fieldErrors = onlineValidation.ok ? {} : onlineValidation.fieldErrors;
+  const activeAdvancedCount = countActiveAdvancedInstallOptions({
+    downloadBase: downloadBaseInput,
+    caFile: caFileInput,
+    user: runUserInput,
+    signingPubkey: signingPubkeyInput,
+    allowHttp,
+    skipSigVerify,
+    skipSystemd,
+  });
+
+  const installCommandResult = tokenInfo
     ? buildOnlineInstallCommand({
-        origin: defaults.httpOrigin,
+        serverUrl: agentServerUrl,
         token: tokenInfo.register_token,
         arch: onlineArch,
+        name: onlineNodeName,
         tags: onlineTags,
+        downloadBase: downloadBaseInput,
+        caFile: caFileInput,
+        user: runUserInput,
+        signingPubkey: signingPubkeyInput,
+        allowHttp,
+        skipSigVerify,
+        skipSystemd,
       })
+    : null;
+  const installCommand =
+    installCommandResult && installCommandResult.ok
+      ? installCommandResult.command
+      : "";
+
+  const uninstallCmdResult = buildUninstallCommand({
+    serverUrl: agentServerUrl,
+    caFile: caFileInput,
+  });
+  const uninstallCommand = uninstallCmdResult.ok
+    ? uninstallCmdResult.value
     : "";
 
+  const handleSaveDefaultAgentUrl = async () => {
+    setSaveDefaultFeedback(null);
+    if (!serverUrlCheck.ok || !serverUrlCheck.value) {
+      setSaveDefaultFeedback({
+        type: "error",
+        text: serverUrlCheck.ok
+          ? "请输入有效的 Agent 接入地址"
+          : serverUrlCheck.error,
+      });
+      return;
+    }
+
+    setSavingDefaultUrl(true);
+    try {
+      const target = serverUrlCheck.value.normalized;
+      const res = await api.settings.updateAgentServerUrl(target);
+      const persisted = res.agent_server_url ?? target;
+      setSavedDefaultAgentUrl(persisted);
+      setAgentServerUrl(persisted);
+      setSaveDefaultFeedback({
+        type: "success",
+        text: `已将 ${persisted} 设为默认接入地址`,
+      });
+    } catch (err) {
+      setSaveDefaultFeedback({
+        type: "error",
+        text:
+          err instanceof APIError
+            ? err.message
+            : "保存默认 Agent 接入地址失败",
+      });
+    } finally {
+      setSavingDefaultUrl(false);
+    }
+  };
+
   const handleGenerateInstallCommand = async () => {
+    if (!onlineValidation.ok) {
+      setOnlineError(onlineValidation.error);
+      return;
+    }
+
     setIssuingToken(true);
     setOnlineError(null);
     setDetectedNode(null);
@@ -338,6 +541,15 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
     if (ok) {
       setCopiedCmd(true);
       window.setTimeout(() => setCopiedCmd(false), 2000);
+    }
+  };
+
+  const handleCopyUninstallCmd = async () => {
+    if (!uninstallCommand) return;
+    const ok = await copyToClipboard(uninstallCommand);
+    if (ok) {
+      setCopiedUninstallCmd(true);
+      window.setTimeout(() => setCopiedUninstallCmd(false), 2000);
     }
   };
 
@@ -426,9 +638,17 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   };
 
   const binaryFilename = `apis-agent-linux-${offlineArch}`;
-  const binaryInstallCmd = `sha256sum -c --ignore-missing SHA256SUMS\nsudo install -m 0755 ./${binaryFilename} /usr/local/bin/apis-agent\nsudo mkdir -p /etc/apis-agent\nsudo chmod 700 /etc/apis-agent`;
+  const binaryInstallCmd = buildOfflineBinaryInstallCommand({
+    serverUrl: normalizedAgentUrl || defaults.httpOrigin,
+    arch: offlineArch,
+  });
+  const effectiveOfflineServerUrl = serverUrl.trim() || defaults.serverUrl;
   const systemdCmd = offlineResult
-    ? buildSystemdSetupCommand(offlineResult.name)
+    ? buildSystemdSetupCommand(offlineResult.name, {
+        allowInsecureTransport: /^(ws|http):\/\//i.test(
+          effectiveOfflineServerUrl
+        ),
+      })
     : "";
 
   const handleCopyBlock = async (
@@ -603,18 +823,169 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                 </div>
               ) : (
                 <>
-                  {/* Arch Radio */}
+                  {/* Basic Section: Agent Ingress URL (--server) */}
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <label
+                        htmlFor="online-agent-server-url"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground"
+                      >
+                        <Globe className="h-3.5 w-3.5 text-primary" />
+                        <span>Agent 接入地址（Server URL / 域名）</span>
+                        <span className="text-rose-500">*</span>
+                      </label>
+                      {agentUrlSourceBadge && (
+                        <span
+                          data-testid="agent-url-source-badge"
+                          className={cn(
+                            "inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium",
+                            agentUrlSourceBadge.style
+                          )}
+                        >
+                          {agentUrlSourceBadge.label}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <input
+                        id="online-agent-server-url"
+                        type="text"
+                        value={agentServerUrl}
+                        onChange={(e) => {
+                          agentUrlTouchedRef.current = true;
+                          setAgentServerUrl(e.target.value);
+                          setSaveDefaultFeedback(null);
+                          setOnlineError(null);
+                        }}
+                        placeholder="https://agent.example.com 或 http://10.0.0.2:8080"
+                        data-testid="online-agent-server-url-input"
+                        className={cn(
+                          "min-h-[44px] w-full flex-1 rounded-lg border bg-background px-3 py-2 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary sm:min-h-[36px]",
+                          fieldErrors.serverUrl
+                            ? "border-rose-500"
+                            : "border-input"
+                        )}
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={
+                          savingDefaultUrl ||
+                          !normalizedAgentUrl ||
+                          normalizedAgentUrl === savedDefaultAgentUrl
+                        }
+                        onClick={() => void handleSaveDefaultAgentUrl()}
+                        data-testid="save-default-agent-url-btn"
+                        className="min-h-[44px] shrink-0 gap-1.5 sm:min-h-[36px]"
+                      >
+                        {savingDefaultUrl ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : normalizedAgentUrl &&
+                          normalizedAgentUrl === savedDefaultAgentUrl ? (
+                          <BookmarkCheck className="h-3.5 w-3.5 text-emerald-500" />
+                        ) : (
+                          <BookmarkCheck className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {normalizedAgentUrl &&
+                          normalizedAgentUrl === savedDefaultAgentUrl
+                            ? "已是默认"
+                            : "设为默认"}
+                        </span>
+                      </Button>
+                    </div>
+
+                    {fieldErrors.serverUrl ? (
+                      <p
+                        role="alert"
+                        className="text-[11px] text-rose-600 dark:text-rose-400"
+                      >
+                        {fieldErrors.serverUrl}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-muted-foreground">
+                        用于拉取安装脚本与 Agent 回连中心端；当面板前置 Zero Trust
+                        或独立反代时，可填写独立接入域名并设为默认。
+                      </p>
+                    )}
+
+                    {saveDefaultFeedback && (
+                      <p
+                        role="status"
+                        data-testid="save-default-agent-url-feedback"
+                        className={cn(
+                          "text-[11px]",
+                          saveDefaultFeedback.type === "success"
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-rose-600 dark:text-rose-400"
+                        )}
+                      >
+                        {saveDefaultFeedback.text}
+                      </p>
+                    )}
+
+                    {/* Quick dependency prompt when http:// is used without --allow-http */}
+                    {isAgentUrlHttp && !allowHttp && (
+                      <div
+                        data-testid="http-allow-http-prompt"
+                        className="flex items-start justify-between gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300"
+                      >
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            检测到明文 <code className="font-mono">http://</code>
+                            ，脚本默认强制 HTTPS，须显式开启{" "}
+                            <code className="font-mono">--allow-http</code>
+                            （仅限隔离内网/开发环境）。
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAllowHttp(true);
+                            setOnlineError(null);
+                          }}
+                          data-testid="quick-enable-allow-http-btn"
+                          className="shrink-0 rounded-md border border-amber-500/50 bg-background/80 px-2 py-1 font-medium text-amber-800 hover:bg-amber-500/20 dark:text-amber-200"
+                        >
+                          一键开启
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Basic Section: Arch Selector (--arch) */}
                   <div className="space-y-2">
                     <label className="block text-xs font-medium text-foreground">
-                      目标节点架构
+                      目标节点架构（<code className="font-mono text-[11px]">--arch</code>）
                     </label>
-                    <div className="grid grid-cols-2 gap-2.5">
-                      {(["amd64", "arm64"] as const).map((arch) => (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      {(
+                        [
+                          {
+                            value: "auto",
+                            title: "自动检测（默认）",
+                            desc: "省略 --arch，由脚本自动识别",
+                          },
+                          {
+                            value: "amd64",
+                            title: "Linux amd64",
+                            desc: "x86_64 常规云服务器",
+                          },
+                          {
+                            value: "arm64",
+                            title: "Linux arm64",
+                            desc: "ARM64 / Graviton / 树莓派",
+                          },
+                        ] as const
+                      ).map((item) => (
                         <label
-                          key={arch}
+                          key={item.value}
                           className={cn(
-                            "flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-xs transition-colors",
-                            onlineArch === arch
+                            "flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs transition-colors",
+                            onlineArch === item.value
                               ? "border-primary bg-primary/10 text-foreground"
                               : "border-border bg-background/60 text-muted-foreground hover:bg-accent/50"
                           )}
@@ -622,19 +993,17 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                           <input
                             type="radio"
                             name="online-arch"
-                            value={arch}
-                            checked={onlineArch === arch}
-                            onChange={() => setOnlineArch(arch)}
+                            value={item.value}
+                            checked={onlineArch === item.value}
+                            onChange={() => setOnlineArch(item.value)}
                             className="accent-primary"
                           />
-                          <div>
-                            <div className="font-mono font-semibold text-foreground">
-                              Linux {arch}
+                          <div className="min-w-0">
+                            <div className="truncate font-mono font-semibold text-foreground">
+                              {item.title}
                             </div>
-                            <div className="text-[10px] text-muted-foreground">
-                              {arch === "amd64"
-                                ? "x86_64 常规云服务器"
-                                : "ARM64 / AWS Graviton / 树莓派"}
+                            <div className="truncate text-[10px] text-muted-foreground">
+                              {item.desc}
                             </div>
                           </div>
                         </label>
@@ -642,32 +1011,367 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Optional Preset Tags */}
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="online-preset-tags"
-                      className="block text-xs font-medium text-foreground"
+                  {/* Basic Section: Node Name (--name) & Preset Tags (--tags) */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="online-node-name"
+                        className="block text-xs font-medium text-foreground"
+                      >
+                        节点名称（可选，<code className="font-mono text-[11px]">--name</code>）
+                      </label>
+                      <input
+                        id="online-node-name"
+                        type="text"
+                        value={onlineNodeName}
+                        onChange={(e) => {
+                          setOnlineNodeName(e.target.value);
+                          setOnlineError(null);
+                        }}
+                        placeholder="留空默认使用目标主机 hostname"
+                        data-testid="online-node-name-input"
+                        className={cn(
+                          "min-h-[44px] w-full rounded-lg border bg-background px-3 py-2 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary sm:min-h-[36px]",
+                          fieldErrors.name ? "border-rose-500" : "border-input"
+                        )}
+                      />
+                      {fieldErrors.name && (
+                        <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                          {fieldErrors.name}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="online-preset-tags"
+                        className="block text-xs font-medium text-foreground"
+                      >
+                        预设标签（可选，<code className="font-mono text-[11px]">--tags</code>）
+                      </label>
+                      <input
+                        id="online-preset-tags"
+                        type="text"
+                        value={onlineTagsInput}
+                        onChange={(e) => {
+                          setOnlineTagsInput(e.target.value);
+                          setOnlineError(null);
+                        }}
+                        placeholder="prod, web, beijing（逗号或空格分隔）"
+                        className="min-h-[44px] w-full rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary sm:min-h-[36px]"
+                      />
+                      {onlineTags.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {onlineTags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="rounded-md border border-border bg-muted px-2 py-0.5 font-mono text-[11px] text-foreground"
+                            >
+                              #{tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Collapsible Advanced install-agent.sh Options */}
+                  <div className="rounded-xl border border-border bg-muted/20">
+                    <button
+                      type="button"
+                      onClick={() => setShowAdvancedOptions((prev) => !prev)}
+                      aria-expanded={showAdvancedOptions}
+                      aria-controls="online-advanced-install-options"
+                      data-testid="toggle-advanced-install-options"
+                      className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2 text-xs font-medium text-foreground hover:bg-accent/40 sm:min-h-[38px]"
                     >
-                      预设标签（可选）
-                    </label>
-                    <input
-                      id="online-preset-tags"
-                      type="text"
-                      value={onlineTagsInput}
-                      onChange={(e) => setOnlineTagsInput(e.target.value)}
-                      placeholder="例如：prod, web, beijing（逗号或空格分隔）"
-                      className="w-full rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
-                    />
-                    {onlineTags.length > 0 && (
-                      <div className="flex flex-wrap gap-1 pt-0.5">
-                        {onlineTags.map((tag) => (
+                      <span className="inline-flex items-center gap-2">
+                        {showAdvancedOptions ? (
+                          <ChevronDown className="h-4 w-4 text-muted-foreground" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                        )}
+                        <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />
+                        <span>高级参数配置（安装脚本可选参数）</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        {activeAdvancedCount > 0 ? (
                           <span
-                            key={tag}
-                            className="rounded-md border border-border bg-muted px-2 py-0.5 font-mono text-[11px] text-foreground"
+                            data-testid="advanced-options-count-badge"
+                            className={cn(
+                              "rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold",
+                              SEMANTIC_STYLES.blue.badge
+                            )}
                           >
-                            #{tag}
+                            已配置 {activeAdvancedCount} 项
                           </span>
-                        ))}
+                        ) : (
+                          <span>默认全部省略</span>
+                        )}
+                      </span>
+                    </button>
+
+                    {showAdvancedOptions && (
+                      <div
+                        id="online-advanced-install-options"
+                        data-testid="advanced-install-options-panel"
+                        className="space-y-3.5 border-t border-border px-3.5 py-3.5"
+                      >
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          {/* --download-base */}
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="online-download-base"
+                              className="block text-[11px] font-medium text-foreground"
+                            >
+                              下载基址（<code className="font-mono">--download-base</code>）
+                            </label>
+                            <input
+                              id="online-download-base"
+                              type="text"
+                              value={downloadBaseInput}
+                              onChange={(e) => {
+                                setDownloadBaseInput(e.target.value);
+                                setOnlineError(null);
+                              }}
+                              placeholder={
+                                normalizedAgentUrl
+                                  ? `默认 ${normalizedAgentUrl}/downloads`
+                                  : "默认 <接入地址>/downloads"
+                              }
+                              data-testid="online-download-base-input"
+                              className={cn(
+                                "w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none",
+                                fieldErrors.downloadBase
+                                  ? "border-rose-500"
+                                  : "border-input"
+                              )}
+                            />
+                            {fieldErrors.downloadBase ? (
+                              <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                                {fieldErrors.downloadBase}
+                              </p>
+                            ) : (
+                              <p className="text-[10px] text-muted-foreground">
+                                覆盖 Agent 二进制与 SHA256SUMS 下载基址（留空默认随接入地址）
+                              </p>
+                            )}
+                          </div>
+
+                          {/* --ca-file */}
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="online-ca-file"
+                              className="block text-[11px] font-medium text-foreground"
+                            >
+                              自定义 CA 证书路径（<code className="font-mono">--ca-file</code>）
+                            </label>
+                            <input
+                              id="online-ca-file"
+                              type="text"
+                              value={caFileInput}
+                              onChange={(e) => {
+                                setCaFileInput(e.target.value);
+                                setOnlineError(null);
+                              }}
+                              placeholder="/etc/ssl/certs/apis-ca.pem"
+                              data-testid="online-ca-file-input"
+                              className={cn(
+                                "w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none",
+                                fieldErrors.caFile
+                                  ? "border-rose-500"
+                                  : "border-input"
+                              )}
+                            />
+                            {fieldErrors.caFile ? (
+                              <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                                {fieldErrors.caFile}
+                              </p>
+                            ) : (
+                              <p className="text-[10px] text-muted-foreground">
+                                同步附加到外层 <code className="font-mono">curl --cacert</code> 与 Agent TLS 配置
+                              </p>
+                            )}
+                          </div>
+
+                          {/* --user */}
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="online-run-user"
+                              className="block text-[11px] font-medium text-foreground"
+                            >
+                              非 root 运行用户（<code className="font-mono">--user</code>）
+                            </label>
+                            <input
+                              id="online-run-user"
+                              type="text"
+                              value={runUserInput}
+                              onChange={(e) => {
+                                setRunUserInput(e.target.value);
+                                setOnlineError(null);
+                              }}
+                              placeholder="留空默认 root（如 apis-agent）"
+                              data-testid="online-run-user-input"
+                              className={cn(
+                                "w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none",
+                                fieldErrors.user
+                                  ? "border-rose-500"
+                                  : "border-input"
+                              )}
+                            />
+                            {fieldErrors.user ? (
+                              <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                                {fieldErrors.user}
+                              </p>
+                            ) : (
+                              <p className="text-[10px] text-muted-foreground">
+                                以目标主机已有非 root 用户运行并启用最小权限 systemd 加固
+                              </p>
+                            )}
+                          </div>
+
+                          {/* --signing-pubkey */}
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="online-signing-pubkey"
+                              className="block text-[11px] font-medium text-foreground"
+                            >
+                              自定义签名公钥（<code className="font-mono">--signing-pubkey</code>）
+                            </label>
+                            <input
+                              id="online-signing-pubkey"
+                              type="text"
+                              disabled={skipSigVerify}
+                              value={signingPubkeyInput}
+                              onChange={(e) => {
+                                setSigningPubkeyInput(e.target.value);
+                                setOnlineError(null);
+                              }}
+                              placeholder={
+                                skipSigVerify
+                                  ? "已跳过签名校验，此项不生效"
+                                  : "留空使用内置官方 Ed25519 公钥（44 位 Base64 或 PEM 路径）"
+                              }
+                              data-testid="online-signing-pubkey-input"
+                              className={cn(
+                                "w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none disabled:cursor-not-allowed disabled:opacity-55",
+                                fieldErrors.signingPubkey
+                                  ? "border-rose-500"
+                                  : "border-input"
+                              )}
+                            />
+                            {fieldErrors.signingPubkey ? (
+                              <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                                {fieldErrors.signingPubkey}
+                              </p>
+                            ) : (
+                              <p className="text-[10px] text-muted-foreground">
+                                {skipSigVerify
+                                  ? "已开启 --skip-sig-verify，命令行将自动省略此参数"
+                                  : "仅在自建签名发布源时覆盖"}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Boolean Flags */}
+                        <div className="space-y-2 border-t border-border/70 pt-3">
+                          <label
+                            className={cn(
+                              "flex min-h-[44px] cursor-pointer items-start justify-between gap-3 rounded-lg border px-3 py-2 text-xs transition-colors sm:min-h-[38px]",
+                              allowHttp
+                                ? "border-amber-500/50 bg-amber-500/10"
+                                : "border-border bg-background/60 hover:bg-accent/40"
+                            )}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-medium text-foreground">
+                                允许明文 HTTP（<code className="font-mono text-[11px]">--allow-http</code>）
+                              </div>
+                              <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                                仅限隔离内网/开发环境使用；会同时在 systemd 中附加{" "}
+                                <code className="font-mono">--allow-insecure-transport</code>
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={allowHttp}
+                              onChange={(e) => {
+                                setAllowHttp(e.target.checked);
+                                setOnlineError(null);
+                              }}
+                              data-testid="online-allow-http-checkbox"
+                              className="mt-1 h-4 w-4 shrink-0 accent-amber-500"
+                            />
+                          </label>
+
+                          <label
+                            className={cn(
+                              "flex min-h-[44px] cursor-pointer items-start justify-between gap-3 rounded-lg border px-3 py-2 text-xs transition-colors sm:min-h-[38px]",
+                              skipSigVerify
+                                ? "border-amber-500/50 bg-amber-500/10"
+                                : "border-border bg-background/60 hover:bg-accent/40"
+                            )}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-medium text-foreground">
+                                跳过签名校验（<code className="font-mono text-[11px]">--skip-sig-verify</code>）
+                              </div>
+                              <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                                跳过 <code className="font-mono">SHA256SUMS.sig</code> Ed25519
+                                验签（仅限未签名本地/开发构建，生产环境严禁开启）
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={skipSigVerify}
+                              onChange={(e) => {
+                                setSkipSigVerify(e.target.checked);
+                                setOnlineError(null);
+                              }}
+                              data-testid="online-skip-sig-verify-checkbox"
+                              className="mt-1 h-4 w-4 shrink-0 accent-amber-500"
+                            />
+                          </label>
+
+                          <label
+                            className={cn(
+                              "flex min-h-[44px] cursor-pointer items-start justify-between gap-3 rounded-lg border px-3 py-2 text-xs transition-colors sm:min-h-[38px]",
+                              skipSystemd
+                                ? "border-primary/50 bg-primary/10"
+                                : "border-border bg-background/60 hover:bg-accent/40"
+                            )}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-medium text-foreground">
+                                跳过 systemd 注册（<code className="font-mono text-[11px]">--skip-systemd</code>）
+                              </div>
+                              <div className="text-[11px] text-muted-foreground">
+                                仅安装二进制与 <code className="font-mono">/etc/apis-agent/config.yaml</code>，不创建/启动服务（适用于容器或非 systemd 环境）
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={skipSystemd}
+                              onChange={(e) => {
+                                setSkipSystemd(e.target.checked);
+                                setOnlineError(null);
+                              }}
+                              data-testid="online-skip-systemd-checkbox"
+                              className="mt-1 h-4 w-4 shrink-0 accent-primary"
+                            />
+                          </label>
+                        </div>
+
+                        {fieldErrors.allowHttp && (
+                          <div
+                            role="alert"
+                            className="flex items-start gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-700 dark:text-rose-300"
+                          >
+                            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            <span>{fieldErrors.allowHttp}</span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -686,7 +1390,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                   <div className="flex items-center gap-2">
                     <Button
                       type="button"
-                      disabled={issuingToken}
+                      disabled={issuingToken || !onlineValidation.ok}
                       onClick={() => void handleGenerateInstallCommand()}
                       data-testid="generate-install-command-btn"
                       className="min-h-[44px] w-full sm:min-h-[38px] sm:w-auto"
@@ -731,7 +1435,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={tokenExpired}
+                          disabled={tokenExpired || !installCommand}
                           onClick={() => void handleCopyInstallCmd()}
                           data-testid="copy-install-command-btn"
                           className="min-h-[44px] sm:min-h-[32px]"
@@ -745,14 +1449,26 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                         </Button>
                       </div>
 
-                      <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 text-slate-100">
-                        <pre
-                          data-testid="install-command-block"
-                          className="apis-terminal-scroll text-xs leading-relaxed whitespace-pre"
+                      {installCommandResult && !installCommandResult.ok ? (
+                        <div
+                          role="alert"
+                          className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-700 dark:text-rose-300"
                         >
-                          <code>{installCommand}</code>
-                        </pre>
-                      </div>
+                          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                          <span>
+                            当前参数存在校验错误，请修正后复制：{installCommandResult.error}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 text-slate-100">
+                          <pre
+                            data-testid="install-command-block"
+                            className="apis-terminal-scroll overflow-x-auto text-xs leading-relaxed whitespace-pre"
+                          >
+                            <code>{installCommand}</code>
+                          </pre>
+                        </div>
+                      )}
 
                       {/* Real-Time Handshake Waiting Indicator */}
                       <div
@@ -787,6 +1503,73 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                       </div>
                     </div>
                   )}
+
+                  {/* Standalone Synced Uninstall Command Disclosure (--uninstall) */}
+                  <div className="rounded-lg border border-border/70 bg-muted/15">
+                    <button
+                      type="button"
+                      onClick={() => setShowUninstallSnippet((prev) => !prev)}
+                      aria-expanded={showUninstallSnippet}
+                      aria-controls="online-uninstall-command-panel"
+                      data-testid="toggle-uninstall-command-snippet"
+                      className="flex min-h-[40px] w-full items-center justify-between gap-2 px-3 py-2 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {showUninstallSnippet ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                        <Trash2 className="h-3 w-3" />
+                        <span>卸载节点命令参考（--uninstall）</span>
+                      </span>
+                      <span className="font-mono text-[10px]">
+                        联动当前接入地址
+                      </span>
+                    </button>
+                    {showUninstallSnippet && (
+                      <div
+                        id="online-uninstall-command-panel"
+                        className="space-y-2 border-t border-border/70 p-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-muted-foreground">
+                            停止服务并彻底清理二进制、systemd 单元与配置文件
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={!uninstallCommand}
+                            onClick={() => void handleCopyUninstallCmd()}
+                            data-testid="copy-uninstall-command-btn"
+                            className="min-h-[44px] sm:min-h-[30px]"
+                          >
+                            {copiedUninstallCmd ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            <span>{copiedUninstallCmd ? "已复制" : "复制"}</span>
+                          </Button>
+                        </div>
+                        {uninstallCommand ? (
+                          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-slate-100">
+                            <pre
+                              data-testid="uninstall-command-block"
+                              className="apis-terminal-scroll overflow-x-auto text-xs leading-relaxed whitespace-pre"
+                            >
+                              <code>{uninstallCommand}</code>
+                            </pre>
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                            请先填写合法的 Agent 接入地址以生成卸载命令。
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </>
               )}
             </div>
@@ -1277,9 +2060,10 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowAdvancedServer((prev) => !prev)}
+                  aria-expanded={showAdvancedServer}
                   className="flex w-full items-center justify-between text-[11px] font-medium text-muted-foreground hover:text-foreground"
                 >
-                  <span>中心端接入地址（默认自动检测）</span>
+                  <span>中心端接入地址（默认随 Agent 接入域名联动）</span>
                   <span className="font-mono text-[10px]">
                     {showAdvancedServer ? "收起" : serverAddr}
                   </span>
@@ -1297,7 +2081,10 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                         id="offline-server-addr"
                         type="text"
                         value={serverAddr}
-                        onChange={(e) => setServerAddr(e.target.value)}
+                        onChange={(e) => {
+                          offlineEndpointTouchedRef.current = true;
+                          setServerAddr(e.target.value);
+                        }}
                         className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
                       />
                     </div>
@@ -1312,7 +2099,10 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                         id="offline-server-url"
                         type="text"
                         value={serverUrl}
-                        onChange={(e) => setServerUrl(e.target.value)}
+                        onChange={(e) => {
+                          offlineEndpointTouchedRef.current = true;
+                          setServerUrl(e.target.value);
+                        }}
                         className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
                       />
                     </div>

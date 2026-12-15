@@ -782,6 +782,8 @@ export interface SettingsResponse {
   llm_providers_count: number;
   has_llm_provider: boolean;
   approval_cache_warming_enabled?: boolean;
+  agent_server_url?: string;
+  env_default_agent_server_url?: string;
 }
 
 // ============================================================================
@@ -1082,6 +1084,16 @@ export const api = {
       }>("/api/v1/settings", {
         method: "PUT",
         body: { approval_cache_warming_enabled },
+      }),
+
+    updateAgentServerUrl: (agent_server_url: string) =>
+      request<{
+        ok?: boolean;
+        agent_server_url: string;
+        updated_at?: string;
+      }>("/api/v1/settings", {
+        method: "PUT",
+        body: { agent_server_url },
       }),
 
     updateGlobalContext: (global_context: string) =>

@@ -546,3 +546,76 @@ func TestRegistration_PinsServerPublicKeysOnlineAndOffline(t *testing.T) {
 		t.Fatalf("offline config_yaml missing expected auth.server_public_key block:\n%s", offlineOut.ConfigYAML)
 	}
 }
+
+func TestOfflineNodeCreation_AgentServerURLFallbackPriority(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	svc, err := api.NewRegistrationService(st, nil, api.RegisterConfig{
+		DefaultServerAddr: "env.example.com:443",
+		DefaultServerURL:  "wss://env.example.com/api/v1/agent/ws",
+	})
+	if err != nil {
+		t.Fatalf("NewRegistrationService: %v", err)
+	}
+
+	// 1. Without persisted agent_server_url, falls back to RegisterConfig env defaults.
+	outEnv, err := svc.CreateOfflineNode(ctx, api.OfflineNodeRequest{Name: "env-fallback"})
+	if err != nil {
+		t.Fatalf("CreateOfflineNode(env fallback): %v", err)
+	}
+	if !strings.Contains(outEnv.ConfigYAML, `addr: "env.example.com:443"`) ||
+		!strings.Contains(outEnv.ConfigYAML, `url: "wss://env.example.com/api/v1/agent/ws"`) {
+		t.Fatalf("expected env fallback endpoints, got:\n%s", outEnv.ConfigYAML)
+	}
+
+	// 2. Persisted agent_server_url takes precedence over RegisterConfig env defaults.
+	encoded, _ := json.Marshal("https://agent.custom.example:8443")
+	if err := st.Settings().Set(ctx, &store.Setting{
+		Key:       store.SettingKeyAgentServerURL,
+		ValueJSON: string(encoded),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("persist agent_server_url: %v", err)
+	}
+	outSaved, err := svc.CreateOfflineNode(ctx, api.OfflineNodeRequest{Name: "saved-default"})
+	if err != nil {
+		t.Fatalf("CreateOfflineNode(saved default): %v", err)
+	}
+	if !strings.Contains(outSaved.ConfigYAML, `addr: "agent.custom.example:8443"`) ||
+		!strings.Contains(outSaved.ConfigYAML, `url: "wss://agent.custom.example:8443/api/v1/agent/ws"`) {
+		t.Fatalf("expected persisted agent_server_url endpoints, got:\n%s", outSaved.ConfigYAML)
+	}
+
+	// 3. Explicit request ServerURL/ServerAddr still overrides persisted agent_server_url.
+	outExplicit, err := svc.CreateOfflineNode(ctx, api.OfflineNodeRequest{
+		Name:       "explicit-override",
+		ServerAddr: "override.example.com:9443",
+		ServerURL:  "wss://override.example.com:9443/api/v1/agent/ws",
+	})
+	if err != nil {
+		t.Fatalf("CreateOfflineNode(explicit): %v", err)
+	}
+	if !strings.Contains(outExplicit.ConfigYAML, `addr: "override.example.com:9443"`) ||
+		!strings.Contains(outExplicit.ConfigYAML, `url: "wss://override.example.com:9443/api/v1/agent/ws"`) {
+		t.Fatalf("expected explicit endpoints, got:\n%s", outExplicit.ConfigYAML)
+	}
+
+	// 4. Clearing persisted agent_server_url reverts back to env defaults.
+	emptyEncoded, _ := json.Marshal("")
+	if err := st.Settings().Set(ctx, &store.Setting{
+		Key:       store.SettingKeyAgentServerURL,
+		ValueJSON: string(emptyEncoded),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("clear agent_server_url: %v", err)
+	}
+	outReverted, err := svc.CreateOfflineNode(ctx, api.OfflineNodeRequest{Name: "reverted-env"})
+	if err != nil {
+		t.Fatalf("CreateOfflineNode(reverted): %v", err)
+	}
+	if !strings.Contains(outReverted.ConfigYAML, `addr: "env.example.com:443"`) ||
+		!strings.Contains(outReverted.ConfigYAML, `url: "wss://env.example.com/api/v1/agent/ws"`) {
+		t.Fatalf("expected reverted env defaults, got:\n%s", outReverted.ConfigYAML)
+	}
+}

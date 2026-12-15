@@ -184,6 +184,7 @@ const (
 	SettingKeyL1CustomWhitelist           = "l1_custom_whitelist"
 	SettingKeyGlobalContext               = "global_context"
 	SettingKeyApprovalCacheWarmingEnabled = "approval_cache_warming_enabled"
+	SettingKeyAgentServerURL              = "agent_server_url"
 )
 
 // Node maps to the `nodes` table (assets, relay topology, and node context).

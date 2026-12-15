@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import {
   Cpu,
   FileText,
+  Globe,
   KeyRound,
   Loader2,
   RefreshCw,
@@ -14,12 +15,13 @@ import { api, APIError, type SettingsResponse } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { useSSEStore } from "@/stores/sseStore";
 import { AccountSecuritySection } from "./AccountSecuritySection";
+import { AgentIngressSection } from "./AgentIngressSection";
 import { GlobalContextSection } from "./GlobalContextSection";
 import { LLMSettingsSection } from "./LLMSettingsSection";
 import { SecurityPolicySection } from "./SecurityPolicySection";
 import { normalizeRuleMetas } from "./settingsApi";
 
-type SettingsTabKey = "llm" | "security" | "context" | "account";
+type SettingsTabKey = "llm" | "security" | "context" | "agent" | "account";
 
 interface SettingsNavItem {
   key: SettingsTabKey;
@@ -48,6 +50,12 @@ const SETTINGS_TABS: SettingsNavItem[] = [
     icon: FileText,
   },
   {
+    key: "agent",
+    label: "节点接入配置",
+    description: "默认 Agent 接入域名与安装脚本基址",
+    icon: Globe,
+  },
+  {
     key: "account",
     label: "账号与安全",
     description: "管理员密码轮换与会话管理",
@@ -60,6 +68,7 @@ function parseTabParam(raw: string | null): SettingsTabKey {
     raw === "llm" ||
     raw === "security" ||
     raw === "context" ||
+    raw === "agent" ||
     raw === "account"
   ) {
     return raw;
@@ -270,6 +279,41 @@ export function SettingsPage() {
                 onSaved={(nextContext) =>
                   setOverview((prev) =>
                     prev ? { ...prev, global_context: nextContext } : prev
+                  )
+                }
+              />
+            ))}
+
+          {activeTab === "agent" &&
+            (loadingOverview && !overview ? (
+              <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
+                <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                <span>正在加载节点接入配置...</span>
+              </div>
+            ) : overviewError && !overview ? (
+              <div className="flex flex-col items-center gap-3 py-12 text-center">
+                <XCircle className="h-6 w-6 text-rose-600 dark:text-rose-400" />
+                <p className="text-sm text-rose-700 dark:text-rose-300">{overviewError}</p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void loadOverview()}
+                  className="min-h-[44px] gap-1.5 md:min-h-[36px]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>重新加载</span>
+                </Button>
+              </div>
+            ) : (
+              <AgentIngressSection
+                initialAgentServerUrl={overview?.agent_server_url ?? ""}
+                envDefaultAgentServerUrl={
+                  overview?.env_default_agent_server_url ?? ""
+                }
+                onSaved={(nextUrl) =>
+                  setOverview((prev) =>
+                    prev ? { ...prev, agent_server_url: nextUrl } : prev
                   )
                 }
               />

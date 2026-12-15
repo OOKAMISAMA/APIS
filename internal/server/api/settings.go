@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -41,6 +43,8 @@ type SettingsOverviewResponse struct {
 	LLMProvidersCount           int              `json:"llm_providers_count"`
 	HasLLMProvider              bool             `json:"has_llm_provider"`
 	ApprovalCacheWarmingEnabled bool             `json:"approval_cache_warming_enabled"`
+	AgentServerURL              string           `json:"agent_server_url"`
+	EnvDefaultAgentServerURL    string           `json:"env_default_agent_server_url"`
 }
 
 // LLMProviderResponse is the strictly redacted HTTP representation of an LLMProvider.
@@ -105,7 +109,8 @@ type putGlobalContextRequest struct {
 }
 
 type putSettingsRequest struct {
-	ApprovalCacheWarmingEnabled *bool `json:"approval_cache_warming_enabled"`
+	ApprovalCacheWarmingEnabled *bool   `json:"approval_cache_warming_enabled,omitempty"`
+	AgentServerURL              *string `json:"agent_server_url,omitempty"`
 }
 
 type putSecurityPolicyRequest struct {
@@ -235,6 +240,16 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 
 	warmingEnabled := ai.IsApprovalCacheWarmingEnabled(r.Context(), s.store)
 
+	agentServerURL, err := loadPersistedAgentServerURL(r.Context(), s.store)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load agent server url")
+		return
+	}
+	envDefaultAgentURL := deriveEnvDefaultAgentServerURL(
+		s.cfg.RegisterConfig.DefaultServerURL,
+		s.cfg.RegisterConfig.DefaultServerAddr,
+	)
+
 	writeAPIJSON(w, http.StatusOK, SettingsOverviewResponse{
 		GlobalContext:               globalCtx,
 		L1CustomWhitelist:           guardCfg.CustomWhitelist,
@@ -244,6 +259,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		LLMProvidersCount:           len(providerList),
 		HasLLMProvider:              len(providerList) > 0,
 		ApprovalCacheWarmingEnabled: warmingEnabled,
+		AgentServerURL:              agentServerURL,
+		EnvDefaultAgentServerURL:    envDefaultAgentURL,
 	})
 }
 
@@ -258,31 +275,290 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid settings payload (only whitelisted fields are permitted)")
 		return
 	}
-	if req.ApprovalCacheWarmingEnabled == nil {
-		writeAPIError(w, http.StatusBadRequest, "approval_cache_warming_enabled boolean is required")
+	if req.ApprovalCacheWarmingEnabled == nil && req.AgentServerURL == nil {
+		writeAPIError(w, http.StatusBadRequest, "at least one whitelisted setting field is required")
 		return
 	}
 
-	encoded, err := json.Marshal(*req.ApprovalCacheWarmingEnabled)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to encode setting")
-		return
+	var normalizedAgentURL string
+	if req.AgentServerURL != nil {
+		var err error
+		normalizedAgentURL, err = normalizeAgentServerURL(*req.AgentServerURL)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
+
 	now := s.now()
-	if err := s.store.Settings().Set(r.Context(), &store.Setting{
-		Key:       store.SettingKeyApprovalCacheWarmingEnabled,
-		ValueJSON: string(encoded),
-		UpdatedAt: now,
-	}); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to persist approval_cache_warming_enabled")
-		return
+	resp := map[string]any{
+		"ok":         true,
+		"updated_at": now,
 	}
 
-	writeAPIJSON(w, http.StatusOK, map[string]any{
-		"ok":                             true,
-		"approval_cache_warming_enabled": *req.ApprovalCacheWarmingEnabled,
-		"updated_at":                     now,
-	})
+	if req.ApprovalCacheWarmingEnabled != nil {
+		encoded, err := json.Marshal(*req.ApprovalCacheWarmingEnabled)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to encode setting")
+			return
+		}
+		if err := s.store.Settings().Set(r.Context(), &store.Setting{
+			Key:       store.SettingKeyApprovalCacheWarmingEnabled,
+			ValueJSON: string(encoded),
+			UpdatedAt: now,
+		}); err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to persist approval_cache_warming_enabled")
+			return
+		}
+		resp["approval_cache_warming_enabled"] = *req.ApprovalCacheWarmingEnabled
+	}
+
+	if req.AgentServerURL != nil {
+		encoded, err := json.Marshal(normalizedAgentURL)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to encode agent_server_url")
+			return
+		}
+		if err := s.store.Settings().Set(r.Context(), &store.Setting{
+			Key:       store.SettingKeyAgentServerURL,
+			ValueJSON: string(encoded),
+			UpdatedAt: now,
+		}); err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to persist agent_server_url")
+			return
+		}
+		resp["agent_server_url"] = normalizedAgentURL
+	}
+
+	writeAPIJSON(w, http.StatusOK, resp)
+}
+
+// normalizeAgentServerURL validates and canonicalizes an optional Agent ingress
+// base URL. Empty/whitespace-only input returns "" (clears the saved default).
+// Non-empty values must be a strict http:// or https:// origin (scheme://host[:port])
+// with no path, query, fragment, userinfo, whitespace, or ASCII control characters.
+func normalizeAgentServerURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c <= 0x20 || c == 0x7f {
+			return "", fmt.Errorf("agent_server_url must not contain whitespace or control characters")
+		}
+	}
+
+	lower := strings.ToLower(trimmed)
+	var scheme string
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		scheme = "https"
+		rest = trimmed[len("https://"):]
+	case strings.HasPrefix(lower, "http://"):
+		scheme = "http"
+		rest = trimmed[len("http://"):]
+	default:
+		return "", fmt.Errorf("agent_server_url must start with https:// or http://")
+	}
+
+	// Trim trailing slashes only; any remaining slash indicates an unsupported path.
+	rest = strings.TrimRight(rest, "/")
+	if rest == "" {
+		return "", fmt.Errorf("agent_server_url must include a valid host")
+	}
+	if strings.ContainsAny(rest, "/?#@\\") {
+		return "", fmt.Errorf("agent_server_url must be a pure origin (scheme://host[:port]) without path, query, fragment, or credentials")
+	}
+
+	var host, portStr string
+	if strings.HasPrefix(rest, "[") {
+		closeIdx := strings.IndexByte(rest, ']')
+		if closeIdx <= 1 {
+			return "", fmt.Errorf("agent_server_url contains an invalid IPv6 host")
+		}
+		ipStr := rest[1:closeIdx]
+		parsedIP := net.ParseIP(ipStr)
+		if parsedIP == nil || !strings.Contains(ipStr, ":") {
+			return "", fmt.Errorf("agent_server_url contains an invalid IPv6 address")
+		}
+		host = "[" + strings.ToLower(ipStr) + "]"
+		after := rest[closeIdx+1:]
+		if after != "" {
+			if !strings.HasPrefix(after, ":") {
+				return "", fmt.Errorf("agent_server_url contains invalid characters after IPv6 host")
+			}
+			portStr = after[1:]
+			if portStr == "" {
+				return "", fmt.Errorf("agent_server_url port must not be empty")
+			}
+		}
+	} else {
+		colonCount := strings.Count(rest, ":")
+		if colonCount > 1 {
+			return "", fmt.Errorf("agent_server_url IPv6 literals must be wrapped in brackets")
+		}
+		if colonCount == 1 {
+			idx := strings.IndexByte(rest, ':')
+			host = rest[:idx]
+			portStr = rest[idx+1:]
+			if portStr == "" {
+				return "", fmt.Errorf("agent_server_url port must not be empty")
+			}
+		} else {
+			host = rest
+		}
+		host = strings.ToLower(host)
+		if !isValidAgentHost(host) {
+			return "", fmt.Errorf("agent_server_url contains an invalid hostname or IPv4 address")
+		}
+	}
+
+	if portStr != "" {
+		if !isAllASCII(portStr, func(c byte) bool { return c >= '0' && c <= '9' }) {
+			return "", fmt.Errorf("agent_server_url port must be a number between 1 and 65535")
+		}
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("agent_server_url port must be between 1 and 65535")
+		}
+		portStr = strconv.Itoa(p)
+		if (scheme == "https" && portStr == "443") || (scheme == "http" && portStr == "80") {
+			portStr = ""
+		}
+	}
+
+	if portStr != "" {
+		return scheme + "://" + host + ":" + portStr, nil
+	}
+	return scheme + "://" + host, nil
+}
+
+func isValidAgentHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+		return true
+	}
+	// Disallow leading/trailing dot or consecutive dots.
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isAllASCII(s string, pred func(byte) bool) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !pred(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func loadPersistedAgentServerURL(ctx context.Context, st store.Store) (string, error) {
+	if st == nil {
+		return "", nil
+	}
+	setting, err := st.Settings().Get(ctx, store.SettingKeyAgentServerURL)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	var raw string
+	if err := json.Unmarshal([]byte(setting.ValueJSON), &raw); err != nil {
+		return "", nil
+	}
+	normalized, err := normalizeAgentServerURL(raw)
+	if err != nil {
+		return "", nil
+	}
+	return normalized, nil
+}
+
+// deriveEnvDefaultAgentServerURL converts APIS_DEFAULT_SERVER_URL (ws/wss/http/https)
+// or APIS_DEFAULT_SERVER_ADDR (host:port) into a canonical http(s)://host[:port] origin.
+func deriveEnvDefaultAgentServerURL(defaultServerURL, defaultServerAddr string) string {
+	rawURL := strings.TrimSpace(defaultServerURL)
+	if rawURL != "" {
+		u, err := url.Parse(rawURL)
+		if err == nil && u.Host != "" {
+			var httpScheme string
+			switch strings.ToLower(u.Scheme) {
+			case "https", "wss":
+				httpScheme = "https"
+			case "http", "ws":
+				httpScheme = "http"
+			}
+			if httpScheme != "" {
+				if normalized, nerr := normalizeAgentServerURL(httpScheme + "://" + u.Host); nerr == nil {
+					return normalized
+				}
+			}
+		}
+	}
+
+	rawAddr := strings.TrimSpace(defaultServerAddr)
+	if rawAddr != "" {
+		if normalized, err := normalizeAgentServerURL("https://" + rawAddr); err == nil {
+			return normalized
+		}
+	}
+	return ""
+}
+
+// deriveOfflineEndpointsFromAgentOrigin derives the offline agent server.url (ws(s)://...)
+// and server.addr (host:port) from a canonical http(s)://host[:port] origin.
+func deriveOfflineEndpointsFromAgentOrigin(origin string) (serverURL, serverAddr string) {
+	normalized, err := normalizeAgentServerURL(origin)
+	if err != nil || normalized == "" {
+		return "", ""
+	}
+	u, err := url.Parse(normalized)
+	if err != nil || u.Host == "" {
+		return "", ""
+	}
+	var wsScheme, defaultPort string
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		wsScheme = "wss"
+		defaultPort = "443"
+	case "http":
+		wsScheme = "ws"
+		defaultPort = "80"
+	default:
+		return "", ""
+	}
+	serverURL = wsScheme + "://" + u.Host + "/api/v1/agent/ws"
+	if _, _, err := net.SplitHostPort(u.Host); err == nil {
+		serverAddr = u.Host
+	} else {
+		serverAddr = net.JoinHostPort(u.Hostname(), defaultPort)
+	}
+	return serverURL, serverAddr
 }
 
 func (s *Server) handlePutGlobalContext(w http.ResponseWriter, r *http.Request) {

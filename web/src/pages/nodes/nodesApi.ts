@@ -353,26 +353,14 @@ export function deriveDefaultServerEndpoints(): {
   };
 }
 
-export function buildOnlineInstallCommand(options: {
-  origin: string;
-  token: string;
-  arch: NodeArch;
-  tags: string[];
-}): string {
-  const baseOrigin = options.origin.replace(/\/+$/, "");
-  const args = [
-    `--server "${baseOrigin}"`,
-    `--token "${options.token}"`,
-    `--arch "${options.arch}"`,
-  ];
-  if (options.tags.length > 0) {
-    args.push(`--tags "${options.tags.join(",")}"`);
-  }
-  return `curl -fsSL "${baseOrigin}/install.sh" | sudo sh -s -- ${args.join(" ")}`;
-}
-
-export function buildSystemdSetupCommand(nodeName: string): string {
+export function buildSystemdSetupCommand(
+  nodeName: string,
+  options?: { allowInsecureTransport?: boolean }
+): string {
   const safeDesc = nodeName.replace(/[\r\n]/g, " ").trim() || "managed-node";
+  const execStart = options?.allowInsecureTransport
+    ? "/usr/local/bin/apis-agent -config /etc/apis-agent/config.yaml --allow-insecure-transport"
+    : "/usr/local/bin/apis-agent -config /etc/apis-agent/config.yaml";
   return `sudo tee /etc/systemd/system/apis-agent.service > /dev/null <<'EOF'
 [Unit]
 Description=APIS Managed Node Agent (${safeDesc})
@@ -381,7 +369,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/apis-agent -config /etc/apis-agent/config.yaml
+ExecStart=${execStart}
 Restart=always
 RestartSec=5
 LimitNOFILE=65536

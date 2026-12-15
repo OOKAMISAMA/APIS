@@ -386,6 +386,7 @@ export const WorkbenchPage: React.FC = () => {
 
         {/* Right Column: Collapsible Node Context Panel (300px desktop / Bottom Sheet mobile) */}
         <NodeContextPanel
+          sessionId={ctrl.activeSessionId}
           boundNodes={ctrl.boundNodes}
           desktopOpen={rightPanelOpen}
           onCloseDesktop={() => setRightPanelOpen(false)}
