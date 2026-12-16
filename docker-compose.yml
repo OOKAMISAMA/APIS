@@ -29,6 +29,11 @@ services:
       APIS_CLIENT_IP_HEADER: ${APIS_CLIENT_IP_HEADER:-}
       # Optional 302 fallback base URL when Agent binaries are not placed in ./data/downloads.
       APIS_AGENT_RELEASE_BASE_URL: ${APIS_AGENT_RELEASE_BASE_URL:-}
+      # Manual GitHub Releases sync controls (admin-triggered only; never auto-syncs in background).
+      APIS_DISABLE_ONLINE_RELEASE_SYNC: ${APIS_DISABLE_ONLINE_RELEASE_SYNC:-false}
+      APIS_GITHUB_REPO: ${APIS_GITHUB_REPO:-OOKAMISAMA/APIS}
+      APIS_GITHUB_TOKEN: ${APIS_GITHUB_TOKEN:-}
+      APIS_RELEASE_SIGNING_PUBLIC_KEY: ${APIS_RELEASE_SIGNING_PUBLIC_KEY:-}
       # Optional default Agent ingress URL / TCP addr when panel and agent domains differ.
       APIS_DEFAULT_SERVER_URL: ${APIS_DEFAULT_SERVER_URL:-}
       APIS_DEFAULT_SERVER_ADDR: ${APIS_DEFAULT_SERVER_ADDR:-}

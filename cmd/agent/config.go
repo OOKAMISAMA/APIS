@@ -6,6 +6,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/OOKAMISAMA/APIS/internal/agent/updater"
+	"github.com/OOKAMISAMA/APIS/internal/buildinfo"
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
 )
 
 // AgentTLSConfig configures TLS trust anchors and optional SPKI pinning.
@@ -13,6 +17,51 @@ type AgentTLSConfig struct {
 	CAFile           string
 	AppendSystemCA   bool
 	ServerSPKISHA256 []string
+}
+
+// AgentUpgradeConfig represents the local-only `upgrade:` section in config.yaml.
+type AgentUpgradeConfig struct {
+	Enabled                *bool
+	VerifyReleaseSignature string
+	ReleasePublicKey       string
+	AllowDowngrade         bool
+	StateDir               string
+}
+
+// EffectiveEnabled returns true unless upgrade.enabled was explicitly set to false.
+func (c AgentUpgradeConfig) EffectiveEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// Validate validates upgrade policy syntax and any custom Ed25519 release public key.
+func (c AgentUpgradeConfig) Validate() error {
+	mode := strings.ToLower(strings.TrimSpace(c.VerifyReleaseSignature))
+	switch mode {
+	case "", protocol.SelfUpdateVerifyStrict, protocol.SelfUpdateVerifyServerOnly:
+	default:
+		return fmt.Errorf("invalid upgrade.verify_release_signature %q (expected %q or %q)", c.VerifyReleaseSignature, protocol.SelfUpdateVerifyStrict, protocol.SelfUpdateVerifyServerOnly)
+	}
+	if pub := strings.TrimSpace(c.ReleasePublicKey); pub != "" {
+		if _, err := buildinfo.ParseReleasePublicKey(pub); err != nil {
+			return fmt.Errorf("invalid upgrade.release_public_key: %w", err)
+		}
+	}
+	return nil
+}
+
+// ToUpdaterPolicy converts local YAML config + CLI disable flag into updater.Policy.
+func (c AgentUpgradeConfig) ToUpdaterPolicy(disabledByCLI bool) updater.Policy {
+	return updater.Policy{
+		Enabled:                c.EffectiveEnabled(),
+		DisabledByCLI:          disabledByCLI,
+		VerifyReleaseSignature: c.VerifyReleaseSignature,
+		ReleasePublicKey:       c.ReleasePublicKey,
+		AllowDowngrade:         c.AllowDowngrade,
+		StateDir:               c.StateDir,
+	}
 }
 
 // AgentConfig represents /etc/apis-agent/config.yaml matching the template
@@ -37,10 +86,13 @@ type AgentConfig struct {
 		NodeID string
 		Addr   string
 	}
-	TLS   AgentTLSConfig
-	Agent struct {
+	TLS     AgentTLSConfig
+	Upgrade AgentUpgradeConfig
+	Agent   struct {
 		InternalIP string
-		Version    string
+		// Version is retained solely for backward-compatible YAML parsing of legacy
+		// config files. Runtime reporting always uses the compiled buildinfo version.
+		Version string
 	}
 }
 
@@ -237,6 +289,27 @@ func parseAgentConfigYAML(content string) (*AgentConfig, error) {
 				cfg.Agent.InternalIP = val
 			case "version":
 				cfg.Agent.Version = val
+			}
+		case "upgrade":
+			switch key {
+			case "enabled":
+				b, berr := strconv.ParseBool(val)
+				if berr != nil {
+					return nil, fmt.Errorf("line %d (upgrade.enabled): invalid bool %q", lineNum, val)
+				}
+				cfg.Upgrade.Enabled = &b
+			case "verify_release_signature":
+				cfg.Upgrade.VerifyReleaseSignature = val
+			case "release_public_key":
+				cfg.Upgrade.ReleasePublicKey = val
+			case "allow_downgrade":
+				b, berr := strconv.ParseBool(val)
+				if berr != nil {
+					return nil, fmt.Errorf("line %d (upgrade.allow_downgrade): invalid bool %q", lineNum, val)
+				}
+				cfg.Upgrade.AllowDowngrade = b
+			case "state_dir":
+				cfg.Upgrade.StateDir = val
 			}
 		}
 	}

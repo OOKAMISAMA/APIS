@@ -744,3 +744,85 @@ export function buildOfflineBinaryInstallCommand(options: {
   );
   return lines.join("\n");
 }
+
+export interface ManualUpgradeOptions {
+  serverUrl: string;
+  arch?: InstallArchOption;
+  downloadBase?: string;
+  caFile?: string;
+  signingPubkey?: string;
+  allowHttp?: boolean;
+  skipSigVerify?: boolean;
+  skipSystemd?: boolean;
+}
+
+/**
+ * Builds the in-place manual upgrade command (`install-agent.sh --upgrade-only`)
+ * synced with the resolved `agent_server_url` (no `--token` required; preserves
+ * `/etc/apis-agent/config.yaml` and systemd unit hardening).
+ */
+export function buildManualUpgradeCommand(
+  options: ManualUpgradeOptions
+):
+  | { ok: true; command: string }
+  | { ok: false; error: string; fieldErrors: InstallValidationFieldErrors } {
+  const validated = validateOnlineInstallOptions(
+    {
+      serverUrl: options.serverUrl,
+      token: "",
+      arch: options.arch,
+      downloadBase: options.downloadBase,
+      caFile: options.caFile,
+      signingPubkey: options.signingPubkey,
+      allowHttp: options.allowHttp,
+      skipSigVerify: options.skipSigVerify,
+      skipSystemd: options.skipSystemd,
+    },
+    { requireToken: false }
+  );
+  if (!validated.ok) {
+    return validated;
+  }
+
+  const { plan } = validated;
+  const scriptUrl = `${plan.serverUrl}/install.sh`;
+
+  const curlParts = ["curl", "-fsSL"];
+  if (plan.caFile) {
+    curlParts.push("--cacert", posixShellQuote(plan.caFile));
+  }
+  curlParts.push(posixShellQuote(scriptUrl));
+
+  const scriptArgs: string[] = [
+    "--upgrade-only",
+    "--server",
+    posixShellQuote(plan.serverUrl),
+  ];
+
+  if (plan.arch !== "auto") {
+    scriptArgs.push("--arch", posixShellQuote(plan.arch));
+  }
+  if (plan.downloadBase) {
+    scriptArgs.push("--download-base", posixShellQuote(plan.downloadBase));
+  }
+  if (plan.caFile) {
+    scriptArgs.push("--ca-file", posixShellQuote(plan.caFile));
+  }
+  if (!plan.skipSigVerify && plan.signingPubkey) {
+    scriptArgs.push("--signing-pubkey", posixShellQuote(plan.signingPubkey));
+  }
+  if (plan.allowHttp) {
+    scriptArgs.push("--allow-http");
+  }
+  if (plan.skipSigVerify) {
+    scriptArgs.push("--skip-sig-verify");
+  }
+  if (plan.skipSystemd) {
+    scriptArgs.push("--skip-systemd");
+  }
+
+  return {
+    ok: true,
+    command: `${curlParts.join(" ")} | sudo sh -s -- ${scriptArgs.join(" ")}`,
+  };
+}

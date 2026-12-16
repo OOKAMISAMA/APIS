@@ -1,8 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
+  ChevronRight,
   LogOut,
   Menu,
+  Package,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
@@ -11,8 +13,10 @@ import {
 } from "lucide-react";
 import { ThemeModeSelector } from "@/components/ThemeModeSelector";
 import { Button } from "@/components/ui/button";
+import { api, type ServerBuildInfoDTO } from "@/lib/api";
 import { SSE_STATUS_META } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
+import { formatVersionDisplay } from "@/pages/nodes/versionCompare";
 import { useAuthStore, useSSEStore, useUIStore } from "@/stores";
 import {
   getNavModuleByPath,
@@ -269,6 +273,29 @@ export function AppShell() {
 
   const currentModule = getNavModuleByPath(location.pathname);
   const sseMeta = SSE_STATUS_META[sseStatus];
+  const [serverBuild, setServerBuild] = useState<ServerBuildInfoDTO | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api.system
+      .getVersion(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted && res?.server) {
+          setServerBuild(res.server);
+        }
+      })
+      .catch(() => {
+        // Non-blocking: sidebar capsule stays hidden if version metadata is temporarily unavailable.
+      });
+    return () => controller.abort();
+  }, []);
+
+  const versionDisplay = serverBuild
+    ? formatVersionDisplay(serverBuild.version)
+    : null;
+  const versionTooltip = serverBuild
+    ? `APIS ${versionDisplay} (${serverBuild.git_commit || "unknown"}) · 点击查看系统与版本`
+    : "查看系统与版本";
   const hasAnyAlert =
     pendingApprovalsCount > 0 ||
     offlineNodesCount > 0 ||
@@ -396,6 +423,37 @@ export function AppShell() {
             collapsed={sidebarCollapsed}
             onReconnect={handleReconnect}
           />
+
+          {versionDisplay && (
+            <button
+              type="button"
+              onClick={() => navigate("/settings?tab=system")}
+              data-testid="sidebar-version-pill"
+              title={versionTooltip}
+              aria-label={versionTooltip}
+              className={cn(
+                "flex w-full items-center rounded-md border border-border/70 bg-muted/40 text-xs text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                sidebarCollapsed
+                  ? "justify-center px-0 py-1.5"
+                  : "justify-between gap-2 px-2.5 py-1.5"
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <Package className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                {!sidebarCollapsed && (
+                  <span className="truncate font-mono text-[11px] font-medium">
+                    APIS {versionDisplay}
+                  </span>
+                )}
+              </span>
+              {!sidebarCollapsed && (
+                <ChevronRight
+                  className="h-3.5 w-3.5 shrink-0 opacity-60"
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+          )}
 
           <div
             className={cn(
@@ -573,6 +631,29 @@ export function AppShell() {
 
               <div className="space-y-2.5 border-t border-border p-3">
                 <SSEStatusPill onReconnect={handleReconnect} />
+
+                {versionDisplay && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closeMobileDrawer();
+                      navigate("/settings?tab=system");
+                    }}
+                    data-testid="mobile-drawer-version-pill"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/40 px-3 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Package className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span className="truncate font-mono font-medium">
+                        APIS {versionDisplay}
+                      </span>
+                    </span>
+                    <ChevronRight
+                      className="h-4 w-4 shrink-0 opacity-60"
+                      aria-hidden="true"
+                    />
+                  </button>
+                )}
 
                 <div className="flex items-center gap-2">
                   <ThemeModeSelector

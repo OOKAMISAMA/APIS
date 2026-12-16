@@ -35,23 +35,65 @@ COPY scripts/ ./scripts/
 COPY web/embed_dist.go web/embed_stub.go ./web/
 COPY --from=web-builder /src/web/dist ./web/dist
 
-ARG VERSION=1.0.0
+ARG VERSION=dev
+ARG GIT_COMMIT=unknown
+ARG BUILD_TIME=""
 ARG INCLUDE_AGENTS=false
+ARG PREBUILT_DOWNLOADS_DIR=""
 ARG TARGETOS
 ARG TARGETARCH
 
 RUN mkdir -p /out/downloads /out/data && \
+    CLEAN_VERSION="${VERSION#v}" && \
+    BUILDINFO_PKG="github.com/OOKAMISAMA/APIS/internal/buildinfo" && \
+    BUILD_LDFLAGS="-s -w -X ${BUILDINFO_PKG}.Version=${CLEAN_VERSION} -X ${BUILDINFO_PKG}.GitCommit=${GIT_COMMIT} -X ${BUILDINFO_PKG}.BuildTime=${BUILD_TIME}" && \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
-      go build -trimpath -tags embed_web -ldflags="-s -w" \
-      -o /out/apis-server ./cmd/server && \
-    if [ "${INCLUDE_AGENTS}" = "true" ]; then \
+      go build -trimpath -tags embed_web -ldflags="${BUILD_LDFLAGS}" \
+      -o /out/apis-server ./cmd/server
+
+RUN --mount=type=bind,source=.,target=/buildctx,readonly \
+    set -eu; \
+    if [ -n "${PREBUILT_DOWNLOADS_DIR}" ]; then \
+      case "${PREBUILT_DOWNLOADS_DIR}" in \
+        /*|*..*) echo "ERROR: PREBUILT_DOWNLOADS_DIR must be a safe relative path" >&2; exit 1 ;; \
+      esac; \
+      SRC_DIR="/buildctx/${PREBUILT_DOWNLOADS_DIR}"; \
+      if [ ! -d "${SRC_DIR}" ]; then \
+        echo "ERROR: PREBUILT_DOWNLOADS_DIR (${PREBUILT_DOWNLOADS_DIR}) not found in build context" >&2; \
+        exit 1; \
+      fi; \
+      for f in apis-agent-linux-amd64 apis-agent-linux-arm64 agent-manifest.json SHA256SUMS SHA256SUMS.sig; do \
+        if [ ! -f "${SRC_DIR}/${f}" ]; then \
+          echo "ERROR: required signed release asset missing: ${SRC_DIR}/${f}" >&2; \
+          exit 1; \
+        fi; \
+        cp "${SRC_DIR}/${f}" "/out/downloads/${f}"; \
+      done; \
+      if [ -f "${SRC_DIR}/install-agent.sh" ]; then \
+        cp "${SRC_DIR}/install-agent.sh" "/out/downloads/install-agent.sh"; \
+        chmod 0755 "/out/downloads/install-agent.sh"; \
+      fi; \
+      chmod 0755 /out/downloads/apis-agent-linux-amd64 /out/downloads/apis-agent-linux-arm64; \
+      (cd /out/downloads && sha256sum -c SHA256SUMS); \
+    elif [ "${INCLUDE_AGENTS}" = "true" ]; then \
+      CLEAN_VERSION="${VERSION#v}"; \
+      BUILDINFO_PKG="github.com/OOKAMISAMA/APIS/internal/buildinfo"; \
+      BUILD_LDFLAGS="-s -w -X ${BUILDINFO_PKG}.Version=${CLEAN_VERSION} -X ${BUILDINFO_PKG}.GitCommit=${GIT_COMMIT} -X ${BUILDINFO_PKG}.BuildTime=${BUILD_TIME}"; \
       CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-        go build -trimpath -ldflags="-s -w -X main.defaultAgentVersion=${VERSION}" \
-        -o /out/downloads/apis-agent-linux-amd64 ./cmd/agent && \
+        go build -trimpath -ldflags="${BUILD_LDFLAGS}" \
+        -o /out/downloads/apis-agent-linux-amd64 ./cmd/agent; \
       CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-        go build -trimpath -ldflags="-s -w -X main.defaultAgentVersion=${VERSION}" \
-        -o /out/downloads/apis-agent-linux-arm64 ./cmd/agent && \
-      (cd /out/downloads && sha256sum apis-agent-linux-amd64 apis-agent-linux-arm64 > SHA256SUMS); \
+        go build -trimpath -ldflags="${BUILD_LDFLAGS}" \
+        -o /out/downloads/apis-agent-linux-arm64 ./cmd/agent; \
+      (cd /out/downloads && \
+        AMD64_SHA=$(sha256sum apis-agent-linux-amd64 | awk '{print $1}') && \
+        ARM64_SHA=$(sha256sum apis-agent-linux-arm64 | awk '{print $1}') && \
+        AMD64_SIZE=$(wc -c < apis-agent-linux-amd64 | tr -d '[:space:]') && \
+        ARM64_SIZE=$(wc -c < apis-agent-linux-arm64 | tr -d '[:space:]') && \
+        printf '{\n  "schema_version": 1,\n  "version": "%s",\n  "git_commit": "%s",\n  "build_time": "%s",\n  "assets": [\n    {\n      "os": "linux",\n      "arch": "amd64",\n      "filename": "apis-agent-linux-amd64",\n      "size_bytes": %s,\n      "sha256": "%s"\n    },\n    {\n      "os": "linux",\n      "arch": "arm64",\n      "filename": "apis-agent-linux-arm64",\n      "size_bytes": %s,\n      "sha256": "%s"\n    }\n  ]\n}\n' \
+          "${CLEAN_VERSION}" "${GIT_COMMIT}" "${BUILD_TIME}" "${AMD64_SIZE}" "${AMD64_SHA}" "${ARM64_SIZE}" "${ARM64_SHA}" > agent-manifest.json && \
+        sha256sum apis-agent-linux-amd64 apis-agent-linux-arm64 agent-manifest.json > SHA256SUMS && \
+        sha256sum -c SHA256SUMS); \
     fi
 
 # ==============================================================================

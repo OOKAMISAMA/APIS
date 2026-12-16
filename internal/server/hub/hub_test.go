@@ -962,3 +962,121 @@ func TestHub_50ConcurrentVirtualAgents_DispatchAndRelayLost(t *testing.T) {
 		t.Fatalf("expected ErrNodeOffline for CancelCommand on offline relay, got %v", err)
 	}
 }
+
+func TestHub_PersistsAgentVersionArchAndCapabilities_WSSAndLongPoll(t *testing.T) {
+	st := openTestStore(t)
+	seedNode(t, st, "node-wss-meta", "sec-wss-meta", protocol.ConnectModeDirect, "", "")
+	seedNode(t, st, "node-lp-meta", "sec-lp-meta", protocol.ConnectModeDirect, "", "")
+
+	_, ts := startTestHubServer(t, st, hub.Config{
+		HeartbeatInterval: time.Second,
+		OfflineTimeout:    5 * time.Second,
+		LongPollTimeout:   200 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. WSS authentication persists version, commit, os, arch, capabilities, self_update.
+	conn, ack := dialAndAuthWS(t, ctx, wsURL(ts), "node-wss-meta", "sec-wss-meta", protocol.AgentMeta{
+		AgentVersion: "v1.4.0",
+		GitCommit:    "abc1234",
+		OS:           "Linux",
+		OSInfo:       "Debian GNU/Linux 12",
+		Arch:         "AMD64",
+		InternalIP:   "10.0.0.10",
+		ConnectMode:  protocol.ConnectModeDirect,
+		Capabilities: []string{protocol.CapSelfUpdateV1, protocol.CapSelfUpdateV1},
+		SelfUpdate: &protocol.SelfUpdateCapability{
+			Supported:        true,
+			RuntimeMode:      "systemd",
+			VerifyReleaseSig: protocol.SelfUpdateVerifyStrict,
+		},
+	})
+	if !ack.OK {
+		t.Fatalf("WSS auth failed: %+v", ack)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "done")
+
+	gotWSS, err := st.Nodes().GetByID(ctx, "node-wss-meta")
+	if err != nil {
+		t.Fatalf("GetByID(node-wss-meta): %v", err)
+	}
+	if gotWSS.AgentVersion != "1.4.0" || gotWSS.AgentCommit != "abc1234" || gotWSS.OSName != "linux" || gotWSS.Arch != "amd64" {
+		t.Fatalf("WSS metadata not persisted properly: %+v", gotWSS)
+	}
+	if gotWSS.CapabilitiesJSON != `["self_update_v1"]` {
+		t.Fatalf("WSS CapabilitiesJSON = %q, want [\"self_update_v1\"]", gotWSS.CapabilitiesJSON)
+	}
+	if !strings.Contains(gotWSS.SelfUpdateJSON, `"supported":true`) || !strings.Contains(gotWSS.SelfUpdateJSON, `"verify_release_sig":"strict"`) {
+		t.Fatalf("WSS SelfUpdateJSON = %q", gotWSS.SelfUpdateJSON)
+	}
+
+	// 2. LongPoll authentication persists the exact same fields.
+	lpMeta := protocol.AgentMeta{
+		AgentVersion: "1.4.0-rc.1",
+		GitCommit:    "beef999",
+		OS:           "linux",
+		OSInfo:       "Ubuntu 24.04",
+		Arch:         "arm64",
+		InternalIP:   "10.0.0.11",
+		ConnectMode:  protocol.ConnectModeDirect,
+		Capabilities: []string{protocol.CapSelfUpdateV1},
+		SelfUpdate: &protocol.SelfUpdateCapability{
+			Supported:        false,
+			Reason:           "binary_dir_not_writable",
+			RuntimeMode:      "systemd",
+			VerifyReleaseSig: protocol.SelfUpdateVerifyServerOnly,
+		},
+	}
+	authEnv, err := protocol.NewEnvelope("lp-auth-meta", protocol.TypeAuthReq, time.Now().UnixMilli(), protocol.AuthReqPayload{
+		NodeID:    "node-lp-meta",
+		AgentMeta: &lpMeta,
+	})
+	if err != nil {
+		t.Fatalf("new lp auth env: %v", err)
+	}
+	body, err := protocol.MarshalEnvelope(authEnv)
+	if err != nil {
+		t.Fatalf("marshal lp auth env: %v", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/agent/report", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("new lp request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	tsStr := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	nonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		t.Fatalf("GenerateNonceHex: %v", err)
+	}
+	key, err := protocol.DeriveAuthKey("sec-lp-meta")
+	if err != nil {
+		t.Fatalf("DeriveAuthKey: %v", err)
+	}
+	sig := protocol.ComputeHTTPRequestSignature(key, http.MethodPost, "/api/v1/agent/report", "node-lp-meta", tsStr, nonce, body)
+	req.Header.Set(hub.HeaderNodeID, "node-lp-meta")
+	req.Header.Set(hub.HeaderTimestamp, tsStr)
+	req.Header.Set(hub.HeaderNonce, nonce)
+	req.Header.Set(hub.HeaderSignature, sig)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/v1/agent/report: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("LongPoll auth status = %d, want 200", resp.StatusCode)
+	}
+
+	gotLP, err := st.Nodes().GetByID(ctx, "node-lp-meta")
+	if err != nil {
+		t.Fatalf("GetByID(node-lp-meta): %v", err)
+	}
+	if gotLP.AgentVersion != "1.4.0-rc.1" || gotLP.AgentCommit != "beef999" || gotLP.OSName != "linux" || gotLP.Arch != "arm64" {
+		t.Fatalf("LongPoll metadata not persisted properly: %+v", gotLP)
+	}
+	if !strings.Contains(gotLP.SelfUpdateJSON, `"reason":"binary_dir_not_writable"`) {
+		t.Fatalf("LongPoll SelfUpdateJSON = %q", gotLP.SelfUpdateJSON)
+	}
+}

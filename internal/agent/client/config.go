@@ -60,6 +60,10 @@ var (
 	ErrExecSignatureInvalid       = errors.New("agent client: command Ed25519 signature verification failed")
 	ErrExecTimestampExpired       = errors.New("agent client: command issued_at outside allowed window")
 	ErrExecReplayDetected         = errors.New("agent client: command (task_id, nonce) replay detected")
+	ErrUpgradeSignatureInvalid    = errors.New("agent client: upgrade Ed25519 signature verification failed")
+	ErrUpgradeTimestampExpired    = errors.New("agent client: upgrade timestamp outside allowed window or expired")
+	ErrUpgradeReplayDetected      = errors.New("agent client: upgrade (upgrade_id, nonce) replay detected")
+	ErrInvalidDownloadPath        = errors.New("agent client: invalid relative download path")
 	ErrRevocationSignatureInvalid = errors.New("agent client: revocation Ed25519 signature verification failed")
 )
 
@@ -88,14 +92,18 @@ type Config struct {
 	NodeSecret       string
 	ServerPublicKeys []string
 
-	// Agent metadata sent in AUTH_REQ.
+	// Agent metadata sent in AUTH_HELLO (WSS) and AUTH_REQ (LongPoll).
 	AgentVersion    string
+	GitCommit       string
+	OS              string
 	OSInfo          string
 	Arch            string
 	InternalIP      string
 	ConnectMode     protocol.ConnectMode
 	ViaRelayNodeID  string
 	RelayListenAddr string
+	Capabilities    []string
+	SelfUpdate      *protocol.SelfUpdateCapability
 
 	// Optional outbound proxy URL (http://, https://, socks5://, socks5h://).
 	ProxyURL string
@@ -132,13 +140,16 @@ type Config struct {
 	// JitterRand optionally supplies a random float64 in [0.0, 1.0) for deterministic tests.
 	JitterRand func() float64
 
-	// Callbacks for inbound commands, telemetry, and lifecycle observation.
-	OnExecReq            func(ctx context.Context, req protocol.ExecReqPayload)
-	OnExecCancel         func(ctx context.Context, cancel protocol.ExecCancelPayload)
-	MetricsProvider      func(ctx context.Context) Metrics
-	RunningTasksProvider func(ctx context.Context) []string
-	OnModeChange         func(mode TransportMode)
-	OnAuthSuccess        func(ack protocol.AuthAckPayload)
+	// Callbacks for inbound commands, upgrades, telemetry, and lifecycle observation.
+	OnExecReq              func(ctx context.Context, req protocol.ExecReqPayload)
+	OnExecCancel           func(ctx context.Context, cancel protocol.ExecCancelPayload)
+	OnUpgradeReq           func(ctx context.Context, req protocol.UpgradeReqPayload)
+	OnUpgradeCancel        func(ctx context.Context, cancel protocol.UpgradeCancelPayload)
+	RollbackNoticeProvider func() (upgradeID, reason string)
+	MetricsProvider        func(ctx context.Context) Metrics
+	RunningTasksProvider   func(ctx context.Context) []string
+	OnModeChange           func(mode TransportMode)
+	OnAuthSuccess          func(ack protocol.AuthAckPayload)
 
 	// Optional logger and clock hooks.
 	Logger *slog.Logger

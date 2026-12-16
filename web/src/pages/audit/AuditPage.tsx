@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   ChevronLeft,
   ChevronRight,
@@ -7,11 +8,13 @@ import {
   Filter,
   GitCompareArrows,
   Loader2,
+  Package,
   RefreshCw,
   RotateCcw,
   Search,
   Server,
   ShieldAlert,
+  Terminal,
   Timer,
   XCircle,
 } from "lucide-react";
@@ -31,6 +34,7 @@ import {
 } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { ExecutionSnapshotDrawer } from "./ExecutionSnapshotDrawer";
+import { UpgradeAuditTab } from "./UpgradeAuditTab";
 import {
   buildAuditListCommandPreview,
   EXIT_STATUS_OPTIONS,
@@ -51,7 +55,23 @@ import {
 const PAGE_SIZE = 20;
 const CLIENT_FILTER_FETCH_LIMIT = 200;
 
+type AuditTabKey = "commands" | "upgrades";
+
 export function AuditPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab: AuditTabKey =
+    searchParams.get("tab") === "upgrades" ? "upgrades" : "commands";
+
+  const handleSelectTab = (tab: AuditTabKey) => {
+    const next = new URLSearchParams(searchParams);
+    if (tab === "upgrades") {
+      next.set("tab", "upgrades");
+    } else {
+      next.delete("tab");
+    }
+    setSearchParams(next, { replace: true });
+  };
+
   // Filter state
   const [timePreset, setTimePreset] = useState<TimeRangePreset>("all");
   const [customFrom, setCustomFrom] = useState("");
@@ -120,8 +140,9 @@ export function AuditPage() {
   const needsClientExitFilter =
     exitStatus === "success" || exitStatus === "failed";
 
-  // Fetch audit list whenever filters / pagination change
+  // Fetch command audit list whenever filters / pagination change (only when commands tab is active)
   useEffect(() => {
+    if (activeTab !== "commands") return undefined;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
@@ -198,6 +219,7 @@ export function AuditPage() {
     page,
     needsClientExitFilter,
     refreshTick,
+    activeTab,
   ]);
 
   const handleResetFilters = useCallback(() => {
@@ -234,12 +256,14 @@ export function AuditPage() {
             审计日志
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            全量追踪节点命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果
+            {activeTab === "upgrades"
+              ? "全量追踪 Agent 远程升级任务、阶段时间轴、离线验签摘要与回滚诊断"
+              : "全量追踪节点命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果"}
           </p>
         </div>
 
         <div className="flex items-center gap-2">
-          {hasActiveFilters && (
+          {activeTab === "commands" && hasActiveFilters && (
             <Button
               type="button"
               variant="outline"
@@ -257,17 +281,69 @@ export function AuditPage() {
             variant="outline"
             size="sm"
             onClick={() => setRefreshTick((t) => t + 1)}
-            disabled={loading}
+            disabled={activeTab === "commands" && loading}
             data-testid="audit-refresh"
             className="min-h-[44px] gap-1.5 md:min-h-[36px]"
           >
             <RefreshCw
-              className={cn("h-3.5 w-3.5", loading && "animate-spin")}
+              className={cn(
+                "h-3.5 w-3.5",
+                activeTab === "commands" && loading && "animate-spin"
+              )}
             />
             <span>刷新</span>
           </Button>
         </div>
       </header>
+
+      {/* Segmented Tab Switcher (Command Execution Audit | Agent Upgrade Audit) */}
+      <div
+        role="tablist"
+        aria-label="审计日志分类切换"
+        className="inline-flex w-full rounded-xl border border-border bg-muted/40 p-1 sm:w-auto sm:self-start"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "commands"}
+          data-testid="audit-tab-commands"
+          onClick={() => handleSelectTab("commands")}
+          className={cn(
+            "inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg px-4 text-xs font-medium transition-colors sm:flex-none md:min-h-[36px]",
+            activeTab === "commands"
+              ? "bg-card text-foreground shadow-sm"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <Terminal className="h-3.5 w-3.5 shrink-0" />
+          <span>命令执行审计</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "upgrades"}
+          data-testid="audit-tab-upgrades"
+          onClick={() => handleSelectTab("upgrades")}
+          className={cn(
+            "inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg px-4 text-xs font-medium transition-colors sm:flex-none md:min-h-[36px]",
+            activeTab === "upgrades"
+              ? "bg-card text-foreground shadow-sm"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <Package className="h-3.5 w-3.5 shrink-0" />
+          <span>Agent 升级审计</span>
+        </button>
+      </div>
+
+      {activeTab === "upgrades" ? (
+        <UpgradeAuditTab
+          nodes={nodes}
+          nodesMap={nodesMap}
+          refreshToken={refreshTick}
+        />
+      ) : (
+        <>
 
       {/* Multi-Dimensional Filter Bar */}
       <section
@@ -855,6 +931,8 @@ export function AuditPage() {
         nodesMap={nodesMap}
         onClose={() => setSelectedItem(null)}
       />
+        </>
+      )}
     </div>
   );
 }

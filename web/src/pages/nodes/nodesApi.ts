@@ -7,7 +7,11 @@ import {
   type NodeStatus,
 } from "@/lib/api";
 import type { NodeAvailability } from "@/lib/semantics";
-import type { RealtimeNodeState } from "@/stores/sseStore";
+import type {
+  RealtimeNodeState,
+  RealtimeNodeUpgradeState,
+} from "@/stores/sseStore";
+import { isUpgradeStatusActive } from "@/stores/sseUpgradeReducer";
 
 // ============================================================================
 // Extended Node & Registration Types (aligned with internal/server/api/*.go)
@@ -198,19 +202,65 @@ export function isRelayNode(node: ExtendedNodeDTO): boolean {
 
 export function mergeNodeWithSSE(
   node: ExtendedNodeDTO,
-  sseState?: RealtimeNodeState
+  sseState?: RealtimeNodeState,
+  sseUpgrade?: RealtimeNodeUpgradeState
 ): ExtendedNodeDTO {
-  if (!sseState) return node;
-  return {
-    ...node,
-    status: sseState.status ?? node.status,
-    via_relay_node_id:
-      sseState.viaRelayNodeId !== undefined
-        ? sseState.viaRelayNodeId
-        : node.via_relay_node_id,
-    metrics: sseState.metrics ?? node.metrics,
-    last_heartbeat_at: sseState.lastHeartbeatAt ?? node.last_heartbeat_at,
-  };
+  let merged = node;
+  if (sseState) {
+    merged = {
+      ...merged,
+      status: sseState.status ?? merged.status,
+      via_relay_node_id:
+        sseState.viaRelayNodeId !== undefined
+          ? sseState.viaRelayNodeId
+          : merged.via_relay_node_id,
+      metrics: sseState.metrics ?? merged.metrics,
+      last_heartbeat_at: sseState.lastHeartbeatAt ?? merged.last_heartbeat_at,
+      agent_version: sseState.agentVersion ?? merged.agent_version,
+      agent_commit:
+        sseState.agentCommit !== undefined
+          ? sseState.agentCommit
+          : merged.agent_commit,
+      os_name: sseState.osName ?? merged.os_name,
+      arch: sseState.arch ?? merged.arch,
+      capabilities: sseState.capabilities ?? merged.capabilities,
+      self_update:
+        sseState.selfUpdate !== undefined
+          ? sseState.selfUpdate
+          : merged.self_update,
+    };
+  }
+  if (sseUpgrade) {
+    if (isUpgradeStatusActive(sseUpgrade.status)) {
+      merged = {
+        ...merged,
+        active_upgrade: {
+          upgrade_id: sseUpgrade.upgradeId,
+          batch_id: sseUpgrade.batchId,
+          from_version: sseUpgrade.fromVersion,
+          target_version: sseUpgrade.targetVersion,
+          status: sseUpgrade.status,
+          progress_pct: sseUpgrade.progressPct,
+          error_code: sseUpgrade.errorCode,
+          error_message: sseUpgrade.errorMessage,
+          created_at: sseUpgrade.updatedAt,
+        },
+      };
+    } else if (
+      !merged.active_upgrade ||
+      merged.active_upgrade.upgrade_id === sseUpgrade.upgradeId
+    ) {
+      merged = {
+        ...merged,
+        active_upgrade: null,
+        agent_version:
+          sseUpgrade.status === "succeeded" && sseUpgrade.targetVersion
+            ? sseUpgrade.targetVersion
+            : merged.agent_version,
+      };
+    }
+  }
+  return merged;
 }
 
 export function getDisplayAvailability(

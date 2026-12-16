@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/agent/client"
+	"github.com/OOKAMISAMA/APIS/internal/buildinfo"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/coder/websocket"
 )
@@ -356,5 +358,176 @@ func TestRunWithContext_DefaultBlocksEnvOverrideAndImplicitProxy(t *testing.T) {
 	logs := logBuf.String()
 	if !strings.Contains(logs, "sensitive_env_override_ignored") || !strings.Contains(logs, "APIS_SERVER_URL") {
 		t.Fatalf("expected ignored env override WARN log, got:\n%s", logs)
+	}
+}
+
+func TestCheckAgentConfig_ValidatesWithoutNetworkOrListening(t *testing.T) {
+	t.Run("valid config passes", func(t *testing.T) {
+		cfgPath := writeTempAgentConfig(t, "wss://apis.example.com/api/v1/agent/ws")
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		if err := checkAgentConfig(logger, agentRunOptions{
+			ConfigPath:         cfgPath,
+			ConfigFlagExplicit: true,
+		}); err != nil {
+			t.Fatalf("checkAgentConfig(valid) failed: %v", err)
+		}
+	})
+
+	t.Run("invalid relay listen addr (0.0.0.0) fails without binding", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		content := "server:\n" +
+			"  addr: \"apis.example.com:443\"\n" +
+			"  url: \"wss://apis.example.com/api/v1/agent/ws\"\n" +
+			"auth:\n" +
+			"  node_id: \"node_check_relay\"\n" +
+			"  node_secret: \"sec_check\"\n" +
+			"  server_public_key:\n" +
+			"    - \"" + testEd25519PubKeyB64(t) + "\"\n" +
+			"relay:\n" +
+			"  enabled: true\n" +
+			"  listen_addr: \"0.0.0.0:9443\"\n"
+		if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		if err := checkAgentConfig(nil, agentRunOptions{
+			ConfigPath:         cfgPath,
+			ConfigFlagExplicit: true,
+		}); err == nil {
+			t.Fatal("expected checkAgentConfig to reject 0.0.0.0 relay listen_addr")
+		}
+	})
+
+	t.Run("invalid SPKI pin fails", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		content := "server:\n" +
+			"  addr: \"apis.example.com:443\"\n" +
+			"  url: \"wss://apis.example.com/api/v1/agent/ws\"\n" +
+			"auth:\n" +
+			"  node_id: \"node_check_spki\"\n" +
+			"  node_secret: \"sec_check\"\n" +
+			"  server_public_key:\n" +
+			"    - \"" + testEd25519PubKeyB64(t) + "\"\n" +
+			"tls:\n" +
+			"  server_spki_sha256: [\"sha256/not-valid\"]\n"
+		if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		if err := checkAgentConfig(nil, agentRunOptions{
+			ConfigPath:         cfgPath,
+			ConfigFlagExplicit: true,
+		}); err == nil {
+			t.Fatal("expected checkAgentConfig to reject invalid SPKI pin")
+		}
+	})
+}
+
+func TestDeprecatedAgentVersionConfig_LogsWarnAndReportsCompiledVersion(t *testing.T) {
+	origBuildVer := buildinfo.Version
+	origDefaultVer := defaultAgentVersion
+	t.Cleanup(func() {
+		buildinfo.Version = origBuildVer
+		defaultAgentVersion = origDefaultVer
+	})
+	buildinfo.Version = "1.9.0-test"
+	defaultAgentVersion = ""
+
+	ca := generateTestCA(t, "APIS-Version-CA")
+	leaf := generateTestServerLeaf(t, "127.0.0.1", nil, []net.IP{net.ParseIP("127.0.0.1")}, ca)
+	caPath := writeTempPEM(t, "ver-ca.crt", ca.pemData)
+
+	var (
+		mu             sync.Mutex
+		reportedMeta   protocol.AgentMeta
+		receivedHello  atomic.Bool
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wssSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		_, data, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		env, err := protocol.UnmarshalEnvelope(data)
+		if err != nil || env.Type != protocol.TypeAuthHello {
+			return
+		}
+		var hello protocol.AuthHelloPayload
+		if err := env.DecodePayload(&hello); err != nil {
+			return
+		}
+		mu.Lock()
+		reportedMeta = hello.AgentMeta
+		mu.Unlock()
+		receivedHello.Store(true)
+		cancel()
+	}))
+	wssSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{leaf.der}, PrivateKey: leaf.key}},
+	}
+	wssSrv.StartTLS()
+	defer wssSrv.Close()
+
+	wssURL := "wss" + strings.TrimPrefix(wssSrv.URL, "https") + "/api/v1/agent/ws"
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := "server:\n" +
+		"  addr: \"" + wssSrv.Listener.Addr().String() + "\"\n" +
+		"  url: \"" + wssURL + "\"\n" +
+		"auth:\n" +
+		"  node_id: \"node_ver_test\"\n" +
+		"  node_secret: \"sec_ver_test\"\n" +
+		"  server_public_key:\n" +
+		"    - \"" + testEd25519PubKeyB64(t) + "\"\n" +
+		"tls:\n" +
+		"  ca_file: \"" + filepath.ToSlash(caPath) + "\"\n" +
+		"agent:\n" +
+		"  version: \"9.9.9-spoofed\"\n"
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var logBuf safeLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	if err := runWithContext(ctx, logger, agentRunOptions{
+		ConfigPath:         cfgPath,
+		ConfigFlagExplicit: true,
+	}); err != nil {
+		t.Fatalf("runWithContext failed: %v", err)
+	}
+
+	if !receivedHello.Load() {
+		t.Fatal("expected agent to send AUTH_HELLO")
+	}
+	mu.Lock()
+	gotMeta := reportedMeta
+	mu.Unlock()
+	if gotMeta.AgentVersion != "1.9.0-test" {
+		t.Fatalf("reported AgentVersion = %q, want compiled version %q (must ignore config agent.version)", gotMeta.AgentVersion, "1.9.0-test")
+	}
+	logs := logBuf.String()
+	for _, want := range []string{"level=WARN", "deprecated_agent_version_ignored", "9.9.9-spoofed", "1.9.0-test"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected WARN log to contain %q, got:\n%s", want, logs)
+		}
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := writeVersionJSON(&jsonBuf, currentAgentBuildInfo()); err != nil {
+		t.Fatalf("writeVersionJSON failed: %v", err)
+	}
+	var decoded buildinfo.Info
+	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode version json: %v", err)
+	}
+	if decoded.Version != "1.9.0-test" || decoded.Channel != buildinfo.ChannelPrerelease {
+		t.Fatalf("unexpected version json payload: %+v", decoded)
 	}
 }

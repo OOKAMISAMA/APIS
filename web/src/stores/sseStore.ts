@@ -1,9 +1,11 @@
 import { create } from "zustand";
 import {
   api,
+  type AgentUpgradeDTO,
   type NodeMetrics,
   type NodeStatus,
   type PendingApprovalDTO,
+  type SelfUpdateCapabilityDTO,
 } from "@/lib/api";
 import type { SSEConnectionStatus } from "@/lib/semantics";
 import {
@@ -13,7 +15,15 @@ import {
   type SSEConnectedPayload,
   type SSENodeHeartbeatPayload,
   type SSENodeStatusPayload,
+  type SSENodeUpgradeUpdatedPayload,
 } from "@/lib/sse";
+import {
+  mergeNodeUpgradeEvent,
+  mergeNodeVersionMeta,
+  type RealtimeNodeUpgradeState,
+} from "@/stores/sseUpgradeReducer";
+
+export type { RealtimeNodeUpgradeState };
 
 export interface RealtimeNodeState {
   nodeId: string;
@@ -23,6 +33,12 @@ export interface RealtimeNodeState {
   reason?: string;
   metrics?: NodeMetrics | null;
   lastHeartbeatAt?: string | null;
+  agentVersion?: string;
+  agentCommit?: string;
+  osName?: string;
+  arch?: string;
+  capabilities?: string[];
+  selfUpdate?: SelfUpdateCapabilityDTO | null;
   updatedAt: string;
 }
 
@@ -81,6 +97,15 @@ function summarizeEvent(envelope: APISSEEventEnvelope): {
         nodeId,
         summary: `收到节点 ${nodeId ?? "unknown"} 心跳指标`,
       };
+    case "node_upgrade_updated": {
+      const status = typeof raw.status === "string" ? raw.status : "";
+      const targetVer =
+        typeof raw.target_version === "string" ? raw.target_version : "";
+      return {
+        nodeId,
+        summary: `节点 ${nodeId ?? "unknown"} 升级状态 -> ${status}${targetVer ? ` (${targetVer})` : ""}`,
+      };
+    }
     case "approval_required":
       return {
         sessionId,
@@ -176,6 +201,10 @@ export interface SSEState {
 
   // Real-time node map (keyed by node_id)
   nodesById: Record<string, RealtimeNodeState>;
+  // Real-time Agent upgrade status map (keyed by node_id)
+  upgradesByNodeId: Record<string, RealtimeNodeUpgradeState>;
+  // Monotonic counter bumped on every node_upgrade_updated event (used to sync active batch views)
+  upgradeEventSeq: number;
   // Tracked pending approvals (keyed by task_id)
   pendingApprovalsById: Record<string, PendingApprovalDTO>;
   // Ring buffer of recent events for debugging & workbench consumption
@@ -186,6 +215,7 @@ export interface SSEState {
   disconnect: () => void;
   hydrateSummary: () => Promise<void>;
   handleEvent: (envelope: APISSEEventEnvelope) => void;
+  seedNodeUpgrade: (upgrade: AgentUpgradeDTO) => void;
   subscribeAIEvent: (listener: AIEventListener) => () => void;
   setNavigationBadges: (patch: {
     pendingApprovalsCount?: number;
@@ -208,6 +238,8 @@ export const useSSEStore = create<SSEState>((set, get) => ({
   hasLLMProvider: true,
 
   nodesById: {},
+  upgradesByNodeId: {},
+  upgradeEventSeq: 0,
   pendingApprovalsById: {},
   recentEvents: [],
 
@@ -239,6 +271,8 @@ export const useSSEStore = create<SSEState>((set, get) => ({
       relayLostNodesCount: 0,
       hasLLMProvider: true,
       nodesById: {},
+      upgradesByNodeId: {},
+      upgradeEventSeq: 0,
       pendingApprovalsById: {},
       recentEvents: [],
     });
@@ -259,6 +293,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
         const nextNodesById: Record<string, RealtimeNodeState> = {
           ...state.nodesById,
         };
+        let nextUpgradesByNodeId = state.upgradesByNodeId;
         for (const node of nodes) {
           nextNodesById[node.id] = {
             nodeId: node.id,
@@ -267,10 +302,31 @@ export const useSSEStore = create<SSEState>((set, get) => ({
             viaRelayNodeId: node.via_relay_node_id ?? null,
             metrics: node.metrics ?? null,
             lastHeartbeatAt: node.last_heartbeat_at ?? null,
+            agentVersion: node.agent_version,
+            agentCommit: node.agent_commit,
+            osName: node.os_name,
+            arch: node.arch,
+            capabilities: node.capabilities,
+            selfUpdate: node.self_update ?? null,
             updatedAt: new Date().toISOString(),
           };
+          if (node.active_upgrade) {
+            nextUpgradesByNodeId = mergeNodeUpgradeEvent(nextUpgradesByNodeId, {
+              upgrade_id: node.active_upgrade.upgrade_id,
+              batch_id: node.active_upgrade.batch_id,
+              node_id: node.id,
+              from_version: node.active_upgrade.from_version,
+              target_version: node.active_upgrade.target_version,
+              status: node.active_upgrade.status,
+              progress_pct: node.active_upgrade.progress_pct,
+              error_code: node.active_upgrade.error_code,
+              error_message: node.active_upgrade.error_message,
+              updated_at: node.active_upgrade.created_at,
+            });
+          }
         }
         next.nodesById = nextNodesById;
+        next.upgradesByNodeId = nextUpgradesByNodeId;
         if (summary) {
           next.offlineNodesCount = summary.offline ?? 0;
           next.relayLostNodesCount = summary.relay_lost ?? 0;
@@ -368,6 +424,8 @@ export const useSSEStore = create<SSEState>((set, get) => ({
           }
         }
 
+        const mergedVersionMeta = mergeNodeVersionMeta(existing, payload);
+
         return {
           offlineNodesCount: offlineCount,
           relayLostNodesCount: relayLostCount,
@@ -384,9 +442,50 @@ export const useSSEStore = create<SSEState>((set, get) => ({
               reason: payload.reason ?? existing?.reason,
               metrics: existing?.metrics ?? null,
               lastHeartbeatAt: existing?.lastHeartbeatAt ?? null,
+              ...mergedVersionMeta,
               updatedAt: payload.timestamp ?? new Date().toISOString(),
             },
           },
+          recentEvents: [record, ...state.recentEvents].slice(
+            0,
+            MAX_RECENT_EVENTS
+          ),
+        };
+      });
+      return;
+    }
+
+    if (envelope.type === "node_upgrade_updated") {
+      const payload = (envelope.payload ??
+        {}) as Partial<SSENodeUpgradeUpdatedPayload>;
+      const nodeId = payload.node_id?.trim();
+      if (!nodeId || !payload.upgrade_id || !payload.status) return;
+
+      set((state) => {
+        const nextUpgradesByNodeId = mergeNodeUpgradeEvent(
+          state.upgradesByNodeId,
+          payload
+        );
+        let nextNodesById = state.nodesById;
+        // Optimistically update agentVersion if upgrade converged to succeeded
+        // before or alongside the node_status frame.
+        if (payload.status === "succeeded" && payload.target_version) {
+          const existingNode = state.nodesById[nodeId];
+          if (existingNode) {
+            nextNodesById = {
+              ...state.nodesById,
+              [nodeId]: {
+                ...existingNode,
+                agentVersion: payload.target_version,
+                updatedAt: payload.updated_at ?? new Date().toISOString(),
+              },
+            };
+          }
+        }
+        return {
+          nodesById: nextNodesById,
+          upgradesByNodeId: nextUpgradesByNodeId,
+          upgradeEventSeq: state.upgradeEventSeq + 1,
           recentEvents: [record, ...state.recentEvents].slice(
             0,
             MAX_RECENT_EVENTS
@@ -429,6 +528,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
           nodesById: {
             ...state.nodesById,
             [nodeId]: {
+              ...existing,
               nodeId,
               name: existing?.name,
               status: nextStatus,
@@ -507,6 +607,26 @@ export const useSSEStore = create<SSEState>((set, get) => ({
         // Isolate subscriber exceptions so SSE stream stays healthy.
       }
     }
+  },
+
+  seedNodeUpgrade: (upgrade) => {
+    const nodeId = upgrade.node_id?.trim();
+    if (!nodeId) return;
+    set((state) => ({
+      upgradesByNodeId: mergeNodeUpgradeEvent(state.upgradesByNodeId, {
+        upgrade_id: upgrade.id,
+        batch_id: upgrade.batch_id,
+        node_id: nodeId,
+        from_version: upgrade.from_version,
+        target_version: upgrade.target_version,
+        status: upgrade.status,
+        progress_pct: upgrade.progress_pct,
+        error_code: upgrade.error_code,
+        error_message: upgrade.error_message,
+        updated_at: upgrade.finished_at ?? upgrade.started_at ?? upgrade.created_at,
+      }),
+      upgradeEventSeq: state.upgradeEventSeq + 1,
+    }));
   },
 
   subscribeAIEvent: (listener) => {

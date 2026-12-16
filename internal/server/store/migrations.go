@@ -166,6 +166,83 @@ var schemaMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_session_attachments_orphans ON session_attachments(created_at) WHERE message_id IS NULL;`,
 		},
 	},
+	{
+		version: 7,
+		name:    "007_node_version_metadata",
+		stmts: []string{
+			`ALTER TABLE nodes ADD COLUMN agent_version TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE nodes ADD COLUMN agent_commit TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE nodes ADD COLUMN os_name TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE nodes ADD COLUMN arch TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE nodes ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '[]';`,
+			`ALTER TABLE nodes ADD COLUMN self_update_json TEXT NOT NULL DEFAULT '{}';`,
+		},
+	},
+	{
+		version: 8,
+		name:    "008_agent_upgrades",
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS agent_upgrade_batches (
+				id              TEXT PRIMARY KEY,
+				target_version  TEXT NOT NULL,
+				max_concurrency INTEGER NOT NULL DEFAULT 3 CHECK (max_concurrency >= 1 AND max_concurrency <= 10),
+				failure_policy  TEXT NOT NULL DEFAULT 'continue' CHECK (failure_policy IN ('continue', 'pause_on_error')),
+				busy_policy     TEXT NOT NULL DEFAULT 'reject' CHECK (busy_policy IN ('reject', 'drain')),
+				allow_downgrade INTEGER NOT NULL DEFAULT 0 CHECK (allow_downgrade IN (0, 1)),
+				status          TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'completed', 'partial_failed', 'paused', 'canceled')),
+				total_count     INTEGER NOT NULL DEFAULT 0,
+				succeeded_count INTEGER NOT NULL DEFAULT 0,
+				failed_count    INTEGER NOT NULL DEFAULT 0,
+				canceled_count  INTEGER NOT NULL DEFAULT 0,
+				initiated_by    TEXT NOT NULL DEFAULT 'admin',
+				client_ip       TEXT NOT NULL DEFAULT '',
+				created_at      INTEGER NOT NULL,
+				finished_at     INTEGER
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_upgrade_batches_created ON agent_upgrade_batches(created_at DESC);`,
+			`CREATE TABLE IF NOT EXISTS agent_upgrades (
+				id                  TEXT PRIMARY KEY,
+				batch_id            TEXT REFERENCES agent_upgrade_batches(id) ON DELETE SET NULL,
+				node_id             TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+				node_name_snapshot  TEXT NOT NULL DEFAULT '',
+				is_relay            INTEGER NOT NULL DEFAULT 0 CHECK (is_relay IN (0, 1)),
+				wave                INTEGER NOT NULL DEFAULT 1 CHECK (wave IN (1, 2)),
+				from_version        TEXT NOT NULL DEFAULT '',
+				target_version      TEXT NOT NULL,
+				target_os           TEXT NOT NULL,
+				target_arch         TEXT NOT NULL,
+				target_sha256       TEXT NOT NULL,
+				file_size           INTEGER NOT NULL CHECK (file_size > 0),
+				busy_policy         TEXT NOT NULL DEFAULT 'reject' CHECK (busy_policy IN ('reject', 'drain')),
+				allow_downgrade     INTEGER NOT NULL DEFAULT 0 CHECK (allow_downgrade IN (0, 1)),
+				status              TEXT NOT NULL CHECK (status IN (
+					'pending', 'dispatched', 'downloading', 'verifying',
+					'applying', 'restarting', 'canceling',
+					'succeeded', 'failed', 'rolled_back', 'timeout', 'canceled'
+				)),
+				progress_pct        INTEGER NOT NULL DEFAULT 0 CHECK (progress_pct >= 0 AND progress_pct <= 100),
+				error_code          TEXT NOT NULL DEFAULT '',
+				error_message       TEXT NOT NULL DEFAULT '',
+				stage_history_json  TEXT NOT NULL DEFAULT '[]',
+				initiated_by        TEXT NOT NULL DEFAULT 'admin',
+				client_ip           TEXT NOT NULL DEFAULT '',
+				expires_at          INTEGER NOT NULL,
+				created_at          INTEGER NOT NULL,
+				started_at          INTEGER,
+				finished_at         INTEGER
+			);`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_upgrades_active_node
+				ON agent_upgrades(node_id)
+				WHERE node_id IS NOT NULL AND status IN (
+					'pending', 'dispatched', 'downloading', 'verifying',
+					'applying', 'restarting', 'canceling'
+				);`,
+			`CREATE INDEX IF NOT EXISTS idx_agent_upgrades_node_created ON agent_upgrades(node_id, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_agent_upgrades_batch ON agent_upgrades(batch_id, wave ASC, created_at ASC) WHERE batch_id IS NOT NULL;`,
+			`CREATE INDEX IF NOT EXISTS idx_agent_upgrades_status ON agent_upgrades(status, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_agent_upgrades_created ON agent_upgrades(created_at DESC);`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

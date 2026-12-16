@@ -6,6 +6,7 @@ import {
   Globe,
   KeyRound,
   Loader2,
+  Package,
   RefreshCw,
   ShieldCheck,
   XCircle,
@@ -19,9 +20,10 @@ import { AgentIngressSection } from "./AgentIngressSection";
 import { GlobalContextSection } from "./GlobalContextSection";
 import { LLMSettingsSection } from "./LLMSettingsSection";
 import { SecurityPolicySection } from "./SecurityPolicySection";
+import { SystemVersionSection } from "./SystemVersionSection";
 import { normalizeRuleMetas } from "./settingsApi";
 
-type SettingsTabKey = "llm" | "security" | "context" | "agent" | "account";
+type SettingsTabKey = "llm" | "security" | "context" | "agent" | "account" | "system";
 
 interface SettingsNavItem {
   key: SettingsTabKey;
@@ -61,6 +63,12 @@ const SETTINGS_TABS: SettingsNavItem[] = [
     description: "管理员密码轮换与会话管理",
     icon: KeyRound,
   },
+  {
+    key: "system",
+    label: "系统与版本",
+    description: "中央端构建版本与托管 Agent 升级包",
+    icon: Package,
+  },
 ];
 
 function parseTabParam(raw: string | null): SettingsTabKey {
@@ -69,7 +77,8 @@ function parseTabParam(raw: string | null): SettingsTabKey {
     raw === "security" ||
     raw === "context" ||
     raw === "agent" ||
-    raw === "account"
+    raw === "account" ||
+    raw === "system"
   ) {
     return raw;
   }
@@ -320,6 +329,8 @@ export function SettingsPage() {
             ))}
 
           {activeTab === "account" && <AccountSecuritySection />}
+
+          {activeTab === "system" && <SystemVersionSection />}
         </section>
       </div>
     </div>

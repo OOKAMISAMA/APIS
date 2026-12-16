@@ -15,6 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/OOKAMISAMA/APIS/internal/buildinfo"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
@@ -73,6 +74,9 @@ type Hub struct {
 	signingPrivKey   ed25519.PrivateKey
 	signingPubKey    ed25519.PublicKey
 	signingPubKeyB64 string
+
+	// Upgrade callbacks & release catalog (protected by h.mu; always snapshotted before invocation).
+	upgradeCB UpgradeCallbacks
 }
 
 // New constructs and starts a new Agent Hub backed by st.
@@ -125,6 +129,7 @@ func New(st store.Store, cfg Config) (*Hub, error) {
 		signingPrivKey:   privKey,
 		signingPubKey:    pubKey,
 		signingPubKeyB64: pubKeyB64,
+		upgradeCB:        cfg.UpgradeCallbacks,
 	}
 
 	h.hydrateFromStore()
@@ -175,11 +180,36 @@ func (h *Hub) hydrateFromStore() {
 	}
 }
 
-// RegisterRoutes registers the Hub's WSS and HTTPS long-polling routes on mux.
+// SetUpgradeCallbacks atomically updates the upgrade event callbacks, download
+// authorizer, and release catalog used by Hub upgrade routes.
+func (h *Hub) SetUpgradeCallbacks(cb UpgradeCallbacks) {
+	h.mu.Lock()
+	h.upgradeCB = cb
+	h.mu.Unlock()
+}
+
+func (h *Hub) getUpgradeCallbacks() UpgradeCallbacks {
+	h.mu.RLock()
+	cb := h.upgradeCB
+	h.mu.RUnlock()
+	return cb
+}
+
+// ActiveTaskCount returns the number of currently tracked active command tasks
+// on nodeID (used to guard Relay node upgrades when downstream nodes are busy).
+func (h *Hub) ActiveTaskCount(nodeID string) int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.nodeTasks[nodeID])
+}
+
+// RegisterRoutes registers the Hub's WSS, HTTPS long-polling, and signed
+// Agent upgrade binary download routes on mux.
 func (h *Hub) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/agent/ws", h.handleWS)
 	mux.HandleFunc("GET /api/v1/agent/poll", h.handlePoll)
 	mux.HandleFunc("POST /api/v1/agent/report", h.handleReport)
+	mux.HandleFunc("GET /api/v1/agent/upgrades/{upgradeId}/binary", h.handleUpgradeDownload)
 }
 
 // Close shuts down the Hub's background sweeper, active connections, long-poll
@@ -443,6 +473,23 @@ func (h *Hub) activateAuthenticatedNode(
 	if meta.OSInfo != "" {
 		updated.OSInfo = meta.OSInfo
 	}
+	if v := buildinfo.NormalizeVersion(meta.AgentVersion); v != "" {
+		if v != latest.AgentVersion && strings.TrimSpace(meta.GitCommit) == "" {
+			updated.AgentCommit = ""
+		}
+		updated.AgentVersion = v
+	}
+	if c := strings.TrimSpace(meta.GitCommit); c != "" {
+		updated.AgentCommit = c
+	}
+	if osName := strings.ToLower(strings.TrimSpace(meta.OS)); osName != "" {
+		updated.OSName = osName
+	}
+	if arch := strings.ToLower(strings.TrimSpace(meta.Arch)); arch != "" {
+		updated.Arch = arch
+	}
+	updated.CapabilitiesJSON = encodeCapabilitiesJSON(meta.Capabilities)
+	updated.SelfUpdateJSON = encodeSelfUpdateJSON(meta.SelfUpdate)
 	if meta.InternalIP != "" {
 		updated.InternalIP = meta.InternalIP
 	}
@@ -509,13 +556,35 @@ func (h *Hub) activateAuthenticatedNode(
 		sess.wsConn = nil
 	}
 
-	if oldStatus != store.NodeStatusOnline {
+	metaChanged := updated.AgentVersion != latest.AgentVersion ||
+		updated.AgentCommit != latest.AgentCommit ||
+		updated.OSName != latest.OSName ||
+		updated.Arch != latest.Arch ||
+		updated.CapabilitiesJSON != latest.CapabilitiesJSON ||
+		updated.SelfUpdateJSON != latest.SelfUpdateJSON
+
+	if oldStatus != store.NodeStatusOnline || metaChanged {
+		var capsCopy []string
+		if len(meta.Capabilities) > 0 {
+			capsCopy = cleanCapabilities(meta.Capabilities)
+		}
+		var selfUpdateCopy *protocol.SelfUpdateCapability
+		if meta.SelfUpdate != nil {
+			cp := *meta.SelfUpdate
+			selfUpdateCopy = &cp
+		}
 		events = append(events, NodeStatusEvent{
 			NodeID:         node.ID,
 			OldStatus:      oldStatus,
 			NewStatus:      store.NodeStatusOnline,
 			ViaRelayNodeID: viaRelay,
 			Reason:         "authenticated",
+			AgentVersion:   updated.AgentVersion,
+			AgentCommit:    updated.AgentCommit,
+			OSName:         updated.OSName,
+			Arch:           updated.Arch,
+			Capabilities:   capsCopy,
+			SelfUpdate:     selfUpdateCopy,
 			Timestamp:      now,
 		})
 	}
@@ -526,6 +595,9 @@ func (h *Hub) activateAuthenticatedNode(
 		superseded.close(websocket.StatusNormalClosure, "superseded by new connection")
 	}
 	h.emitStatusEvents(events)
+	if onAuth := h.getUpgradeCallbacks().OnNodeAuthenticated; onAuth != nil {
+		onAuth(node.ID, meta)
+	}
 	return nil
 }
 
@@ -951,6 +1023,52 @@ func (h *Hub) emitStatusEvents(events []NodeStatusEvent) {
 func (h *Hub) heartbeatIntervalSec() int {
 	sec := int(h.cfg.HeartbeatInterval / time.Second)
 	return sec
+}
+
+func cleanCapabilities(caps []string) []string {
+	if len(caps) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(caps))
+	cleaned := make([]string, 0, len(caps))
+	for _, raw := range caps {
+		c := strings.TrimSpace(raw)
+		if c == "" {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		cleaned = append(cleaned, c)
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	return cleaned
+}
+
+func encodeCapabilitiesJSON(caps []string) string {
+	cleaned := cleanCapabilities(caps)
+	if len(cleaned) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(cleaned)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func encodeSelfUpdateJSON(cap *protocol.SelfUpdateCapability) string {
+	if cap == nil {
+		return "{}"
+	}
+	b, err := json.Marshal(cap)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }
 
 func newMessageID() string {

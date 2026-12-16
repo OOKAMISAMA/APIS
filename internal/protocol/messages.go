@@ -1,14 +1,31 @@
 package protocol
 
-// AgentMeta describes a managed node's runtime environment and relay topology.
+// SelfUpdateCapability describes whether a managed node supports central-controlled
+// remote self-update, its runtime mode, and its local verification/downgrade policy.
+type SelfUpdateCapability struct {
+	Supported        bool   `json:"supported"`
+	Reason           string `json:"reason,omitempty"`             // disabled_by_config | binary_dir_not_writable | state_dir_not_writable | container_environment | no_service_manager | unsupported_os
+	RuntimeMode      string `json:"runtime_mode,omitempty"`       // systemd | container | standalone
+	VerifyReleaseSig string `json:"verify_release_sig,omitempty"` // "strict" (default) | "server_only"
+	AllowDowngrade   bool   `json:"allow_downgrade,omitempty"`
+}
+
+// AgentMeta describes a managed node's runtime environment, version metadata,
+// capabilities, and relay topology.
 type AgentMeta struct {
-	AgentVersion    string      `json:"agent_version"`
-	OSInfo          string      `json:"os_info"`
-	Arch            string      `json:"arch"`
-	InternalIP      string      `json:"internal_ip"`
-	ConnectMode     ConnectMode `json:"connect_mode"`
-	ViaRelayNodeID  string      `json:"via_relay_node_id,omitempty"`
-	RelayListenAddr string      `json:"relay_listen_addr,omitempty"`
+	AgentVersion        string                `json:"agent_version"`
+	GitCommit           string                `json:"git_commit,omitempty"`
+	OS                  string                `json:"os,omitempty"`
+	OSInfo              string                `json:"os_info"`
+	Arch                string                `json:"arch"`
+	InternalIP          string                `json:"internal_ip"`
+	ConnectMode         ConnectMode           `json:"connect_mode"`
+	ViaRelayNodeID      string                `json:"via_relay_node_id,omitempty"`
+	RelayListenAddr     string                `json:"relay_listen_addr,omitempty"`
+	Capabilities        []string              `json:"capabilities,omitempty"`
+	SelfUpdate          *SelfUpdateCapability `json:"self_update,omitempty"`
+	RolledBackUpgradeID string                `json:"rolled_back_upgrade_id,omitempty"`
+	RolledBackReason    string                `json:"rolled_back_reason,omitempty"`
 }
 
 // AuthHelloPayload is sent by an Agent as the first WSS frame to initiate
@@ -126,4 +143,67 @@ type ExecCancelPayload struct {
 	IssuedAt  int64  `json:"issued_at,omitempty"`
 	Nonce     string `json:"nonce,omitempty"`
 	ServerSig string `json:"server_sig,omitempty"`
+}
+
+// UpgradeReqPayload is sent by the Server to instruct a managed Agent to perform
+// a zero-trust, offline-verified atomic self-update.
+type UpgradeReqPayload struct {
+	UpgradeID           string `json:"upgrade_id"`
+	TargetVersion       string `json:"target_version"`
+	TargetOS            string `json:"target_os"`
+	TargetArch          string `json:"target_arch"`
+	SHA256              string `json:"sha256"`
+	FileSize            int64  `json:"file_size"`
+	DownloadPath        string `json:"download_path"`
+	BusyPolicy          string `json:"busy_policy,omitempty"`
+	DrainTimeoutSec     int    `json:"drain_timeout_sec,omitempty"`
+	AllowDowngrade      bool   `json:"allow_downgrade,omitempty"`
+	ReleaseManifestText string `json:"release_manifest_text,omitempty"`
+	ReleaseSumsText     string `json:"release_sums_text,omitempty"`
+	ReleaseSumsSigB64   string `json:"release_sums_sig_b64,omitempty"`
+	IssuedAt            int64  `json:"issued_at"`
+	ExpiresAt           int64  `json:"expires_at"`
+	Nonce               string `json:"nonce"`
+	ServerSig           string `json:"server_sig"`
+}
+
+// EffectiveBusyPolicy returns BusyPolicy normalized to "reject" or "drain".
+func (p UpgradeReqPayload) EffectiveBusyPolicy() string {
+	if p.BusyPolicy == UpgradeBusyPolicyDrain {
+		return UpgradeBusyPolicyDrain
+	}
+	return UpgradeBusyPolicyReject
+}
+
+// EffectiveDrainTimeoutSec returns DrainTimeoutSec clamped to safe bounds.
+func (p UpgradeReqPayload) EffectiveDrainTimeoutSec() int {
+	if p.DrainTimeoutSec <= 0 {
+		return DefaultUpgradeDrainSec
+	}
+	if p.DrainTimeoutSec > MaxUpgradeDrainSec {
+		return MaxUpgradeDrainSec
+	}
+	return p.DrainTimeoutSec
+}
+
+// UpgradeCancelPayload is sent by the Server to cancel an in-flight upgrade
+// before atomic binary replacement begins.
+type UpgradeCancelPayload struct {
+	UpgradeID string `json:"upgrade_id"`
+	IssuedAt  int64  `json:"issued_at"`
+	Nonce     string `json:"nonce"`
+	ServerSig string `json:"server_sig"`
+}
+
+// UpgradeStatusPayload is sent by an Agent to report upgrade lifecycle stages,
+// throttled download progress, or terminal failure/cancellation states.
+type UpgradeStatusPayload struct {
+	UpgradeID       string       `json:"upgrade_id"`
+	Stage           UpgradeStage `json:"stage"`
+	ProgressPct     int          `json:"progress_pct,omitempty"`
+	BytesDownloaded int64        `json:"bytes_downloaded,omitempty"`
+	TotalBytes      int64        `json:"total_bytes,omitempty"`
+	CurrentVersion  string       `json:"current_version,omitempty"`
+	ErrorCode       string       `json:"error_code,omitempty"`
+	ErrorMsg        string       `json:"error_msg,omitempty"`
 }

@@ -1,8 +1,10 @@
 import type {
+  AgentUpgradeStatus,
   ContextBudgetDTO,
   NodeMetrics,
   NodeStatus,
   PendingApprovalDTO,
+  SelfUpdateCapabilityDTO,
   SessionCacheStatsDTO,
   SessionTitleSource,
   TokenUsageDTO,
@@ -41,6 +43,7 @@ export const ALL_SSE_EVENT_TYPES = [
   "connected",
   "node_status",
   "node_heartbeat",
+  "node_upgrade_updated",
   ...AI_SSE_EVENT_TYPES,
 ] as const;
 
@@ -60,7 +63,26 @@ export interface SSENodeStatusPayload {
   new_status: NodeStatus;
   via_relay_node_id?: string | null;
   reason?: string;
+  agent_version?: string;
+  agent_commit?: string;
+  os_name?: string;
+  arch?: string;
+  capabilities?: string[];
+  self_update?: SelfUpdateCapabilityDTO | null;
   timestamp?: string;
+}
+
+export interface SSENodeUpgradeUpdatedPayload {
+  upgrade_id: string;
+  batch_id?: string;
+  node_id: string;
+  from_version: string;
+  target_version: string;
+  status: AgentUpgradeStatus;
+  progress_pct: number;
+  error_code?: string;
+  error_message?: string;
+  updated_at?: string;
 }
 
 export interface SSENodeHeartbeatPayload {

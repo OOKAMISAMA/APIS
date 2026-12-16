@@ -187,23 +187,29 @@ const (
 	SettingKeyAgentServerURL              = "agent_server_url"
 )
 
-// Node maps to the `nodes` table (assets, relay topology, and node context).
+// Node maps to the `nodes` table (assets, relay topology, version metadata, and node context).
 type Node struct {
-	ID              string
-	Name            string
-	SecretHash      string
-	Status          NodeStatus
-	ConnectMode     protocol.ConnectMode
-	ViaRelayNodeID  *string
-	RelayListenAddr string
-	InternalIP      string
-	PublicIP        string
-	OSInfo          string
-	TagsJSON        string
-	NodeContext     string
-	MetricsJSON     string
-	LastHeartbeatAt *time.Time
-	CreatedAt       time.Time
+	ID               string
+	Name             string
+	SecretHash       string
+	Status           NodeStatus
+	ConnectMode      protocol.ConnectMode
+	ViaRelayNodeID   *string
+	RelayListenAddr  string
+	InternalIP       string
+	PublicIP         string
+	OSInfo           string
+	AgentVersion     string
+	AgentCommit      string
+	OSName           string
+	Arch             string
+	CapabilitiesJSON string
+	SelfUpdateJSON   string
+	TagsJSON         string
+	NodeContext      string
+	MetricsJSON      string
+	LastHeartbeatAt  *time.Time
+	CreatedAt        time.Time
 }
 
 // DefaultSessionTitle is the placeholder title assigned to new sessions when no explicit title is provided.
@@ -516,4 +522,169 @@ type AuditFilter struct {
 	To           *time.Time
 	Limit        int
 	Offset       int
+}
+
+// AgentUpgradeStatus represents the 12-state lifecycle of a node upgrade task.
+type AgentUpgradeStatus string
+
+const (
+	UpgradeStatusPending     AgentUpgradeStatus = "pending"
+	UpgradeStatusDispatched  AgentUpgradeStatus = "dispatched"
+	UpgradeStatusDownloading AgentUpgradeStatus = "downloading"
+	UpgradeStatusVerifying   AgentUpgradeStatus = "verifying"
+	UpgradeStatusApplying    AgentUpgradeStatus = "applying"
+	UpgradeStatusRestarting  AgentUpgradeStatus = "restarting"
+	UpgradeStatusCanceling   AgentUpgradeStatus = "canceling"
+	UpgradeStatusSucceeded   AgentUpgradeStatus = "succeeded"
+	UpgradeStatusFailed      AgentUpgradeStatus = "failed"
+	UpgradeStatusRolledBack  AgentUpgradeStatus = "rolled_back"
+	UpgradeStatusTimeout     AgentUpgradeStatus = "timeout"
+	UpgradeStatusCanceled    AgentUpgradeStatus = "canceled"
+)
+
+// IsValid reports whether s is one of the 12 supported upgrade statuses.
+func (s AgentUpgradeStatus) IsValid() bool {
+	switch s {
+	case UpgradeStatusPending,
+		UpgradeStatusDispatched,
+		UpgradeStatusDownloading,
+		UpgradeStatusVerifying,
+		UpgradeStatusApplying,
+		UpgradeStatusRestarting,
+		UpgradeStatusCanceling,
+		UpgradeStatusSucceeded,
+		UpgradeStatusFailed,
+		UpgradeStatusRolledBack,
+		UpgradeStatusTimeout,
+		UpgradeStatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsActive reports whether s is one of the 7 non-terminal upgrade statuses
+// covered by the partial unique mutex index idx_agent_upgrades_active_node.
+func (s AgentUpgradeStatus) IsActive() bool {
+	switch s {
+	case UpgradeStatusPending,
+		UpgradeStatusDispatched,
+		UpgradeStatusDownloading,
+		UpgradeStatusVerifying,
+		UpgradeStatusApplying,
+		UpgradeStatusRestarting,
+		UpgradeStatusCanceling:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminal reports whether s is one of the 5 terminal upgrade statuses.
+func (s AgentUpgradeStatus) IsTerminal() bool {
+	return s.IsValid() && !s.IsActive()
+}
+
+// AgentUpgradeBatchStatus represents the lifecycle state of a batch upgrade job.
+type AgentUpgradeBatchStatus string
+
+const (
+	UpgradeBatchRunning       AgentUpgradeBatchStatus = "running"
+	UpgradeBatchCompleted     AgentUpgradeBatchStatus = "completed"
+	UpgradeBatchPartialFailed AgentUpgradeBatchStatus = "partial_failed"
+	UpgradeBatchPaused        AgentUpgradeBatchStatus = "paused"
+	UpgradeBatchCanceled      AgentUpgradeBatchStatus = "canceled"
+)
+
+// UpgradeStageHistoryEntry records one discrete lifecycle transition in
+// agent_upgrades.stage_history_json (never appended on download percentage ticks).
+type UpgradeStageHistoryEntry struct {
+	Stage  string `json:"stage"`
+	TsMs   int64  `json:"ts_ms"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// ParseUpgradeStageHistory tolerantly decodes stage_history_json.
+func ParseUpgradeStageHistory(raw string) []UpgradeStageHistoryEntry {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return []UpgradeStageHistoryEntry{}
+	}
+	var entries []UpgradeStageHistoryEntry
+	if err := json.Unmarshal([]byte(trimmed), &entries); err != nil || entries == nil {
+		return []UpgradeStageHistoryEntry{}
+	}
+	return entries
+}
+
+// MarshalUpgradeStageHistory serializes stage history entries into canonical JSON.
+func MarshalUpgradeStageHistory(entries []UpgradeStageHistoryEntry) string {
+	if len(entries) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+// AgentUpgradeBatch maps to the `agent_upgrade_batches` table.
+type AgentUpgradeBatch struct {
+	ID             string
+	TargetVersion  string
+	MaxConcurrency int
+	FailurePolicy  string
+	BusyPolicy     string
+	AllowDowngrade bool
+	Status         AgentUpgradeBatchStatus
+	TotalCount     int
+	SucceededCount int
+	FailedCount    int
+	CanceledCount  int
+	InitiatedBy    string
+	ClientIP       string
+	CreatedAt      time.Time
+	FinishedAt     *time.Time
+}
+
+// AgentUpgrade maps to the `agent_upgrades` table.
+type AgentUpgrade struct {
+	ID               string
+	BatchID          *string
+	NodeID           *string
+	NodeNameSnapshot string
+	IsRelay          bool
+	Wave             int
+	FromVersion      string
+	TargetVersion    string
+	TargetOS         string
+	TargetArch       string
+	TargetSHA256     string
+	FileSize         int64
+	BusyPolicy       string
+	AllowDowngrade   bool
+	Status           AgentUpgradeStatus
+	ProgressPct      int
+	ErrorCode        string
+	ErrorMessage     string
+	StageHistoryJSON string
+	InitiatedBy      string
+	ClientIP         string
+	ExpiresAt        time.Time
+	CreatedAt        time.Time
+	StartedAt        *time.Time
+	FinishedAt       *time.Time
+}
+
+// AgentUpgradeFilter specifies filtering and pagination for AgentUpgradeRepository.List.
+type AgentUpgradeFilter struct {
+	NodeID  string
+	BatchID string
+	Status  AgentUpgradeStatus
+	Query   string
+	From    *time.Time
+	To      *time.Time
+	Limit   int
+	Offset  int
 }

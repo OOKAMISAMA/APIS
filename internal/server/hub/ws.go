@@ -211,7 +211,11 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	sess.sendCh <- ackEnv
 
-	if err := h.activateAuthenticatedNode(r.Context(), node, hello.AgentMeta, TransportWSS, sess); err != nil {
+	meta := hello.AgentMeta
+	if len(meta.Capabilities) == 0 && len(hello.Capabilities) > 0 {
+		meta.Capabilities = append([]string(nil), hello.Capabilities...)
+	}
+	if err := h.activateAuthenticatedNode(r.Context(), node, meta, TransportWSS, sess); err != nil {
 		if errors.Is(err, ErrNodeRevoked) {
 			revokeTime := h.cfg.Now().UnixMilli()
 			revokeSig, _ := protocol.SignWSRevocation(h.signingPrivKey, node.ID, hello.ClientNonce, revokeTime)
@@ -289,6 +293,13 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			h.handleExecDone(node.ID, done)
+
+		case protocol.TypeUpgradeStatus:
+			var upgStatus protocol.UpgradeStatusPayload
+			if err := inEnv.DecodePayload(&upgStatus); err != nil {
+				continue
+			}
+			h.handleUpgradeStatus(node.ID, upgStatus)
 		}
 	}
 }

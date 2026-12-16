@@ -15,27 +15,47 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
+// NodeActiveUpgradeSummary embeds the current non-terminal upgrade status on NodeResponse.
+type NodeActiveUpgradeSummary struct {
+	UpgradeID     string                   `json:"upgrade_id"`
+	BatchID       string                   `json:"batch_id,omitempty"`
+	FromVersion   string                   `json:"from_version"`
+	TargetVersion string                   `json:"target_version"`
+	Status        store.AgentUpgradeStatus `json:"status"`
+	ProgressPct   int                      `json:"progress_pct"`
+	ErrorCode     string                   `json:"error_code,omitempty"`
+	ErrorMessage  string                   `json:"error_message,omitempty"`
+	CreatedAt     time.Time                `json:"created_at"`
+}
+
 // NodeResponse is the sanitized HTTP representation of a managed node.
 // It intentionally omits SecretHash so node credentials are never exposed.
 type NodeResponse struct {
-	ID              string                     `json:"id"`
-	Name            string                     `json:"name"`
-	Status          store.NodeStatus           `json:"status"`
-	ConnectMode     protocol.ConnectMode       `json:"connect_mode"`
-	ViaRelayNodeID  string                     `json:"via_relay_node_id,omitempty"`
-	RelayListenAddr string                     `json:"relay_listen_addr,omitempty"`
-	InternalIP      string                     `json:"internal_ip,omitempty"`
-	PublicIP        string                     `json:"public_ip,omitempty"`
-	OSInfo          string                     `json:"os_info,omitempty"`
-	Tags            []string                   `json:"tags"`
-	NodeContext     string                     `json:"node_context"`
-	Metrics         *protocol.HeartbeatPayload `json:"metrics,omitempty"`
-	LastHeartbeatAt *time.Time                 `json:"last_heartbeat_at,omitempty"`
-	CreatedAt       time.Time                  `json:"created_at"`
-	Connected       bool                       `json:"connected"`
-	Transport       hub.TransportKind          `json:"transport,omitempty"`
-	DownstreamCount int                        `json:"downstream_count"`
-	Revoked         bool                       `json:"revoked"`
+	ID              string                         `json:"id"`
+	Name            string                         `json:"name"`
+	Status          store.NodeStatus               `json:"status"`
+	ConnectMode     protocol.ConnectMode           `json:"connect_mode"`
+	ViaRelayNodeID  string                         `json:"via_relay_node_id,omitempty"`
+	RelayListenAddr string                         `json:"relay_listen_addr,omitempty"`
+	InternalIP      string                         `json:"internal_ip,omitempty"`
+	PublicIP        string                         `json:"public_ip,omitempty"`
+	OSInfo          string                         `json:"os_info,omitempty"`
+	AgentVersion    string                         `json:"agent_version,omitempty"`
+	AgentCommit     string                         `json:"agent_commit,omitempty"`
+	OSName          string                         `json:"os_name,omitempty"`
+	Arch            string                         `json:"arch,omitempty"`
+	Capabilities    []string                       `json:"capabilities"`
+	SelfUpdate      *protocol.SelfUpdateCapability `json:"self_update,omitempty"`
+	ActiveUpgrade   *NodeActiveUpgradeSummary      `json:"active_upgrade,omitempty"`
+	Tags            []string                       `json:"tags"`
+	NodeContext     string                         `json:"node_context"`
+	Metrics         *protocol.HeartbeatPayload     `json:"metrics,omitempty"`
+	LastHeartbeatAt *time.Time                     `json:"last_heartbeat_at,omitempty"`
+	CreatedAt       time.Time                      `json:"created_at"`
+	Connected       bool                           `json:"connected"`
+	Transport       hub.TransportKind              `json:"transport,omitempty"`
+	DownstreamCount int                            `json:"downstream_count"`
+	Revoked         bool                           `json:"revoked"`
 }
 
 // NodeSummary aggregates live node availability counts across all nodes.
@@ -84,8 +104,35 @@ func (s *Server) listMergedNodes(ctx context.Context) ([]NodeResponse, error) {
 		merged = append(merged, dto)
 	}
 
+	activeUpgradesByNode := make(map[string]*NodeActiveUpgradeSummary)
+	if activeUpgrades, uerr := s.store.AgentUpgrades().ListActive(ctx); uerr == nil {
+		for _, u := range activeUpgrades {
+			if u.NodeID == nil || *u.NodeID == "" {
+				continue
+			}
+			var batchID string
+			if u.BatchID != nil {
+				batchID = *u.BatchID
+			}
+			activeUpgradesByNode[*u.NodeID] = &NodeActiveUpgradeSummary{
+				UpgradeID:     u.ID,
+				BatchID:       batchID,
+				FromVersion:   u.FromVersion,
+				TargetVersion: u.TargetVersion,
+				Status:        u.Status,
+				ProgressPct:   u.ProgressPct,
+				ErrorCode:     u.ErrorCode,
+				ErrorMessage:  u.ErrorMessage,
+				CreatedAt:     u.CreatedAt,
+			}
+		}
+	}
+
 	for i := range merged {
 		id := merged[i].ID
+		if au, ok := activeUpgradesByNode[id]; ok {
+			merged[i].ActiveUpgrade = au
+		}
 		set := downstreamSets[id]
 		if s.hub != nil {
 			for _, downID := range s.hub.DownstreamNodes(id) {
@@ -104,6 +151,8 @@ func (s *Server) listMergedNodes(ctx context.Context) ([]NodeResponse, error) {
 func (s *Server) toNodeResponse(n *store.Node) NodeResponse {
 	tags := parseTagsJSON(n.TagsJSON)
 	metrics := parseMetricsJSON(n.MetricsJSON)
+	capabilities := parseTagsJSON(n.CapabilitiesJSON)
+	selfUpdate := parseSelfUpdateJSON(n.SelfUpdateJSON)
 
 	viaRelay := ""
 	if n.ViaRelayNodeID != nil {
@@ -120,6 +169,12 @@ func (s *Server) toNodeResponse(n *store.Node) NodeResponse {
 		InternalIP:      n.InternalIP,
 		PublicIP:        n.PublicIP,
 		OSInfo:          n.OSInfo,
+		AgentVersion:    n.AgentVersion,
+		AgentCommit:     n.AgentCommit,
+		OSName:          n.OSName,
+		Arch:            n.Arch,
+		Capabilities:    capabilities,
+		SelfUpdate:      selfUpdate,
 		Tags:            tags,
 		NodeContext:     n.NodeContext,
 		Metrics:         metrics,
@@ -181,6 +236,18 @@ func parseMetricsJSON(raw string) *protocol.HeartbeatPayload {
 		return nil
 	}
 	return &m
+}
+
+func parseSelfUpdateJSON(raw string) *protocol.SelfUpdateCapability {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "{}" || raw == "null" {
+		return nil
+	}
+	var cap protocol.SelfUpdateCapability
+	if err := json.Unmarshal([]byte(raw), &cap); err != nil {
+		return nil
+	}
+	return &cap
 }
 
 func normalizeTags(tags []string) []string {

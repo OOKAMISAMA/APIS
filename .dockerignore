@@ -2,7 +2,9 @@
 .gitignore
 .env
 data/
-dist/
+dist/*
+!dist/release
+!dist/release/**
 downloads/
 docs/
 tests/

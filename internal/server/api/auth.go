@@ -9,10 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,9 +37,11 @@ const (
 )
 
 var (
-	errInvalidToken = errors.New("api: invalid token")
-	errExpiredToken = errors.New("api: token expired")
-	errRevokedToken = errors.New("api: token revoked")
+	errInvalidToken       = errors.New("api: invalid token")
+	errExpiredToken       = errors.New("api: token expired")
+	errRevokedToken       = errors.New("api: token revoked")
+	errInvalidContentType = errors.New("api: invalid content type")
+	errCrossOriginRequest = errors.New("api: cross-origin mutation forbidden")
 )
 
 type jwtHeader struct {
@@ -590,6 +595,244 @@ func (a *authManager) isTrustedProxy(addr netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// verifySameOriginMutation protects high-impact mutating endpoints against
+// cross-site request forgery (CSRF) while staying compatible with reverse
+// proxies (Nginx, Caddy, Cloudflare Tunnel) behind trusted proxy CIDRs.
+func (a *authManager) verifySameOriginMutation(r *http.Request) error {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return errInvalidContentType
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(strings.TrimSpace(mediaType), "application/json") {
+		return errInvalidContentType
+	}
+
+	// Explicit Authorization: Bearer calls (CLI / automation) do not rely on
+	// ambient browser cookies and are exempt from Cookie-CSRF origin checks.
+	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); len(authHdr) > 7 &&
+		strings.EqualFold(authHdr[:7], "Bearer ") && strings.TrimSpace(authHdr[7:]) != "" {
+		return nil
+	}
+
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return fmt.Errorf("%w: disallowed Sec-Fetch-Site %q", errCrossOriginRequest, sfs)
+	}
+
+	reqOrigin := strings.TrimSpace(r.Header.Get("Origin"))
+	if reqOrigin == "" {
+		if refOrigin := extractOriginFromReferer(r.Header.Get("Referer")); refOrigin != "" {
+			reqOrigin = refOrigin
+		} else if sfs == "same-origin" {
+			return nil
+		} else {
+			return fmt.Errorf("%w: missing Origin and Referer headers", errCrossOriginRequest)
+		}
+	}
+
+	candidates := a.allowedMutationOrigins(r)
+	for _, candidate := range candidates {
+		if isSameOriginBaseURL(reqOrigin, candidate) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: origin %q does not match allowed origins", errCrossOriginRequest, reqOrigin)
+}
+
+func (a *authManager) allowedMutationOrigins(r *http.Request) []string {
+	peerAddr, peerValid := parseClientAddr(r.RemoteAddr)
+	trustedProxy := a.trustProxy && peerValid && a.isTrustedProxy(peerAddr)
+
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if trustedProxy {
+		if p := extractTrustedForwardedProto(r); p != "" {
+			scheme = p
+		} else if a.cookieSecure {
+			scheme = "https"
+		}
+	}
+
+	var hosts []string
+	seenHosts := make(map[string]struct{}, 4)
+	addHost := func(raw string) {
+		h, ok := sanitizeHostHeader(raw)
+		if !ok {
+			return
+		}
+		key := strings.ToLower(h)
+		if _, dup := seenHosts[key]; dup {
+			return
+		}
+		seenHosts[key] = struct{}{}
+		hosts = append(hosts, h)
+	}
+
+	addHost(r.Host)
+	if trustedProxy {
+		if fwdHost := firstCommaHeaderToken(r.Header.Values("X-Forwarded-Host")); fwdHost != "" {
+			addHost(fwdHost)
+		}
+		if rfcHost := extractRFC7239Param(r.Header.Values("Forwarded"), "host"); rfcHost != "" {
+			addHost(rfcHost)
+		}
+		if fwdPort := extractValidPort(firstCommaHeaderToken(r.Header.Values("X-Forwarded-Port"))); fwdPort != "" {
+			// Support reverse proxies that strip non-standard external ports from Host
+			// (e.g. Nginx `proxy_set_header Host $host; proxy_set_header X-Forwarded-Port $server_port;`).
+			baseHosts := append([]string(nil), hosts...)
+			for _, h := range baseHosts {
+				if _, _, err := net.SplitHostPort(h); err != nil {
+					bare := strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+					addHost(net.JoinHostPort(bare, fwdPort))
+				}
+			}
+		}
+	}
+
+	origins := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		origins = append(origins, scheme+"://"+h)
+	}
+	return origins
+}
+
+func extractTrustedForwardedProto(r *http.Request) string {
+	if proto := normalizeProto(firstCommaHeaderToken(r.Header.Values("X-Forwarded-Proto"))); proto != "" {
+		return proto
+	}
+	if proto := normalizeProto(extractRFC7239Param(r.Header.Values("Forwarded"), "proto")); proto != "" {
+		return proto
+	}
+	if rawCF := strings.TrimSpace(r.Header.Get("CF-Visitor")); rawCF != "" {
+		var cf struct {
+			Scheme string `json:"scheme"`
+		}
+		if err := json.Unmarshal([]byte(rawCF), &cf); err == nil {
+			if proto := normalizeProto(cf.Scheme); proto != "" {
+				return proto
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeProto(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "https":
+		return "https"
+	case "http":
+		return "http"
+	default:
+		return ""
+	}
+}
+
+func firstCommaHeaderToken(values []string) string {
+	for _, line := range values {
+		for _, part := range strings.Split(line, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func extractRFC7239Param(values []string, paramName string) string {
+	firstElem := firstCommaHeaderToken(values)
+	if firstElem == "" {
+		return ""
+	}
+	for _, pair := range strings.Split(firstElem, ";") {
+		kv := strings.SplitN(strings.TrimSpace(pair), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(kv[0]), paramName) {
+			continue
+		}
+		val := strings.TrimSpace(kv[1])
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			val = strings.TrimSpace(val[1 : len(val)-1])
+		}
+		return val
+	}
+	return ""
+}
+
+func extractValidPort(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 65535 {
+		return ""
+	}
+	return strconv.Itoa(n)
+}
+
+func sanitizeHostHeader(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n/@?#\\") {
+		return "", false
+	}
+	u, err := url.Parse("http://" + s)
+	if err != nil || u == nil || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		return "", false
+	}
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return u.Host, true
+}
+
+func extractOriginFromReferer(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || u.Host == "" {
+		return ""
+	}
+	scheme := normalizeProto(u.Scheme)
+	if scheme == "" {
+		return ""
+	}
+	return scheme + "://" + u.Host
+}
+
+func (s *Server) requireSameOriginMutation(w http.ResponseWriter, r *http.Request) bool {
+	if err := s.auth.verifySameOriginMutation(r); err != nil {
+		if errors.Is(err, errInvalidContentType) {
+			writeAPIJSON(w, http.StatusUnsupportedMediaType, map[string]string{
+				"error": "Content-Type must be application/json",
+				"code":  "invalid_content_type",
+			})
+			return false
+		}
+		slog.Warn("blocked cross-origin mutation request",
+			"audit_event", "cross_origin_mutation_blocked",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"host", r.Host,
+			"origin", r.Header.Get("Origin"),
+			"sec_fetch_site", r.Header.Get("Sec-Fetch-Site"),
+			"client_ip", s.auth.clientIP(r),
+			"err", err,
+		)
+		writeAPIJSON(w, http.StatusForbidden, map[string]string{
+			"error": "cross-origin request forbidden",
+			"code":  "cross_origin_forbidden",
+		})
+		return false
+	}
+	return true
 }
 
 func parseClientAddr(raw string) (netip.Addr, bool) {

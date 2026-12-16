@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -12,6 +13,16 @@ import (
 
 	"github.com/OOKAMISAMA/APIS/internal/guard/l3"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+)
+
+// Sentinel errors returned by upgrade drain gating operations.
+var (
+	ErrExecutorBusy         = errors.New("executor: active tasks running")
+	ErrDrainTimeout         = errors.New("executor: upgrade drain timed out")
+	ErrDrainAborted         = errors.New("executor: upgrade drain aborted")
+	ErrExecutorShuttingDown = errors.New("executor: shutting down")
+	ErrUpgradeDrainActive   = errors.New("executor: upgrade drain already active")
+	ErrInvalidDrainPolicy   = errors.New("executor: invalid upgrade drain policy")
 )
 
 const (
@@ -74,6 +85,8 @@ type Executor struct {
 	shutdown        bool
 	shutdownOnce    sync.Once
 	shutdownCh      chan struct{}
+	upgradeDraining bool
+	drainAbortCh    chan struct{}
 }
 
 // New constructs an Executor with validated defaults and safety limits.
@@ -188,6 +201,11 @@ func (e *Executor) Cancel(taskID string) bool {
 func (e *Executor) Shutdown(ctx context.Context) error {
 	e.mu.Lock()
 	e.shutdown = true
+	e.upgradeDraining = false
+	if e.drainAbortCh != nil {
+		close(e.drainAbortCh)
+		e.drainAbortCh = nil
+	}
 	e.shutdownOnce.Do(func() {
 		close(e.shutdownCh)
 	})
@@ -209,6 +227,139 @@ func (e *Executor) Shutdown(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// BeginUpgradeDrain gates new EXEC_REQ submissions and either rejects immediately
+// when active tasks exist (policy="reject") or waits up to timeout for in-flight
+// tasks to finish naturally without killing them (policy="drain").
+//
+// On nil return, e.upgradeDraining remains true until process exit or
+// AbortUpgradeDrain() is called. e.mu is never held across waits or I/O.
+func (e *Executor) BeginUpgradeDrain(ctx context.Context, policy string, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	normPolicy := strings.ToLower(strings.TrimSpace(policy))
+	if normPolicy == "" {
+		normPolicy = protocol.UpgradeBusyPolicyReject
+	}
+	if normPolicy != protocol.UpgradeBusyPolicyReject && normPolicy != protocol.UpgradeBusyPolicyDrain {
+		return fmt.Errorf("%w: %q", ErrInvalidDrainPolicy, policy)
+	}
+
+	e.mu.Lock()
+	if e.shutdown {
+		e.mu.Unlock()
+		return ErrExecutorShuttingDown
+	}
+	if e.upgradeDraining {
+		e.mu.Unlock()
+		return ErrUpgradeDrainActive
+	}
+
+	if normPolicy == protocol.UpgradeBusyPolicyReject {
+		if len(e.tasks) > 0 {
+			activeCount := len(e.tasks)
+			e.mu.Unlock()
+			return fmt.Errorf("%w (%d active task(s))", ErrExecutorBusy, activeCount)
+		}
+		e.upgradeDraining = true
+		e.mu.Unlock()
+		return nil
+	}
+
+	// policy == "drain"
+	if len(e.tasks) == 0 {
+		e.upgradeDraining = true
+		e.mu.Unlock()
+		return nil
+	}
+
+	abortCh := make(chan struct{})
+	e.upgradeDraining = true
+	e.drainAbortCh = abortCh
+	active := make([]*runningTask, 0, len(e.tasks))
+	for _, t := range e.tasks {
+		active = append(active, t)
+	}
+	e.mu.Unlock()
+
+	if timeout <= 0 {
+		timeout = time.Duration(protocol.DefaultUpgradeDrainSec) * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for i, t := range active {
+		select {
+		case <-t.doneCh:
+		case <-timer.C:
+			e.abortUpgradeDrainIfMatches(abortCh)
+			return fmt.Errorf("%w: %d task(s) still running after %s", ErrDrainTimeout, len(active)-i, timeout)
+		case <-ctx.Done():
+			e.abortUpgradeDrainIfMatches(abortCh)
+			return ctx.Err()
+		case <-abortCh:
+			if e.isShutdown() {
+				return ErrExecutorShuttingDown
+			}
+			return ErrDrainAborted
+		case <-e.shutdownCh:
+			e.abortUpgradeDrainIfMatches(abortCh)
+			return ErrExecutorShuttingDown
+		}
+	}
+
+	e.mu.Lock()
+	if e.shutdown {
+		if e.drainAbortCh == abortCh {
+			e.upgradeDraining = false
+			close(abortCh)
+			e.drainAbortCh = nil
+		}
+		e.mu.Unlock()
+		return ErrExecutorShuttingDown
+	}
+	if !e.upgradeDraining || e.drainAbortCh != abortCh {
+		e.mu.Unlock()
+		return ErrDrainAborted
+	}
+	if err := ctx.Err(); err != nil {
+		e.upgradeDraining = false
+		close(abortCh)
+		e.drainAbortCh = nil
+		e.mu.Unlock()
+		return err
+	}
+	e.drainAbortCh = nil
+	e.mu.Unlock()
+	return nil
+}
+
+// AbortUpgradeDrain clears the upgrade drain gate so new EXEC_REQ commands can
+// be accepted again and wakes any goroutine currently waiting in BeginUpgradeDrain.
+func (e *Executor) AbortUpgradeDrain() {
+	e.mu.Lock()
+	e.upgradeDraining = false
+	if e.drainAbortCh != nil {
+		close(e.drainAbortCh)
+		e.drainAbortCh = nil
+	}
+	e.mu.Unlock()
+}
+
+func (e *Executor) abortUpgradeDrainIfMatches(ch chan struct{}) {
+	e.mu.Lock()
+	if e.drainAbortCh == ch {
+		e.upgradeDraining = false
+		close(ch)
+		e.drainAbortCh = nil
+	}
+	e.mu.Unlock()
 }
 
 func (e *Executor) pruneExpiredLocked(now time.Time) {
@@ -301,6 +452,18 @@ func (e *Executor) Execute(ctx context.Context, req protocol.ExecReqPayload, rep
 			DurationMS: e.elapsedMS(startedAt),
 			ErrorMsg:   fmt.Sprintf("executor: task %q is already running", taskID),
 		}
+	}
+	if e.upgradeDraining {
+		e.mu.Unlock()
+		done := protocol.ExecDonePayload{
+			TaskID:     taskID,
+			ExitCode:   -1,
+			Status:     protocol.ExecStatusError,
+			DurationMS: e.elapsedMS(startedAt),
+			ErrorMsg:   "executor: node is draining for upgrade",
+		}
+		e.emitDone(ctx, reporter, done)
+		return done
 	}
 	e.pruneExpiredLocked(startedAt)
 	earlyCanceled := false

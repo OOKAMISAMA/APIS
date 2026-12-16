@@ -15,15 +15,17 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
+	"github.com/OOKAMISAMA/APIS/internal/server/upgrade"
 )
 
 const (
-	defaultSSEPingInterval    = 25 * time.Second
-	defaultSSESubscriberBuf   = 128
-	sseEventConnected         = "connected"
-	sseEventPing              = "ping"
-	sseEventNodeStatus        = "node_status"
-	sseEventNodeHeartbeat     = "node_heartbeat"
+	defaultSSEPingInterval     = 25 * time.Second
+	defaultSSESubscriberBuf    = 128
+	sseEventConnected          = "connected"
+	sseEventPing               = "ping"
+	sseEventNodeStatus         = "node_status"
+	sseEventNodeHeartbeat      = "node_heartbeat"
+	sseEventNodeUpgradeUpdated = "node_upgrade_updated"
 )
 
 // ConnectedEvent is pushed immediately when a client establishes GET /api/v1/events.
@@ -187,6 +189,15 @@ func (b *SSEBroker) PublishNodeHeartbeat(ev NodeHeartbeatEvent) {
 		return
 	}
 	b.Publish(sseEventNodeHeartbeat, "", ev)
+}
+
+// PublishNodeUpgradeUpdated publishes an upgrade.UpgradeEvent globally as
+// `event: node_upgrade_updated`.
+func (b *SSEBroker) PublishNodeUpgradeUpdated(ev upgrade.UpgradeEvent) {
+	if b == nil {
+		return
+	}
+	b.Publish(sseEventNodeUpgradeUpdated, "", ev)
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {

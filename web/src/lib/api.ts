@@ -259,6 +259,159 @@ export interface NodeMetrics {
   [key: string]: unknown;
 }
 
+export interface SelfUpdateCapabilityDTO {
+  supported: boolean;
+  reason?: string;
+  runtime_mode?: string;
+  verify_release_sig?: string;
+  allow_downgrade?: boolean;
+}
+
+export type AgentUpgradeStatus =
+  | "pending"
+  | "dispatched"
+  | "downloading"
+  | "verifying"
+  | "applying"
+  | "restarting"
+  | "canceling"
+  | "succeeded"
+  | "failed"
+  | "rolled_back"
+  | "timeout"
+  | "canceled";
+
+export type AgentUpgradeBatchStatus =
+  | "running"
+  | "completed"
+  | "partial_failed"
+  | "paused"
+  | "canceled";
+
+export interface NodeActiveUpgradeSummaryDTO {
+  upgrade_id: string;
+  batch_id?: string;
+  from_version: string;
+  target_version: string;
+  status: AgentUpgradeStatus;
+  progress_pct: number;
+  error_code?: string;
+  error_message?: string;
+  created_at?: string;
+}
+
+export interface UpgradeStageHistoryEntryDTO {
+  stage: string;
+  ts_ms: number;
+  detail?: string;
+}
+
+export interface AgentUpgradeDTO {
+  id: string;
+  batch_id?: string;
+  node_id?: string;
+  node_name_snapshot: string;
+  is_relay: boolean;
+  wave: number;
+  from_version: string;
+  target_version: string;
+  target_os: string;
+  target_arch: string;
+  target_sha256: string;
+  file_size: number;
+  busy_policy: "reject" | "drain" | string;
+  allow_downgrade: boolean;
+  status: AgentUpgradeStatus;
+  progress_pct: number;
+  error_code?: string;
+  error_message?: string;
+  stage_history: UpgradeStageHistoryEntryDTO[];
+  initiated_by: string;
+  client_ip?: string;
+  expires_at: string;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface AgentUpgradeListResponse {
+  upgrades: AgentUpgradeDTO[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ListUpgradesQuery {
+  node_id?: string;
+  batch_id?: string;
+  status?: AgentUpgradeStatus | "";
+  q?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface StartNodeUpgradeRequest {
+  target_version?: string;
+  busy_policy?: "reject" | "drain";
+  drain_timeout_sec?: number;
+  allow_downgrade?: boolean;
+  confirm_downgrade?: boolean;
+  allow_dev_overwrite?: boolean;
+  confirm_relay_impact?: boolean;
+}
+
+export interface StartBatchUpgradeRequest {
+  node_ids: string[];
+  target_version?: string;
+  max_concurrency?: number;
+  failure_policy?: "continue" | "pause_on_error";
+  busy_policy?: "reject" | "drain";
+  drain_timeout_sec?: number;
+  allow_downgrade?: boolean;
+  confirm_downgrade?: boolean;
+  allow_dev_overwrite?: boolean;
+  confirm_relay_impact?: boolean;
+}
+
+export interface AgentUpgradeBatchDTO {
+  id: string;
+  target_version: string;
+  max_concurrency: number;
+  failure_policy: "continue" | "pause_on_error" | string;
+  busy_policy: "reject" | "drain" | string;
+  allow_downgrade: boolean;
+  status: AgentUpgradeBatchStatus;
+  total_count: number;
+  succeeded_count: number;
+  failed_count: number;
+  canceled_count: number;
+  initiated_by: string;
+  client_ip?: string;
+  created_at: string;
+  finished_at?: string | null;
+}
+
+export interface BatchUpgradeDetailResponse {
+  batch: AgentUpgradeBatchDTO;
+  upgrades: AgentUpgradeDTO[];
+}
+
+export interface BlockingNodeInfoDTO {
+  node_id: string;
+  name?: string;
+  reason: string;
+}
+
+export interface BatchNodeValidationErrorDTO {
+  node_id: string;
+  name?: string;
+  code: string;
+  message: string;
+  blocking_nodes?: BlockingNodeInfoDTO[];
+}
+
 export interface NodeDTO {
   id: string;
   name: string;
@@ -269,6 +422,13 @@ export interface NodeDTO {
   internal_ip?: string;
   public_ip?: string;
   os_info?: string;
+  agent_version?: string;
+  agent_commit?: string;
+  os_name?: string;
+  arch?: string;
+  capabilities?: string[];
+  self_update?: SelfUpdateCapabilityDTO | null;
+  active_upgrade?: NodeActiveUpgradeSummaryDTO | null;
   tags: string[];
   node_context?: string;
   metrics?: NodeMetrics | null;
@@ -276,6 +436,80 @@ export interface NodeDTO {
   downstream_count?: number;
   last_heartbeat_at?: string | null;
   created_at?: string;
+}
+
+export type ReleaseChannel = "stable" | "prerelease" | "dev";
+
+export interface ServerBuildInfoDTO {
+  version: string;
+  git_commit: string;
+  dirty: boolean;
+  build_time?: string;
+  go_version: string;
+  os: string;
+  arch: string;
+  channel: ReleaseChannel | string;
+  started_at: string;
+  uptime_sec: number;
+}
+
+export interface ReleaseWarningDTO {
+  code: string;
+  message: string;
+}
+
+export interface ReleaseAssetDTO {
+  os: string;
+  arch: string;
+  version: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  signed: boolean;
+  source_dir: string;
+}
+
+export interface AgentReleasesSnapshotDTO {
+  ready: boolean;
+  target_version: string;
+  source: "local" | "builtin" | "none" | string;
+  signed: boolean;
+  signature_verified: boolean;
+  online_sync_enabled: boolean;
+  github_repo?: string;
+  release_pubkey_fingerprint: string;
+  scanned_at: string;
+  assets: ReleaseAssetDTO[];
+  missing_arches: string[];
+  warnings: ReleaseWarningDTO[];
+}
+
+export interface SyncAgentReleasesRequest {
+  tag?: string;
+}
+
+export interface SyncAgentReleasesResponse {
+  agent_releases: AgentReleasesSnapshotDTO;
+  synced_tag: string;
+  synced_at: string;
+  github_repo?: string;
+}
+
+export interface FleetVersionSummaryDTO {
+  total: number;
+  up_to_date: number;
+  upgradable: number;
+  ahead: number;
+  legacy_manual: number;
+  unsupported: number;
+  unknown: number;
+  upgrading: number;
+}
+
+export interface SystemVersionResponse {
+  server: ServerBuildInfoDTO;
+  agent_releases: AgentReleasesSnapshotDTO;
+  fleet_summary: FleetVersionSummaryDTO;
 }
 
 export interface NodeSummary {
@@ -866,6 +1100,76 @@ export const api = {
           method: "POST",
         }
       ),
+
+    upgrade: (id: string, payload: StartNodeUpgradeRequest = {}) =>
+      request<AgentUpgradeDTO>(
+        `/api/v1/nodes/${encodeURIComponent(id)}/upgrade`,
+        {
+          method: "POST",
+          body: payload,
+        }
+      ),
+  },
+
+  upgrades: {
+    startNode: (nodeId: string, payload: StartNodeUpgradeRequest = {}) =>
+      request<AgentUpgradeDTO>(
+        `/api/v1/nodes/${encodeURIComponent(nodeId)}/upgrade`,
+        {
+          method: "POST",
+          body: payload,
+        }
+      ),
+
+    startBatch: (payload: StartBatchUpgradeRequest) =>
+      request<BatchUpgradeDetailResponse>("/api/v1/upgrades/batch", {
+        method: "POST",
+        body: payload,
+      }),
+
+    list: (query?: ListUpgradesQuery, signal?: AbortSignal) =>
+      request<AgentUpgradeListResponse>("/api/v1/upgrades", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    get: (id: string, signal?: AbortSignal) =>
+      request<AgentUpgradeDTO>(`/api/v1/upgrades/${encodeURIComponent(id)}`, {
+        signal,
+      }),
+
+    cancel: (id: string) =>
+      request<AgentUpgradeDTO>(
+        `/api/v1/upgrades/${encodeURIComponent(id)}/cancel`,
+        {
+          method: "POST",
+          body: {},
+        }
+      ),
+
+    getBatch: (batchId: string, signal?: AbortSignal) =>
+      request<BatchUpgradeDetailResponse>(
+        `/api/v1/upgrades/batches/${encodeURIComponent(batchId)}`,
+        { signal }
+      ),
+
+    cancelBatch: (batchId: string) =>
+      request<BatchUpgradeDetailResponse>(
+        `/api/v1/upgrades/batches/${encodeURIComponent(batchId)}/cancel`,
+        {
+          method: "POST",
+          body: {},
+        }
+      ),
+
+    resumeBatch: (batchId: string) =>
+      request<BatchUpgradeDetailResponse>(
+        `/api/v1/upgrades/batches/${encodeURIComponent(batchId)}/resume`,
+        {
+          method: "POST",
+          body: {},
+        }
+      ),
   },
 
   sessions: {
@@ -1070,6 +1374,31 @@ export const api = {
       request<CommandExecutionDTO>(`/api/v1/audit/${encodeURIComponent(id)}`, {
         signal,
       }),
+  },
+
+  system: {
+    getVersion: (signal?: AbortSignal) =>
+      request<SystemVersionResponse>("/api/v1/system/version", { signal }),
+
+    rescanAgentReleases: () =>
+      request<AgentReleasesSnapshotDTO>(
+        "/api/v1/system/agent-releases/rescan",
+        {
+          method: "POST",
+          body: {},
+        }
+      ),
+
+    syncAgentReleases: (payload?: SyncAgentReleasesRequest) => {
+      const trimmedTag = payload?.tag?.trim();
+      return request<SyncAgentReleasesResponse>(
+        "/api/v1/system/agent-releases/sync",
+        {
+          method: "POST",
+          body: trimmedTag ? { tag: trimmedTag } : {},
+        }
+      );
+    },
   },
 
   settings: {

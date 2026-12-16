@@ -9,28 +9,45 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/agent/client"
 	"github.com/OOKAMISAMA/APIS/internal/agent/executor"
 	"github.com/OOKAMISAMA/APIS/internal/agent/relay"
+	"github.com/OOKAMISAMA/APIS/internal/agent/updater"
+	"github.com/OOKAMISAMA/APIS/internal/buildinfo"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 )
 
-// defaultAgentVersion can be overridden at build time via:
-// -ldflags="-X main.defaultAgentVersion=v1.0.0"
-var defaultAgentVersion = "1.0.0"
+// defaultAgentVersion is retained for backward compatibility with external build
+// scripts using -ldflags="-X main.defaultAgentVersion=...". Prefer injecting
+// github.com/OOKAMISAMA/APIS/internal/buildinfo.Version directly.
+var defaultAgentVersion = ""
+
+func currentAgentBuildInfo() buildinfo.Info {
+	return buildinfo.CurrentWithFallback(defaultAgentVersion)
+}
+
+func writeVersionJSON(w io.Writer, info buildinfo.Info) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(info)
+}
 
 // errSPKIPinMismatch is returned when none of the verified peer leaf or
 // intermediate CA certificates match the configured tls.server_spki_sha256 pins.
@@ -41,6 +58,7 @@ type agentRunOptions struct {
 	ConfigFlagExplicit     bool
 	AllowInsecureTransport bool
 	AllowEnvOverride       bool
+	DisableSelfUpdate      bool
 }
 
 func main() {
@@ -49,8 +67,24 @@ func main() {
 		logLevel               = flag.String("log-level", envOrDefault("APIS_LOG_LEVEL", "info"), "Log level (debug, info, warn, error)")
 		allowInsecureTransport = flag.Bool("allow-insecure-transport", false, "Allow plaintext ws:// and http:// server URLs (INSECURE: testing/local dev only)")
 		allowEnvOverride       = flag.Bool("allow-env-override", false, "Allow APIS_AGENT_CONFIG/APIS_SERVER_URL/APIS_SERVER_ADDR/APIS_CA_FILE/APIS_RELAY_VIA_ADDR env vars to override config.yaml (INSECURE: testing/container dev only)")
+		disableSelfUpdate      = flag.Bool("disable-self-update", false, "Disable central-controlled remote self-update on this node")
+		showVersion            = flag.Bool("version", false, "Print version information and exit")
+		showVersionJSON        = flag.Bool("version-json", false, "Print version information as JSON and exit")
+		checkConfig            = flag.Bool("check-config", false, "Validate config.yaml (including TLS/SPKI/Ed25519/relay settings) and exit without connecting")
 	)
 	flag.Parse()
+
+	if *showVersionJSON {
+		if err := writeVersionJSON(os.Stdout, currentAgentBuildInfo()); err != nil {
+			fmt.Fprintf(os.Stderr, "encode version json failed: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if *showVersion {
+		fmt.Fprintln(os.Stdout, buildinfo.FormatLine("apis-agent", currentAgentBuildInfo()))
+		os.Exit(0)
+	}
 
 	configFlagExplicit := false
 	flag.Visit(func(f *flag.Flag) {
@@ -68,11 +102,85 @@ func main() {
 		ConfigFlagExplicit:     configFlagExplicit,
 		AllowInsecureTransport: *allowInsecureTransport,
 		AllowEnvOverride:       *allowEnvOverride,
+		DisableSelfUpdate:      *disableSelfUpdate,
+	}
+	if *checkConfig {
+		if err := checkAgentConfig(logger, opts); err != nil {
+			fmt.Fprintf(os.Stderr, "config check failed: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
 	}
 	if err := run(logger, opts); err != nil {
 		logger.Error("apis-agent exited with error", "err", err)
 		os.Exit(1)
 	}
+}
+
+func checkAgentConfig(logger *slog.Logger, opts agentRunOptions) error {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	effectiveConfigPath, envReport := resolveAgentConfigPath(opts.ConfigPath, opts.ConfigFlagExplicit, opts.AllowEnvOverride)
+	cfg, cfgEnvReport, err := loadAgentConfig(effectiveConfigPath, opts.AllowEnvOverride)
+	envReport.merge(cfgEnvReport)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cfg.Auth.NodeSecret = ""
+	}()
+
+	if configuredVer := strings.TrimSpace(cfg.Agent.Version); configuredVer != "" {
+		logger.Warn("DEPRECATED: agent.version in config.yaml is ignored; reporting compiled build version",
+			"audit_event", "deprecated_agent_version_ignored",
+			"node_id", cfg.Auth.NodeID,
+			"configured_version", configuredVer,
+			"effective_version", currentAgentBuildInfo().Version,
+		)
+	}
+
+	if err := cfg.Upgrade.Validate(); err != nil {
+		return fmt.Errorf("validate upgrade config: %w", err)
+	}
+
+	tlsCfg, err := buildTLSConfig(cfg.TLS)
+	if err != nil {
+		return err
+	}
+
+	if cfg.Relay.Enabled {
+		if _, rerr := relay.New(relay.Config{
+			Enabled:        true,
+			ListenAddr:     cfg.Relay.ListenAddr,
+			ServerAddr:     cfg.Server.Addr,
+			MaxConnections: cfg.Relay.MaxConnections,
+			Logger:         logger.With("component", "relay"),
+		}); rerr != nil {
+			return fmt.Errorf("validate relay config: %w", rerr)
+		}
+	}
+
+	if _, err := client.New(client.Config{
+		ServerURL:              cfg.Server.URL,
+		NodeID:                 cfg.Auth.NodeID,
+		NodeSecret:             cfg.Auth.NodeSecret,
+		ServerPublicKeys:       cfg.Auth.ServerPublicKey,
+		AgentVersion:           currentAgentBuildInfo().Version,
+		GitCommit:              currentAgentBuildInfo().GitCommit,
+		OS:                     runtime.GOOS,
+		Arch:                   runtime.GOARCH,
+		ViaRelayNodeID:         cfg.RelayVia.NodeID,
+		RelayListenAddr:        cfg.Relay.ListenAddr,
+		ProxyURL:               cfg.ProxyURL,
+		RelayViaAddr:           cfg.RelayVia.Addr,
+		TLSConfig:              tlsCfg,
+		AllowInsecureTransport: opts.AllowInsecureTransport,
+		Logger:                 logger.With("component", "client"),
+	}); err != nil {
+		return fmt.Errorf("validate client config: %w", err)
+	}
+	return nil
 }
 
 func run(logger *slog.Logger, opts agentRunOptions) error {
@@ -82,15 +190,51 @@ func run(logger *slog.Logger, opts agentRunOptions) error {
 }
 
 func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptions) error {
+	agentInfo := currentAgentBuildInfo()
 	effectiveConfigPath, envReport := resolveAgentConfigPath(opts.ConfigPath, opts.ConfigFlagExplicit, opts.AllowEnvOverride)
 
 	cfg, cfgEnvReport, err := loadAgentConfig(effectiveConfigPath, opts.AllowEnvOverride)
 	envReport.merge(cfgEnvReport)
 	if err != nil {
 		logEnvOverrideAudit(logger, opts.AllowEnvOverride, envReport, effectiveConfigPath, nil)
+		updater.CheckEmergencyStartupRollback(filepath.Dir(effectiveConfigPath), agentInfo.Version, logger.With("component", "watchdog"), err)
 		return err
 	}
 	logEnvOverrideAudit(logger, opts.AllowEnvOverride, envReport, effectiveConfigPath, cfg)
+
+	if err := cfg.Upgrade.Validate(); err != nil {
+		updater.CheckEmergencyStartupRollback(updater.ResolveStateDir(effectiveConfigPath, cfg.Upgrade.StateDir), agentInfo.Version, logger.With("component", "watchdog"), err)
+		return fmt.Errorf("validate upgrade config: %w", err)
+	}
+
+	upgradePolicy := cfg.Upgrade.ToUpdaterPolicy(opts.DisableSelfUpdate)
+	probe := updater.ProbeEnvironment(updater.ProbeConfig{
+		Policy:     upgradePolicy,
+		ConfigPath: effectiveConfigPath,
+	})
+	if cleaned := updater.CleanupStaleTemps(probe.BinDir, updater.StaleTempMaxAge, time.Now()); cleaned > 0 {
+		logger.Info("cleaned stale upgrade temporary files", "bin_dir", probe.BinDir, "count", cleaned)
+	}
+
+	agentCtx, agentCancel := context.WithCancel(ctx)
+	defer agentCancel()
+
+	watchdog, werr := updater.InitBootWatchdog(updater.WatchdogConfig{
+		StateDir:             probe.StateDir,
+		CurrentVersion:       agentInfo.Version,
+		CurrentBinaryPath:    probe.BinaryPath,
+		OnBeforeRollbackExit: agentCancel,
+		Logger:               logger.With("component", "watchdog"),
+	})
+	if werr != nil {
+		return fmt.Errorf("upgrade boot watchdog triggered rollback: %w", werr)
+	}
+	rollbackOnInitErr := func(initErr error) error {
+		if watchdog != nil && watchdog.Active() {
+			_ = watchdog.Rollback(fmt.Sprintf("startup_init_failed: %v", initErr))
+		}
+		return initErr
+	}
 
 	if opts.AllowInsecureTransport {
 		logger.Warn("SECURITY AUDIT: --allow-insecure-transport is enabled; plaintext ws:// and http:// transport is permitted without TLS server authentication",
@@ -110,7 +254,7 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 
 	tlsCfg, err := buildTLSConfig(cfg.TLS)
 	if err != nil {
-		return err
+		return rollbackOnInitErr(err)
 	}
 
 	var activeRelay *relay.Relay
@@ -123,10 +267,10 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 			Logger:         logger.With("component", "relay"),
 		})
 		if rerr != nil {
-			return fmt.Errorf("init relay: %w", rerr)
+			return rollbackOnInitErr(fmt.Errorf("init relay: %w", rerr))
 		}
-		if serr := r.Start(ctx); serr != nil {
-			return fmt.Errorf("start relay: %w", serr)
+		if serr := r.Start(agentCtx); serr != nil {
+			return rollbackOnInitErr(fmt.Errorf("start relay: %w", serr))
 		}
 		activeRelay = r
 		logger.Info("directional L4 TLS relay started",
@@ -145,15 +289,25 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 	})
 
 	metrics := newHostMetricsCollector()
-	version := cfg.Agent.Version
-	if version == "" {
-		version = defaultAgentVersion
+	if configuredVer := strings.TrimSpace(cfg.Agent.Version); configuredVer != "" {
+		logger.Warn("DEPRECATED: agent.version in config.yaml is ignored; reporting compiled build version",
+			"audit_event", "deprecated_agent_version_ignored",
+			"node_id", cfg.Auth.NodeID,
+			"configured_version", configuredVer,
+			"effective_version", agentInfo.Version,
+		)
 	}
+	version := agentInfo.Version
 
 	internalIP := cfg.Agent.InternalIP
 	if internalIP == "" {
 		internalIP = detectInternalIP(cfg.Relay.ListenAddr)
 	}
+
+	var (
+		restartRequested atomic.Bool
+		upd              *updater.Updater
+	)
 
 	nodeID := cfg.Auth.NodeID
 	cli, err := client.New(client.Config{
@@ -162,17 +316,32 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 		NodeSecret:             cfg.Auth.NodeSecret,
 		ServerPublicKeys:       cfg.Auth.ServerPublicKey,
 		AgentVersion:           version,
+		GitCommit:              agentInfo.GitCommit,
+		OS:                     runtime.GOOS,
 		OSInfo:                 detectOSInfo(),
 		Arch:                   runtime.GOARCH,
 		InternalIP:             internalIP,
 		ViaRelayNodeID:         cfg.RelayVia.NodeID,
 		RelayListenAddr:        cfg.Relay.ListenAddr,
+		Capabilities:           []string{protocol.CapSelfUpdateV1},
+		SelfUpdate:             &probe.Capability,
 		ProxyURL:               cfg.ProxyURL,
 		RelayViaAddr:           cfg.RelayVia.Addr,
 		TLSConfig:              tlsCfg,
 		AllowInsecureTransport: opts.AllowInsecureTransport,
 		OnExecReq:              exec.HandleExecReq,
 		OnExecCancel:           exec.HandleExecCancel,
+		OnUpgradeReq: func(cbCtx context.Context, req protocol.UpgradeReqPayload) {
+			if upd != nil {
+				upd.HandleUpgradeReq(cbCtx, req)
+			}
+		},
+		OnUpgradeCancel: func(cbCtx context.Context, cancelReq protocol.UpgradeCancelPayload) {
+			if upd != nil {
+				upd.HandleUpgradeCancel(cbCtx, cancelReq)
+			}
+		},
+		RollbackNoticeProvider: watchdog.PendingRollbackNotice,
 		MetricsProvider:        metrics.Collect,
 		RunningTasksProvider:   exec.RunningTasks,
 		OnModeChange: func(mode client.TransportMode) {
@@ -183,14 +352,35 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 				"node_id", nodeID,
 				"heartbeat_interval_sec", ack.HeartbeatIntervalSec,
 			)
+			watchdog.ConfirmAuthSuccess()
 		},
 		Logger: logger.With("component", "client"),
 	})
 	cfg.Auth.NodeSecret = ""
 	if err != nil {
-		return fmt.Errorf("init agent client: %w", err)
+		return rollbackOnInitErr(fmt.Errorf("init agent client: %w", err))
 	}
 	exec.SetReporter(cli)
+
+	upd = updater.New(updater.Config{
+		Policy:                 upgradePolicy,
+		Probe:                  probe,
+		CurrentVersion:         version,
+		RuntimeOS:              runtime.GOOS,
+		RuntimeArch:            runtime.GOARCH,
+		EffectiveConfigPath:    effectiveConfigPath,
+		AllowInsecureTransport: opts.AllowInsecureTransport,
+		Executor:               exec,
+		Downloader:             cli,
+		Reporter:               cli,
+		OnRequestRestart: func() {
+			restartRequested.Store(true)
+			agentCancel()
+		},
+		Logger: logger.With("component", "updater"),
+	})
+
+	watchdog.Start(agentCtx)
 
 	logger.Info("apis-agent starting",
 		"node_id", nodeID,
@@ -201,19 +391,35 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 		"tls_append_system_ca", cfg.TLS.AppendSystemCA,
 		"tls_spki_pin_count", len(cfg.TLS.ServerSPKISHA256),
 		"auth_server_public_key_count", len(cfg.Auth.ServerPublicKey),
+		"self_update_supported", probe.Capability.Supported,
+		"self_update_reason", probe.Capability.Reason,
+		"self_update_runtime_mode", probe.Capability.RuntimeMode,
+		"self_update_verify_policy", probe.Capability.VerifyReleaseSig,
 		"relay_enabled", cfg.Relay.Enabled,
 		"relay_via_addr", cfg.RelayVia.Addr,
 		"internal_ip", internalIP,
 	)
 
-	runErr := cli.Run(ctx)
+	runErr := cli.Run(agentCtx)
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if errors.Is(runErr, protocol.ErrRevoked) {
+		watchdog.StopForRevocation()
+	}
+
+	shutdownTimeout := 10 * time.Second
+	if restartRequested.Load() {
+		shutdownTimeout = 5 * time.Second
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if serr := exec.Shutdown(shutdownCtx); serr != nil {
 		logger.Warn("executor shutdown error", "err", serr)
 	}
 
+	if restartRequested.Load() {
+		logger.Info("apis-agent exiting cleanly for systemd upgrade restart")
+		return nil
+	}
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		return runErr
 	}

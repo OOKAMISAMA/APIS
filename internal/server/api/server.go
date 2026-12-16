@@ -18,7 +18,9 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/releases"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
+	"github.com/OOKAMISAMA/APIS/internal/server/upgrade"
 )
 
 // CodexOAuthService defines the OAuth lifecycle operations required by the API
@@ -83,6 +85,19 @@ type ServerConfig struct {
 	// Optional override for LLM provider connectivity testing in tests.
 	LLMTestFunc func(ctx context.Context, cfg ai.ClientConfig) (*ai.ConnectionTestResult, error)
 
+	// ReleaseCatalog indexes hosted local/builtin Agent release binaries.
+	// If nil, NewServer initializes an empty catalog.
+	ReleaseCatalog *releases.Catalog
+	// ReleaseSyncer handles admin-triggered manual GitHub Releases synchronization.
+	// When nil or disabled, POST /api/v1/system/agent-releases/sync returns 403 and
+	// GET /api/v1/system/version reports online_sync_enabled=false.
+	ReleaseSyncer *releases.GitHubSyncer
+	// UpgradeManager manages remote Agent self-update orchestration.
+	// If nil and Hub != nil, NewServer creates and wires a default manager.
+	UpgradeManager *upgrade.Manager
+	// StartedAt records central server startup timestamp for uptime reporting.
+	StartedAt time.Time
+
 	// Optional clock override for deterministic tests.
 	Now func() time.Time
 }
@@ -106,7 +121,12 @@ type Server struct {
 	ownsSSE       bool
 	attachments   attachments.AttachmentStore
 	ownedAttDir   string
-	uploadSem     chan struct{}
+	uploadSem      chan struct{}
+	releases       *releases.Catalog
+	releaseSyncer  *releases.GitHubSyncer
+	upgrades       *upgrade.Manager
+	ownsUpgrades   bool
+	startedAt      time.Time
 	nowFn         func() time.Time
 
 	baseCtx    context.Context
@@ -294,6 +314,35 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		uploadConc = attachments.DefaultMaxUploadConcurrency
 	}
 
+	releaseCatalog := cfg.ReleaseCatalog
+	if releaseCatalog == nil {
+		releaseCatalog = releases.NewCatalog(releases.Config{Now: nowFn})
+	}
+	upgradeMgr := cfg.UpgradeManager
+	ownsUpgrades := false
+	if upgradeMgr == nil && cfg.Hub != nil {
+		upgradeMgr, err = upgrade.NewManager(upgrade.Config{
+			Store:            cfg.Store,
+			Hub:              cfg.Hub,
+			Catalog:          releaseCatalog,
+			OnUpgradeUpdated: broker.PublishNodeUpgradeUpdated,
+			Now:              nowFn,
+		})
+		if err != nil {
+			if ownedAttDir != "" {
+				_ = os.RemoveAll(ownedAttDir)
+			}
+			cleanupOnErrFull()
+			return nil, fmt.Errorf("new api server init upgrade manager: %w", err)
+		}
+		ownsUpgrades = true
+		cfg.Hub.SetUpgradeCallbacks(upgradeMgr.HubCallbacks())
+	}
+	startedAt := cfg.StartedAt.UTC()
+	if startedAt.IsZero() {
+		startedAt = nowFn().UTC()
+	}
+
 	s := &Server{
 		cfg:            cfg,
 		store:          cfg.Store,
@@ -312,6 +361,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		attachments:    attStore,
 		ownedAttDir:    ownedAttDir,
 		uploadSem:      make(chan struct{}, uploadConc),
+		releases:       releaseCatalog,
+		releaseSyncer:  cfg.ReleaseSyncer,
+		upgrades:       upgradeMgr,
+		ownsUpgrades:   ownsUpgrades,
+		startedAt:      startedAt,
 		nowFn:          nowFn,
 		baseCtx:        baseCtx,
 		baseCancel:     baseCancel,
@@ -438,6 +492,14 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/v1/nodes/{id}", s.handleUpdateNode)
 	mux.HandleFunc("PUT /api/v1/nodes/{id}", s.handleUpdateNode)
 	mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.handleDeleteNode)
+	mux.HandleFunc("POST /api/v1/nodes/{id}/upgrade", s.handleStartNodeUpgrade)
+	mux.HandleFunc("GET /api/v1/upgrades", s.handleListUpgrades)
+	mux.HandleFunc("POST /api/v1/upgrades/batch", s.handleStartBatchUpgrade)
+	mux.HandleFunc("GET /api/v1/upgrades/batches/{batchId}", s.handleGetUpgradeBatch)
+	mux.HandleFunc("POST /api/v1/upgrades/batches/{batchId}/cancel", s.handleCancelUpgradeBatch)
+	mux.HandleFunc("POST /api/v1/upgrades/batches/{batchId}/resume", s.handleResumeUpgradeBatch)
+	mux.HandleFunc("GET /api/v1/upgrades/{id}", s.handleGetUpgrade)
+	mux.HandleFunc("POST /api/v1/upgrades/{id}/cancel", s.handleCancelUpgrade)
 
 	// 4. Sessions, scope, messages & AI orchestration
 	mux.HandleFunc("GET /api/v1/sessions", s.handleListSessions)
@@ -470,7 +532,10 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
 	mux.HandleFunc("GET /api/v1/audit/{id}", s.handleGetAudit)
 
-	// 7. System settings & LLM providers
+	// 7. System version, release catalog, settings & LLM providers
+	mux.HandleFunc("GET /api/v1/system/version", s.handleGetSystemVersion)
+	mux.HandleFunc("POST /api/v1/system/agent-releases/rescan", s.handleRescanAgentReleases)
+	mux.HandleFunc("POST /api/v1/system/agent-releases/sync", s.handleSyncAgentReleases)
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/v1/settings", s.handlePutSettings)
 	mux.HandleFunc("PUT /api/v1/settings/cache-warming", s.handlePutSettings)
@@ -518,6 +583,9 @@ func (s *Server) Close() error {
 	s.runsMu.Unlock()
 
 	s.baseCancel()
+	if s.ownsUpgrades && s.upgrades != nil {
+		_ = s.upgrades.Close()
+	}
 	if s.ownsSSE {
 		s.sse.Close()
 	}

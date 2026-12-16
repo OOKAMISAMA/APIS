@@ -104,9 +104,10 @@ func (r *sqliteNodeRepo) Create(ctx context.Context, node *Node) error {
 		ctx,
 		`INSERT INTO nodes (
 			id, name, secret_hash, status, connect_mode, via_relay_node_id,
-			relay_listen_addr, internal_ip, public_ip, os_info, tags_json,
-			node_context, metrics_json, last_heartbeat_at, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			relay_listen_addr, internal_ip, public_ip, os_info,
+			agent_version, agent_commit, os_name, arch, capabilities_json, self_update_json,
+			tags_json, node_context, metrics_json, last_heartbeat_at, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		node.ID,
 		node.Name,
 		node.SecretHash,
@@ -117,6 +118,12 @@ func (r *sqliteNodeRepo) Create(ctx context.Context, node *Node) error {
 		node.InternalIP,
 		node.PublicIP,
 		node.OSInfo,
+		node.AgentVersion,
+		node.AgentCommit,
+		node.OSName,
+		node.Arch,
+		defaultIfEmpty(node.CapabilitiesJSON, "[]"),
+		defaultIfEmpty(node.SelfUpdateJSON, "{}"),
 		defaultIfEmpty(node.TagsJSON, "[]"),
 		node.NodeContext,
 		defaultIfEmpty(node.MetricsJSON, "{}"),
@@ -149,6 +156,12 @@ func scanNode(scanner rowScanner) (*Node, error) {
 		&n.InternalIP,
 		&n.PublicIP,
 		&n.OSInfo,
+		&n.AgentVersion,
+		&n.AgentCommit,
+		&n.OSName,
+		&n.Arch,
+		&n.CapabilitiesJSON,
+		&n.SelfUpdateJSON,
 		&n.TagsJSON,
 		&n.NodeContext,
 		&n.MetricsJSON,
@@ -168,8 +181,9 @@ func scanNode(scanner rowScanner) (*Node, error) {
 
 const nodeSelectColumns = `
 	id, name, secret_hash, status, connect_mode, via_relay_node_id,
-	relay_listen_addr, internal_ip, public_ip, os_info, tags_json,
-	node_context, metrics_json, last_heartbeat_at, created_at`
+	relay_listen_addr, internal_ip, public_ip, os_info,
+	agent_version, agent_commit, os_name, arch, capabilities_json, self_update_json,
+	tags_json, node_context, metrics_json, last_heartbeat_at, created_at`
 
 func (r *sqliteNodeRepo) GetByID(ctx context.Context, id string) (*Node, error) {
 	row := r.store.db.QueryRowContext(
@@ -241,6 +255,8 @@ func (r *sqliteNodeRepo) Update(ctx context.Context, node *Node) error {
 		`UPDATE nodes SET
 			name = ?, status = ?, connect_mode = ?, via_relay_node_id = ?,
 			relay_listen_addr = ?, internal_ip = ?, public_ip = ?, os_info = ?,
+			agent_version = ?, agent_commit = ?, os_name = ?, arch = ?,
+			capabilities_json = ?, self_update_json = ?,
 			tags_json = ?, node_context = ?, metrics_json = ?, last_heartbeat_at = ?
 		WHERE id = ?`,
 		node.Name,
@@ -251,6 +267,12 @@ func (r *sqliteNodeRepo) Update(ctx context.Context, node *Node) error {
 		node.InternalIP,
 		node.PublicIP,
 		node.OSInfo,
+		node.AgentVersion,
+		node.AgentCommit,
+		node.OSName,
+		node.Arch,
+		defaultIfEmpty(node.CapabilitiesJSON, "[]"),
+		defaultIfEmpty(node.SelfUpdateJSON, "{}"),
 		defaultIfEmpty(node.TagsJSON, "[]"),
 		node.NodeContext,
 		defaultIfEmpty(node.MetricsJSON, "{}"),

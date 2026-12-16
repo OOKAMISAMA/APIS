@@ -20,13 +20,41 @@ docker build \
   .
 ```
 
-### 纯内网 All-in-One 镜像（内嵌 `amd64` + `arm64` Agent 与 `SHA256SUMS`）
+### 纯内网 All-in-One 镜像（两种构建模式）
+
+#### 模式 A：预置 CI 已离线签名发布包（官方 `:vX.Y.Z-allinone` / `:latest-allinone`）
+
+`dist/release/` 需包含 `apis-agent-linux-amd64`、`apis-agent-linux-arm64`、`agent-manifest.json`、`SHA256SUMS`、`SHA256SUMS.sig`（可选 `install-agent.sh`）：
 
 ```bash
 docker build \
-  --build-arg VERSION=1.0.0 \
+  --build-arg VERSION=1.4.0 \
+  --build-arg GIT_COMMIT=$(git rev-parse --short HEAD) \
+  --build-arg BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+  --build-arg INCLUDE_AGENTS=false \
+  --build-arg PREBUILT_DOWNLOADS_DIR=dist/release \
+  -t apis-server:1.4.0-allinone \
+  .
+```
+
+校验 scratch 镜像内 `/app/downloads` 完整签名资产：
+
+```bash
+CID=$(docker create apis-server:1.4.0-allinone)
+TMP_DIR=$(mktemp -d)
+docker cp "${CID}:/app/downloads" "${TMP_DIR}/downloads"
+docker rm -f "${CID}"
+(cd "${TMP_DIR}/downloads" && ls -la && sha256sum -c SHA256SUMS)
+rm -rf "${TMP_DIR}"
+```
+
+#### 模式 B：本地源码自编译 All-in-One（无离线 `.sig`，仅 `server_only` 节点可用）
+
+```bash
+docker build \
+  --build-arg VERSION=1.4.0 \
   --build-arg INCLUDE_AGENTS=true \
-  -t apis-server:1.0.0-allinone \
+  -t apis-server:1.4.0-local-allinone \
   .
 ```
 

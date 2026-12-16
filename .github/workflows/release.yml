@@ -59,6 +59,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      raw_tag: ${{ steps.ver.outputs.raw_tag }}
+      version: ${{ steps.ver.outputs.version }}
+      git_commit: ${{ steps.ver.outputs.git_commit }}
+      build_time: ${{ steps.ver.outputs.build_time }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -82,23 +87,31 @@ jobs:
             RAW_TAG="${INPUT_VERSION:-v0.0.0-dryrun}"
           fi
           VERSION="${RAW_TAG#v}"
+          GIT_COMMIT="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "raw_tag=${RAW_TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "git_commit=${GIT_COMMIT}" >> "${GITHUB_OUTPUT}"
+          echo "build_time=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
 
-      - name: Cross-compile static Linux Agents & generate SHA256SUMS
+      - name: Cross-compile static Linux Agents & generate manifest + SHA256SUMS
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          GIT_COMMIT: ${{ steps.ver.outputs.git_commit }}
+          BUILD_TIME: ${{ steps.ver.outputs.build_time }}
         run: |
           set -euo pipefail
           OUT_DIR="dist/release"
           mkdir -p "${OUT_DIR}"
+          BUILDINFO_PKG="github.com/OOKAMISAMA/APIS/internal/buildinfo"
+          BUILD_LDFLAGS="-s -w -X ${BUILDINFO_PKG}.Version=${VERSION} -X ${BUILDINFO_PKG}.GitCommit=${GIT_COMMIT} -X ${BUILDINFO_PKG}.BuildTime=${BUILD_TIME}"
 
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-            go build -trimpath -ldflags="-s -w -X main.defaultAgentVersion=${VERSION}" \
+            go build -trimpath -ldflags="${BUILD_LDFLAGS}" \
             -o "${OUT_DIR}/apis-agent-linux-amd64" ./cmd/agent
 
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-            go build -trimpath -ldflags="-s -w -X main.defaultAgentVersion=${VERSION}" \
+            go build -trimpath -ldflags="${BUILD_LDFLAGS}" \
             -o "${OUT_DIR}/apis-agent-linux-arm64" ./cmd/agent
 
           tr -d '\r' < scripts/install-agent.sh > "${OUT_DIR}/install-agent.sh"
@@ -106,7 +119,14 @@ jobs:
 
           (
             cd "${OUT_DIR}"
-            sha256sum apis-agent-linux-amd64 apis-agent-linux-arm64 install-agent.sh > SHA256SUMS
+            AMD64_SHA="$(sha256sum apis-agent-linux-amd64 | awk '{print $1}')"
+            ARM64_SHA="$(sha256sum apis-agent-linux-arm64 | awk '{print $1}')"
+            AMD64_SIZE="$(wc -c < apis-agent-linux-amd64 | tr -d '[:space:]')"
+            ARM64_SIZE="$(wc -c < apis-agent-linux-arm64 | tr -d '[:space:]')"
+            printf '{\n  "schema_version": 1,\n  "version": "%s",\n  "git_commit": "%s",\n  "build_time": "%s",\n  "assets": [\n    {\n      "os": "linux",\n      "arch": "amd64",\n      "filename": "apis-agent-linux-amd64",\n      "size_bytes": %s,\n      "sha256": "%s"\n    },\n    {\n      "os": "linux",\n      "arch": "arm64",\n      "filename": "apis-agent-linux-arm64",\n      "size_bytes": %s,\n      "sha256": "%s"\n    }\n  ]\n}\n' \
+              "${VERSION}" "${GIT_COMMIT}" "${BUILD_TIME}" "${AMD64_SIZE}" "${AMD64_SHA}" "${ARM64_SIZE}" "${ARM64_SHA}" > agent-manifest.json
+            cat agent-manifest.json
+            sha256sum apis-agent-linux-amd64 apis-agent-linux-arm64 agent-manifest.json install-agent.sh > SHA256SUMS
             sha256sum -c SHA256SUMS
             cat SHA256SUMS
           )
@@ -213,6 +233,20 @@ jobs:
             -sigfile "${VERIFY_SIG_BIN}" -in "${OUT_DIR}/SHA256SUMS"
           echo "Verified ${OUT_DIR}/SHA256SUMS.sig with Ed25519 public key (${DERIVED_PUB_B64})."
 
+      - name: Upload signed release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apis-agent-release-assets
+          path: |
+            dist/release/apis-agent-linux-amd64
+            dist/release/apis-agent-linux-arm64
+            dist/release/agent-manifest.json
+            dist/release/install-agent.sh
+            dist/release/SHA256SUMS
+            dist/release/SHA256SUMS.sig
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Resolve release notes file
         id: notes
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -236,6 +270,7 @@ jobs:
           files: |
             dist/release/apis-agent-linux-amd64
             dist/release/apis-agent-linux-arm64
+            dist/release/agent-manifest.json
             dist/release/install-agent.sh
             dist/release/SHA256SUMS
             dist/release/SHA256SUMS.sig
@@ -250,21 +285,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Resolve image version
-        id: ver
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ "${EVENT_NAME}" = "push" ]; then
-            RAW_TAG="${REF_NAME}"
-          else
-            RAW_TAG="${INPUT_VERSION:-v0.0.0-dryrun}"
-          fi
-          VERSION="${RAW_TAG#v}"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -289,7 +309,7 @@ jobs:
             type=semver,pattern=v{{major}}.{{minor}}
             type=raw,value=dryrun,enable=${{ github.event_name == 'workflow_dispatch' }}
 
-      - name: Build and push multi-arch Docker image
+      - name: Build and push multi-arch Docker image (Slim)
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -299,7 +319,117 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ steps.ver.outputs.version }}
+            VERSION=${{ needs.release.outputs.version }}
+            GIT_COMMIT=${{ needs.release.outputs.git_commit }}
+            BUILD_TIME=${{ needs.release.outputs.build_time }}
             INCLUDE_AGENTS=false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  docker-allinone:
+    name: Build & Push Multi-Arch All-in-One Docker Image
+    needs: [verify, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download signed release assets artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: apis-agent-release-assets
+          path: dist/release
+
+      - name: Verify downloaded signed release assets
+        run: |
+          set -euo pipefail
+          for f in apis-agent-linux-amd64 apis-agent-linux-arm64 agent-manifest.json install-agent.sh SHA256SUMS SHA256SUMS.sig; do
+            test -f "dist/release/${f}"
+          done
+          (cd dist/release && sha256sum -c SHA256SUMS)
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract All-in-One Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern=v{{version}}-allinone
+            type=semver,pattern=v{{major}}.{{minor}}-allinone
+            type=raw,value=latest-allinone,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=raw,value=dryrun-allinone,enable=${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Build single-arch All-in-One image for /app/downloads verification
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: apis-server:verify-allinone
+          build-args: |
+            VERSION=${{ needs.release.outputs.version }}
+            GIT_COMMIT=${{ needs.release.outputs.git_commit }}
+            BUILD_TIME=${{ needs.release.outputs.build_time }}
+            INCLUDE_AGENTS=false
+            PREBUILT_DOWNLOADS_DIR=dist/release
+          cache-from: type=gha
+
+      - name: Verify /app/downloads inside All-in-One image
+        run: |
+          set -euo pipefail
+          CHECK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/apis-allinone-check.XXXXXX")"
+          CID=""
+          cleanup_check() {
+            if [ -n "${CID}" ]; then
+              docker rm -f "${CID}" >/dev/null 2>&1 || true
+            fi
+            rm -rf "${CHECK_DIR}"
+          }
+          trap cleanup_check EXIT INT TERM
+
+          CID="$(docker create apis-server:verify-allinone)"
+          docker cp "${CID}:/app/downloads" "${CHECK_DIR}/downloads"
+          ls -la "${CHECK_DIR}/downloads"
+          for f in apis-agent-linux-amd64 apis-agent-linux-arm64 agent-manifest.json SHA256SUMS SHA256SUMS.sig; do
+            if [ ! -f "${CHECK_DIR}/downloads/${f}" ]; then
+              echo "::error::Missing /app/downloads/${f} inside All-in-One image"
+              exit 1
+            fi
+          done
+          (cd "${CHECK_DIR}/downloads" && sha256sum -c SHA256SUMS)
+          echo "Verified /app/downloads signed release bundle inside All-in-One image."
+
+      - name: Build and push multi-arch All-in-One Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.release.outputs.version }}
+            GIT_COMMIT=${{ needs.release.outputs.git_commit }}
+            BUILD_TIME=${{ needs.release.outputs.build_time }}
+            INCLUDE_AGENTS=false
+            PREBUILT_DOWNLOADS_DIR=dist/release
           cache-from: type=gha
           cache-to: type=gha,mode=max

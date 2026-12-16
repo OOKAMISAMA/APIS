@@ -32,6 +32,7 @@ SKIP_SIG_VERIFY="0"
 SKIP_SYSTEMD="0"
 DERIVED_USE_INSECURE_TRANSPORT="0"
 TMP_DIR=""
+STAGE_BIN=""
 
 log() {
   printf '[apis-install] %s\n' "$*"
@@ -51,6 +52,9 @@ die() {
 }
 
 cleanup() {
+  if [ -n "${STAGE_BIN:-}" ] && [ -e "$STAGE_BIN" ]; then
+    rm -f "$STAGE_BIN"
+  fi
   if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
@@ -61,11 +65,13 @@ usage() {
   cat <<'EOF'
 Usage:
   install-agent.sh --server <URL> --token <TOKEN> [options]
+  install-agent.sh --upgrade-only --server <URL> [options]
   install-agent.sh --uninstall
 
 Options:
   --server <URL>              APIS control server base URL (https:// required by default)
-  --token <TOKEN>             One-time registration token issued from APIS Web UI
+  --token <TOKEN>             One-time registration token issued from APIS Web UI (install only)
+  --upgrade-only              In-place binary upgrade preserving existing config.yaml, systemd unit, and binary owner/mode
   --arch <amd64|arm64>        Target CPU architecture (auto-detected if omitted)
   --name <NAME>               Node display name (defaults to system hostname)
   --tags <t1,t2>              Optional comma-separated node tags
@@ -91,7 +97,17 @@ parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --uninstall)
+        if [ "$ACTION" = "upgrade" ]; then
+          die "--uninstall and --upgrade-only cannot be used together"
+        fi
         ACTION="uninstall"
+        shift
+        ;;
+      --upgrade-only)
+        if [ "$ACTION" = "uninstall" ]; then
+          die "--upgrade-only and --uninstall cannot be used together"
+        fi
+        ACTION="upgrade"
         shift
         ;;
       --server)
@@ -624,31 +640,7 @@ do_uninstall() {
   log "APIS Agent has been completely uninstalled."
 }
 
-do_install() {
-  require_root
-  command -v curl >/dev/null 2>&1 || die "curl is required but not found in PATH"
-
-  [ -n "$SERVER_URL" ] || die "--server is required"
-  [ -n "$REGISTER_TOKEN" ] || die "--token is required"
-  if [ -n "$CA_FILE" ] && [ ! -r "$CA_FILE" ]; then
-    die "--ca-file is not readable: ${CA_FILE}"
-  fi
-
-  validate_node_name
-  validate_run_user
-
-  SERVER_URL="$(normalize_url_scheme "$SERVER_URL")"
-  validate_http_url "--server" "$SERVER_URL"
-  derive_endpoints
-  detect_arch
-
-  if [ -z "$DOWNLOAD_BASE" ]; then
-    DOWNLOAD_BASE="${SERVER_URL}/downloads"
-  else
-    DOWNLOAD_BASE="$(normalize_url_scheme "$DOWNLOAD_BASE")"
-    validate_http_url "--download-base" "$DOWNLOAD_BASE"
-  fi
-
+download_and_verify_binary() {
   BIN_NAME="apis-agent-linux-${TARGET_ARCH}"
   TMP_DIR="$(mktemp -d)"
   chmod 0700 "$TMP_DIR"
@@ -678,6 +670,137 @@ do_install() {
     die "SHA-256 verification failed for ${BIN_NAME}! expected=${EXPECTED_SHA} actual=${ACTUAL_SHA}"
   fi
   log "SHA-256 integrity verified (${ACTUAL_SHA})"
+}
+
+probe_existing_binary_attrs() {
+  ORIG_OWNER="0:0"
+  ORIG_MODE="0755"
+  if [ ! -f "$BIN_PATH" ]; then
+    return 0
+  fi
+
+  probed_owner="$(stat -c '%u:%g' "$BIN_PATH" 2>/dev/null || stat -f '%u:%g' "$BIN_PATH" 2>/dev/null || true)"
+  case "$probed_owner" in
+    *[!0123456789:]*)
+      ;;
+    *:*)
+      if [ -n "${probed_owner%%:*}" ] && [ -n "${probed_owner#*:}" ]; then
+        ORIG_OWNER="$probed_owner"
+      fi
+      ;;
+  esac
+
+  probed_mode="$(stat -c '%a' "$BIN_PATH" 2>/dev/null || stat -f '%Lp' "$BIN_PATH" 2>/dev/null || true)"
+  case "$probed_mode" in
+    ""|*[!01234567]*)
+      ;;
+    *)
+      ORIG_MODE="$probed_mode"
+      ;;
+  esac
+}
+
+do_upgrade_only() {
+  require_root
+  command -v curl >/dev/null 2>&1 || die "curl is required but not found in PATH"
+
+  if [ ! -f "$CONFIG_PATH" ]; then
+    die "existing configuration not found at ${CONFIG_PATH}; run a full install with --token instead of --upgrade-only"
+  fi
+  if [ -n "$CA_FILE" ] && [ ! -r "$CA_FILE" ]; then
+    die "--ca-file is not readable: ${CA_FILE}"
+  fi
+  if [ -z "$SERVER_URL" ] && [ -z "$DOWNLOAD_BASE" ]; then
+    die "--server or --download-base is required for --upgrade-only"
+  fi
+
+  if [ -n "$SERVER_URL" ]; then
+    SERVER_URL="$(normalize_url_scheme "$SERVER_URL")"
+    validate_http_url "--server" "$SERVER_URL"
+  fi
+  if [ -z "$DOWNLOAD_BASE" ]; then
+    DOWNLOAD_BASE="${SERVER_URL}/downloads"
+  else
+    DOWNLOAD_BASE="$(normalize_url_scheme "$DOWNLOAD_BASE")"
+    validate_http_url "--download-base" "$DOWNLOAD_BASE"
+  fi
+
+  detect_arch
+
+  # 1. Download, verify Ed25519 signature & SHA-256, and run --version preflight
+  #    STRICTLY BEFORE stopping any running apis-agent service.
+  download_and_verify_binary
+  chmod 0700 "${TMP_DIR}/${BIN_NAME}"
+  NEW_VER_LINE="$("${TMP_DIR}/${BIN_NAME}" --version 2>&1)" \
+    || die "downloaded binary failed --version preflight check; aborting upgrade without touching running service"
+  log "Preflight check passed: ${NEW_VER_LINE}"
+
+  # 2. Capture existing binary owner/mode (preserving non-root or custom permissions).
+  probe_existing_binary_attrs
+
+  # 3. Stop existing systemd unit ONLY if unit exists and --skip-systemd is not set.
+  HAS_SYSTEMD_UNIT="0"
+  if [ "$SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && [ -f "$SERVICE_PATH" ]; then
+    HAS_SYSTEMD_UNIT="1"
+    if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+      log "Stopping running ${SERVICE_NAME} service before atomic binary swap..."
+      systemctl stop "${SERVICE_NAME}" || true
+    fi
+  fi
+
+  # 4. Atomic same-directory replacement; NEVER modify config.yaml or systemd unit.
+  BIN_DIR="$(dirname "$BIN_PATH")"
+  mkdir -p "$BIN_DIR"
+  STAGE_BIN="${BIN_PATH}.upgrade.tmp.$$"
+  cp "${TMP_DIR}/${BIN_NAME}" "$STAGE_BIN"
+  chmod "$ORIG_MODE" "$STAGE_BIN"
+  chown "$ORIG_OWNER" "$STAGE_BIN"
+  mv -f "$STAGE_BIN" "$BIN_PATH"
+  STAGE_BIN=""
+  log "Atomically upgraded ${BIN_PATH} (owner=${ORIG_OWNER}, mode=${ORIG_MODE}); preserved ${CONFIG_PATH} and ${SERVICE_PATH}."
+
+  # 5. Restart existing systemd service if managed by systemd.
+  if [ "$HAS_SYSTEMD_UNIT" != "1" ]; then
+    log "Skipped systemd restart (unit not present or --skip-systemd set)."
+    return 0
+  fi
+
+  systemctl start "${SERVICE_NAME}"
+  if systemctl is-active --quiet "${SERVICE_NAME}"; then
+    log "SUCCESS: ${SERVICE_NAME} upgraded and active (${NEW_VER_LINE})."
+  else
+    err "${SERVICE_NAME} failed to enter active state after upgrade. Recent logs:"
+    journalctl -u "${SERVICE_NAME}" -n 20 --no-pager >&2 || true
+    exit 1
+  fi
+}
+
+do_install() {
+  require_root
+  command -v curl >/dev/null 2>&1 || die "curl is required but not found in PATH"
+
+  [ -n "$SERVER_URL" ] || die "--server is required"
+  [ -n "$REGISTER_TOKEN" ] || die "--token is required"
+  if [ -n "$CA_FILE" ] && [ ! -r "$CA_FILE" ]; then
+    die "--ca-file is not readable: ${CA_FILE}"
+  fi
+
+  validate_node_name
+  validate_run_user
+
+  SERVER_URL="$(normalize_url_scheme "$SERVER_URL")"
+  validate_http_url "--server" "$SERVER_URL"
+  derive_endpoints
+  detect_arch
+
+  if [ -z "$DOWNLOAD_BASE" ]; then
+    DOWNLOAD_BASE="${SERVER_URL}/downloads"
+  else
+    DOWNLOAD_BASE="$(normalize_url_scheme "$DOWNLOAD_BASE")"
+    validate_http_url "--download-base" "$DOWNLOAD_BASE"
+  fi
+
+  download_and_verify_binary
 
   # Stop existing service before replacing binary to avoid ETXTBSY.
   if [ "$SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -872,6 +995,9 @@ main() {
   case "$ACTION" in
     uninstall)
       do_uninstall
+      ;;
+    upgrade)
+      do_upgrade_only
       ;;
     install)
       do_install

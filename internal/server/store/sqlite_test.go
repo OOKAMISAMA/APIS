@@ -1587,3 +1587,77 @@ func TestSessionTitleSourceAndAtomicUpdateAutoTitle(t *testing.T) {
 		t.Fatalf("manual rename did not persist: %+v", final)
 	}
 }
+
+func TestMigration007_NodeVersionMetadataRoundtrip(t *testing.T) {
+	ctx := context.Background()
+	s := openTestSQLite(t)
+
+	// Confirm migrations 7 and 8 were recorded cleanly.
+	var v7Name string
+	if err := s.db.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version = 7`).Scan(&v7Name); err != nil {
+		t.Fatalf("expected migration 7 in schema_migrations: %v", err)
+	}
+	if v7Name != "007_node_version_metadata" {
+		t.Fatalf("migration 7 name = %q, want 007_node_version_metadata", v7Name)
+	}
+	var v8Name string
+	if err := s.db.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version = 8`).Scan(&v8Name); err != nil {
+		t.Fatalf("expected migration 8 in schema_migrations: %v", err)
+	}
+	if v8Name != "008_agent_upgrades" {
+		t.Fatalf("migration 8 name = %q, want 008_agent_upgrades", v8Name)
+	}
+
+	// Idempotency re-run.
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("re-run Migrate(): %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	node := &Node{
+		ID:               "node_ver_01",
+		Name:             "web-01",
+		SecretHash:       HashNodeSecret("sec-ver-01"),
+		Status:           NodeStatusOnline,
+		ConnectMode:      protocol.ConnectModeDirect,
+		OSInfo:           "Ubuntu 24.04 LTS",
+		AgentVersion:     "1.2.0",
+		AgentCommit:      "a1b2c3d",
+		OSName:           "linux",
+		Arch:             "amd64",
+		CapabilitiesJSON: `["self_update_v1"]`,
+		SelfUpdateJSON:   `{"supported":true,"runtime_mode":"systemd","verify_release_sig":"strict"}`,
+		CreatedAt:        now,
+	}
+	if err := s.Nodes().Create(ctx, node); err != nil {
+		t.Fatalf("Create node with version metadata: %v", err)
+	}
+
+	got, err := s.Nodes().GetByID(ctx, node.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if got.AgentVersion != "1.2.0" || got.AgentCommit != "a1b2c3d" || got.OSName != "linux" || got.Arch != "amd64" {
+		t.Fatalf("unexpected version metadata after Create: %+v", got)
+	}
+	if got.CapabilitiesJSON != `["self_update_v1"]` || got.SelfUpdateJSON != `{"supported":true,"runtime_mode":"systemd","verify_release_sig":"strict"}` {
+		t.Fatalf("unexpected capabilities/self_update JSON: caps=%s su=%s", got.CapabilitiesJSON, got.SelfUpdateJSON)
+	}
+
+	// Update metadata and verify persistence.
+	got.AgentVersion = "1.3.0"
+	got.AgentCommit = "deadbee"
+	got.Arch = "arm64"
+	got.CapabilitiesJSON = "[]"
+	got.SelfUpdateJSON = "{}"
+	if err := s.Nodes().Update(ctx, got); err != nil {
+		t.Fatalf("Update node metadata: %v", err)
+	}
+	after, err := s.Nodes().GetByID(ctx, node.ID)
+	if err != nil {
+		t.Fatalf("GetByID after update: %v", err)
+	}
+	if after.AgentVersion != "1.3.0" || after.AgentCommit != "deadbee" || after.Arch != "arm64" || after.CapabilitiesJSON != "[]" || after.SelfUpdateJSON != "{}" {
+		t.Fatalf("updated node metadata did not persist: %+v", after)
+	}
+}

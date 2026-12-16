@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/releases"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
@@ -43,10 +44,37 @@ var (
 	ErrQueryNotAllowed    = errors.New("hub: query parameters are not permitted on signed agent endpoints")
 	ErrTaskNotFound       = errors.New("hub: task not found")
 	ErrTaskExists         = errors.New("hub: task already exists")
-	ErrInvalidRequest     = errors.New("hub: invalid request")
-	ErrHubClosed          = errors.New("hub: hub closed")
-	ErrSendQueueFull      = errors.New("hub: node outbound queue is full")
+	ErrInvalidRequest         = errors.New("hub: invalid request")
+	ErrHubClosed              = errors.New("hub: hub closed")
+	ErrSendQueueFull          = errors.New("hub: node outbound queue is full")
+	ErrUpgradeNotFound        = errors.New("hub: upgrade task not found")
+	ErrUpgradeNotDownloadable = errors.New("hub: upgrade task is not downloadable")
 )
+
+// UpgradeDownloadAuthorization describes the verified binary artifact a node is
+// authorized to stream from GET /api/v1/agent/upgrades/{upgradeId}/binary.
+type UpgradeDownloadAuthorization struct {
+	UpgradeID    string
+	NodeID       string
+	TargetOS     string
+	TargetArch   string
+	TargetSHA256 string
+	FileSize     int64
+}
+
+// UpgradeDownloadAuthorizer checks whether nodeID owns upgradeID and whether
+// the upgrade is currently downloadable. Cross-node IDOR attempts MUST return
+// ErrUpgradeNotFound so 404 is returned without disclosing task existence.
+type UpgradeDownloadAuthorizer func(ctx context.Context, nodeID, upgradeID string) (*UpgradeDownloadAuthorization, error)
+
+// UpgradeCallbacks wires Hub upgrade events and download authorization into
+// internal/server/upgrade.Manager without introducing an import cycle.
+type UpgradeCallbacks struct {
+	OnUpgradeStatus     func(nodeID string, status protocol.UpgradeStatusPayload)
+	OnNodeAuthenticated func(nodeID string, meta protocol.AgentMeta)
+	DownloadAuthorizer  UpgradeDownloadAuthorizer
+	ReleaseCatalog      *releases.Catalog
+}
 
 // TransportKind describes how an agent is currently attached to the Hub.
 type TransportKind string
@@ -76,6 +104,7 @@ type Config struct {
 	Logger              *slog.Logger
 	Now                 func() time.Time
 	OnNodeStatus        func(NodeStatusEvent)
+	UpgradeCallbacks    UpgradeCallbacks
 }
 
 func (c Config) withDefaults() Config {
@@ -127,14 +156,21 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// NodeStatusEvent describes a transition in a node's availability state.
+// NodeStatusEvent describes a transition in a node's availability state or
+// authenticated Agent metadata (e.g. version/capabilities after remote upgrade).
 type NodeStatusEvent struct {
-	NodeID         string           `json:"node_id"`
-	OldStatus      store.NodeStatus `json:"old_status"`
-	NewStatus      store.NodeStatus `json:"new_status"`
-	ViaRelayNodeID string           `json:"via_relay_node_id,omitempty"`
-	Reason         string           `json:"reason,omitempty"`
-	Timestamp      time.Time        `json:"timestamp"`
+	NodeID         string                         `json:"node_id"`
+	OldStatus      store.NodeStatus               `json:"old_status"`
+	NewStatus      store.NodeStatus               `json:"new_status"`
+	ViaRelayNodeID string                         `json:"via_relay_node_id,omitempty"`
+	Reason         string                         `json:"reason,omitempty"`
+	AgentVersion   string                         `json:"agent_version,omitempty"`
+	AgentCommit    string                         `json:"agent_commit,omitempty"`
+	OSName         string                         `json:"os_name,omitempty"`
+	Arch           string                         `json:"arch,omitempty"`
+	Capabilities   []string                       `json:"capabilities,omitempty"`
+	SelfUpdate     *protocol.SelfUpdateCapability `json:"self_update,omitempty"`
+	Timestamp      time.Time                      `json:"timestamp"`
 }
 
 // NodeState is a thread-safe read-only snapshot of a node's live Hub state.

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +23,8 @@ type Client struct {
 	cfg           Config
 	authKey       [protocol.AuthKeyBytes]byte // K = SHA-256(node_secret); plaintext node_secret is never retained or sent
 	serverPubKeys []ed25519.PublicKey         // 1..2 pinned central server Ed25519 public keys
-	execReplay    *execReplayCache            // bounded (task_id, nonce) anti-replay cache
+	execReplay    *execReplayCache            // bounded anti-replay cache
+	baseOrigin    string                      // trusted "https://<host>" (or "http://<host>" if insecure allowed)
 	pollURL       string
 	reportURL     string
 	wsHTTPClient  *http.Client
@@ -54,11 +56,18 @@ func New(cfg Config) (*Client, error) {
 		return nil, err
 	}
 
+	httpScheme := "https"
+	if strings.EqualFold(serverURL.Scheme, "ws") || strings.EqualFold(serverURL.Scheme, "http") {
+		httpScheme = "http"
+	}
+	baseOrigin := httpScheme + "://" + serverURL.Host
+
 	return &Client{
 		cfg:           cfg,
 		authKey:       authKey,
 		serverPubKeys: serverPubKeys,
 		execReplay:    newExecReplayCache(cfg.ExecReplayWindow, cfg.ExecReplayMaxEntries),
+		baseOrigin:    baseOrigin,
 		pollURL:       pollURL,
 		reportURL:     reportURL,
 		wsHTTPClient:  wsHTTPClient,
@@ -179,6 +188,65 @@ func (c *Client) SendExecDone(ctx context.Context, payload protocol.ExecDonePayl
 	return c.sendOutbound(ctx, protocol.TypeExecDone, payload)
 }
 
+// SendUpgradeStatus sends an UPGRADE_STATUS payload over the currently active
+// transport (WSS frame or HTTPS POST /report). No mutex is held during I/O.
+func (c *Client) SendUpgradeStatus(ctx context.Context, payload protocol.UpgradeStatusPayload) error {
+	return c.sendOutbound(ctx, protocol.TypeUpgradeStatus, payload)
+}
+
+// DoSignedAgentGET executes an HMAC-SHA256 signed GET request against a
+// strictly validated relative path under the pinned central server origin,
+// reusing the hardened baseTransport (private CA isolation, SPKI pinning,
+// L4 Relay dialing + SNI, explicit ProxyURL, no implicit env proxy, and 3xx blocking).
+// Caller MUST close resp.Body when err == nil.
+func (c *Client) DoSignedAgentGET(ctx context.Context, relPath string) (*http.Response, error) {
+	if err := validateRelativeAgentPath(relPath); err != nil {
+		return nil, err
+	}
+	fullURL := c.baseOrigin + relPath
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("agent client: build signed GET %q: %w", relPath, err)
+	}
+	if _, _, err := c.signHTTPRequest(req, nil); err != nil {
+		return nil, err
+	}
+	resp, err := c.lpHTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("agent client: signed GET %q: %w", relPath, err)
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := resp.Header.Get("Location")
+		_ = resp.Body.Close()
+		c.cfg.Logger.Warn("SECURITY WARNING: blocked HTTP redirect on signed agent GET",
+			"audit_event", "http_redirect_blocked",
+			"node_id", c.cfg.NodeID,
+			"path", relPath,
+			"status_code", resp.StatusCode,
+			"location", loc,
+		)
+		return nil, fmt.Errorf("%w: GET %q returned HTTP %d (location=%q)", ErrRedirectBlocked, relPath, resp.StatusCode, loc)
+	}
+	return resp, nil
+}
+
+func validateRelativeAgentPath(relPath string) error {
+	if !strings.HasPrefix(relPath, "/api/v1/agent/") {
+		return fmt.Errorf("%w: path %q must start with /api/v1/agent/", ErrInvalidDownloadPath, relPath)
+	}
+	if strings.Contains(relPath, "://") ||
+		strings.Contains(relPath, "..") ||
+		strings.ContainsAny(relPath, `\?#%`) {
+		return fmt.Errorf("%w: disallowed characters in %q", ErrInvalidDownloadPath, relPath)
+	}
+	for i := 0; i < len(relPath); i++ {
+		if relPath[i] <= 0x20 || relPath[i] >= 0x7f {
+			return fmt.Errorf("%w: control or whitespace byte in %q", ErrInvalidDownloadPath, relPath)
+		}
+	}
+	return nil
+}
+
 func (c *Client) sendOutbound(ctx context.Context, msgType protocol.MessageType, payload any) error {
 	data, err := c.marshalNewEnvelope(msgType, payload)
 	if err != nil {
@@ -274,23 +342,48 @@ func (c *Client) clearLongPollSession(sess *longPollSession) {
 }
 
 func (c *Client) buildAgentMeta() protocol.AgentMeta {
+	var caps []string
+	if len(c.cfg.Capabilities) > 0 {
+		caps = append([]string(nil), c.cfg.Capabilities...)
+	}
+	var selfUpdate *protocol.SelfUpdateCapability
+	if c.cfg.SelfUpdate != nil {
+		cp := *c.cfg.SelfUpdate
+		selfUpdate = &cp
+	}
+	var rolledBackID, rolledBackReason string
+	if c.cfg.RollbackNoticeProvider != nil {
+		rolledBackID, rolledBackReason = c.cfg.RollbackNoticeProvider()
+	}
 	return protocol.AgentMeta{
-		AgentVersion:    c.cfg.AgentVersion,
-		OSInfo:          c.cfg.OSInfo,
-		Arch:            c.cfg.Arch,
-		InternalIP:      c.cfg.InternalIP,
-		ConnectMode:     c.cfg.ConnectMode,
-		ViaRelayNodeID:  c.cfg.ViaRelayNodeID,
-		RelayListenAddr: c.cfg.RelayListenAddr,
+		AgentVersion:        c.cfg.AgentVersion,
+		GitCommit:           c.cfg.GitCommit,
+		OS:                  c.cfg.OS,
+		OSInfo:              c.cfg.OSInfo,
+		Arch:                c.cfg.Arch,
+		InternalIP:          c.cfg.InternalIP,
+		ConnectMode:         c.cfg.ConnectMode,
+		ViaRelayNodeID:      c.cfg.ViaRelayNodeID,
+		RelayListenAddr:     c.cfg.RelayListenAddr,
+		Capabilities:        caps,
+		SelfUpdate:          selfUpdate,
+		RolledBackUpgradeID: rolledBackID,
+		RolledBackReason:    rolledBackReason,
 	}
 }
 
 func (c *Client) buildAuthHelloPayload(clientNonce string) protocol.AuthHelloPayload {
+	meta := c.buildAgentMeta()
+	var caps []string
+	if len(meta.Capabilities) > 0 {
+		caps = append([]string(nil), meta.Capabilities...)
+	}
 	return protocol.AuthHelloPayload{
-		NodeID:      c.cfg.NodeID,
-		ClientNonce: clientNonce,
-		AgentMeta:   c.buildAgentMeta(),
-		ProtocolVer: protocol.AuthProtocolV2,
+		NodeID:       c.cfg.NodeID,
+		ClientNonce:  clientNonce,
+		AgentMeta:    meta,
+		ProtocolVer:  protocol.AuthProtocolV2,
+		Capabilities: caps,
 	}
 }
 
@@ -387,6 +480,32 @@ func (c *Client) dispatchInbound(runCtx context.Context, env *protocol.Envelope)
 			go c.cfg.OnExecCancel(runCtx, cancelReq)
 		}
 
+	case protocol.TypeUpgradeReq:
+		var upgradeReq protocol.UpgradeReqPayload
+		if err := env.DecodePayload(&upgradeReq); err != nil {
+			c.cfg.Logger.Warn("failed to decode UPGRADE_REQ payload", "msg_id", env.MsgID, "err", err)
+			return
+		}
+		if err := c.verifyUpgradeReq(env.MsgID, upgradeReq); err != nil {
+			return
+		}
+		if c.cfg.OnUpgradeReq != nil {
+			go c.cfg.OnUpgradeReq(runCtx, upgradeReq)
+		}
+
+	case protocol.TypeUpgradeCancel:
+		var cancelReq protocol.UpgradeCancelPayload
+		if err := env.DecodePayload(&cancelReq); err != nil {
+			c.cfg.Logger.Warn("failed to decode UPGRADE_CANCEL payload", "msg_id", env.MsgID, "err", err)
+			return
+		}
+		if err := c.verifyUpgradeCancel(env.MsgID, cancelReq); err != nil {
+			return
+		}
+		if c.cfg.OnUpgradeCancel != nil {
+			go c.cfg.OnUpgradeCancel(runCtx, cancelReq)
+		}
+
 	default:
 		c.cfg.Logger.Debug("ignoring unexpected inbound message type", "type", env.Type, "msg_id", env.MsgID)
 	}
@@ -480,6 +599,112 @@ func (c *Client) verifyExecCancel(msgID string, cancelReq protocol.ExecCancelPay
 			"nonce", cancelReq.Nonce,
 		)
 		return ErrExecReplayDetected
+	}
+	return nil
+}
+
+func (c *Client) verifyUpgradeReq(msgID string, req protocol.UpgradeReqPayload) error {
+	// Step 1 (MUST run first): Ed25519 signature verification against pinned server_public_key(s).
+	if err := protocol.VerifyUpgradeReq(c.serverPubKeys, c.cfg.NodeID, req); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected UPGRADE_REQ with invalid or missing Ed25519 signature",
+			"severity", "CRITICAL",
+			"audit_event", "upgrade_req_signature_invalid",
+			"node_id", c.cfg.NodeID,
+			"upgrade_id", req.UpgradeID,
+			"msg_id", msgID,
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w", ErrUpgradeSignatureInvalid, err)
+	}
+
+	// Step 2: Validate IssuedAt freshness (±120s) and ticket expiry bounds.
+	now := c.cfg.Now()
+	nowMs := now.UnixMilli()
+	if err := protocol.ValidateClockSkew(nowMs, req.IssuedAt, c.cfg.ExecSigWindow); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected UPGRADE_REQ outside allowed issued_at time window",
+			"severity", "CRITICAL",
+			"audit_event", "upgrade_req_expired_or_skewed",
+			"node_id", c.cfg.NodeID,
+			"upgrade_id", req.UpgradeID,
+			"msg_id", msgID,
+			"issued_at", req.IssuedAt,
+			"local_time_ms", nowMs,
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w", ErrUpgradeTimestampExpired, err)
+	}
+	if req.ExpiresAt <= req.IssuedAt ||
+		req.ExpiresAt-req.IssuedAt > int64(protocol.MaxUpgradeExpireSec)*1000 ||
+		nowMs > req.ExpiresAt {
+		c.cfg.Logger.Error("CRITICAL: rejected expired or invalid-window UPGRADE_REQ",
+			"severity", "CRITICAL",
+			"audit_event", "upgrade_req_expired",
+			"node_id", c.cfg.NodeID,
+			"upgrade_id", req.UpgradeID,
+			"msg_id", msgID,
+			"issued_at", req.IssuedAt,
+			"expires_at", req.ExpiresAt,
+			"local_time_ms", nowMs,
+		)
+		return ErrUpgradeTimestampExpired
+	}
+
+	// Step 3: Isolated namespace anti-replay cache ("upgrade:" + upgrade_id).
+	replayKey := "upgrade:" + req.UpgradeID
+	if c.execReplay == nil || !c.execReplay.CheckAndRecord(replayKey, req.Nonce, now) {
+		c.cfg.Logger.Error("CRITICAL: rejected replayed UPGRADE_REQ (upgrade_id, nonce) or replay cache exhausted",
+			"severity", "CRITICAL",
+			"audit_event", "upgrade_req_replay_detected",
+			"node_id", c.cfg.NodeID,
+			"upgrade_id", req.UpgradeID,
+			"msg_id", msgID,
+			"nonce", req.Nonce,
+		)
+		return ErrUpgradeReplayDetected
+	}
+	return nil
+}
+
+func (c *Client) verifyUpgradeCancel(msgID string, cancelReq protocol.UpgradeCancelPayload) error {
+	// Step 1: Ed25519 signature verification against pinned server_public_key(s).
+	if err := protocol.VerifyUpgradeCancel(c.serverPubKeys, c.cfg.NodeID, cancelReq); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected UPGRADE_CANCEL with invalid or missing Ed25519 signature",
+			"severity", "CRITICAL",
+			"audit_event", "upgrade_cancel_signature_invalid",
+			"node_id", c.cfg.NodeID,
+			"upgrade_id", cancelReq.UpgradeID,
+			"msg_id", msgID,
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w", ErrUpgradeSignatureInvalid, err)
+	}
+
+	// Step 2: IssuedAt freshness (±120s).
+	now := c.cfg.Now()
+	if err := protocol.ValidateClockSkew(now.UnixMilli(), cancelReq.IssuedAt, c.cfg.ExecSigWindow); err != nil {
+		c.cfg.Logger.Error("CRITICAL: rejected UPGRADE_CANCEL outside allowed issued_at time window",
+			"severity", "CRITICAL",
+			"audit_event", "upgrade_cancel_expired_or_skewed",
+			"node_id", c.cfg.NodeID,
+			"upgrade_id", cancelReq.UpgradeID,
+			"msg_id", msgID,
+			"err", err,
+		)
+		return fmt.Errorf("%w: %w", ErrUpgradeTimestampExpired, err)
+	}
+
+	// Step 3: Isolated namespace anti-replay cache ("upgrade_cancel:" + upgrade_id).
+	replayKey := "upgrade_cancel:" + cancelReq.UpgradeID
+	if c.execReplay == nil || !c.execReplay.CheckAndRecord(replayKey, cancelReq.Nonce, now) {
+		c.cfg.Logger.Error("CRITICAL: rejected replayed UPGRADE_CANCEL (upgrade_id, nonce) or replay cache exhausted",
+			"severity", "CRITICAL",
+			"audit_event", "upgrade_cancel_replay_detected",
+			"node_id", c.cfg.NodeID,
+			"upgrade_id", cancelReq.UpgradeID,
+			"msg_id", msgID,
+			"nonce", cancelReq.Nonce,
+		)
+		return ErrUpgradeReplayDetected
 	}
 	return nil
 }

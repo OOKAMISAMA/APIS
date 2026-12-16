@@ -335,6 +335,7 @@ func (s *RegistrationService) RegisterAgent(ctx context.Context, req OnlineRegis
 		InternalIP:      strings.TrimSpace(req.InternalIP),
 		PublicIP:        strings.TrimSpace(req.PublicIP),
 		OSInfo:          osInfo,
+		Arch:            strings.ToLower(strings.TrimSpace(req.Arch)),
 		TagsJSON:        tagsJSON,
 		MetricsJSON:     "{}",
 		CreatedAt:       s.cfg.Now(),

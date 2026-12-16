@@ -330,6 +330,25 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 		h.handleExecDone(authCtx.node.ID, done)
 		writeSignedJSON(w, authCtx, http.StatusOK, map[string]bool{"ok": true})
 
+	case protocol.TypeUpgradeStatus:
+		var upgStatus protocol.UpgradeStatusPayload
+		if err := env.DecodePayload(&upgStatus); err != nil {
+			writeJSON(w, http.StatusBadRequest, httpErrorResponse{
+				ErrorCode: protocol.ErrCodeInvalidMessage,
+				Error:     "invalid UPGRADE_STATUS payload",
+			})
+			return
+		}
+		if !upgStatus.Stage.Valid() || strings.TrimSpace(upgStatus.UpgradeID) == "" {
+			writeJSON(w, http.StatusBadRequest, httpErrorResponse{
+				ErrorCode: protocol.ErrCodeInvalidMessage,
+				Error:     "invalid UPGRADE_STATUS stage or upgrade_id",
+			})
+			return
+		}
+		h.handleUpgradeStatus(authCtx.node.ID, upgStatus)
+		writeSignedJSON(w, authCtx, http.StatusOK, map[string]bool{"ok": true})
+
 	default:
 		writeJSON(w, http.StatusBadRequest, httpErrorResponse{
 			ErrorCode: protocol.ErrCodeInvalidMessage,

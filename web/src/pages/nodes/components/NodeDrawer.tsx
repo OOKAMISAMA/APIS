@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   AlertCircle,
+  ArrowUpCircle,
   Check,
   Columns2,
   Copy,
@@ -13,6 +14,7 @@ import {
   KeyRound,
   Loader2,
   Network,
+  Package,
   Play,
   Radio,
   RefreshCw,
@@ -20,13 +22,16 @@ import {
   Server,
   ShieldAlert,
   Sparkles,
+  Terminal,
   Unlink,
   X,
 } from "lucide-react";
 import {
   api,
   APIError,
+  type AgentUpgradeDTO,
   type CommandExecutionDTO,
+  type SystemVersionResponse,
   type TriggerType,
 } from "@/lib/api";
 import {
@@ -52,6 +57,21 @@ import {
   type ExtendedNodeDTO,
   type HeartbeatSample,
 } from "@/pages/nodes/nodesApi";
+import {
+  classifyNodeVersion,
+  formatSelfUpdateReason,
+  formatVersionDisplay,
+} from "@/pages/nodes/versionCompare";
+import {
+  buildManualUpgradeCommand,
+  resolveDefaultAgentServerUrl,
+} from "@/pages/nodes/installCommand";
+import {
+  formatUpgradeErrorDiagnosis,
+  isUpgradeStatusActive,
+  MANUAL_BAK_ROLLBACK_COMMAND,
+} from "@/pages/nodes/upgradeHelpers";
+import { UpgradeProgressBadge } from "@/pages/nodes/components/UpgradeProgressBadge";
 import {
   HeartbeatSparkline,
   NodeMetricsBars,
@@ -92,11 +112,14 @@ interface NodeDrawerProps {
   initialTab: NodeDrawerTab;
   allNodesById: Record<string, ExtendedNodeDTO>;
   heartbeatHistory: HeartbeatSample[];
+  systemVersion?: SystemVersionResponse | null;
   onClose: () => void;
   onSelectNode: (nodeId: string, tab?: NodeDrawerTab) => void;
   onNodeUpdated: (updated: ExtendedNodeDTO) => void;
   onRequestRevoke: (node: ExtendedNodeDTO) => void;
   onStartTroubleshoot: (node: ExtendedNodeDTO) => void;
+  onRequestUpgrade?: (node: ExtendedNodeDTO) => void;
+  onCancelUpgrade?: (upgradeId: string, node: ExtendedNodeDTO) => Promise<void>;
 }
 
 export const NodeDrawer: React.FC<NodeDrawerProps> = ({
@@ -104,20 +127,30 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
   initialTab,
   allNodesById,
   heartbeatHistory,
+  systemVersion,
   onClose,
   onSelectNode,
   onNodeUpdated,
   onRequestRevoke,
   onStartTroubleshoot,
+  onRequestUpgrade,
+  onCancelUpgrade,
 }) => {
   const navigate = useNavigate();
   const sseNodesById = useSSEStore((s) => s.nodesById);
+  const sseUpgradesByNodeId = useSSEStore((s) => s.upgradesByNodeId);
 
   const [activeTab, setActiveTab] = useState<NodeDrawerTab>(initialTab);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailNode, setDetailNode] = useState<ExtendedNodeDTO | null>(node);
   const [downstreamNodes, setDownstreamNodes] = useState<ExtendedNodeDTO[]>([]);
   const [copiedId, setCopiedId] = useState(false);
+  const [latestNodeUpgrade, setLatestNodeUpgrade] =
+    useState<AgentUpgradeDTO | null>(null);
+  const [cancelingUpgrade, setCancelingUpgrade] = useState(false);
+  const [manualServerUrl, setManualServerUrl] = useState("");
+  const [copiedManualCmd, setCopiedManualCmd] = useState(false);
+  const [copiedBakCmd, setCopiedBakCmd] = useState(false);
 
   // Inline Name & Tags editing state (Overview tab)
   const [editingMeta, setEditingMeta] = useState(false);
@@ -210,6 +243,42 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
 
     const controller = new AbortController();
     void loadNodeDetail(node.id, controller.signal);
+
+    // Load latest upgrade task for this node (for failure/rollback/timeout diagnostics)
+    // and resolved agent_server_url for inline manual `--upgrade-only` command block.
+    setLatestNodeUpgrade(null);
+    setCopiedManualCmd(false);
+    setCopiedBakCmd(false);
+    api.upgrades
+      .list({ node_id: node.id, limit: 1 }, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setLatestNodeUpgrade(res.upgrades?.[0] ?? null);
+        }
+      })
+      .catch(() => {
+        // Non-blocking
+      });
+
+    const browserOrigin =
+      typeof window !== "undefined" ? window.location.origin : "";
+    const initialUrl = resolveDefaultAgentServerUrl({ browserOrigin }).url;
+    setManualServerUrl(initialUrl);
+    api.settings
+      .get(controller.signal)
+      .then((settings) => {
+        if (controller.signal.aborted) return;
+        const resolved = resolveDefaultAgentServerUrl({
+          savedDefault: settings.agent_server_url,
+          envDefault: settings.env_default_agent_server_url,
+          browserOrigin,
+        });
+        setManualServerUrl(resolved.url);
+      })
+      .catch(() => {
+        // Fallback already set
+      });
+
     return () => controller.abort();
   }, [node?.id, loadNodeDetail]);
 
@@ -264,14 +333,22 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
 
   const effectiveNode = useMemo(() => {
     if (!detailNode) return null;
-    return mergeNodeWithSSE(detailNode, sseNodesById[detailNode.id]);
-  }, [detailNode, sseNodesById]);
+    return mergeNodeWithSSE(
+      detailNode,
+      sseNodesById[detailNode.id],
+      sseUpgradesByNodeId[detailNode.id]
+    );
+  }, [detailNode, sseNodesById, sseUpgradesByNodeId]);
 
   const mergedDownstream = useMemo(() => {
     return downstreamNodes.map((child) =>
-      mergeNodeWithSSE(child, sseNodesById[child.id])
+      mergeNodeWithSSE(
+        child,
+        sseNodesById[child.id],
+        sseUpgradesByNodeId[child.id]
+      )
     );
-  }, [downstreamNodes, sseNodesById]);
+  }, [downstreamNodes, sseNodesById, sseUpgradesByNodeId]);
 
   if (!node || !effectiveNode) return null;
 
@@ -378,6 +455,33 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
         : effectiveNode.connected
           ? "已建立连接"
           : "未连接";
+
+  const versionComparison = classifyNodeVersion(
+    effectiveNode,
+    systemVersion?.agent_releases,
+    systemVersion?.server.version
+  );
+  const versionToneStyle = SEMANTIC_STYLES[versionComparison.tone];
+  const hasSelfUpdateCap = Array.isArray(effectiveNode.capabilities)
+    ? effectiveNode.capabilities.includes("self_update_v1")
+    : false;
+  const selfUpdateInfo = effectiveNode.self_update ?? null;
+  const runtimeModeLabel =
+    selfUpdateInfo?.runtime_mode === "systemd"
+      ? "systemd 托管"
+      : selfUpdateInfo?.runtime_mode === "container"
+        ? "容器环境"
+        : selfUpdateInfo?.runtime_mode === "standalone"
+          ? "独立进程"
+          : "未上报";
+  const verifySigLabel =
+    selfUpdateInfo?.verify_release_sig === "server_only"
+      ? "server_only（仅中心端签名）"
+      : selfUpdateInfo?.verify_release_sig === "strict"
+        ? "strict（强制离线发布公钥）"
+        : hasSelfUpdateCap
+          ? "strict（默认）"
+          : "未上报";
 
   return (
     <div
@@ -731,6 +835,362 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
                     </dd>
                   </div>
                 </dl>
+              </div>
+
+              {/* Agent Version & Remote Upgrade Section */}
+              <div
+                data-testid="drawer-agent-version-section"
+                className="rounded-xl border border-border bg-background/60 p-3.5"
+              >
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <Package className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                    <span>Agent 版本与远程升级</span>
+                  </div>
+                  <span
+                    data-testid="drawer-version-status-badge"
+                    className={cn(
+                      "inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium",
+                      versionToneStyle.badge
+                    )}
+                  >
+                    {versionComparison.label}
+                  </span>
+                </div>
+
+                <dl className="grid grid-cols-1 gap-x-4 gap-y-2.5 text-xs sm:grid-cols-2">
+                  <div>
+                    <dt className="text-[11px] text-muted-foreground">
+                      当前 Agent 版本 / Commit
+                    </dt>
+                    <dd className="mt-0.5 font-mono text-foreground">
+                      {formatVersionDisplay(effectiveNode.agent_version)}
+                      {effectiveNode.agent_commit
+                        ? ` (${effectiveNode.agent_commit})`
+                        : ""}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-muted-foreground">
+                      目标对照版本
+                    </dt>
+                    <dd className="mt-0.5 font-mono text-foreground">
+                      {versionComparison.targetVersion
+                        ? formatVersionDisplay(versionComparison.targetVersion)
+                        : "--"}
+                      {systemVersion?.agent_releases.ready
+                        ? " · 托管资产"
+                        : systemVersion?.server.version
+                          ? " · 中央端基线"
+                          : ""}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-muted-foreground">
+                      平台 / 架构
+                    </dt>
+                    <dd className="mt-0.5 font-mono text-foreground">
+                      {effectiveNode.os_name || effectiveNode.arch
+                        ? `${effectiveNode.os_name || "linux"}/${effectiveNode.arch || "unknown"}`
+                        : "--"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-muted-foreground">
+                      运行形态
+                    </dt>
+                    <dd className="mt-0.5 font-mono text-foreground">
+                      {runtimeModeLabel}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-muted-foreground">
+                      本地发布验签策略
+                    </dt>
+                    <dd className="mt-0.5 font-mono text-foreground">
+                      {verifySigLabel}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-muted-foreground">
+                      远程自更新能力
+                    </dt>
+                    <dd className="mt-0.5 font-mono text-foreground">
+                      {!hasSelfUpdateCap
+                        ? "未上报 self_update_v1"
+                        : selfUpdateInfo && !selfUpdateInfo.supported
+                          ? `已禁用 (${selfUpdateInfo.reason || "受限"})`
+                          : "支持 self_update_v1"}
+                    </dd>
+                  </div>
+                </dl>
+
+                <div
+                  className={cn(
+                    "mt-3 rounded-lg border px-2.5 py-2 text-[11px] leading-relaxed",
+                    versionToneStyle.bg,
+                    versionToneStyle.border,
+                    versionToneStyle.text
+                  )}
+                >
+                  {selfUpdateInfo && !selfUpdateInfo.supported
+                    ? formatSelfUpdateReason(selfUpdateInfo.reason)
+                    : versionComparison.detail}
+                </div>
+
+                {/* Live Active Upgrade Progress & Cancel Control */}
+                {(() => {
+                  const sseUpgrade = sseUpgradesByNodeId[effectiveNode.id];
+                  const activeUpgrade = effectiveNode.active_upgrade ?? null;
+                  const effectiveUpgrade = activeUpgrade
+                    ? {
+                        upgradeId: activeUpgrade.upgrade_id,
+                        status: activeUpgrade.status,
+                        progressPct: activeUpgrade.progress_pct,
+                        targetVersion: activeUpgrade.target_version,
+                        errorCode: activeUpgrade.error_code,
+                        errorMessage: activeUpgrade.error_message,
+                      }
+                    : sseUpgrade
+                      ? {
+                          upgradeId: sseUpgrade.upgradeId,
+                          status: sseUpgrade.status,
+                          progressPct: sseUpgrade.progressPct,
+                          targetVersion: sseUpgrade.targetVersion,
+                          errorCode: sseUpgrade.errorCode,
+                          errorMessage: sseUpgrade.errorMessage,
+                        }
+                      : latestNodeUpgrade
+                        ? {
+                            upgradeId: latestNodeUpgrade.id,
+                            status: latestNodeUpgrade.status,
+                            progressPct: latestNodeUpgrade.progress_pct,
+                            targetVersion: latestNodeUpgrade.target_version,
+                            errorCode: latestNodeUpgrade.error_code,
+                            errorMessage: latestNodeUpgrade.error_message,
+                          }
+                        : null;
+
+                  const hasActiveUpgrade = Boolean(
+                    effectiveUpgrade && isUpgradeStatusActive(effectiveUpgrade.status)
+                  );
+                  const isErrorOutcome = Boolean(
+                    effectiveUpgrade &&
+                      (effectiveUpgrade.status === "failed" ||
+                        effectiveUpgrade.status === "rolled_back" ||
+                        effectiveUpgrade.status === "timeout")
+                  );
+                  const errorDiag = isErrorOutcome && effectiveUpgrade
+                    ? formatUpgradeErrorDiagnosis(
+                        effectiveUpgrade.errorCode,
+                        effectiveUpgrade.errorMessage
+                      )
+                    : null;
+                  const canTriggerRemote =
+                    !hasActiveUpgrade &&
+                    effectiveNode.status === "online" &&
+                    !effectiveNode.revoked &&
+                    versionComparison.status === "upgradable" &&
+                    Boolean(onRequestUpgrade);
+
+                  const needsManualCmd =
+                    versionComparison.status === "legacy_manual" ||
+                    versionComparison.status === "self_update_disabled" ||
+                    Boolean(selfUpdateInfo && !selfUpdateInfo.supported);
+                  const detectedArch = (effectiveNode.arch ?? "").trim().toLowerCase();
+                  const manualCmdRes = needsManualCmd && manualServerUrl
+                    ? buildManualUpgradeCommand({
+                        serverUrl: manualServerUrl,
+                        arch:
+                          detectedArch === "amd64" || detectedArch === "arm64"
+                            ? detectedArch
+                            : "auto",
+                        allowHttp: manualServerUrl.startsWith("http://"),
+                        skipSigVerify: Boolean(
+                          systemVersion?.agent_releases.ready &&
+                            !systemVersion.agent_releases.signed
+                        ),
+                      })
+                    : null;
+
+                  return (
+                    <div className="mt-3 space-y-3 border-t border-border/70 pt-3">
+                      {hasActiveUpgrade && effectiveUpgrade && (
+                        <div className="rounded-lg border border-blue-500/35 bg-blue-500/5 p-2.5">
+                          <UpgradeProgressBadge
+                            nodeId={effectiveNode.id}
+                            status={effectiveUpgrade.status}
+                            progressPct={effectiveUpgrade.progressPct}
+                            targetVersion={effectiveUpgrade.targetVersion}
+                            showCancelButton={Boolean(onCancelUpgrade)}
+                            cancelingRequest={cancelingUpgrade}
+                            onCancel={
+                              onCancelUpgrade
+                                ? () => {
+                                    setCancelingUpgrade(true);
+                                    void Promise.resolve(
+                                      onCancelUpgrade(
+                                        effectiveUpgrade.upgradeId,
+                                        effectiveNode
+                                      )
+                                    ).finally(() => setCancelingUpgrade(false));
+                                  }
+                                : undefined
+                            }
+                          />
+                        </div>
+                      )}
+
+                      {canTriggerRemote && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => onRequestUpgrade?.(effectiveNode)}
+                            data-testid="drawer-start-upgrade-btn"
+                            className="min-h-[44px] sm:min-h-[34px]"
+                          >
+                            <ArrowUpCircle className="h-3.5 w-3.5" />
+                            <span>
+                              一键升级至{" "}
+                              {formatVersionDisplay(versionComparison.targetVersion)}
+                            </span>
+                          </Button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              navigate("/audit?tab=upgrades");
+                            }}
+                            className="text-xs font-medium text-primary hover:underline"
+                          >
+                            查看升级审计记录
+                          </button>
+                        </div>
+                      )}
+
+                      {isErrorOutcome && effectiveUpgrade && errorDiag && (
+                        <div
+                          data-testid="drawer-upgrade-error-box"
+                          className={cn(
+                            "space-y-2 rounded-lg border p-3 text-xs",
+                            effectiveUpgrade.status === "rolled_back"
+                              ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+                              : "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                          )}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5 font-semibold">
+                            <span>
+                              最近一次升级
+                              {effectiveUpgrade.status === "rolled_back"
+                                ? "已自动回滚"
+                                : effectiveUpgrade.status === "timeout"
+                                  ? "验证超时"
+                                  : "失败"}
+                              {effectiveUpgrade.errorCode
+                                ? ` · ${effectiveUpgrade.errorCode}`
+                                : ""}
+                            </span>
+                            <span className="font-mono text-[10px] opacity-80">
+                              → {formatVersionDisplay(effectiveUpgrade.targetVersion)}
+                            </span>
+                          </div>
+                          <p className="text-[11px] leading-relaxed">
+                            {errorDiag.title}
+                          </p>
+                          {errorDiag.detail && (
+                            <p className="font-mono text-[11px] opacity-85 break-all">
+                              {errorDiag.detail}
+                            </p>
+                          )}
+
+                          {(effectiveUpgrade.status === "timeout" ||
+                            errorDiag.showBakRollback) && (
+                            <div className="space-y-1.5 pt-1">
+                              <div className="flex items-center justify-between gap-2 text-[11px] font-medium">
+                                <span>.bak 手动回滚命令：</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void copyToClipboard(
+                                      MANUAL_BAK_ROLLBACK_COMMAND
+                                    ).then((ok) => {
+                                      if (ok) {
+                                        setCopiedBakCmd(true);
+                                        window.setTimeout(
+                                          () => setCopiedBakCmd(false),
+                                          1800
+                                        );
+                                      }
+                                    });
+                                  }}
+                                  data-testid="drawer-copy-bak-cmd"
+                                  className="inline-flex min-h-[32px] items-center gap-1 rounded border border-current/30 bg-background/60 px-2 py-0.5 text-[11px] hover:bg-background"
+                                >
+                                  {copiedBakCmd ? (
+                                    <Check className="h-3 w-3 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                  <span>{copiedBakCmd ? "已复制" : "复制回滚命令"}</span>
+                                </button>
+                              </div>
+                              <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-slate-100">
+                                <pre className="whitespace-pre font-mono text-[11px]">
+                                  <code>{MANUAL_BAK_ROLLBACK_COMMAND}</code>
+                                </pre>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {manualCmdRes?.ok && (
+                        <div
+                          data-testid="drawer-manual-upgrade-block"
+                          className="space-y-1.5 rounded-lg border border-border bg-muted/30 p-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+                              <Terminal className="h-3.5 w-3.5 text-amber-500" />
+                              <span>手动原地升级命令（保留现有配置）</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void copyToClipboard(manualCmdRes.command).then(
+                                  (ok) => {
+                                    if (ok) {
+                                      setCopiedManualCmd(true);
+                                      window.setTimeout(
+                                        () => setCopiedManualCmd(false),
+                                        1800
+                                      );
+                                    }
+                                  }
+                                );
+                              }}
+                              data-testid="drawer-copy-manual-upgrade-cmd"
+                              className="inline-flex min-h-[32px] items-center gap-1 rounded border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-accent"
+                            >
+                              {copiedManualCmd ? (
+                                <Check className="h-3 w-3 text-emerald-500" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              <span>{copiedManualCmd ? "已复制" : "一键复制"}</span>
+                            </button>
+                          </div>
+                          <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-slate-100">
+                            <pre className="whitespace-pre font-mono text-[11px]">
+                              <code>{manualCmdRes.command}</code>
+                            </pre>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Real-Time Telemetry + Sparkline */}

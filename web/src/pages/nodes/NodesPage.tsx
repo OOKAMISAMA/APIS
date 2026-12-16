@@ -9,6 +9,7 @@ import React, {
 import { useNavigate } from "react-router-dom";
 import {
   AlertCircle,
+  ArrowUpCircle,
   Check,
   ChevronDown,
   FileText,
@@ -18,20 +19,33 @@ import {
   Loader2,
   MoreHorizontal,
   Network,
+  Package,
+  PauseCircle,
   Play,
   Plus,
   Radio,
   RefreshCw,
   Search,
   Server,
+  ShieldAlert,
+  ShieldCheck,
   Tag,
+  Terminal,
   Trash2,
   Unlink,
   Wifi,
   WifiOff,
   X,
+  XCircle,
 } from "lucide-react";
-import { api, APIError, type ConnectMode, type NodeSummary } from "@/lib/api";
+import {
+  api,
+  APIError,
+  type BatchUpgradeDetailResponse,
+  type ConnectMode,
+  type NodeSummary,
+  type SystemVersionResponse,
+} from "@/lib/api";
 import { SEMANTIC_STYLES } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { useSSEStore } from "@/stores/sseStore";
@@ -47,6 +61,14 @@ import {
   type ExtendedNodeDTO,
   type HeartbeatSample,
 } from "@/pages/nodes/nodesApi";
+import {
+  classifyNodeVersion,
+  formatVersionDisplay,
+} from "@/pages/nodes/versionCompare";
+import {
+  buildBatchWavePlan,
+  isUpgradeStatusActive,
+} from "@/pages/nodes/upgradeHelpers";
 import { NodeMetricsBars } from "@/pages/nodes/components/NodeMetricsBars";
 import { AddNodeModal } from "@/pages/nodes/components/AddNodeModal";
 import {
@@ -54,6 +76,9 @@ import {
   type NodeDrawerTab,
 } from "@/pages/nodes/components/NodeDrawer";
 import { ConfirmDialog } from "@/pages/nodes/components/ConfirmDialog";
+import { UpgradeProgressBadge } from "@/pages/nodes/components/UpgradeProgressBadge";
+import { UpgradeNodesModal } from "@/pages/nodes/components/UpgradeNodesModal";
+import { ManualUpgradeModal } from "@/pages/nodes/components/ManualUpgradeModal";
 
 type StatusFilterKey = "all" | "online" | "offline" | "relay_lost";
 type ConnectModeFilter = "all" | ConnectMode;
@@ -336,13 +361,66 @@ function NodeRowActionMenu({
   );
 }
 
+function AgentVersionBadge({
+  node,
+  systemVersion,
+  compact = false,
+}: {
+  node: ExtendedNodeDTO;
+  systemVersion: SystemVersionResponse | null;
+  compact?: boolean;
+}) {
+  const cmp = classifyNodeVersion(
+    node,
+    systemVersion?.agent_releases,
+    systemVersion?.server.version
+  );
+  const toneStyle = SEMANTIC_STYLES[cmp.tone];
+
+  return (
+    <div
+      className={cn(
+        "flex flex-col items-start gap-1",
+        !compact && "flex-row flex-wrap items-center gap-1.5"
+      )}
+    >
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="font-mono text-xs font-medium text-foreground">
+          {formatVersionDisplay(node.agent_version)}
+        </span>
+        {node.arch && (
+          <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+            {node.arch}
+          </span>
+        )}
+      </div>
+      <span
+        title={cmp.detail}
+        data-testid={`node-version-status-${node.id}`}
+        data-version-status={cmp.status}
+        className={cn(
+          "inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium",
+          toneStyle.badge
+        )}
+      >
+        {cmp.shortLabel}
+      </span>
+    </div>
+  );
+}
+
 export const NodesPage: React.FC = () => {
   const navigate = useNavigate();
 
   const sseNodesById = useSSEStore((s) => s.nodesById);
+  const sseUpgradesByNodeId = useSSEStore((s) => s.upgradesByNodeId);
+  const upgradeEventSeq = useSSEStore((s) => s.upgradeEventSeq);
+  const seedNodeUpgrade = useSSEStore((s) => s.seedNodeUpgrade);
   const setNavigationBadges = useSSEStore((s) => s.setNavigationBadges);
 
   const [rawNodes, setRawNodes] = useState<ExtendedNodeDTO[]>([]);
+  const [systemVersion, setSystemVersion] =
+    useState<SystemVersionResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -357,7 +435,23 @@ export const NodesPage: React.FC = () => {
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [connectModeFilter, setConnectModeFilter] =
     useState<ConnectModeFilter>("all");
+  const [onlyUpgradable, setOnlyUpgradable] = useState(false);
+  const [onlyBehindVersion, setOnlyBehindVersion] = useState(false);
   const [tagDropdownOpen, setTagDropdownOpen] = useState(false);
+
+  // Multi-select & Upgrade modals / batch tracking
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
+  const [upgradeModalNodes, setUpgradeModalNodes] = useState<
+    ExtendedNodeDTO[] | null
+  >(null);
+  const [manualUpgradeNode, setManualUpgradeNode] =
+    useState<ExtendedNodeDTO | null>(null);
+  const [cancelingNodeId, setCancelingNodeId] = useState<string | null>(null);
+  const [trackedBatch, setTrackedBatch] =
+    useState<BatchUpgradeDetailResponse | null>(null);
+  const [batchActionLoading, setBatchActionLoading] = useState<
+    "resume" | "cancel" | null
+  >(null);
 
   // Action menus, modals, drawer
   const [openMenuNodeId, setOpenMenuNodeId] = useState<string | null>(null);
@@ -387,11 +481,31 @@ export const NodesPage: React.FC = () => {
       }
       setError(null);
       try {
-        const res = await api.nodes.list(undefined, options?.signal);
+        const [res, sysVer] = await Promise.all([
+          api.nodes.list(undefined, options?.signal),
+          api.system.getVersion(options?.signal).catch(() => null),
+        ]);
         if (options?.signal?.aborted) return;
         const list = (res.nodes ?? []) as ExtendedNodeDTO[];
         setRawNodes(list);
+        if (sysVer) {
+          setSystemVersion(sysVer);
+        }
         knownIdsRef.current = new Set(list.map((n) => n.id));
+        const activeBatchId = list.find((n) => n.active_upgrade?.batch_id)
+          ?.active_upgrade?.batch_id;
+        if (activeBatchId) {
+          api.upgrades
+            .getBatch(activeBatchId, options?.signal)
+            .then((batchRes) => {
+              if (!options?.signal?.aborted) {
+                setTrackedBatch(batchRes);
+              }
+            })
+            .catch(() => {
+              // Non-blocking
+            });
+        }
       } catch (err) {
         if (
           options?.signal?.aborted ||
@@ -487,10 +601,30 @@ export const NodesPage: React.FC = () => {
     });
   }, [sseNodesById]);
 
-  // Merge REST nodes with real-time SSE updates
+  // Keep tracked batch summary synchronized on SSE node_upgrade_updated events.
+  useEffect(() => {
+    const batchId = trackedBatch?.batch.id;
+    if (!batchId || upgradeEventSeq === 0) return undefined;
+    const controller = new AbortController();
+    api.upgrades
+      .getBatch(batchId, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setTrackedBatch(res);
+        }
+      })
+      .catch(() => {
+        // Non-blocking
+      });
+    return () => controller.abort();
+  }, [upgradeEventSeq, trackedBatch?.batch.id]);
+
+  // Merge REST nodes with real-time SSE node_status & node_upgrade_updated state
   const mergedNodes = useMemo<ExtendedNodeDTO[]>(() => {
-    return rawNodes.map((n) => mergeNodeWithSSE(n, sseNodesById[n.id]));
-  }, [rawNodes, sseNodesById]);
+    return rawNodes.map((n) =>
+      mergeNodeWithSSE(n, sseNodesById[n.id], sseUpgradesByNodeId[n.id])
+    );
+  }, [rawNodes, sseNodesById, sseUpgradesByNodeId]);
 
   const nodesByIdMap = useMemo<Record<string, ExtendedNodeDTO>>(() => {
     const map: Record<string, ExtendedNodeDTO> = {};
@@ -537,6 +671,41 @@ export const NodesPage: React.FC = () => {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [mergedNodes]);
 
+  const versionStats = useMemo(() => {
+    let behindCount = 0;
+    let upgradableCount = 0;
+    let onlineUpgradableCount = 0;
+    let upToDateCount = 0;
+    const onlineUpgradableNodes: ExtendedNodeDTO[] = [];
+    for (const node of mergedNodes) {
+      const cmp = classifyNodeVersion(
+        node,
+        systemVersion?.agent_releases,
+        systemVersion?.server.version
+      );
+      if (cmp.isBehind) behindCount += 1;
+      if (cmp.status === "upgradable") {
+        upgradableCount += 1;
+        if (
+          node.status === "online" &&
+          !node.revoked &&
+          !(node.active_upgrade && isUpgradeStatusActive(node.active_upgrade.status))
+        ) {
+          onlineUpgradableCount += 1;
+          onlineUpgradableNodes.push(node);
+        }
+      }
+      if (cmp.status === "up_to_date") upToDateCount += 1;
+    }
+    return {
+      behindCount,
+      upgradableCount,
+      onlineUpgradableCount,
+      onlineUpgradableNodes,
+      upToDateCount,
+    };
+  }, [mergedNodes, systemVersion]);
+
   // Filtered list
   const filteredNodes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -547,6 +716,22 @@ export const NodesPage: React.FC = () => {
 
       if (connectModeFilter !== "all") {
         if ((node.connect_mode || "direct") !== connectModeFilter) return false;
+      }
+
+      if (onlyUpgradable) {
+        const cmp = classifyNodeVersion(
+          node,
+          systemVersion?.agent_releases,
+          systemVersion?.server.version
+        );
+        if (cmp.status !== "upgradable") return false;
+      } else if (onlyBehindVersion) {
+        const cmp = classifyNodeVersion(
+          node,
+          systemVersion?.agent_releases,
+          systemVersion?.server.version
+        );
+        if (!cmp.isBehind) return false;
       }
 
       if (selectedTags.length > 0) {
@@ -564,6 +749,8 @@ export const NodesPage: React.FC = () => {
           node.id,
           node.internal_ip ?? "",
           node.public_ip ?? "",
+          node.agent_version ?? "",
+          node.arch ?? "",
           upstreamName,
           ...(node.tags ?? []),
         ]
@@ -578,10 +765,158 @@ export const NodesPage: React.FC = () => {
     mergedNodes,
     statusFilter,
     connectModeFilter,
+    onlyUpgradable,
+    onlyBehindVersion,
+    systemVersion,
     selectedTags,
     searchQuery,
     nodesByIdMap,
   ]);
+
+  // Prune stale selected IDs when nodes are deleted.
+  useEffect(() => {
+    setSelectedNodeIds((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((id) => Boolean(nodesByIdMap[id]));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [nodesByIdMap]);
+
+  const filteredUpgradableNodeIds = useMemo(() => {
+    return filteredNodes
+      .filter((node) => {
+        if (node.status !== "online" || node.revoked) return false;
+        if (node.active_upgrade && isUpgradeStatusActive(node.active_upgrade.status)) {
+          return false;
+        }
+        const cmp = classifyNodeVersion(
+          node,
+          systemVersion?.agent_releases,
+          systemVersion?.server.version
+        );
+        return cmp.status === "upgradable";
+      })
+      .map((n) => n.id);
+  }, [filteredNodes, systemVersion]);
+
+  const selectedNodes = useMemo(() => {
+    return selectedNodeIds
+      .map((id) => nodesByIdMap[id])
+      .filter((n): n is ExtendedNodeDTO => Boolean(n));
+  }, [selectedNodeIds, nodesByIdMap]);
+
+  const selectionPlanSummary = useMemo(() => {
+    if (selectedNodes.length === 0) return null;
+    return buildBatchWavePlan(
+      selectedNodes,
+      mergedNodes,
+      systemVersion?.agent_releases,
+      systemVersion?.server.version
+    );
+  }, [selectedNodes, mergedNodes, systemVersion]);
+
+  const allFilteredUpgradableSelected =
+    filteredUpgradableNodeIds.length > 0 &&
+    filteredUpgradableNodeIds.every((id) => selectedNodeIds.includes(id));
+
+  const toggleSelectNode = (nodeId: string) => {
+    setSelectedNodeIds((prev) =>
+      prev.includes(nodeId)
+        ? prev.filter((id) => id !== nodeId)
+        : [...prev, nodeId]
+    );
+  };
+
+  const toggleSelectAllFilteredUpgradable = () => {
+    if (allFilteredUpgradableSelected) {
+      setSelectedNodeIds((prev) =>
+        prev.filter((id) => !filteredUpgradableNodeIds.includes(id))
+      );
+      return;
+    }
+    setSelectedNodeIds((prev) => {
+      const merged = new Set(prev);
+      for (const id of filteredUpgradableNodeIds) {
+        merged.add(id);
+      }
+      return Array.from(merged);
+    });
+  };
+
+  const handleCancelSingleUpgrade = useCallback(
+    async (upgradeId: string, node: ExtendedNodeDTO) => {
+      setCancelingNodeId(node.id);
+      setBannerNotice(null);
+      try {
+        const updated = await api.upgrades.cancel(upgradeId);
+        seedNodeUpgrade(updated);
+        setBannerNotice({
+          tone: "amber",
+          text:
+            updated.status === "canceled"
+              ? `已取消节点「${node.name}」的排队升级任务。`
+              : `已向节点「${node.name}」发送取消指令，等待节点确认收敛。`,
+        });
+      } catch (err) {
+        setBannerNotice({
+          tone: "rose",
+          text:
+            err instanceof APIError ? err.message : "取消节点升级任务失败",
+        });
+      } finally {
+        setCancelingNodeId(null);
+      }
+    },
+    [seedNodeUpgrade]
+  );
+
+  const handleResumeBatch = async () => {
+    if (!trackedBatch) return;
+    setBatchActionLoading("resume");
+    setBannerNotice(null);
+    try {
+      const res = await api.upgrades.resumeBatch(trackedBatch.batch.id);
+      setTrackedBatch(res);
+      for (const u of res.upgrades) {
+        seedNodeUpgrade(u);
+      }
+      setBannerNotice({
+        tone: "emerald",
+        text: `已恢复批量升级批次 ${res.batch.id}，继续派发剩余排队节点。`,
+      });
+    } catch (err) {
+      setBannerNotice({
+        tone: "rose",
+        text: err instanceof APIError ? err.message : "恢复批量升级失败",
+      });
+    } finally {
+      setBatchActionLoading(null);
+    }
+  };
+
+  const handleCancelBatch = async () => {
+    if (!trackedBatch) return;
+    setBatchActionLoading("cancel");
+    setBannerNotice(null);
+    try {
+      const res = await api.upgrades.cancelBatch(trackedBatch.batch.id);
+      setTrackedBatch(res);
+      for (const u of res.upgrades) {
+        seedNodeUpgrade(u);
+      }
+      setBannerNotice({
+        tone: "amber",
+        text: `已取消批量升级批次 ${res.batch.id} 中所有未派发及可取消任务。`,
+      });
+    } catch (err) {
+      setBannerNotice({
+        tone: "rose",
+        text: err instanceof APIError ? err.message : "取消批量升级失败",
+      });
+    } finally {
+      setBatchActionLoading(null);
+    }
+  };
 
   const activeDrawerNode = drawerNodeId ? nodesByIdMap[drawerNodeId] ?? null : null;
 
@@ -688,12 +1023,16 @@ export const NodesPage: React.FC = () => {
   const hasActiveFilters =
     statusFilter !== "all" ||
     connectModeFilter !== "all" ||
+    onlyUpgradable ||
+    onlyBehindVersion ||
     selectedTags.length > 0 ||
     searchQuery.trim() !== "";
 
   const clearAllFilters = () => {
     setStatusFilter("all");
     setConnectModeFilter("all");
+    setOnlyUpgradable(false);
+    setOnlyBehindVersion(false);
     setSelectedTags([]);
     setSearchQuery("");
   };
@@ -829,6 +1168,255 @@ export const NodesPage: React.FC = () => {
           );
         })}
       </div>
+
+      {/* Version Comparison Overview Strip */}
+      {systemVersion && (
+        <div
+          data-testid="nodes-version-overview-bar"
+          className="flex flex-col gap-2.5 rounded-xl border border-border bg-card/80 px-3.5 py-2.5 text-xs md:flex-row md:items-center md:justify-between"
+        >
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+              <Package className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+              <span>中央端</span>
+              <span className="font-mono font-semibold">
+                {formatVersionDisplay(systemVersion.server.version)}
+              </span>
+            </span>
+
+            <span className="text-muted-foreground/60">·</span>
+
+            {systemVersion.agent_releases.ready ? (
+              <span className="inline-flex flex-wrap items-center gap-1.5 text-muted-foreground">
+                <span>
+                  可分发 Agent{" "}
+                  <strong className="font-mono text-foreground">
+                    {formatVersionDisplay(
+                      systemVersion.agent_releases.target_version
+                    )}
+                  </strong>
+                  {systemVersion.agent_releases.assets.length > 0 && (
+                    <span className="ml-1 font-mono text-[11px]">
+                      (
+                      {systemVersion.agent_releases.assets
+                        .map((a) => a.arch)
+                        .join(" / ")}
+                      )
+                    </span>
+                  )}
+                </span>
+                {systemVersion.agent_releases.signed ? (
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium",
+                      SEMANTIC_STYLES.emerald.badge
+                    )}
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    <span>已验签</span>
+                  </span>
+                ) : (
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium",
+                      SEMANTIC_STYLES.amber.badge
+                    )}
+                  >
+                    <ShieldAlert className="h-3 w-3" />
+                    <span>未签名 · 仅 server_only</span>
+                  </span>
+                )}
+              </span>
+            ) : (
+              <span className="text-muted-foreground">
+                未托管 Agent 升级包
+              </span>
+            )}
+
+            {mergedNodes.length > 0 && (
+              <>
+                <span className="text-muted-foreground/60">·</span>
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  已最新 {versionStats.upToDateCount}
+                  {versionStats.upgradableCount > 0
+                    ? ` · 可升级 ${versionStats.upgradableCount}`
+                    : ""}
+                  {versionStats.behindCount > versionStats.upgradableCount
+                    ? ` · 落后/需手动 ${versionStats.behindCount - versionStats.upgradableCount}`
+                    : ""}
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {versionStats.upgradableCount > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant={onlyUpgradable ? "default" : "outline"}
+                onClick={() => {
+                  setOnlyUpgradable((prev) => !prev);
+                  setOnlyBehindVersion(false);
+                }}
+                data-testid="filter-upgradable-btn"
+                className="min-h-[44px] text-xs sm:min-h-[30px]"
+              >
+                <span>
+                  {onlyUpgradable
+                    ? `仅看可升级 (${versionStats.upgradableCount})`
+                    : `筛选可升级 (${versionStats.upgradableCount})`}
+                </span>
+              </Button>
+            )}
+            {versionStats.onlineUpgradableCount > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() =>
+                  setUpgradeModalNodes(versionStats.onlineUpgradableNodes)
+                }
+                data-testid="batch-upgrade-all-btn"
+                className="min-h-[44px] text-xs sm:min-h-[30px]"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5" />
+                <span>
+                  批量升级全部可升级 ({versionStats.onlineUpgradableCount})
+                </span>
+              </Button>
+            )}
+            {versionStats.behindCount > versionStats.upgradableCount && (
+              <Button
+                type="button"
+                size="sm"
+                variant={onlyBehindVersion ? "default" : "outline"}
+                onClick={() => {
+                  setOnlyBehindVersion((prev) => !prev);
+                  setOnlyUpgradable(false);
+                }}
+                data-testid="filter-behind-version-btn"
+                className="min-h-[44px] text-xs sm:min-h-[30px]"
+              >
+                <span>
+                  {onlyBehindVersion
+                    ? `仅看落后版本 (${versionStats.behindCount})`
+                    : `筛选落后版本 (${versionStats.behindCount})`}
+                </span>
+              </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => navigate("/settings?tab=system")}
+              data-testid="manage-releases-link-btn"
+              className="min-h-[44px] text-xs text-muted-foreground hover:text-foreground sm:min-h-[30px]"
+            >
+              <span>管理发布包</span>
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Active / Paused Batch Upgrade Status Bar */}
+      {trackedBatch && (
+        <div
+          data-testid="active-batch-bar"
+          className={cn(
+            "flex flex-col gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between",
+            trackedBatch.batch.status === "paused"
+              ? "border-amber-500/45 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+              : trackedBatch.batch.status === "running"
+                ? "border-blue-500/40 bg-blue-500/10 text-blue-800 dark:text-blue-200"
+                : trackedBatch.batch.status === "completed"
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+                  : "border-border bg-card text-foreground"
+          )}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {trackedBatch.batch.status === "paused" ? (
+              <PauseCircle className="h-4 w-4 shrink-0 text-amber-500" />
+            ) : trackedBatch.batch.status === "running" ? (
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-blue-500" />
+            ) : (
+              <ArrowUpCircle className="h-4 w-4 shrink-0 text-emerald-500" />
+            )}
+            <span className="font-semibold">
+              批量升级 {trackedBatch.batch.id}（目标{" "}
+              {formatVersionDisplay(trackedBatch.batch.target_version)}）
+            </span>
+            <span className="font-mono text-[11px] opacity-90">
+              状态：{trackedBatch.batch.status} · 成功{" "}
+              {trackedBatch.batch.succeeded_count}/{trackedBatch.batch.total_count}
+              {trackedBatch.batch.failed_count > 0
+                ? ` · 失败 ${trackedBatch.batch.failed_count}`
+                : ""}
+              {trackedBatch.batch.canceled_count > 0
+                ? ` · 已取消 ${trackedBatch.batch.canceled_count}`
+                : ""}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {trackedBatch.batch.status === "paused" && (
+              <Button
+                type="button"
+                size="sm"
+                disabled={batchActionLoading !== null}
+                onClick={() => void handleResumeBatch()}
+                data-testid="batch-resume-btn"
+                className="min-h-[44px] sm:min-h-[30px]"
+              >
+                {batchActionLoading === "resume" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                <span>继续派发剩余节点</span>
+              </Button>
+            )}
+            {(trackedBatch.batch.status === "running" ||
+              trackedBatch.batch.status === "paused") && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={batchActionLoading !== null}
+                onClick={() => void handleCancelBatch()}
+                data-testid="batch-cancel-btn"
+                className="min-h-[44px] border-rose-500/40 text-rose-600 hover:bg-rose-500/10 dark:text-rose-300 sm:min-h-[30px]"
+              >
+                {batchActionLoading === "cancel" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <XCircle className="h-3.5 w-3.5" />
+                )}
+                <span>取消剩余任务</span>
+              </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => navigate("/audit?tab=upgrades")}
+              className="min-h-[44px] sm:min-h-[30px]"
+            >
+              查看升级审计
+            </Button>
+            {trackedBatch.batch.status !== "running" &&
+              trackedBatch.batch.status !== "paused" && (
+                <button
+                  type="button"
+                  onClick={() => setTrackedBatch(null)}
+                  aria-label="关闭批次汇总条"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-background/40"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+          </div>
+        </div>
+      )}
 
       {/* Feedback Banner / Error Banner */}
       {bannerNotice && (
@@ -1060,13 +1648,78 @@ export const NodesPage: React.FC = () => {
         </div>
       ) : (
         <>
+          {/* Floating Multi-Select Batch Upgrade Toolbar */}
+          {selectedNodes.length > 0 && selectionPlanSummary && (
+            <div
+              data-testid="nodes-batch-selection-bar"
+              className="sticky bottom-3 z-20 flex flex-col gap-2.5 rounded-xl border border-blue-500/45 bg-card/95 px-3.5 py-2.5 text-xs shadow-lg backdrop-blur md:top-2 md:bottom-auto md:flex-row md:items-center md:justify-between"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-foreground">
+                  已选 {selectedNodes.length} 台
+                </span>
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  （可远程升级 {selectionPlanSummary.eligible.length} 台
+                  {selectionPlanSummary.skipped.length > 0
+                    ? ` · 跳过 ${selectionPlanSummary.skipped.length} 台`
+                    : ""}
+                  {selectionPlanSummary.wave2.length > 0
+                    ? ` · 含 ${selectionPlanSummary.wave2.length} 台 Relay`
+                    : ""}
+                  ）
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={selectionPlanSummary.eligible.length === 0}
+                  onClick={() => setUpgradeModalNodes(selectedNodes)}
+                  data-testid="open-batch-upgrade-modal-btn"
+                  className="min-h-[44px] flex-1 sm:min-h-[34px] sm:flex-none"
+                >
+                  <ArrowUpCircle className="h-4 w-4" />
+                  <span>
+                    发起批量升级 ({selectionPlanSummary.eligible.length})
+                  </span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setSelectedNodeIds([])}
+                  className="min-h-[44px] sm:min-h-[34px]"
+                >
+                  清空选择
+                </Button>
+              </div>
+            </div>
+          )}
+
           {/* Desktop Table (>= 768px) */}
           <div className="hidden overflow-x-auto rounded-xl border border-border bg-card/80 md:block">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-border bg-muted/40 text-[11px] font-semibold text-muted-foreground">
-                  <th className="px-4 py-3">节点名称 & IP</th>
+                  <th className="w-10 px-3 py-3 text-center">
+                    <input
+                      type="checkbox"
+                      aria-label="全选当前筛选结果中可升级节点"
+                      title={
+                        filteredUpgradableNodeIds.length > 0
+                          ? `全选当前可升级节点 (${filteredUpgradableNodeIds.length})`
+                          : "当前筛选结果无在线可升级节点"
+                      }
+                      checked={allFilteredUpgradableSelected}
+                      disabled={filteredUpgradableNodeIds.length === 0}
+                      onChange={toggleSelectAllFilteredUpgradable}
+                      data-testid="select-all-upgradable-checkbox"
+                      className="h-4 w-4 cursor-pointer rounded border-input accent-primary disabled:cursor-not-allowed disabled:opacity-40"
+                    />
+                  </th>
+                  <th className="px-3 py-3">节点名称 & IP</th>
                   <th className="px-3 py-3">在线状态</th>
+                  <th className="px-3 py-3">Agent 版本 / 升级进度</th>
                   <th className="px-3 py-3">接入方式</th>
                   <th className="px-3 py-3">实时资源（心跳）</th>
                   <th className="px-3 py-3">标签 & 备忘</th>
@@ -1081,16 +1734,55 @@ export const NodesPage: React.FC = () => {
                     : undefined;
                   const metrics = extractNodeMetrics(node.metrics);
                   const isBusySession = creatingSessionNodeId === node.id;
+                  const versionCmp = classifyNodeVersion(
+                    node,
+                    systemVersion?.agent_releases,
+                    systemVersion?.server.version
+                  );
+                  const activeUpgrade =
+                    node.active_upgrade &&
+                    isUpgradeStatusActive(node.active_upgrade.status)
+                      ? node.active_upgrade
+                      : null;
+                  const isSelected = selectedNodeIds.includes(node.id);
+                  const canDirectUpgrade =
+                    !activeUpgrade &&
+                    node.status === "online" &&
+                    !node.revoked &&
+                    versionCmp.status === "upgradable";
+                  const needsManualUpgrade =
+                    !activeUpgrade &&
+                    (versionCmp.status === "legacy_manual" ||
+                      versionCmp.status === "self_update_disabled" ||
+                      versionCmp.status === "unsigned_blocked");
 
                   return (
                     <tr
                       key={node.id}
                       data-testid={`node-row-${node.id}`}
                       onClick={() => handleOpenDrawer(node.id, "overview")}
-                      className="cursor-pointer transition-colors hover:bg-accent/40"
+                      className={cn(
+                        "cursor-pointer transition-colors hover:bg-accent/40",
+                        isSelected && "bg-primary/5"
+                      )}
                     >
+                      {/* Col 0: Multi-select Checkbox */}
+                      <td
+                        className="px-3 py-3 text-center align-top"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label={`选择节点 ${node.name}`}
+                          checked={isSelected}
+                          onChange={() => toggleSelectNode(node.id)}
+                          data-testid={`node-select-${node.id}`}
+                          className="mt-0.5 h-4 w-4 cursor-pointer rounded border-input accent-primary"
+                        />
+                      </td>
+
                       {/* Col 1: Name & IP + Relay Badge */}
-                      <td className="px-4 py-3 align-top">
+                      <td className="px-3 py-3 align-top">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-mono text-sm font-semibold text-foreground">
                             {node.name}
@@ -1126,6 +1818,38 @@ export const NodesPage: React.FC = () => {
                           node={node}
                           upstreamRelayName={upstreamRelay?.name}
                         />
+                      </td>
+
+                      {/* Col 2b: Agent Version & Live Upgrade Progress */}
+                      <td
+                        className="px-3 py-3 align-top"
+                        onClick={(e) => {
+                          if (activeUpgrade) e.stopPropagation();
+                        }}
+                      >
+                        {activeUpgrade ? (
+                          <UpgradeProgressBadge
+                            nodeId={node.id}
+                            status={activeUpgrade.status}
+                            progressPct={activeUpgrade.progress_pct}
+                            targetVersion={activeUpgrade.target_version}
+                            compact
+                            showCancelButton
+                            cancelingRequest={cancelingNodeId === node.id}
+                            onCancel={() =>
+                              void handleCancelSingleUpgrade(
+                                activeUpgrade.upgrade_id,
+                                node
+                              )
+                            }
+                          />
+                        ) : (
+                          <AgentVersionBadge
+                            node={node}
+                            systemVersion={systemVersion}
+                            compact
+                          />
+                        )}
                       </td>
 
                       {/* Col 3: Connect Mode */}
@@ -1182,7 +1906,38 @@ export const NodesPage: React.FC = () => {
                         className="px-4 py-3 text-right align-top"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <div className="inline-flex items-center justify-end gap-1.5">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          {canDirectUpgrade && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setUpgradeModalNodes([node])}
+                              data-testid={`node-upgrade-btn-${node.id}`}
+                              className="h-8 border-blue-500/40 bg-blue-500/10 px-2.5 text-xs text-blue-700 hover:bg-blue-500/20 dark:text-blue-300"
+                            >
+                              <ArrowUpCircle className="h-3.5 w-3.5" />
+                              <span>
+                                升级至{" "}
+                                {formatVersionDisplay(versionCmp.targetVersion)}
+                              </span>
+                            </Button>
+                          )}
+
+                          {needsManualUpgrade && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setManualUpgradeNode(node)}
+                              data-testid={`node-manual-upgrade-btn-${node.id}`}
+                              className="h-8 border-amber-500/40 bg-amber-500/10 px-2.5 text-xs text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                            >
+                              <Terminal className="h-3.5 w-3.5" />
+                              <span>手动升级指引</span>
+                            </Button>
+                          )}
+
                           <Button
                             type="button"
                             size="sm"
@@ -1243,14 +1998,38 @@ export const NodesPage: React.FC = () => {
               const metrics = extractNodeMetrics(node.metrics);
               const isBusySession = creatingSessionNodeId === node.id;
               const previewLines = getContextPreviewLines(node.node_context);
+              const versionCmp = classifyNodeVersion(
+                node,
+                systemVersion?.agent_releases,
+                systemVersion?.server.version
+              );
+              const activeUpgrade =
+                node.active_upgrade &&
+                isUpgradeStatusActive(node.active_upgrade.status)
+                  ? node.active_upgrade
+                  : null;
+              const isSelected = selectedNodeIds.includes(node.id);
+              const canDirectUpgrade =
+                !activeUpgrade &&
+                node.status === "online" &&
+                !node.revoked &&
+                versionCmp.status === "upgradable";
+              const needsManualUpgrade =
+                !activeUpgrade &&
+                (versionCmp.status === "legacy_manual" ||
+                  versionCmp.status === "self_update_disabled" ||
+                  versionCmp.status === "unsigned_blocked");
 
               return (
                 <article
                   key={node.id}
                   data-testid={`node-card-${node.id}`}
-                  className="rounded-xl border border-border bg-card/90 p-3.5 shadow-sm"
+                  className={cn(
+                    "rounded-xl border bg-card/90 p-3.5 shadow-sm",
+                    isSelected ? "border-primary/60 bg-primary/5" : "border-border"
+                  )}
                 >
-                  {/* Card Top: Name + Status */}
+                  {/* Card Top: Checkbox + Name + Status */}
                   <div
                     role="button"
                     tabIndex={0}
@@ -1264,28 +2043,39 @@ export const NodesPage: React.FC = () => {
                     className="space-y-2.5"
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <h3 className="truncate font-mono text-sm font-bold text-foreground">
-                            {node.name}
-                          </h3>
-                          {relayMode && (
-                            <span
-                              className={cn(
-                                "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium",
-                                SEMANTIC_STYLES.blue.badge
-                              )}
-                            >
-                              <Radio className="h-2.5 w-2.5" />
-                              <span>
-                                中继节点 (承载 {node.downstream_count ?? 0} 台)
+                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                        <input
+                          type="checkbox"
+                          aria-label={`选择节点 ${node.name}`}
+                          checked={isSelected}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleSelectNode(node.id)}
+                          data-testid={`node-card-select-${node.id}`}
+                          className="mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-input accent-primary"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <h3 className="truncate font-mono text-sm font-bold text-foreground">
+                              {node.name}
+                            </h3>
+                            {relayMode && (
+                              <span
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium",
+                                  SEMANTIC_STYLES.blue.badge
+                                )}
+                              >
+                                <Radio className="h-2.5 w-2.5" />
+                                <span>
+                                  中继节点 (承载 {node.downstream_count ?? 0} 台)
+                                </span>
                               </span>
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-1 font-mono text-[11px] text-muted-foreground">
-                          内网 {node.internal_ip || "--"}
-                          {node.public_ip ? ` · 出口 ${node.public_ip}` : ""}
+                            )}
+                          </div>
+                          <div className="mt-1 font-mono text-[11px] text-muted-foreground">
+                            内网 {node.internal_ip || "--"}
+                            {node.public_ip ? ` · 出口 ${node.public_ip}` : ""}
+                          </div>
                         </div>
                       </div>
                     </div>
@@ -1299,6 +2089,42 @@ export const NodesPage: React.FC = () => {
                         node={node}
                         upstreamRelayName={upstreamRelay?.name}
                       />
+                    </div>
+
+                    <div
+                      className="flex flex-col gap-2 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-2"
+                      onClick={(e) => {
+                        if (activeUpgrade) e.stopPropagation();
+                      }}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] text-muted-foreground">
+                          Agent 版本
+                        </span>
+                        {!activeUpgrade && (
+                          <AgentVersionBadge
+                            node={node}
+                            systemVersion={systemVersion}
+                            compact={false}
+                          />
+                        )}
+                      </div>
+                      {activeUpgrade && (
+                        <UpgradeProgressBadge
+                          nodeId={node.id}
+                          status={activeUpgrade.status}
+                          progressPct={activeUpgrade.progress_pct}
+                          targetVersion={activeUpgrade.target_version}
+                          showCancelButton
+                          cancelingRequest={cancelingNodeId === node.id}
+                          onCancel={() =>
+                            void handleCancelSingleUpgrade(
+                              activeUpgrade.upgrade_id,
+                              node
+                            )
+                          }
+                        />
+                      )}
                     </div>
 
                     {/* Metrics */}
@@ -1344,6 +2170,32 @@ export const NodesPage: React.FC = () => {
 
                   {/* Mobile Actions (all >= 44px height) */}
                   <div className="mt-3 grid grid-cols-2 gap-2 border-t border-border/70 pt-3">
+                    {canDirectUpgrade && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => setUpgradeModalNodes([node])}
+                        data-testid={`node-card-upgrade-btn-${node.id}`}
+                        className="col-span-2 min-h-[44px] w-full border-blue-500/40 bg-blue-500/10 text-xs text-blue-700 hover:bg-blue-500/20 dark:text-blue-300"
+                      >
+                        <ArrowUpCircle className="h-4 w-4" />
+                        <span>
+                          升级至 {formatVersionDisplay(versionCmp.targetVersion)}
+                        </span>
+                      </Button>
+                    )}
+                    {needsManualUpgrade && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => setManualUpgradeNode(node)}
+                        data-testid={`node-card-manual-upgrade-btn-${node.id}`}
+                        className="col-span-2 min-h-[44px] w-full border-amber-500/40 bg-amber-500/10 text-xs text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                      >
+                        <Terminal className="h-4 w-4" />
+                        <span>手动升级指引</span>
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       disabled={isBusySession}
@@ -1420,6 +2272,7 @@ export const NodesPage: React.FC = () => {
         heartbeatHistory={
           activeDrawerNode ? heartbeatHistoryById[activeDrawerNode.id] ?? [] : []
         }
+        systemVersion={systemVersion}
         onClose={() => setDrawerNodeId(null)}
         onSelectNode={(targetId, tab) =>
           handleOpenDrawer(targetId, tab ?? "overview")
@@ -1429,6 +2282,45 @@ export const NodesPage: React.FC = () => {
           setPendingConfirm({ kind: "revoke", node: target })
         }
         onStartTroubleshoot={(target) => void handleStartTroubleshoot(target)}
+        onRequestUpgrade={(target) => setUpgradeModalNodes([target])}
+        onCancelUpgrade={(upgradeId, target) =>
+          handleCancelSingleUpgrade(upgradeId, target)
+        }
+      />
+
+      {/* Single / Batch Remote Upgrade Confirmation Modal */}
+      <UpgradeNodesModal
+        open={Boolean(upgradeModalNodes && upgradeModalNodes.length > 0)}
+        selectedNodes={upgradeModalNodes ?? []}
+        allNodes={mergedNodes}
+        systemVersion={systemVersion}
+        onClose={() => setUpgradeModalNodes(null)}
+        onStarted={({ mode, upgrade, batchResult }) => {
+          setSelectedNodeIds([]);
+          if (mode === "single" && upgrade) {
+            seedNodeUpgrade(upgrade);
+            setBannerNotice({
+              tone: "emerald",
+              text: `已向节点「${upgrade.node_name_snapshot}」派发远程升级任务（→ ${formatVersionDisplay(upgrade.target_version)}）。`,
+            });
+          } else if (mode === "batch" && batchResult) {
+            setTrackedBatch(batchResult);
+            for (const u of batchResult.upgrades) {
+              seedNodeUpgrade(u);
+            }
+            setBannerNotice({
+              tone: "emerald",
+              text: `已启动批量升级批次 ${batchResult.batch.id}（共 ${batchResult.batch.total_count} 台节点，目标 ${formatVersionDisplay(batchResult.batch.target_version)}）。`,
+            });
+          }
+        }}
+      />
+
+      {/* Manual In-Place Upgrade Modal (--upgrade-only) */}
+      <ManualUpgradeModal
+        node={manualUpgradeNode}
+        systemVersion={systemVersion}
+        onClose={() => setManualUpgradeNode(null)}
       />
 
       {/* Confirm Dialog for Revoke / Delete */}

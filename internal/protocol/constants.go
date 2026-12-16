@@ -30,6 +30,28 @@ const (
 	ExecSigClockSkewSec = 120 // ±120 seconds maximum allowed command IssuedAt skew
 	ExecReplayWindowSec = 240 // 4 minutes (= 2 * ExecSigClockSkewSec) anti-replay retention
 	MaxServerPublicKeys = 2   // Maximum pinned Ed25519 server public keys per node (active + rotation)
+
+	// Agent capability identifiers & release signature verification policies.
+	CapSelfUpdateV1            = "self_update_v1"
+	SelfUpdateVerifyStrict     = "strict"
+	SelfUpdateVerifyServerOnly = "server_only"
+
+	// Remote Agent self-update protocol limits, policies, and aligned timeouts.
+	MaxUpgradeBinaryBytes       = 64 * 1024 * 1024 // 64 MiB hard cap
+	MaxReleaseManifestBytes     = 8 * 1024         // 8 KiB hard cap for agent-manifest.json
+	MaxReleaseSumsBytes         = 16 * 1024        // 16 KiB hard cap for SHA256SUMS
+	DefaultUpgradeExpireSec     = 900              // 15 minutes overall ticket validity
+	MaxUpgradeExpireSec         = 900              // 15 minutes hard ceiling for expires_at - issued_at
+	DefaultUpgradeVerifySec     = 210              // 210s server post-restart verify timeout
+	DefaultUpgradeDrainSec      = 120              // 2 minutes max drain wait
+	MaxUpgradeDrainSec          = 300              // 5 minutes hard ceiling for drain wait
+	DefaultUpgradeBootWatchSec  = 80               // 80s single-boot health confirmation window
+	DefaultUpgradeStateDeadSec  = 150              // 150s total rollback deadline
+	DefaultUpgradeMaxBootTries  = 2                // max boot attempts before auto-rollback
+	DefaultUpgradeDownloadRetry = 2                // max transient network retries per upgrade
+
+	UpgradeBusyPolicyReject = "reject"
+	UpgradeBusyPolicyDrain  = "drain"
 )
 
 // AuthMode values reported in AuthAckPayload.AuthMode.
@@ -62,9 +84,12 @@ const (
 	TypeExecStream    MessageType = "EXEC_STREAM"
 	TypeExecDone      MessageType = "EXEC_DONE"
 	TypeExecCancel    MessageType = "EXEC_CANCEL"
+	TypeUpgradeReq    MessageType = "UPGRADE_REQ"
+	TypeUpgradeCancel MessageType = "UPGRADE_CANCEL"
+	TypeUpgradeStatus MessageType = "UPGRADE_STATUS"
 )
 
-// Valid reports whether t is one of the 10 supported protocol message types.
+// Valid reports whether t is one of the 13 supported protocol message types.
 func (t MessageType) Valid() bool {
 	switch t {
 	case TypeAuthHello,
@@ -76,7 +101,39 @@ func (t MessageType) Valid() bool {
 		TypeExecReq,
 		TypeExecStream,
 		TypeExecDone,
-		TypeExecCancel:
+		TypeExecCancel,
+		TypeUpgradeReq,
+		TypeUpgradeCancel,
+		TypeUpgradeStatus:
+		return true
+	default:
+		return false
+	}
+}
+
+// UpgradeStage identifies the progress or terminal stage reported in UPGRADE_STATUS.
+type UpgradeStage string
+
+const (
+	UpgradeStageDownloading UpgradeStage = "downloading"
+	UpgradeStageVerifying   UpgradeStage = "verifying"
+	UpgradeStageApplying    UpgradeStage = "applying"
+	UpgradeStageRestarting  UpgradeStage = "restarting"
+	UpgradeStageFailed      UpgradeStage = "failed"
+	UpgradeStageCanceled    UpgradeStage = "canceled"
+	UpgradeStageRolledBack  UpgradeStage = "rolled_back"
+)
+
+// Valid reports whether s is a recognized UPGRADE_STATUS stage.
+func (s UpgradeStage) Valid() bool {
+	switch s {
+	case UpgradeStageDownloading,
+		UpgradeStageVerifying,
+		UpgradeStageApplying,
+		UpgradeStageRestarting,
+		UpgradeStageFailed,
+		UpgradeStageCanceled,
+		UpgradeStageRolledBack:
 		return true
 	default:
 		return false

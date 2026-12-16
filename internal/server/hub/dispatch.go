@@ -183,6 +183,150 @@ func (h *Hub) CancelCommand(ctx context.Context, nodeID, taskID string) error {
 	return nil
 }
 
+// DispatchUpgrade signs req with the Hub's Ed25519 private key and enqueues an
+// UPGRADE_REQ envelope for nodeID over WSS or LongPoll.
+func (h *Hub) DispatchUpgrade(ctx context.Context, nodeID string, req protocol.UpgradeReqPayload) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	req.UpgradeID = strings.TrimSpace(req.UpgradeID)
+	if err := protocol.ValidateCanonicalField("node_id", nodeID); err != nil {
+		return fmt.Errorf("dispatch upgrade: %v: %w", err, ErrInvalidRequest)
+	}
+	if err := protocol.ValidateUpgradeID(req.UpgradeID); err != nil {
+		return fmt.Errorf("dispatch upgrade: %v: %w", err, ErrInvalidRequest)
+	}
+	if req.DownloadPath == "" {
+		req.DownloadPath = protocol.ExpectedUpgradeDownloadPath(req.UpgradeID)
+	}
+	req.BusyPolicy = req.EffectiveBusyPolicy()
+	req.DrainTimeoutSec = req.EffectiveDrainTimeoutSec()
+
+	now := h.cfg.Now()
+	nowMs := now.UnixMilli()
+	if req.IssuedAt <= 0 {
+		req.IssuedAt = nowMs
+	}
+	if req.ExpiresAt <= 0 {
+		req.ExpiresAt = req.IssuedAt + int64(protocol.DefaultUpgradeExpireSec)*1000
+	}
+	if req.ExpiresAt-req.IssuedAt > int64(protocol.MaxUpgradeExpireSec)*1000 {
+		req.ExpiresAt = req.IssuedAt + int64(protocol.MaxUpgradeExpireSec)*1000
+	}
+
+	nonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		return fmt.Errorf("generate UPGRADE_REQ nonce: %w", err)
+	}
+	req.Nonce = nonce
+	sig, err := protocol.SignUpgradeReq(h.signingPrivKey, nodeID, req)
+	if err != nil {
+		return fmt.Errorf("sign UPGRADE_REQ: %w", err)
+	}
+	req.ServerSig = sig
+
+	env, err := protocol.NewEnvelope(newMessageID(), protocol.TypeUpgradeReq, nowMs, req)
+	if err != nil {
+		return fmt.Errorf("build UPGRADE_REQ envelope: %w", err)
+	}
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return ErrHubClosed
+	}
+	sess, ok := h.nodes[nodeID]
+	if !ok {
+		h.mu.Unlock()
+		return fmt.Errorf("dispatch upgrade to %q: %w", nodeID, ErrNodeOffline)
+	}
+	if sess.revoked {
+		h.mu.Unlock()
+		return fmt.Errorf("dispatch upgrade to %q: %w", nodeID, ErrNodeRevoked)
+	}
+	if sess.status != store.NodeStatusOnline || (sess.wsConn == nil && sess.transport != TransportLongPoll) {
+		h.mu.Unlock()
+		return fmt.Errorf("dispatch upgrade to %q: %w", nodeID, ErrNodeOffline)
+	}
+	err = h.enqueueOutboundLocked(sess, env)
+	h.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("enqueue UPGRADE_REQ to %q: %w", nodeID, err)
+	}
+	return nil
+}
+
+// CancelUpgrade signs and enqueues an UPGRADE_CANCEL envelope for nodeID.
+func (h *Hub) CancelUpgrade(ctx context.Context, nodeID, upgradeID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	upgradeID = strings.TrimSpace(upgradeID)
+	if err := protocol.ValidateCanonicalField("node_id", nodeID); err != nil {
+		return fmt.Errorf("cancel upgrade: %v: %w", err, ErrInvalidRequest)
+	}
+	if err := protocol.ValidateUpgradeID(upgradeID); err != nil {
+		return fmt.Errorf("cancel upgrade: %v: %w", err, ErrInvalidRequest)
+	}
+
+	now := h.cfg.Now()
+	nonce, err := protocol.GenerateNonceHex()
+	if err != nil {
+		return fmt.Errorf("generate UPGRADE_CANCEL nonce: %w", err)
+	}
+	payload := protocol.UpgradeCancelPayload{
+		UpgradeID: upgradeID,
+		IssuedAt:  now.UnixMilli(),
+		Nonce:     nonce,
+	}
+	sig, err := protocol.SignUpgradeCancel(h.signingPrivKey, nodeID, payload)
+	if err != nil {
+		return fmt.Errorf("sign UPGRADE_CANCEL: %w", err)
+	}
+	payload.ServerSig = sig
+
+	env, err := protocol.NewEnvelope(newMessageID(), protocol.TypeUpgradeCancel, now.UnixMilli(), payload)
+	if err != nil {
+		return fmt.Errorf("build UPGRADE_CANCEL envelope: %w", err)
+	}
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return ErrHubClosed
+	}
+	sess, ok := h.nodes[nodeID]
+	if !ok {
+		h.mu.Unlock()
+		return fmt.Errorf("cancel upgrade on %q: %w", nodeID, ErrNodeOffline)
+	}
+	if sess.revoked {
+		h.mu.Unlock()
+		return fmt.Errorf("cancel upgrade on %q: %w", nodeID, ErrNodeRevoked)
+	}
+	if sess.status != store.NodeStatusOnline || (sess.wsConn == nil && sess.transport != TransportLongPoll) {
+		h.mu.Unlock()
+		return fmt.Errorf("cancel upgrade on %q: %w", nodeID, ErrNodeOffline)
+	}
+	err = h.enqueueOutboundLocked(sess, env)
+	h.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("enqueue UPGRADE_CANCEL to %q: %w", nodeID, err)
+	}
+	return nil
+}
+
+func (h *Hub) handleUpgradeStatus(nodeID string, status protocol.UpgradeStatusPayload) {
+	if !status.Stage.Valid() || strings.TrimSpace(status.UpgradeID) == "" {
+		return
+	}
+	if cb := h.getUpgradeCallbacks().OnUpgradeStatus; cb != nil {
+		cb(nodeID, status)
+	}
+}
+
 func (h *Hub) enqueueOutboundLocked(sess *nodeSession, env *protocol.Envelope) error {
 	if sess.wsConn != nil {
 		return sess.wsConn.enqueue(env)

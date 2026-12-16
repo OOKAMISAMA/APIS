@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,8 +14,10 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/OOKAMISAMA/APIS/internal/buildinfo"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
+	"github.com/OOKAMISAMA/APIS/scripts"
 )
 
 func TestSPAHandler_StaticAssetsFallbackAndAPINotFound(t *testing.T) {
@@ -323,5 +327,46 @@ func TestResolveLLMNetGuardConfig(t *testing.T) {
 	_, err = resolveLLMNetGuardConfig()
 	if err == nil || !strings.Contains(err.Error(), "APIS_LLM_ALLOWED_PRIVATE_HOSTS") {
 		t.Fatalf("expected error mentioning APIS_LLM_ALLOWED_PRIVATE_HOSTS, got %v", err)
+	}
+}
+
+func TestAgentManifestAllowlistAndReleaseSigningKeyParity(t *testing.T) {
+	tmpDir := t.TempDir()
+	manifest := `{"schema_version":1,"version":"1.2.0","assets":[]}`
+	if err := os.WriteFile(filepath.Join(tmpDir, "agent-manifest.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatalf("write agent-manifest.json: %v", err)
+	}
+	mux := http.NewServeMux()
+	registerReleaseAssetRoutes(mux, []string{tmpDir}, "")
+
+	req := httptest.NewRequest(http.MethodGet, "/downloads/agent-manifest.json", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /downloads/agent-manifest.json: got %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("Cache-Control = %q, want no-cache", cc)
+	}
+
+	// Ensure buildinfo.ReleaseSigningPublicKey stays strictly identical to scripts/install-agent.sh.
+	wantSnippet := `RELEASE_SIGNING_PUBLIC_KEY="` + buildinfo.ReleaseSigningPublicKey + `"`
+	if !strings.Contains(string(scripts.InstallAgentScript), wantSnippet) {
+		t.Fatalf("buildinfo.ReleaseSigningPublicKey (%q) does not match scripts/install-agent.sh", buildinfo.ReleaseSigningPublicKey)
+	}
+
+	var buf bytes.Buffer
+	if err := writeVersionJSON(&buf, buildinfo.Current()); err != nil {
+		t.Fatalf("writeVersionJSON failed: %v", err)
+	}
+	var decoded buildinfo.Info
+	if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode server version json: %v", err)
+	}
+	if decoded.Version == "" || decoded.GoVersion == "" {
+		t.Fatalf("incomplete server version json: %+v", decoded)
 	}
 }

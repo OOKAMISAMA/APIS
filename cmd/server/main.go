@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/OOKAMISAMA/APIS/internal/buildinfo"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
@@ -35,7 +37,9 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/releases"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
+	"github.com/OOKAMISAMA/APIS/internal/server/upgrade"
 	"github.com/OOKAMISAMA/APIS/scripts"
 	webui "github.com/OOKAMISAMA/APIS/web"
 )
@@ -55,6 +59,7 @@ type serverRunOptions struct {
 var allowedDownloadAssets = map[string]struct{}{
 	"apis-agent-linux-amd64": {},
 	"apis-agent-linux-arm64": {},
+	"agent-manifest.json":    {},
 	"SHA256SUMS":             {},
 	"SHA256SUMS.sig":         {},
 	"install-agent.sh":       {},
@@ -70,8 +75,22 @@ func main() {
 		agentReleaseBaseURL = flag.String("agent-release-base-url", strings.TrimSpace(os.Getenv("APIS_AGENT_RELEASE_BASE_URL")), "Optional upstream release base URL for 302 fallback when Agent binaries are not hosted locally")
 		logLevel            = flag.String("log-level", envOrDefault("APIS_LOG_LEVEL", "info"), "Log level (debug, info, warn, error)")
 		healthcheck         = flag.Bool("healthcheck", false, "Probe local /api/v1/health endpoint and exit 0 if healthy")
+		showVersion         = flag.Bool("version", false, "Print version information and exit")
+		showVersionJSON     = flag.Bool("version-json", false, "Print version information as JSON and exit")
 	)
 	flag.Parse()
+
+	if *showVersionJSON {
+		if err := writeVersionJSON(os.Stdout, buildinfo.Current()); err != nil {
+			fmt.Fprintf(os.Stderr, "encode version json failed: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if *showVersion {
+		fmt.Fprintln(os.Stdout, buildinfo.FormatLine("apis-server", buildinfo.Current()))
+		os.Exit(0)
+	}
 
 	if *healthcheck {
 		if err := runHealthcheck(healthcheckURL(*listenAddr)); err != nil {
@@ -102,6 +121,7 @@ func main() {
 }
 
 func run(logger *slog.Logger, opts serverRunOptions) error {
+	serverStartedAt := time.Now().UTC()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -283,13 +303,75 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		}
 	}
 
+	disableOnlineReleaseSync := parseBoolEnv("APIS_DISABLE_ONLINE_RELEASE_SYNC", false)
+	githubRepo, err := releases.ValidateGitHubRepo(os.Getenv("APIS_GITHUB_REPO"))
+	if err != nil {
+		return fmt.Errorf("validate github release repo config: %w", err)
+	}
+	githubToken := strings.TrimSpace(os.Getenv("APIS_GITHUB_TOKEN"))
+	releasePubKey := strings.TrimSpace(os.Getenv("APIS_RELEASE_SIGNING_PUBLIC_KEY"))
+
+	releaseCatalog := releases.NewCatalog(releases.Config{
+		PrimaryDir:        opts.DownloadsDir,
+		FallbackDir:       fallbackDownloadsDir,
+		ReleasePublicKey:  releasePubKey,
+		OnlineSyncEnabled: !disableOnlineReleaseSync,
+		GitHubRepo:        githubRepo,
+	})
+	releaseSyncer, err := releases.NewGitHubSyncer(releases.GitHubSyncConfig{
+		Enabled:          !disableOnlineReleaseSync,
+		Catalog:          releaseCatalog,
+		TargetDir:        opts.DownloadsDir,
+		GitHubRepo:       githubRepo,
+		GitHubToken:      githubToken,
+		ReleasePublicKey: releasePubKey,
+	})
+	if err != nil {
+		return fmt.Errorf("init github release syncer: %w", err)
+	}
+	defer releaseSyncer.Close()
+
+	relSnap := releaseCatalog.Current()
+	logger.Info("agent release catalog initialized",
+		"ready", relSnap.Ready,
+		"source", relSnap.Source,
+		"target_version", relSnap.TargetVersion,
+		"signed", relSnap.Signed,
+		"assets", len(relSnap.Assets),
+		"warnings", len(relSnap.Warnings),
+		"online_sync_enabled", releaseSyncer.Enabled(),
+		"github_repo", releaseSyncer.GitHubRepo(),
+		"github_token_configured", githubToken != "",
+	)
+
+	upgradeMgr, err := upgrade.NewManager(upgrade.Config{
+		Store:            st,
+		Hub:              h,
+		Catalog:          releaseCatalog,
+		OnUpgradeUpdated: broker.PublishNodeUpgradeUpdated,
+		Logger:           logger.With("component", "upgrade"),
+	})
+	if err != nil {
+		return fmt.Errorf("init agent upgrade manager: %w", err)
+	}
+	defer func() {
+		if cerr := upgradeMgr.Close(); cerr != nil {
+			logger.Warn("close agent upgrade manager failed", "err", cerr)
+		}
+	}()
+	h.SetUpgradeCallbacks(upgradeMgr.HubCallbacks())
+
 	apiSrv, err := api.NewServer(api.ServerConfig{
-		Store:        st,
-		Hub:          h,
-		Guard:        guardEngine,
-		Orchestrator: orch,
-		SSEBroker:    broker,
-		Attachments:  attCfg,
+		Store:          st,
+		Hub:            h,
+		Guard:          guardEngine,
+		Orchestrator:   orch,
+		SSEBroker:      broker,
+		Attachments:    attCfg,
+		ReleaseCatalog: releaseCatalog,
+		ReleaseSyncer:  releaseSyncer,
+		UpgradeManager: upgradeMgr,
+		StartedAt:      serverStartedAt,
 		RegisterConfig: api.RegisterConfig{
 			DefaultServerAddr: strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_ADDR")),
 			DefaultServerURL:  strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_URL")),
@@ -436,10 +518,14 @@ func registerReleaseAssetRoutes(mux *http.ServeMux, downloadDirs []string, relea
 		}
 
 		if localPath, ok := findLocalDownloadFile(downloadDirs, name); ok {
-			if name == "SHA256SUMS" || name == "SHA256SUMS.sig" {
+			switch name {
+			case "SHA256SUMS", "SHA256SUMS.sig":
 				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-cache")
-			} else {
+			case "agent-manifest.json":
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache")
+			default:
 				w.Header().Set("Content-Type", "application/octet-stream")
 				w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
 				w.Header().Set("Cache-Control", "public, max-age=300")
@@ -865,6 +951,12 @@ func resolveAttachmentConfig(dbPath string) api.AttachmentConfig {
 		DraftTTL:         parseDurationEnv("APIS_ATTACHMENT_DRAFT_TTL", attachments.DefaultDraftTTL),
 		GCInterval:       parseDurationEnv("APIS_ATTACHMENT_GC_INTERVAL", attachments.DefaultGCInterval),
 	}
+}
+
+func writeVersionJSON(w io.Writer, info buildinfo.Info) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(info)
 }
 
 func parseLogLevel(raw string) slog.Level {

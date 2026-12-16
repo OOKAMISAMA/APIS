@@ -40,15 +40,26 @@ openssl rand -hex 32
 
 ### 方式一：直接拉取 GHCR 预构建多架构镜像（推荐）
 
-每次推送 `v*` 标签后，GitHub Actions 会自动向 GHCR 发布支持 `linux/amd64` 与 `linux/arm64` 的 Slim 生产镜像（`ghcr.io/ookamisama/apis:latest`、次版本如 `:v1.0` 及精确版本如 `:v1.0.0`）。
+每次推送 `v*` 标签后，GitHub Actions 会自动向 GHCR 发布支持 `linux/amd64` 与 `linux/arm64` 的**两类官方多架构生产镜像**：
 
-在 `.env` 中可按需锁定镜像版本与 GitHub Release Agent 兜底基址：
+| 镜像变体 | GHCR 标签示例 | 特点与 Agent 资产托管方式 | 推荐场景 |
+| :--- | :--- | :--- | :--- |
+| **Slim 轻量版（默认，`< 30 MB`）** | `ghcr.io/ookamisama/apis:latest`<br/>`ghcr.io/ookamisama/apis:v1.5.0` | 镜像不含内置 Agent 二进制；可在 Web 端「系统设置 → 系统与版本」点击 **「从 GitHub 同步」** 一键拉取并验签缓存至 `./data/downloads`，或手动拷贝发布包 | 常规公网/可经代理访问 GitHub 的云服务器，镜像体积最小 |
+| **All-in-One 官方签名离线版** | `ghcr.io/ookamisama/apis:latest-allinone`<br/>`ghcr.io/ookamisama/apis:v1.5.0-allinone` | 镜像内 `/app/downloads` 预置 CI 离线 Ed25519 签名的双架构静态 Agent + `agent-manifest.json` + `SHA256SUMS` + `SHA256SUMS.sig`，纯离线开箱支持 `strict` 节点远程升级 | 断外网 / 隔离内网 / 中继拓扑开箱即用 |
+
+在 `.env` 中按需选择镜像变体及同步开关：
 
 ```dotenv
-# 拉取最新稳定版，或锁定版本如 ghcr.io/ookamisama/apis:v1.0.0
+# 方案 A：Slim 轻量版 + Web 端手动同步 GitHub Releases（支持配置 HTTPS_PROXY）
 APIS_IMAGE=ghcr.io/ookamisama/apis:latest
-# 可选：未放置本地 ./data/downloads 时，自动 302 跳转至 GitHub Release 下载 Agent 与 SHA256SUMS
-APIS_AGENT_RELEASE_BASE_URL=https://github.com/OOKAMISAMA/APIS/releases/latest/download
+APIS_DISABLE_ONLINE_RELEASE_SYNC=false
+# 可选：自定义仓库或配置 Token 提升 GitHub API 限额（仅用于 api.github.com，跨主机重定向自动剥离）
+# APIS_GITHUB_REPO=OOKAMISAMA/APIS
+# APIS_GITHUB_TOKEN=
+
+# 方案 B：纯离线环境使用官方签名 All-in-One 镜像，并彻底关闭在线同步接口
+# APIS_IMAGE=ghcr.io/ookamisama/apis:latest-allinone
+# APIS_DISABLE_ONLINE_RELEASE_SYNC=true
 ```
 
 直接拉取并启动：
@@ -84,22 +95,31 @@ curl -fsS http://127.0.0.1:8080/api/v1/health
 
 ---
 
-## 3. Agent 发行包托管策略
+## 3. Agent 发行包托管与 GitHub Releases 手动同步策略
 
 中心端自动暴露以下公开下载端点（严格文件名白名单，禁止路径穿越）：
 
 - `GET /install.sh`（别名 `/install-agent.sh`、`/downloads/install-agent.sh`）：优先返回 `APIS_DOWNLOADS_DIR/install-agent.sh`，默认直接下发编译期内嵌脚本。
-- `GET /downloads/{filename}`（允许 `apis-agent-linux-amd64`、`apis-agent-linux-arm64`、`SHA256SUMS`、`install-agent.sh`）：
-  1. **本地托管（第一优先级）**：依次查找 `/data/downloads`（宿主机 `./data/downloads`）与容器内置 `/app/downloads`。
-  2. **上游 302 跳转（第二优先级）**：本地未命中时，若设置了 `APIS_AGENT_RELEASE_BASE_URL`（如 `https://github.com/OOKAMISAMA/APIS/releases/latest/download`），返回 `302 Found` 跳转至 `<base>/<filename>`，`curl -fsSL` 与浏览器均自动跟随。
+- `GET /downloads/{filename}`（允许 `apis-agent-linux-amd64`、`apis-agent-linux-arm64`、`agent-manifest.json`、`SHA256SUMS`、`SHA256SUMS.sig`、`install-agent.sh`）：
+  1. **本地持久化目录（第一优先级）**：`APIS_DOWNLOADS_DIR`（宿主机 `./data/downloads`，容器内 `/data/downloads`）。仅当主目录无候选 Agent 二进制时，才整体回退到容器内置 `/app/downloads`（严格隔离，绝不跨目录混拼版本）。
+  2. **上游 302 跳转（仅用于人工首次安装兜底）**：本地未命中时，若设置了 `APIS_AGENT_RELEASE_BASE_URL`，返回 `302 Found`。注意：**Agent 远程自更新绝不跟随 3xx 重定向**，始终经由中央端双向 HMAC 认证端点流式分发本地/内置目录中的已校验资产。
 
-### 手动准备本地托管包（Slim 镜像自托管推荐）
+### 方式 A：Web 端手动一键同步 GitHub Releases（推荐 Slim 镜像用户）
+
+1. 管理员登录 Web 工作台，进入 **系统设置 → 系统与版本**，在「托管 Agent 发布资产矩阵」卡片点击 **「从 GitHub 同步」**（默认拉取与当前中央端版本匹配的 `vX.Y.Z`，也可展开「指定 Tag」拉取指定版本）。
+2. 安全保障：
+   - **仅允许管理员手动触发**，严禁后台定时或启动静默自动外联；纯离线环境可通过 `APIS_DISABLE_ONLINE_RELEASE_SYNC=true` 彻底关闭该接口（接口返回 `403`，前端自动隐藏同步按钮）。
+   - 全部出站请求复用 `netguard` 严格 SSRF 防护（强制 HTTPS、永久封禁云元数据 IMDS/私网/回环 IP、原生遵循 `HTTPS_PROXY`/`NO_PROXY`），并叠加严格 4 域名白名单（`api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）；跨主机重定向自动剥离 `Authorization` 请求头。
+   - **Fail-Closed 离线验签**：文件先下载至隐藏临时目录 `.sync-tmp-*`，强制使用内置/配置的 Ed25519 公钥（`APIS_RELEASE_SIGNING_PUBLIC_KEY`）验证 `SHA256SUMS.sig` → 校 `agent-manifest.json` 版本与哈希 → 校双架构二进制精确字节数与 SHA-256；全部通过后才原子替换正式文件并热刷新目录索引，任一步骤失败自动清理临时目录且**绝不破坏原目录可用资产**。
+
+### 方式 B：离线使用 `:vX.Y.Z-allinone` 镜像或手动放入本地托管包
+
+- 纯内网用户可直接拉取 `ghcr.io/ookamisama/apis:vX.Y.Z-allinone`（或 `:latest-allinone`），镜像内 `/app/downloads` 已完整内置官方 Ed25519 签名的双架构资产，启动即就绪；
+- 如需手动自编译（自编译包无官方 `SHA256SUMS.sig`，仅限本地配置 `verify_release_signature: server_only` 的节点）：
 
 ```bash
-mkdir -p ./data/downloads
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ./data/downloads/apis-agent-linux-amd64 ./cmd/agent
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ./data/downloads/apis-agent-linux-arm64 ./cmd/agent
-(cd ./data/downloads && sha256sum apis-agent-linux-amd64 apis-agent-linux-arm64 > SHA256SUMS)
+make build-agent VERSION=1.5.0 AGENT_OUT_DIR=./data/downloads
+# 放入后可在 Web 端「系统设置 → 系统与版本」点击「重新扫描目录」热生效，无需重启容器
 ```
 
 ---
@@ -271,7 +291,28 @@ curl -fsSL "https://apis.yourdomain.com/install.sh" | sudo sh -s -- \
 1. 在 Web 端 `/nodes` → **添加节点** → **离线 / 手动配置** 中填写节点名称、接入方式（直连 / HTTP·SOCKS5 代理 / 经由中继）及可选 Relay 监听地址（须绑定具体内网网卡 IP，如 `10.0.1.10:9443`，严禁 `0.0.0.0`）。
 2. 按弹窗 3 步引导下载 `apis-agent-linux-<arch>` 与 `SHA256SUMS` 校验安装，落盘 `/etc/apis-agent/config.yaml` 并强制 `sudo chmod 600 /etc/apis-agent/config.yaml`，随后注册并启动 `apis-agent.service`。
 
-### 5.3 查看日志与卸载
+### 5.3 远程升级前置条件、手动原地升级与 `.bak` 应急恢复
+
+1. **远程自更新前置条件**：
+   - 被管端需由 **systemd 托管且配置 `Restart=always`**（标准 `install-agent.sh` 默认已配置 `Restart=always` + `RestartSec=5`），并且运行用户对二进制所在目录（`/usr/local/bin`）与状态目录（默认 `/etc/apis-agent/`）具备写权限。
+   - **非 root `--user` 加固节点**：`install-agent.sh --user` 启用了 `NoNewPrivileges=true` 与 `ProtectSystem=full`（`/usr` 只读），Agent 会自动探测并上报 `binary_dir_not_writable` 禁用远程自更新；请保持该沙箱不放宽，使用 `--upgrade-only` 原地升级（保留既有 `config.yaml`、非 root 属主与 systemd unit）：
+     ```bash
+     curl -fsSL "https://apis.yourdomain.com/install.sh" | sudo sh -s -- \
+       --upgrade-only \
+       --server "https://apis.yourdomain.com"
+     ```
+2. **防变砖看门狗与 `.bak` 应急手动恢复**：
+   - 原子替换新二进制前，Agent 会在同目录保留上一版本为 `/usr/local/bin/apis-agent.bak`，并在重启后启动 80 秒健康确认看门狗；若新版本无法完成中央端双向认证，看门狗会自动还原 `.bak` 并回滚。
+   - 极端场景下（例如节点升级后超过 210 秒仍未恢复在线），可 SSH 登录目标主机执行以下命令手动回滚：
+     ```bash
+     sudo systemctl stop apis-agent
+     sudo mv -f /usr/local/bin/apis-agent.bak /usr/local/bin/apis-agent
+     sudo chmod 0755 /usr/local/bin/apis-agent
+     sudo systemctl start apis-agent
+     sudo systemctl status apis-agent --no-pager
+     ```
+
+### 5.4 查看日志与卸载
 
 ```bash
 # 查看 Agent 实时日志

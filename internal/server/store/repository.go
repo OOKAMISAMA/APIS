@@ -14,6 +14,7 @@ type Store interface {
 	CommandExecutions() CommandExecutionRepository
 	LLMProviders() LLMProviderRepository
 	Settings() SettingRepository
+	AgentUpgrades() AgentUpgradeRepository
 	Close() error
 }
 
@@ -100,4 +101,22 @@ type SettingRepository interface {
 	Set(ctx context.Context, setting *Setting) error
 	List(ctx context.Context) ([]*Setting, error)
 	Delete(ctx context.Context, key string) error
+}
+
+// AgentUpgradeRepository manages single-node upgrade tasks, batch records,
+// atomic state transitions, and upgrade audit queries.
+type AgentUpgradeRepository interface {
+	CreateBatch(ctx context.Context, batch *AgentUpgradeBatch) error
+	CreateBatchWithUpgrades(ctx context.Context, batch *AgentUpgradeBatch, upgrades []*AgentUpgrade) error
+	GetBatchByID(ctx context.Context, id string) (*AgentUpgradeBatch, error)
+	ListIncompleteBatches(ctx context.Context) ([]*AgentUpgradeBatch, error)
+	UpdateBatch(ctx context.Context, batch *AgentUpgradeBatch) error
+	Create(ctx context.Context, upg *AgentUpgrade) error
+	GetByID(ctx context.Context, id string) (*AgentUpgrade, error)
+	GetActiveByNodeID(ctx context.Context, nodeID string) (*AgentUpgrade, error)
+	ListActive(ctx context.Context) ([]*AgentUpgrade, error)
+	ListByBatch(ctx context.Context, batchID string) ([]*AgentUpgrade, error)
+	List(ctx context.Context, filter AgentUpgradeFilter) ([]*AgentUpgrade, int, error)
+	Transition(ctx context.Context, id string, mutate func(upg *AgentUpgrade) (changed bool, err error)) (*AgentUpgrade, error)
+	UpdateProgress(ctx context.Context, id string, expectedStatus AgentUpgradeStatus, progressPct int) error
 }

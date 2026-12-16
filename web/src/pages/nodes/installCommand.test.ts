@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  buildManualUpgradeCommand,
   buildOfflineBinaryInstallCommand,
   buildOnlineInstallCommand,
   buildUninstallCommand,
@@ -405,5 +406,75 @@ describe("POSIX Shell single-quote escaping security boundaries", () => {
       token: "tok_1",
     });
     assert.equal(urlInj.ok, false);
+  });
+});
+
+describe("buildManualUpgradeCommand (--upgrade-only)", () => {
+  it("builds a concise HTTPS --upgrade-only command synced with resolved agent_server_url and no --token", () => {
+    const resolved = resolveDefaultAgentServerUrl({
+      savedDefault: "https://agent.example.com:443/",
+      envDefault: "https://env.example.com",
+      browserOrigin: "https://ui.example.com",
+    });
+    assert.equal(resolved.source, "saved");
+
+    const res = buildManualUpgradeCommand({ serverUrl: resolved.url });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+
+    assert.equal(
+      res.command,
+      "curl -fsSL 'https://agent.example.com/install.sh' | sudo sh -s -- --upgrade-only --server 'https://agent.example.com'"
+    );
+    assert.equal(res.command.includes("--token"), false);
+  });
+
+  it("supports optional arch, caFile, downloadBase, signingPubkey, skipSystemd, and --allow-http gating", () => {
+    const httpBlocked = buildManualUpgradeCommand({
+      serverUrl: "http://10.0.0.10:8080",
+      allowHttp: false,
+    });
+    assert.equal(httpBlocked.ok, false);
+
+    const full = buildManualUpgradeCommand({
+      serverUrl: "http://10.0.0.10:8080/",
+      arch: "arm64",
+      downloadBase: "https://mirror.internal/apis/v1.2.0/",
+      caFile: "/etc/apis/my ca's.pem",
+      signingPubkey: "XPimvt3OFw+nzH3I9LqCNDnh2K1EDgZtJrTig3MK340=",
+      allowHttp: true,
+      skipSystemd: true,
+    });
+    assert.equal(full.ok, true);
+    if (!full.ok) return;
+
+    assert.ok(full.command.includes("--cacert '/etc/apis/my ca'\\''s.pem'"));
+    assert.ok(full.command.includes("--upgrade-only --server 'http://10.0.0.10:8080'"));
+    assert.ok(full.command.includes("--arch 'arm64'"));
+    assert.ok(full.command.includes("--download-base 'https://mirror.internal/apis/v1.2.0'"));
+    assert.ok(full.command.includes("--ca-file '/etc/apis/my ca'\\''s.pem'"));
+    assert.ok(full.command.includes("--signing-pubkey 'XPimvt3OFw+nzH3I9LqCNDnh2K1EDgZtJrTig3MK340='"));
+    assert.ok(full.command.includes("--allow-http"));
+    assert.ok(full.command.includes("--skip-systemd"));
+    assert.equal(full.command.includes("\n"), false);
+  });
+
+  it("rejects newline injection and omits signingPubkey when skipSigVerify is true", () => {
+    const bad = buildManualUpgradeCommand({
+      serverUrl: "https://agent.example.com",
+      caFile: "/tmp/ca.pem\nrm -rf /",
+    });
+    assert.equal(bad.ok, false);
+
+    const skipSig = buildManualUpgradeCommand({
+      serverUrl: "https://agent.example.com",
+      skipSigVerify: true,
+      signingPubkey: "ignored-key",
+    });
+    assert.equal(skipSig.ok, true);
+    if (skipSig.ok) {
+      assert.ok(skipSig.command.includes("--skip-sig-verify"));
+      assert.equal(skipSig.command.includes("--signing-pubkey"), false);
+    }
   });
 });
