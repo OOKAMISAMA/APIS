@@ -37,3 +37,6 @@ downloads/
 # pi agent only read
 pi/
 PromptReference/
+
+# Local private deployment configs
+private/
