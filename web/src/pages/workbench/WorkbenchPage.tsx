@@ -12,9 +12,13 @@ import {
 import { MobilePendingBar } from "@/pages/workbench/components/MobilePendingBar";
 import { NodeContextPanel } from "@/pages/workbench/components/NodeContextPanel";
 import { ScrollToBottomButton } from "@/pages/workbench/components/ScrollToBottomButton";
+import { SessionSearchModal } from "@/pages/workbench/components/SessionSearchModal";
 import { SessionSidebar } from "@/pages/workbench/components/SessionSidebar";
 import { WorkbenchTopBar } from "@/pages/workbench/components/WorkbenchTopBar";
-import type { DraftAttachment } from "@/pages/workbench/types";
+import type {
+  DraftAttachment,
+  ForceExpandTaskSignal,
+} from "@/pages/workbench/types";
 import { useWorkbenchController } from "@/pages/workbench/useWorkbenchController";
 import { useWorkbenchScrollNavigation } from "@/pages/workbench/useWorkbenchScrollNavigation";
 
@@ -24,20 +28,42 @@ export const WorkbenchPage: React.FC = () => {
   const [rightPanelOpen, setRightPanelOpen] = useState(true);
   const [mobileSessionsOpen, setMobileSessionsOpen] = useState(false);
   const [mobileNodesOpen, setMobileNodesOpen] = useState(false);
+  const [searchModalOpen, setSearchModalOpen] = useState(false);
+  const [searchInitialQuery, setSearchInitialQuery] = useState<
+    string | undefined
+  >(undefined);
+  const [forceExpandTask, setForceExpandTask] =
+    useState<ForceExpandTaskSignal | null>(null);
 
   const chatViewportRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatContentRef = useRef<HTMLDivElement>(null);
   const [showMobilePendingBar, setShowMobilePendingBar] = useState(false);
-  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(
-    null
-  );
-  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [lightboxState, setLightboxState] = useState<{
     open: boolean;
     items: LightboxImageItem[];
     initialIndex: number;
   }>({ open: false, items: [], initialIndex: 0 });
+
+  const handleOpenSearchModal = useCallback((initialQuery?: string) => {
+    setSearchInitialQuery(initialQuery);
+    setSearchModalOpen(true);
+  }, []);
+
+  // Global workbench shortcut: Ctrl+K / Cmd+K toggles SessionSearchModal
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.altKey || e.shiftKey) return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.key.toLowerCase() !== "k") return;
+      if (lightboxState.open) return;
+      e.preventDefault();
+      setSearchInitialQuery(undefined);
+      setSearchModalOpen((prev) => !prev);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxState.open]);
 
   const handleOpenLightbox = useCallback(
     (items: LightboxImageItem[], initialIndex: number) => {
@@ -78,10 +104,15 @@ export const WorkbenchPage: React.FC = () => {
 
   const nav = useWorkbenchScrollNavigation({
     activeSessionId: ctrl.activeSessionId,
+    loadedSessionId: ctrl.loadedSessionId,
     loading: ctrl.loading,
     sessionLoading: ctrl.sessionLoading,
     timeline: ctrl.timeline,
     isRunning: ctrl.isRunning,
+    pendingDeepLink: ctrl.pendingDeepLink,
+    onDeepLinkSettled: ctrl.clearPendingDeepLink,
+    onDeepLinkNotFound: ctrl.notifyDeepLinkNotFound,
+    onRequestExpandTask: setForceExpandTask,
     scrollContainerRef: chatScrollRef,
     contentWrapperRef: chatContentRef,
     chatViewportRef,
@@ -137,29 +168,11 @@ export const WorkbenchPage: React.FC = () => {
     };
   }, [evaluatePendingVisibility, ctrl.timeline.length]);
 
-  useEffect(() => {
-    return () => {
-      if (highlightTimerRef.current) {
-        clearTimeout(highlightTimerRef.current);
-      }
-    };
-  }, []);
-
   const handleJumpToPending = useCallback(() => {
     const firstPending = ctrl.pendingApprovalCards[0];
     if (!firstPending) return;
-    const el = document.getElementById(`approval-card-${firstPending.taskId}`);
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-      setHighlightedTaskId(firstPending.taskId);
-      if (highlightTimerRef.current) {
-        clearTimeout(highlightTimerRef.current);
-      }
-      highlightTimerRef.current = setTimeout(() => {
-        setHighlightedTaskId(null);
-      }, 1800);
-    }
-  }, [ctrl.pendingApprovalCards]);
+    nav.handleJumpToTaskCard(firstPending.taskId, { tone: "amber" });
+  }, [ctrl.pendingApprovalCards, nav]);
 
   return (
     <section
@@ -202,6 +215,7 @@ export const WorkbenchPage: React.FC = () => {
         onToggleRightPanel={() => setRightPanelOpen((prev) => !prev)}
         onOpenMobileSessions={() => setMobileSessionsOpen(true)}
         onOpenMobileNodes={() => setMobileNodesOpen(true)}
+        onOpenSearch={() => handleOpenSearchModal()}
       />
 
       {/* Persistent Amber-Red Temporary Auto-Mode Countdown Banner */}
@@ -281,11 +295,22 @@ export const WorkbenchPage: React.FC = () => {
         {/* Left Column: Historical Sessions (240px desktop / slide-out drawer mobile) */}
         <SessionSidebar
           sessions={ctrl.sessions}
+          totalCount={ctrl.sessionsTotal}
+          hasMore={ctrl.sessionsHasMore}
+          loadingList={ctrl.sessionsLoadingList}
+          loadingMore={ctrl.sessionsLoadingMore}
+          filters={ctrl.sessionFilters}
+          activeFilterCount={ctrl.activeFilterCount}
+          allNodes={ctrl.allNodes}
           activeSessionId={ctrl.activeSessionId}
           onSelect={(id) => void ctrl.selectSession(id)}
           onCreate={() => void ctrl.createSession()}
           onDelete={(id) => void ctrl.deleteSession(id)}
           onRename={(id, title) => void ctrl.renameSession(title, id)}
+          onUpdateFilters={ctrl.updateSessionFilters}
+          onResetFilters={ctrl.resetSessionFilters}
+          onLoadMore={ctrl.loadMoreSessions}
+          onOpenSearch={handleOpenSearchModal}
           mobileOpen={mobileSessionsOpen}
           onCloseMobile={() => setMobileSessionsOpen(false)}
         />
@@ -311,8 +336,11 @@ export const WorkbenchPage: React.FC = () => {
                   nodeById={ctrl.boundNodeById}
                   isRunning={ctrl.isRunning}
                   stepLimit={ctrl.stepLimit}
-                  highlightedTaskId={highlightedTaskId}
+                  highlightedTaskId={nav.highlightedTaskId}
+                  highlightedTaskTone={nav.highlightedTaskTone}
                   highlightedTurnId={nav.highlightedTurnId}
+                  highlightedMessageId={nav.highlightedMessageId}
+                  forceExpandTask={forceExpandTask}
                   reserveTimelineSpace={nav.showTimeline}
                   rollupState={ctrl.activeSession?.rollupState ?? null}
                   reasoningExpandedById={ctrl.reasoningExpandedById}
@@ -339,7 +367,10 @@ export const WorkbenchPage: React.FC = () => {
                   activeTurnId={nav.activeTurnId}
                   visible={nav.showTimeline}
                   maxPanelHeightPx={nav.timelineMaxHeightPx}
-                  onSelectTurn={nav.handleSelectTurn}
+                  onSelectTurn={(turnId) => {
+                    ctrl.clearDeepLinkUrlAnchor();
+                    nav.handleSelectTurn(turnId);
+                  }}
                 />
 
                 {/* Floating Jump-to-Latest Button */}
@@ -401,6 +432,18 @@ export const WorkbenchPage: React.FC = () => {
         initialIndex={lightboxState.initialIndex}
         open={lightboxState.open}
         onClose={handleCloseLightbox}
+      />
+      {/* History Session Full-Text Search Modal (Portal, Ctrl/Cmd+K) */}
+      <SessionSearchModal
+        open={searchModalOpen}
+        initialQuery={searchInitialQuery}
+        allNodes={ctrl.allNodes}
+        onClose={() => setSearchModalOpen(false)}
+        onSearch={ctrl.searchSessions}
+        onSelectHit={(hit) => {
+          setMobileSessionsOpen(false);
+          void ctrl.navigateToSearchHit(hit);
+        }}
       />
     </section>
   );

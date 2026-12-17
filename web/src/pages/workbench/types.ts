@@ -268,3 +268,35 @@ export type SessionSummaryDTO = SessionDTO;
 export type ProviderOptionDTO = LLMProviderDTO;
 export type RawMessageDTO = MessageDTO;
 export type RawNodeDTO = NodeDTO;
+
+export type SessionTimePreset = "all" | "today" | "7d" | "30d" | "custom";
+
+export interface SessionListFilterState {
+  q: string;
+  nodeId: string;
+  timePreset: SessionTimePreset;
+  customFrom: string;
+  customTo: string;
+  onlyPendingApprovals: boolean;
+}
+
+export type DeepLinkTarget =
+  | {
+      kind: "message";
+      sessionId: string;
+      messageId: string;
+      nonce: number;
+    }
+  | {
+      kind: "execution";
+      sessionId: string;
+      executionId: string;
+      expandOutput?: boolean;
+      nonce: number;
+    };
+
+export interface ForceExpandTaskSignal {
+  taskId: string;
+  expandOutput: boolean;
+  nonce: number;
+}

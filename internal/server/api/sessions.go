@@ -351,18 +351,19 @@ func (s *Server) resolveSessionProvider(ctx context.Context, sess *store.Session
 	return nil
 }
 
-func (s *Server) buildSessionResponse(ctx context.Context, sess *store.Session) (SessionResponse, error) {
-	nodes, err := s.buildSessionNodes(ctx, sess.ID)
-	if err != nil {
-		return SessionResponse{}, err
-	}
-	pendingCount := 0
-	if s.orchestrator != nil {
-		pendingCount = len(s.orchestrator.ListPendingApprovals(sess.ID))
+func (s *Server) buildSessionResponseFromParts(
+	sess *store.Session,
+	promptFrozen bool,
+	nodes []SessionNodeItem,
+	pendingCount int,
+	isRunning bool,
+	prov *store.LLMProvider,
+) SessionResponse {
+	if nodes == nil {
+		nodes = []SessionNodeItem{}
 	}
 
 	stats := store.ParseSessionCacheStats(sess.CacheStatsJSON)
-	prov := s.resolveSessionProvider(ctx, sess)
 	supportsAffinity := providers.SupportsAffinityRoutingForProvider(prov)
 
 	ctxWindow := 128_000
@@ -391,7 +392,7 @@ func (s *Server) buildSessionResponse(ctx context.Context, sess *store.Session) 
 		AffinityEpoch:           sess.AffinityEpoch,
 		AffinityKey:             wire.DeriveAffinityKey(sess.ID, sess.AffinityEpoch, ai.AffinityMaxKeyRunes),
 		SupportsAffinityRouting: supportsAffinity,
-		PromptFrozen:            strings.TrimSpace(sess.SystemPromptSnapshot) != "",
+		PromptFrozen:            promptFrozen,
 		CacheStats:              stats,
 		ContextBudget:           &budget,
 		RollupState:             rollupState,
@@ -399,8 +400,28 @@ func (s *Server) buildSessionResponse(ctx context.Context, sess *store.Session) 
 		UpdatedAt:               sess.UpdatedAt,
 		Nodes:                   nodes,
 		PendingApprovalsCount:   pendingCount,
-		IsRunning:               s.isAsyncSessionRunning(sess.ID),
-	}, nil
+		IsRunning:               isRunning,
+	}
+}
+
+func (s *Server) buildSessionResponse(ctx context.Context, sess *store.Session) (SessionResponse, error) {
+	nodes, err := s.buildSessionNodes(ctx, sess.ID)
+	if err != nil {
+		return SessionResponse{}, err
+	}
+	pendingCount := 0
+	if s.orchestrator != nil {
+		pendingCount = len(s.orchestrator.ListPendingApprovals(sess.ID))
+	}
+	prov := s.resolveSessionProvider(ctx, sess)
+	return s.buildSessionResponseFromParts(
+		sess,
+		strings.TrimSpace(sess.SystemPromptSnapshot) != "",
+		nodes,
+		pendingCount,
+		s.isAsyncSessionRunning(sess.ID),
+		prov,
+	), nil
 }
 
 func pickNextColorToken(used map[string]bool) string {
@@ -446,27 +467,8 @@ func (s *Server) writeSystemDividerMessage(ctx context.Context, sessionID, conte
 	})
 }
 
-func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
-	sessions, err := s.store.Sessions().List(r.Context())
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to list sessions")
-		return
-	}
-
-	out := make([]SessionResponse, 0, len(sessions))
-	for _, sess := range sessions {
-		item, err := s.buildSessionResponse(r.Context(), sess)
-		if err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "failed to load session nodes")
-			return
-		}
-		out = append(out, item)
-	}
-
-	writeAPIJSON(w, http.StatusOK, map[string]any{
-		"sessions": out,
-	})
-}
+// handleListSessions is implemented in sessions_search.go with filtering,
+// pagination, and O(1) batched node/provider hydration.
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()

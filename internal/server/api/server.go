@@ -504,6 +504,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// 4. Sessions, scope, messages & AI orchestration
 	mux.HandleFunc("GET /api/v1/sessions", s.handleListSessions)
 	mux.HandleFunc("POST /api/v1/sessions", s.handleCreateSession)
+	mux.HandleFunc("GET /api/v1/sessions/search", s.handleSearchSessions)
 	mux.HandleFunc("GET /api/v1/sessions/{id}", s.handleGetSession)
 	mux.HandleFunc("PATCH /api/v1/sessions/{id}", s.handleUpdateSession)
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.handleDeleteSession)

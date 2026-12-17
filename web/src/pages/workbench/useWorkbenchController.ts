@@ -2,13 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   api,
+  APIError,
   formatAttachmentAPIError,
   type ApprovalDecisionRequest,
   type LLMProviderDTO,
+  type ListSessionsQuery,
   type MessageAttachment,
   type MessageDTO,
   type NodeDTO,
   type SessionDTO,
+  type SessionSearchHitDTO,
+  type SessionSearchQuery,
+  type SessionSearchResponse,
 } from "@/lib/api";
 import {
   NODE_COLOR_TOKENS,
@@ -21,6 +26,21 @@ import {
   createDemoWorkbenchDataset,
   type DemoWorkbenchDataset,
 } from "@/pages/workbench/demoFixtures";
+import {
+  filterDemoSessions,
+  searchDemoSessions,
+} from "@/pages/workbench/demoSearch";
+import {
+  buildWorkbenchSearchParams,
+  countActiveSessionFilters,
+  createDeepLinkTargetFromParsed,
+  DEFAULT_SESSION_LIST_FILTERS,
+  mergeUniqueSessions,
+  parseDeepLinkFromSearchParams,
+  promoteSessionToTop,
+  resolveDetachedActiveOnListReplace,
+  resolveTimePresetRange,
+} from "@/pages/workbench/searchHelpers";
 import {
   applyCancelCardUpdate,
   applyCommandDoneCardUpdate,
@@ -49,7 +69,9 @@ import {
   extractMetrics,
   normalizeWorkbenchMessage,
   type BackendSessionNodeBinding,
+  type DeepLinkTarget,
   type DraftAttachment,
+  type SessionListFilterState,
   type StepLimitState,
   type TimelineItem,
   type ToolCardItem,
@@ -67,6 +89,7 @@ export interface WorkbenchToast {
 }
 
 const PENDING_DRAFT_SESSION_KEY = "__pending__";
+const SESSION_PAGE_SIZE = 30;
 
 const MAX_SESSION_NODES = 10;
 const MAX_FRONTEND_OUTPUT_BYTES = 1024 * 1024; // 1MB cap per UI spec
@@ -115,8 +138,18 @@ function normalizeSessionItem(s: SessionDTO): WorkbenchSessionItem {
 }
 
 export function useWorkbenchController() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const isDemoMode = searchParams.get("demo") === "1";
+  const initialSearchParamsRef = useRef<URLSearchParams>(
+    new URLSearchParams(searchParams)
+  );
+  const lastSyncedSearchRef = useRef<string>(searchParams.toString());
+  const searchParamsRef = useRef<URLSearchParams>(searchParams);
+  searchParamsRef.current = searchParams;
+  const setSearchParamsRef = useRef(setSearchParams);
+  setSearchParamsRef.current = setSearchParams;
+  const bootstrappedRef = useRef<boolean>(false);
+  const bootstrappedModeRef = useRef<"demo" | "real" | null>(null);
 
   const sseNodesById = useSSEStore((s) => s.nodesById);
   const sseStatus = useSSEStore((s) => s.status);
@@ -125,6 +158,17 @@ export function useWorkbenchController() {
   if (isDemoMode && !demoRef.current) {
     demoRef.current = createDemoWorkbenchDataset();
   }
+  const initialDemoSessionId = useMemo(() => {
+    if (!demoRef.current) return null;
+    const requested = initialSearchParamsRef.current.get("session")?.trim();
+    if (
+      requested &&
+      demoRef.current.sessions.some((s) => s.id === requested)
+    ) {
+      return requested;
+    }
+    return demoRef.current.activeSessionId;
+  }, []);
 
   const [loading, setLoading] = useState(!isDemoMode);
   const [sessionLoading, setSessionLoading] = useState(false);
@@ -176,6 +220,10 @@ export function useWorkbenchController() {
   const uploadAbortControllersRef = useRef<Map<string, AbortController>>(
     new Map()
   );
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const listSeqRef = useRef(0);
+  const deepLinkNonceRef = useRef(0);
   const creatingSessionPromiseRef = useRef<Promise<string | null> | null>(null);
   const [isSendingMessage, setIsSendingMessage] = useState(false);
 
@@ -205,6 +253,8 @@ export function useWorkbenchController() {
         controller.abort();
       }
       uploadAbortControllersRef.current.clear();
+      detailAbortRef.current?.abort();
+      listAbortRef.current?.abort();
       const seen = new Set<string>();
       for (const list of Object.values(draftsBySessionRef.current)) {
         for (const item of list) {
@@ -232,27 +282,50 @@ export function useWorkbenchController() {
   const [sessions, setSessions] = useState<WorkbenchSessionItem[]>(() =>
     demoRef.current ? demoRef.current.sessions.map(normalizeSessionItem) : []
   );
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
-    demoRef.current ? demoRef.current.activeSessionId : null
+  const sessionsRef = useRef<WorkbenchSessionItem[]>(sessions);
+  sessionsRef.current = sessions;
+  const [sessionsTotal, setSessionsTotal] = useState<number>(() =>
+    demoRef.current ? demoRef.current.sessions.length : 0
   );
+  const [sessionsHasMore, setSessionsHasMore] = useState<boolean>(false);
+  const [sessionsLoadingList, setSessionsLoadingList] = useState<boolean>(false);
+  const [sessionsLoadingMore, setSessionsLoadingMore] = useState<boolean>(false);
+  const [sessionFilters, setSessionFilters] = useState<SessionListFilterState>(
+    () => ({ ...DEFAULT_SESSION_LIST_FILTERS })
+  );
+  const sessionFiltersRef = useRef<SessionListFilterState>(sessionFilters);
+  sessionFiltersRef.current = sessionFilters;
+
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
+    demoRef.current ? initialDemoSessionId : null
+  );
+  const [detachedActiveSession, setDetachedActiveSession] =
+    useState<WorkbenchSessionItem | null>(null);
+  const detachedActiveSessionRef = useRef<WorkbenchSessionItem | null>(null);
+  detachedActiveSessionRef.current = detachedActiveSession;
+  const [loadedSessionId, setLoadedSessionId] = useState<string | null>(() =>
+    demoRef.current ? initialDemoSessionId : null
+  );
+  const [pendingDeepLink, setPendingDeepLink] =
+    useState<DeepLinkTarget | null>(null);
 
   const [sessionBindings, setSessionBindings] = useState<
     BackendSessionNodeBinding[]
   >(() =>
-    demoRef.current
-      ? demoRef.current.sessionNodesBySession[demoRef.current.activeSessionId] ??
-        []
+    demoRef.current && initialDemoSessionId
+      ? demoRef.current.sessionNodesBySession[initialDemoSessionId] ?? []
       : []
   );
 
   const [messages, setMessages] = useState<WorkbenchMessageItem[]>(() =>
-    demoRef.current
-      ? (
-          demoRef.current.messagesBySession[demoRef.current.activeSessionId] ??
-          []
-        ).map(normalizeWorkbenchMessage)
+    demoRef.current && initialDemoSessionId
+      ? (demoRef.current.messagesBySession[initialDemoSessionId] ?? []).map(
+          normalizeWorkbenchMessage
+        )
       : []
   );
+  const messagesRef = useRef<WorkbenchMessageItem[]>(messages);
+  messagesRef.current = messages;
   const [reasoningExpandedById, setReasoningExpandedById] =
     useState<ReasoningExpandedMap>({});
 
@@ -261,8 +334,8 @@ export function useWorkbenchController() {
   }, []);
 
   const [toolCards, setToolCards] = useState<ToolCardItem[]>(() => {
-    if (!demoRef.current) return [];
-    const sid = demoRef.current.activeSessionId;
+    if (!demoRef.current || !initialDemoSessionId) return [];
+    const sid = initialDemoSessionId;
     const execCards = (demoRef.current.executionsBySession[sid] ?? []).map(
       (exec) => executionToToolCard(exec)
     );
@@ -271,6 +344,8 @@ export function useWorkbenchController() {
     );
     return [...execCards, ...approvalCards];
   });
+  const toolCardsRef = useRef<ToolCardItem[]>(toolCards);
+  toolCardsRef.current = toolCards;
 
   const [streamingDraft, setStreamingDraft] =
     useState<StreamingDraftInput | null>(null);
@@ -368,10 +443,9 @@ export function useWorkbenchController() {
     message: string;
   } | null>(null);
   const [stepLimit, setStepLimit] = useState<StepLimitState>(() => {
-    if (demoRef.current) {
-      const sid = demoRef.current.activeSessionId;
+    if (demoRef.current && initialDemoSessionId) {
       return (
-        demoRef.current.stepLimitBySession[sid] ?? {
+        demoRef.current.stepLimitBySession[initialDemoSessionId] ?? {
           reached: false,
           stepsUsed: 0,
           maxSteps: 15,
@@ -397,8 +471,103 @@ export function useWorkbenchController() {
   }, [activeSessionId]);
 
   const activeSession = useMemo(
-    () => sessions.find((s) => s.id === activeSessionId) ?? null,
-    [sessions, activeSessionId]
+    () =>
+      sessions.find((s) => s.id === activeSessionId) ??
+      (detachedActiveSession?.id === activeSessionId
+        ? detachedActiveSession
+        : null),
+    [sessions, activeSessionId, detachedActiveSession]
+  );
+
+  const activeFilterCount = useMemo(
+    () => countActiveSessionFilters(sessionFilters),
+    [sessionFilters]
+  );
+
+  const syncUrlParams = useCallback(
+    (
+      next: {
+        sessionId: string | null;
+        msgId?: string | null;
+        execId?: string | null;
+      },
+      options?: { replace?: boolean }
+    ) => {
+      const nextParams = buildWorkbenchSearchParams(
+        searchParamsRef.current,
+        next
+      );
+      const nextStr = nextParams.toString();
+      if (nextStr === searchParamsRef.current.toString()) {
+        return;
+      }
+      lastSyncedSearchRef.current = nextStr;
+      setSearchParamsRef.current(nextParams, { replace: options?.replace ?? true });
+    },
+    []
+  );
+
+  const patchSessionMetadata = useCallback(
+    (
+      sessionId: string,
+      updater: (item: WorkbenchSessionItem) => WorkbenchSessionItem
+    ) => {
+      setSessions((prev) => {
+        let changed = false;
+        const next = prev.map((s) => {
+          if (s.id !== sessionId) return s;
+          changed = true;
+          return updater(s);
+        });
+        return changed ? next : prev;
+      });
+      setDetachedActiveSession((prev) =>
+        prev && prev.id === sessionId ? updater(prev) : prev
+      );
+    },
+    []
+  );
+
+  // Revision Patch #3: When user sends or receives new activity on a detached
+  // (out-of-page) active session while no sidebar filters are active, promote it
+  // to the top of the sidebar list (deduped) and clear detachedActiveSession.
+  const promoteDetachedActiveIfUnfiltered = useCallback(
+    (
+      sessionId: string,
+      patch?: Partial<Pick<WorkbenchSessionItem, "updatedAt" | "title">>
+    ) => {
+      const detached = detachedActiveSessionRef.current;
+      if (!detached || detached.id !== sessionId) {
+        return;
+      }
+      if (countActiveSessionFilters(sessionFiltersRef.current) > 0) {
+        setDetachedActiveSession((prev) =>
+          prev && prev.id === sessionId
+            ? {
+                ...prev,
+                ...patch,
+                updatedAt: patch?.updatedAt ?? new Date().toISOString(),
+              }
+            : prev
+        );
+        return;
+      }
+      const promoted: WorkbenchSessionItem = {
+        ...detached,
+        ...patch,
+        updatedAt: patch?.updatedAt ?? new Date().toISOString(),
+      };
+      detachedActiveSessionRef.current = null;
+      setDetachedActiveSession(null);
+      setSessions((prev) => {
+        const { next, added } = promoteSessionToTop(prev, promoted);
+        if (added) {
+          setSessionsTotal((t) => Math.max(next.length, t + 1));
+        }
+        return next;
+      });
+    },
+    []
   );
 
   const activeProvider = useMemo(() => {
@@ -571,11 +740,15 @@ export function useWorkbenchController() {
     async (
       sessionId: string,
       options?: { preserveStoppedRunState?: boolean; silent?: boolean }
-    ) => {
+    ): Promise<"ok" | "not_found" | "error" | "aborted"> => {
       if (isDemoMode && demoRef.current) {
         clearDemoStreamTimers();
         const ds = demoRef.current;
         const sess = ds.sessions.find((s) => s.id === sessionId);
+        const liveSess = sessionsRef.current.find((s) => s.id === sessionId);
+        if (!sess && !liveSess) {
+          return "not_found";
+        }
         setSessionBindings(ds.sessionNodesBySession[sessionId] ?? []);
         setMessages(
           (ds.messagesBySession[sessionId] ?? []).map(normalizeWorkbenchMessage)
@@ -587,7 +760,7 @@ export function useWorkbenchController() {
           approvalToToolCard
         );
         setToolCards([...execCards, ...approvalCards]);
-        setAutoModeUntil(sess?.auto_mode_until ?? null);
+        setAutoModeUntil(sess?.auto_mode_until ?? liveSess?.autoModeUntil ?? null);
         setStepLimit(
           ds.stepLimitBySession[sessionId] ?? {
             reached: false,
@@ -597,22 +770,26 @@ export function useWorkbenchController() {
         );
         resetStreamingDraft(null);
         setIsRunning(false);
-        return;
+        setLoadedSessionId(sessionId);
+        return "ok";
       }
 
       if (!options?.silent) {
         setSessionLoading(true);
       }
+      detailAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
       const seq = ++loadSeqRef.current;
       const requestStartedAtMs = Date.now();
       try {
-        const detail = await api.sessions.get(sessionId);
+        const detail = await api.sessions.get(sessionId, controller.signal);
         if (
           loadSeqRef.current !== seq ||
           (activeSessionIdRef.current !== null &&
             activeSessionIdRef.current !== sessionId)
         ) {
-          return;
+          return "aborted";
         }
         setSessionBindings(
           (detail.nodes ?? detail.session.nodes ?? []) as BackendSessionNodeBinding[]
@@ -666,22 +843,52 @@ export function useWorkbenchController() {
         autoExpiredHandledRef.current = null;
         setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
         resetStreamingDraft(null);
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === sessionId
-              ? mergeLoadedSessionTitle(s, normalizeSessionItem(detail.session))
-              : s
-          )
-        );
+        const normalizedLoaded = normalizeSessionItem(detail.session);
+        const inSidebar = sessionsRef.current.some((s) => s.id === sessionId);
+        if (inSidebar) {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId
+                ? mergeLoadedSessionTitle(s, normalizedLoaded)
+                : s
+            )
+          );
+          if (detachedActiveSessionRef.current?.id === sessionId) {
+            detachedActiveSessionRef.current = null;
+            setDetachedActiveSession(null);
+          }
+        } else {
+          const mergedDetached =
+            detachedActiveSessionRef.current?.id === sessionId
+              ? mergeLoadedSessionTitle(
+                  detachedActiveSessionRef.current,
+                  normalizedLoaded
+                )
+              : normalizedLoaded;
+          detachedActiveSessionRef.current = mergedDetached;
+          setDetachedActiveSession(mergedDetached);
+        }
+        setLoadedSessionId(sessionId);
         setError(null);
+        return "ok";
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return "aborted";
+        }
         if (loadSeqRef.current !== seq) {
-          return;
+          return "aborted";
+        }
+        if (err instanceof APIError && err.status === 404) {
+          return "not_found";
         }
         setError(
           err instanceof Error ? err.message : "加载会话详情失败，请稍后重试"
         );
+        return "error";
       } finally {
+        if (detailAbortRef.current === controller) {
+          detailAbortRef.current = null;
+        }
         if (!options?.silent && loadSeqRef.current === seq) {
           setSessionLoading(false);
         }
@@ -690,10 +897,187 @@ export function useWorkbenchController() {
     [clearDemoStreamTimers, isDemoMode, resetStreamingDraft]
   );
 
-  // Initial bootstrap (real backend mode)
+  const buildListQueryFromFilters = useCallback(
+    (filters: SessionListFilterState, offset: number): ListSessionsQuery => {
+      const timeRange = resolveTimePresetRange(
+        filters.timePreset,
+        filters.customFrom,
+        filters.customTo
+      );
+      return {
+        q: filters.q.trim() || undefined,
+        node_id: filters.nodeId.trim() || undefined,
+        from: timeRange.from,
+        to: timeRange.to,
+        has_pending_approvals: filters.onlyPendingApprovals ? true : undefined,
+        limit: SESSION_PAGE_SIZE,
+        offset,
+      };
+    },
+    []
+  );
+
+  const fetchSessionsPage = useCallback(
+    async (
+      filters: SessionListFilterState,
+      options?: { offset?: number; append?: boolean }
+    ) => {
+      const append = Boolean(options?.append);
+      const offset = options?.offset ?? (append ? sessionsRef.current.length : 0);
+      const query = buildListQueryFromFilters(filters, offset);
+
+      if (isDemoMode && demoRef.current) {
+        const res = filterDemoSessions(demoRef.current, query);
+        const normalized = (res.sessions ?? []).map(normalizeSessionItem);
+        if (!append) {
+          const nextDetached = resolveDetachedActiveOnListReplace(
+            activeSessionIdRef.current,
+            sessionsRef.current,
+            detachedActiveSessionRef.current,
+            normalized
+          );
+          detachedActiveSessionRef.current = nextDetached;
+          setDetachedActiveSession(nextDetached);
+        }
+        setSessions((prev) =>
+          append ? mergeUniqueSessions(prev, normalized) : normalized
+        );
+        setSessionsTotal(res.total ?? normalized.length);
+        setSessionsHasMore(Boolean(res.has_more));
+        return;
+      }
+
+      listAbortRef.current?.abort();
+      const controller = new AbortController();
+      listAbortRef.current = controller;
+      const seq = ++listSeqRef.current;
+
+      if (append) {
+        setSessionsLoadingMore(true);
+      } else {
+        setSessionsLoadingList(true);
+      }
+
+      try {
+        const res = await api.sessions.list(query, controller.signal);
+        if (listSeqRef.current !== seq) return;
+        const normalized = (res.sessions ?? []).map(normalizeSessionItem);
+        if (!append) {
+          const nextDetached = resolveDetachedActiveOnListReplace(
+            activeSessionIdRef.current,
+            sessionsRef.current,
+            detachedActiveSessionRef.current,
+            normalized
+          );
+          detachedActiveSessionRef.current = nextDetached;
+          setDetachedActiveSession(nextDetached);
+        }
+        setSessions((prev) =>
+          append ? mergeUniqueSessions(prev, normalized) : normalized
+        );
+        const total =
+          typeof res.total === "number" ? res.total : normalized.length;
+        setSessionsTotal(total);
+        setSessionsHasMore(
+          typeof res.has_more === "boolean"
+            ? res.has_more
+            : offset + normalized.length < total
+        );
+        const currentDetached = detachedActiveSessionRef.current;
+        if (
+          currentDetached &&
+          normalized.some((s) => s.id === currentDetached.id)
+        ) {
+          detachedActiveSessionRef.current = null;
+          setDetachedActiveSession(null);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (listSeqRef.current !== seq) return;
+        setError(err instanceof Error ? err.message : "加载排障会话列表失败");
+      } finally {
+        if (listAbortRef.current === controller) {
+          listAbortRef.current = null;
+        }
+        if (listSeqRef.current === seq) {
+          setSessionsLoadingList(false);
+          setSessionsLoadingMore(false);
+        }
+      }
+    },
+    [buildListQueryFromFilters, isDemoMode]
+  );
+
+  const updateSessionFilters = useCallback(
+    (patch: Partial<SessionListFilterState>) => {
+      const next: SessionListFilterState = {
+        ...sessionFiltersRef.current,
+        ...patch,
+      };
+      sessionFiltersRef.current = next;
+      setSessionFilters(next);
+      void fetchSessionsPage(next, { offset: 0, append: false });
+    },
+    [fetchSessionsPage]
+  );
+
+  const resetSessionFilters = useCallback(() => {
+    const next: SessionListFilterState = { ...DEFAULT_SESSION_LIST_FILTERS };
+    sessionFiltersRef.current = next;
+    setSessionFilters(next);
+    void fetchSessionsPage(next, { offset: 0, append: false });
+  }, [fetchSessionsPage]);
+
+  const loadMoreSessions = useCallback(() => {
+    if (sessionsLoadingMore || sessionsLoadingList || !sessionsHasMore) {
+      return;
+    }
+    void fetchSessionsPage(sessionFiltersRef.current, {
+      offset: sessionsRef.current.length,
+      append: true,
+    });
+  }, [fetchSessionsPage, sessionsHasMore, sessionsLoadingList, sessionsLoadingMore]);
+
+  // Initial bootstrap (decoupled from searchParams so setSearchParams never retriggers bootstrap!)
   const bootstrap = useCallback(async () => {
-    if (isDemoMode) {
+    const modeKey: "demo" | "real" = isDemoMode ? "demo" : "real";
+    if (bootstrappedModeRef.current === modeKey) {
+      return;
+    }
+    bootstrappedModeRef.current = modeKey;
+    const parsedInitial = parseDeepLinkFromSearchParams(
+      initialSearchParamsRef.current
+    );
+
+    if (isDemoMode && demoRef.current) {
+      const ds = demoRef.current;
+      const requested = parsedInitial.sessionId;
+      let targetSessionId = ds.activeSessionId;
+      if (requested) {
+        if (ds.sessions.some((s) => s.id === requested)) {
+          targetSessionId = requested;
+        } else {
+          showToast("目标会话不存在或已被删除", "warning");
+          syncUrlParams({ sessionId: targetSessionId }, { replace: true });
+        }
+      }
+      activeSessionIdRef.current = targetSessionId;
+      setActiveSessionId(targetSessionId);
+      await loadSessionDetail(targetSessionId);
+      if (parsedInitial.target && (!requested || targetSessionId === requested)) {
+        const nonce = ++deepLinkNonceRef.current;
+        setPendingDeepLink(
+          createDeepLinkTargetFromParsed(
+            targetSessionId,
+            parsedInitial.target,
+            nonce
+          )
+        );
+      }
       setLoading(false);
+      bootstrappedRef.current = true;
       return;
     }
 
@@ -703,7 +1087,7 @@ export function useWorkbenchController() {
       const [nodesRes, providersRes, sessionsRes] = await Promise.allSettled([
         api.nodes.list(),
         api.settings.listLLMProviders(),
-        api.sessions.list(),
+        api.sessions.list({ limit: SESSION_PAGE_SIZE, offset: 0 }),
       ]);
 
       if (nodesRes.status === "fulfilled" && nodesRes.value) {
@@ -714,30 +1098,92 @@ export function useWorkbenchController() {
       }
       if (sessionsRes.status === "fulfilled" && sessionsRes.value) {
         const list = (sessionsRes.value.sessions ?? []).map(normalizeSessionItem);
+        const total =
+          typeof sessionsRes.value.total === "number"
+            ? sessionsRes.value.total
+            : list.length;
         setSessions(list);
-        const requestedSession = searchParams.get("session");
-        const initialId =
-          (requestedSession &&
-            list.some((s) => s.id === requestedSession) &&
-            requestedSession) ||
-          list[0]?.id ||
-          null;
-        activeSessionIdRef.current = initialId;
-        setActiveSessionId(initialId);
-        if (initialId) {
-          await loadSessionDetail(initialId);
+        setSessionsTotal(total);
+        setSessionsHasMore(
+          typeof sessionsRes.value.has_more === "boolean"
+            ? sessionsRes.value.has_more
+            : list.length < total
+        );
+
+        const requestedSession = parsedInitial.sessionId;
+        const fallbackId = list[0]?.id || null;
+        const targetId = requestedSession || fallbackId;
+        activeSessionIdRef.current = targetId;
+        setActiveSessionId(targetId);
+
+        if (targetId) {
+          const outcome = await loadSessionDetail(targetId);
+          if (outcome === "not_found" && requestedSession) {
+            showToast("目标会话不存在或已被删除", "warning");
+            syncUrlParams({ sessionId: fallbackId }, { replace: true });
+            activeSessionIdRef.current = fallbackId;
+            setActiveSessionId(fallbackId);
+            if (fallbackId) {
+              await loadSessionDetail(fallbackId);
+            }
+          } else if (outcome === "ok" && parsedInitial.target) {
+            const nonce = ++deepLinkNonceRef.current;
+            setPendingDeepLink(
+              createDeepLinkTargetFromParsed(
+                targetId,
+                parsedInitial.target,
+                nonce
+              )
+            );
+          }
         }
       } else {
         setError("加载排障会话列表失败");
       }
     } finally {
       setLoading(false);
+      bootstrappedRef.current = true;
     }
-  }, [isDemoMode, loadSessionDetail, searchParams]);
+  }, [isDemoMode, loadSessionDetail, showToast, syncUrlParams]);
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  // React to browser Back/Forward navigation on URL search params
+  const searchParamsString = searchParams.toString();
+  useEffect(() => {
+    if (!bootstrappedRef.current) return;
+    if (searchParamsString === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = searchParamsString;
+
+    const parsed = parseDeepLinkFromSearchParams(
+      new URLSearchParams(searchParamsString)
+    );
+    if (!parsed.sessionId) return;
+
+    const targetSessionId = parsed.sessionId;
+    if (parsed.target) {
+      const nonce = ++deepLinkNonceRef.current;
+      setPendingDeepLink(
+        createDeepLinkTargetFromParsed(targetSessionId, parsed.target, nonce)
+      );
+    } else {
+      setPendingDeepLink(null);
+    }
+
+    if (targetSessionId !== activeSessionIdRef.current) {
+      activeSessionIdRef.current = targetSessionId;
+      setActiveSessionId(targetSessionId);
+      setReasoningExpandedById({});
+      void loadSessionDetail(targetSessionId).then((outcome) => {
+        if (outcome === "not_found") {
+          setPendingDeepLink(null);
+          showToast("目标会话不存在或已被删除", "warning");
+        }
+      });
+    }
+  }, [loadSessionDetail, searchParamsString, showToast]);
 
   // Bind SSE subscription to active session cleanly via unified sseStore
   useEffect(() => {
@@ -755,6 +1201,11 @@ export function useWorkbenchController() {
     const unsubscribe = useSSEStore.getState().subscribeAIEvent((evt: SSEAIEventPayload) => {
       if (evt.type === "session_title_updated") {
         setSessions((prev) => applySessionTitleUpdate(prev, evt));
+        setDetachedActiveSession((prev) => {
+          if (!prev || prev.id !== evt.session_id) return prev;
+          const updated = applySessionTitleUpdate([prev], evt);
+          return updated[0] ?? prev;
+        });
         return;
       }
 
@@ -822,6 +1273,9 @@ export function useWorkbenchController() {
                 }),
               ];
             });
+            promoteDetachedActiveIfUnfiltered(activeSessionId, {
+              updatedAt: evt.timestamp || new Date().toISOString(),
+            });
           } else {
             setReasoningExpandedById((prev) =>
               clearStreamingReasoningExpanded(prev)
@@ -833,13 +1287,21 @@ export function useWorkbenchController() {
           if (evt.approval) {
             const card = approvalToToolCard(evt.approval);
             sseTaskMutationTimeRef.current.set(card.taskId, Date.now());
+            let addedPending = false;
             setToolCards((prev) => {
               const exists = prev.some((c) => c.taskId === card.taskId);
               if (exists) {
                 return prev.map((c) => (c.taskId === card.taskId ? card : c));
               }
+              addedPending = true;
               return [...prev, card];
             });
+            if (addedPending) {
+              patchSessionMetadata(activeSessionId, (s) => ({
+                ...s,
+                pendingApprovalsCount: s.pendingApprovalsCount + 1,
+              }));
+            }
           }
           break;
         }
@@ -848,9 +1310,13 @@ export function useWorkbenchController() {
           if (!taskId) break;
           const now = Date.now();
           sseTaskMutationTimeRef.current.set(taskId, now);
+          let resolvedPending = false;
           setToolCards((prev) =>
             prev.map((card) => {
               if (card.taskId !== taskId) return card;
+              if (card.status === "pending") {
+                resolvedPending = true;
+              }
               if (evt.action === "reject") {
                 return {
                   ...card,
@@ -871,6 +1337,12 @@ export function useWorkbenchController() {
               };
             })
           );
+          if (resolvedPending) {
+            patchSessionMetadata(activeSessionId, (s) => ({
+              ...s,
+              pendingApprovalsCount: Math.max(0, s.pendingApprovalsCount - 1),
+            }));
+          }
           break;
         }
         case "command_start": {
@@ -1166,6 +1638,8 @@ export function useWorkbenchController() {
     flushPendingDelta,
     isDemoMode,
     loadSessionDetail,
+    patchSessionMetadata,
+    promoteDetachedActiveIfUnfiltered,
     resetStreamingDraft,
   ]);
 
@@ -1175,13 +1649,121 @@ export function useWorkbenchController() {
 
   const selectSession = useCallback(
     async (sessionId: string) => {
+      setPendingDeepLink(null);
+      syncUrlParams({ sessionId }, { replace: false });
       if (sessionId === activeSessionId) return;
       activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
       setReasoningExpandedById({});
-      await loadSessionDetail(sessionId);
+      const outcome = await loadSessionDetail(sessionId);
+      if (outcome === "not_found") {
+        showToast("目标会话不存在或已被删除", "warning");
+      }
     },
-    [activeSessionId, loadSessionDetail]
+    [activeSessionId, loadSessionDetail, showToast, syncUrlParams]
+  );
+
+  const navigateToSearchHit = useCallback(
+    async (hit: SessionSearchHitDTO) => {
+      const targetSessionId = hit.session_id;
+      // Revision Patch #4: Clicking a title hit performs a normal session switch
+      // without setting pendingDeepLink so normal scroll-to-bottom is preserved.
+      if (
+        hit.match_type === "title" ||
+        (!hit.execution_id && !hit.message_id)
+      ) {
+        await selectSession(targetSessionId);
+        return;
+      }
+
+      const nonce = ++deepLinkNonceRef.current;
+      const target: DeepLinkTarget = hit.execution_id
+        ? {
+            kind: "execution",
+            sessionId: targetSessionId,
+            executionId: hit.execution_id,
+            expandOutput: hit.match_type === "output",
+            nonce,
+          }
+        : {
+            kind: "message",
+            sessionId: targetSessionId,
+            messageId: hit.message_id!,
+            nonce,
+          };
+
+      syncUrlParams(
+        {
+          sessionId: targetSessionId,
+          msgId: target.kind === "message" ? target.messageId : null,
+          execId: target.kind === "execution" ? target.executionId : null,
+        },
+        { replace: false }
+      );
+      setPendingDeepLink(target);
+
+      if (targetSessionId !== activeSessionIdRef.current) {
+        activeSessionIdRef.current = targetSessionId;
+        setActiveSessionId(targetSessionId);
+        setReasoningExpandedById({});
+        const outcome = await loadSessionDetail(targetSessionId);
+        if (outcome === "not_found") {
+          setPendingDeepLink(null);
+          showToast("目标会话不存在或已被删除", "warning");
+        }
+      }
+    },
+    [loadSessionDetail, selectSession, showToast, syncUrlParams]
+  );
+
+  const clearPendingDeepLink = useCallback(() => {
+    setPendingDeepLink(null);
+  }, []);
+
+  const notifyDeepLinkNotFound = useCallback(
+    (kind: "message" | "execution") => {
+      showToast(
+        kind === "execution"
+          ? "未在当前会话中找到目标命令卡片"
+          : "未在当前会话中找到目标消息",
+        "warning"
+      );
+      syncUrlParams(
+        { sessionId: activeSessionIdRef.current },
+        { replace: true }
+      );
+    },
+    [showToast, syncUrlParams]
+  );
+
+  const clearDeepLinkUrlAnchor = useCallback(() => {
+    if (
+      searchParamsRef.current.has("msg") ||
+      searchParamsRef.current.has("exec")
+    ) {
+      syncUrlParams(
+        { sessionId: activeSessionIdRef.current },
+        { replace: true }
+      );
+    }
+  }, [syncUrlParams]);
+
+  const searchSessions = useCallback(
+    async (
+      query: SessionSearchQuery,
+      signal?: AbortSignal
+    ): Promise<SessionSearchResponse> => {
+      if (isDemoMode && demoRef.current) {
+        return searchDemoSessions(demoRef.current, query, {
+          sessions: sessionsRef.current,
+          activeSessionId: activeSessionIdRef.current,
+          activeMessages: messagesRef.current,
+          activeToolCards: toolCardsRef.current,
+        });
+      }
+      return api.sessions.search(query, signal);
+    },
+    [isDemoMode]
   );
 
   const createSession = useCallback(async (): Promise<string | null> => {
@@ -1226,8 +1808,12 @@ export function useWorkbenchController() {
           nodeCount: defaultNodeIds.length,
         };
         setSessions((prev) => [newSess, ...prev]);
+        setSessionsTotal((t) => t + 1);
         activeSessionIdRef.current = id;
         setActiveSessionId(id);
+        setLoadedSessionId(id);
+        setPendingDeepLink(null);
+        syncUrlParams({ sessionId: id }, { replace: true });
         const bindings: BackendSessionNodeBinding[] = defaultNodeIds.map(
           (nid, i) => ({
             session_id: id,
@@ -1255,9 +1841,21 @@ export function useWorkbenchController() {
           node_ids: defaultNodeIds,
         });
         const item = normalizeSessionItem(created);
-        setSessions((prev) => [item, ...prev]);
+        if (countActiveSessionFilters(sessionFiltersRef.current) > 0) {
+          const cleared = { ...DEFAULT_SESSION_LIST_FILTERS };
+          sessionFiltersRef.current = cleared;
+          setSessionFilters(cleared);
+          void fetchSessionsPage(cleared, { offset: 0, append: false });
+        } else {
+          setSessions((prev) => [item, ...prev]);
+          setSessionsTotal((t) => t + 1);
+        }
+        detachedActiveSessionRef.current = null;
+        setDetachedActiveSession(null);
         activeSessionIdRef.current = item.id;
         setActiveSessionId(item.id);
+        setPendingDeepLink(null);
+        syncUrlParams({ sessionId: item.id }, { replace: true });
         setReasoningExpandedById({});
         await loadSessionDetail(item.id, { silent: true });
         return item.id;
@@ -1276,11 +1874,13 @@ export function useWorkbenchController() {
       }
     }
   }, [
+    fetchSessionsPage,
     isDemoMode,
     loadSessionDetail,
     mergedAllNodes,
     mergedNodesMap,
     providers,
+    syncUrlParams,
   ]);
 
   const ensureActiveSession = useCallback(async (): Promise<string | null> => {
@@ -1315,16 +1915,24 @@ export function useWorkbenchController() {
         delete next[sessionId];
         return next;
       });
+      if (detachedActiveSessionRef.current?.id === sessionId) {
+        detachedActiveSessionRef.current = null;
+        setDetachedActiveSession(null);
+      }
+      setSessionsTotal((t) => Math.max(0, t - 1));
       setSessions((prev) => {
         const remaining = prev.filter((s) => s.id !== sessionId);
         if (activeSessionId === sessionId) {
           const nextId = remaining[0]?.id ?? null;
           activeSessionIdRef.current = nextId;
           setActiveSessionId(nextId);
+          setPendingDeepLink(null);
+          syncUrlParams({ sessionId: nextId }, { replace: true });
           setReasoningExpandedById({});
           if (nextId) {
             void loadSessionDetail(nextId);
           } else {
+            setLoadedSessionId(null);
             setSessionBindings([]);
             setMessages([]);
             setToolCards([]);
@@ -1334,7 +1942,13 @@ export function useWorkbenchController() {
         return remaining;
       });
     },
-    [activeSessionId, isDemoMode, loadSessionDetail, safeRevokeObjectUrl]
+    [
+      activeSessionId,
+      isDemoMode,
+      loadSessionDetail,
+      safeRevokeObjectUrl,
+      syncUrlParams,
+    ]
   );
 
   const renameSession = useCallback(
@@ -1342,26 +1956,28 @@ export function useWorkbenchController() {
       const sessionId = targetSessionId ?? activeSessionId;
       const trimmed = title.trim();
       if (!sessionId || !trimmed) return;
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.id === sessionId
-            ? { ...s, title: trimmed, titleSource: "manual" }
-            : s
-        )
-      );
+      patchSessionMetadata(sessionId, (s) => ({
+        ...s,
+        title: trimmed,
+        titleSource: "manual",
+      }));
       if (!isDemoMode) {
         try {
           const updated = await api.sessions.update(sessionId, {
             title: trimmed,
           });
           if (updated && updated.id) {
-            setSessions((prev) =>
-              applySessionTitleUpdate(prev, {
-                session_id: updated.id,
-                title: updated.title,
-                title_source: updated.title_source ?? "manual",
-                updated_at: updated.updated_at,
-              })
+            const patchEvt = {
+              session_id: updated.id,
+              title: updated.title,
+              title_source: updated.title_source ?? ("manual" as const),
+              updated_at: updated.updated_at,
+            };
+            setSessions((prev) => applySessionTitleUpdate(prev, patchEvt));
+            setDetachedActiveSession((prev) =>
+              prev && prev.id === updated.id
+                ? applySessionTitleUpdate([prev], patchEvt)[0]
+                : prev
             );
           }
         } catch (err) {
@@ -1369,7 +1985,7 @@ export function useWorkbenchController() {
         }
       }
     },
-    [activeSessionId, isDemoMode]
+    [activeSessionId, isDemoMode, patchSessionMetadata]
   );
 
   const setSessionModel = useCallback(
@@ -2309,6 +2925,10 @@ export function useWorkbenchController() {
       };
       setMessages((prev) => [...prev, optimisticMsg]);
       setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
+      clearDeepLinkUrlAnchor();
+      promoteDetachedActiveIfUnfiltered(targetSessionId, {
+        updatedAt: optimisticMsg.created_at,
+      });
 
       if (isDemoMode) {
         clearDemoStreamTimers();
@@ -2439,9 +3059,11 @@ export function useWorkbenchController() {
       }
     },
     [
+      clearDeepLinkUrlAnchor,
       clearDemoStreamTimers,
       ensureActiveSession,
       isDemoMode,
+      promoteDetachedActiveIfUnfiltered,
       resetStreamingDraft,
       showToast,
       supportsVision,
@@ -2719,8 +3341,24 @@ export function useWorkbenchController() {
     dismissToast,
     sseStatus,
     sessions,
+    sessionsTotal,
+    sessionsHasMore,
+    sessionsLoadingList,
+    sessionsLoadingMore,
+    sessionFilters,
+    activeFilterCount,
+    updateSessionFilters,
+    resetSessionFilters,
+    loadMoreSessions,
     activeSessionId,
+    loadedSessionId,
     activeSession,
+    pendingDeepLink,
+    clearPendingDeepLink,
+    notifyDeepLinkNotFound,
+    clearDeepLinkUrlAnchor,
+    navigateToSearchHit,
+    searchSessions,
     activeProvider,
     supportsVision,
     allNodes: mergedAllNodes,

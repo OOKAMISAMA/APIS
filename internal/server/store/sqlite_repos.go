@@ -198,6 +198,53 @@ func (r *sqliteNodeRepo) GetByID(ctx context.Context, id string) (*Node, error) 
 	return node, nil
 }
 
+func (r *sqliteNodeRepo) ListByIDs(ctx context.Context, ids []string) ([]*Node, error) {
+	unique := dedupeNonEmptyStrings(ids)
+	if len(unique) == 0 {
+		return nil, nil
+	}
+
+	const chunkSize = 500
+	result := make([]*Node, 0, len(unique))
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		rows, err := r.store.db.QueryContext(
+			ctx,
+			`SELECT `+nodeSelectColumns+` FROM nodes WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("list nodes by ids: %w", err)
+		}
+		for rows.Next() {
+			n, scanErr := scanNode(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan node by id: %w", scanErr)
+			}
+			result = append(result, n)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("iterate nodes by ids: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("close nodes by ids rows: %w", err)
+		}
+	}
+	return result, nil
+}
+
 func (r *sqliteNodeRepo) List(ctx context.Context, filter NodeFilter) ([]*Node, error) {
 	var clauses []string
 	var args []any
@@ -490,6 +537,151 @@ func (r *sqliteSessionRepo) List(ctx context.Context) ([]*Session, error) {
 		return nil, fmt.Errorf("iterate sessions: %w", err)
 	}
 	return result, nil
+}
+
+const sessionListSelectColumns = `
+	s.id, s.title, s.title_source, s.llm_provider_id, s.auto_mode_until,
+	CASE WHEN TRIM(s.system_prompt_snapshot) != '' THEN 1 ELSE 0 END AS prompt_frozen,
+	s.prompt_snapshot_meta_json, s.affinity_epoch,
+	s.cache_stats_json, s.rollup_anchor_message_id, s.rollup_summary_text,
+	s.created_at, s.updated_at`
+
+func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
+	var (
+		s             Session
+		titleSource   string
+		llmProviderID sql.NullString
+		autoModeUntil sql.NullInt64
+		promptFrozen  int
+		createdAt     int64
+		updatedAt     int64
+	)
+	err := scanner.Scan(
+		&s.ID,
+		&s.Title,
+		&titleSource,
+		&llmProviderID,
+		&autoModeUntil,
+		&promptFrozen,
+		&s.PromptSnapshotMetaJSON,
+		&s.AffinityEpoch,
+		&s.CacheStatsJSON,
+		&s.RollupAnchorMessageID,
+		&s.RollupSummaryText,
+		&createdAt,
+		&updatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	s.TitleSource = SessionTitleSource(defaultIfEmpty(titleSource, string(SessionTitleSourceDefault)))
+	s.LLMProviderID = nullableStringFromSQL(llmProviderID)
+	s.AutoModeUntil = nullableTimeFromSQL(autoModeUntil)
+	s.PromptSnapshotMetaJSON = defaultIfEmpty(s.PromptSnapshotMetaJSON, "{}")
+	s.CacheStatsJSON = defaultIfEmpty(s.CacheStatsJSON, "{}")
+	s.CreatedAt = time.UnixMilli(createdAt).UTC()
+	s.UpdatedAt = time.UnixMilli(updatedAt).UTC()
+	return &SessionListRow{
+		Session:      &s,
+		PromptFrozen: promptFrozen != 0,
+	}, nil
+}
+
+func (r *sqliteSessionRepo) ListFiltered(ctx context.Context, filter SessionFilter) ([]*SessionListRow, int, error) {
+	if filter.RequireSessionIDs {
+		ids := dedupeNonEmptyStrings(filter.IncludeSessionIDs)
+		if len(ids) == 0 {
+			return []*SessionListRow{}, 0, nil
+		}
+		filter.IncludeSessionIDs = ids
+	}
+
+	var (
+		clauses []string
+		args    []any
+	)
+
+	if terms := ParseSearchTerms(filter.TitleQuery); len(terms) > 0 {
+		for _, term := range terms {
+			clauses = append(clauses, `s.title LIKE ? ESCAPE '\'`)
+			args = append(args, EscapeLikePattern(term))
+		}
+	}
+	if nodeID := strings.TrimSpace(filter.NodeID); nodeID != "" {
+		clauses = append(clauses, `EXISTS (SELECT 1 FROM session_nodes sn WHERE sn.session_id = s.id AND sn.node_id = ?)`)
+		args = append(args, nodeID)
+	}
+	if filter.From != nil {
+		clauses = append(clauses, `s.updated_at >= ?`)
+		args = append(args, filter.From.UTC().UnixMilli())
+	}
+	if filter.To != nil {
+		clauses = append(clauses, `s.updated_at <= ?`)
+		args = append(args, filter.To.UTC().UnixMilli())
+	}
+	if filter.RequireSessionIDs {
+		placeholders := make([]string, len(filter.IncludeSessionIDs))
+		for i, id := range filter.IncludeSessionIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		clauses = append(clauses, `s.id IN (`+strings.Join(placeholders, ",")+`)`)
+	}
+	if excl := dedupeNonEmptyStrings(filter.ExcludeSessionIDs); len(excl) > 0 {
+		placeholders := make([]string, len(excl))
+		for i, id := range excl {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		clauses = append(clauses, `s.id NOT IN (`+strings.Join(placeholders, ",")+`)`)
+	}
+
+	whereSQL := ""
+	if len(clauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(clauses, " AND ")
+	}
+
+	var total int
+	if err := r.store.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions s`+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count filtered sessions: %w", err)
+	}
+	if total == 0 {
+		return []*SessionListRow{}, 0, nil
+	}
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	querySQL := `SELECT ` + sessionListSelectColumns + ` FROM sessions s` + whereSQL + ` ORDER BY s.updated_at DESC, s.id ASC LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any(nil), args...), limit, offset)
+
+	rows, err := r.store.db.QueryContext(ctx, querySQL, queryArgs...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list filtered sessions: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]*SessionListRow, 0, minInt(limit, total))
+	for rows.Next() {
+		row, scanErr := scanSessionListRow(rows)
+		if scanErr != nil {
+			return nil, 0, fmt.Errorf("scan filtered session: %w", scanErr)
+		}
+		result = append(result, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate filtered sessions: %w", err)
+	}
+	return result, total, nil
 }
 
 // Update updates only interactive user-facing session metadata (title, llm_provider_id,
@@ -807,6 +999,60 @@ func (r *sqliteSessionRepo) ListNodes(ctx context.Context, sessionID string) ([]
 		return nil, fmt.Errorf("iterate session nodes: %w", err)
 	}
 	return result, nil
+}
+
+func (r *sqliteSessionRepo) ListNodesBySessionIDs(ctx context.Context, sessionIDs []string) (map[string][]*SessionNode, error) {
+	unique := dedupeNonEmptyStrings(sessionIDs)
+	out := make(map[string][]*SessionNode, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		rows, err := r.store.db.QueryContext(
+			ctx,
+			`SELECT session_id, node_id, color_token, added_at
+			FROM session_nodes
+			WHERE session_id IN (`+strings.Join(placeholders, ",")+`)
+			ORDER BY session_id ASC, added_at ASC, node_id ASC`,
+			args...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("list session nodes by session ids: %w", err)
+		}
+		for rows.Next() {
+			var (
+				sn      SessionNode
+				addedAt int64
+			)
+			if scanErr := rows.Scan(&sn.SessionID, &sn.NodeID, &sn.ColorToken, &addedAt); scanErr != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan session node batch: %w", scanErr)
+			}
+			sn.AddedAt = time.UnixMilli(addedAt).UTC()
+			out[sn.SessionID] = append(out[sn.SessionID], &sn)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("iterate session nodes batch: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("close session nodes batch rows: %w", err)
+		}
+	}
+	return out, nil
 }
 
 func (r *sqliteSessionRepo) ReplaceNodes(ctx context.Context, sessionID string, nodes []*SessionNode) error {

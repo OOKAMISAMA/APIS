@@ -243,6 +243,150 @@ var schemaMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_agent_upgrades_created ON agent_upgrades(created_at DESC);`,
 		},
 	},
+	{
+		version: 9,
+		name:    "009_session_search_index",
+		stmts: []string{
+			`CREATE INDEX IF NOT EXISTS idx_session_nodes_node_session ON session_nodes(node_id, session_id);`,
+			`CREATE INDEX IF NOT EXISTS idx_messages_role_created ON messages(role, created_at DESC, id DESC) WHERE role IN ('user', 'assistant');`,
+			`CREATE INDEX IF NOT EXISTS idx_cmd_exec_created_id ON command_executions(created_at DESC, id DESC);`,
+			`CREATE TABLE IF NOT EXISTS search_documents (
+				doc_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+				entity_type TEXT NOT NULL CHECK (entity_type IN ('title', 'user', 'assistant', 'command')),
+				entity_id   TEXT NOT NULL,
+				session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+				node_id     TEXT NOT NULL DEFAULT '',
+				created_at  INTEGER NOT NULL,
+				UNIQUE(entity_type, entity_id)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_search_documents_session ON search_documents(session_id);`,
+			`CREATE INDEX IF NOT EXISTS idx_search_documents_type_created ON search_documents(entity_type, created_at DESC);`,
+			`CREATE VIRTUAL TABLE IF NOT EXISTS search_documents_fts USING fts5(
+				body,
+				tokenize='trigram case_sensitive 0'
+			);`,
+			`CREATE TRIGGER IF NOT EXISTS trg_search_documents_ad
+			AFTER DELETE ON search_documents BEGIN
+				DELETE FROM search_documents_fts WHERE rowid = old.doc_id;
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_sessions_search_ai
+			AFTER INSERT ON sessions BEGIN
+				INSERT INTO search_documents(entity_type, entity_id, session_id, node_id, created_at)
+				VALUES ('title', new.id, new.id, '', new.updated_at);
+				INSERT INTO search_documents_fts(rowid, body)
+				VALUES (last_insert_rowid(), new.title);
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_sessions_search_au
+			AFTER UPDATE OF title ON sessions
+			WHEN old.title IS NOT new.title BEGIN
+				UPDATE search_documents
+					SET created_at = new.updated_at
+					WHERE entity_type = 'title' AND entity_id = new.id;
+				DELETE FROM search_documents_fts
+					WHERE rowid = (
+						SELECT doc_id FROM search_documents
+						WHERE entity_type = 'title' AND entity_id = new.id
+					);
+				INSERT INTO search_documents_fts(rowid, body)
+					SELECT doc_id, new.title
+					FROM search_documents
+					WHERE entity_type = 'title' AND entity_id = new.id;
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_messages_search_ai
+			AFTER INSERT ON messages
+			WHEN new.role IN ('user', 'assistant') AND TRIM(new.content) != '' BEGIN
+				INSERT INTO search_documents(entity_type, entity_id, session_id, node_id, created_at)
+				VALUES (new.role, new.id, new.session_id, '', new.created_at);
+				INSERT INTO search_documents_fts(rowid, body)
+				VALUES (last_insert_rowid(), new.content);
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_messages_search_au
+			AFTER UPDATE OF content, role ON messages
+			WHEN old.content IS NOT new.content OR old.role IS NOT new.role BEGIN
+				DELETE FROM search_documents
+					WHERE entity_type IN ('user', 'assistant') AND entity_id = old.id;
+				INSERT INTO search_documents(entity_type, entity_id, session_id, node_id, created_at)
+					SELECT new.role, new.id, new.session_id, '', new.created_at
+					WHERE new.role IN ('user', 'assistant') AND TRIM(new.content) != '';
+				INSERT INTO search_documents_fts(rowid, body)
+					SELECT doc_id, new.content
+					FROM search_documents
+					WHERE entity_type = new.role AND entity_id = new.id
+					  AND new.role IN ('user', 'assistant') AND TRIM(new.content) != '';
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_messages_search_ad
+			AFTER DELETE ON messages BEGIN
+				DELETE FROM search_documents
+					WHERE entity_type IN ('user', 'assistant') AND entity_id = old.id;
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_cmd_exec_search_ai
+			AFTER INSERT ON command_executions BEGIN
+				INSERT INTO search_documents(entity_type, entity_id, session_id, node_id, created_at)
+				VALUES ('command', new.id, new.session_id, new.node_id, new.created_at);
+				INSERT INTO search_documents_fts(rowid, body)
+				VALUES (
+					last_insert_rowid(),
+					CASE
+						WHEN new.final_command != '' AND new.final_command != new.original_command
+						THEN new.original_command || char(10) || new.final_command
+						ELSE COALESCE(NULLIF(new.final_command, ''), new.original_command)
+					END
+				);
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_cmd_exec_search_au
+			AFTER UPDATE OF original_command, final_command ON command_executions
+			WHEN old.original_command IS NOT new.original_command
+			  OR old.final_command IS NOT new.final_command BEGIN
+				DELETE FROM search_documents_fts
+					WHERE rowid = (
+						SELECT doc_id FROM search_documents
+						WHERE entity_type = 'command' AND entity_id = new.id
+					);
+				INSERT INTO search_documents_fts(rowid, body)
+					SELECT doc_id,
+						CASE
+							WHEN new.final_command != '' AND new.final_command != new.original_command
+							THEN new.original_command || char(10) || new.final_command
+							ELSE COALESCE(NULLIF(new.final_command, ''), new.original_command)
+						END
+					FROM search_documents
+					WHERE entity_type = 'command' AND entity_id = new.id;
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_cmd_exec_search_ad
+			AFTER DELETE ON command_executions BEGIN
+				DELETE FROM search_documents
+					WHERE entity_type = 'command' AND entity_id = old.id;
+			END;`,
+			`INSERT OR IGNORE INTO search_documents(entity_type, entity_id, session_id, node_id, created_at)
+				SELECT 'title', id, id, '', updated_at FROM sessions;`,
+			`INSERT OR IGNORE INTO search_documents(entity_type, entity_id, session_id, node_id, created_at)
+				SELECT role, id, session_id, '', created_at
+				FROM messages
+				WHERE role IN ('user', 'assistant') AND TRIM(content) != '';`,
+			`INSERT OR IGNORE INTO search_documents(entity_type, entity_id, session_id, node_id, created_at)
+				SELECT 'command', id, session_id, node_id, created_at FROM command_executions;`,
+			`INSERT INTO search_documents_fts(rowid, body)
+				SELECT d.doc_id, s.title
+				FROM search_documents d
+				JOIN sessions s ON d.entity_type = 'title' AND d.entity_id = s.id
+				WHERE NOT EXISTS (SELECT 1 FROM search_documents_fts f WHERE f.rowid = d.doc_id);`,
+			`INSERT INTO search_documents_fts(rowid, body)
+				SELECT d.doc_id, m.content
+				FROM search_documents d
+				JOIN messages m ON d.entity_type IN ('user', 'assistant') AND d.entity_id = m.id
+				WHERE NOT EXISTS (SELECT 1 FROM search_documents_fts f WHERE f.rowid = d.doc_id);`,
+			`INSERT INTO search_documents_fts(rowid, body)
+				SELECT d.doc_id,
+					CASE
+						WHEN c.final_command != '' AND c.final_command != c.original_command
+						THEN c.original_command || char(10) || c.final_command
+						ELSE COALESCE(NULLIF(c.final_command, ''), c.original_command)
+					END
+				FROM search_documents d
+				JOIN command_executions c ON d.entity_type = 'command' AND d.entity_id = c.id
+				WHERE NOT EXISTS (SELECT 1 FROM search_documents_fts f WHERE f.rowid = d.doc_id);`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

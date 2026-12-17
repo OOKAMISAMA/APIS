@@ -8,6 +8,7 @@ export const SCROLL_AT_BOTTOM_THRESHOLD_PX = 48;
 export const SCROLL_SPY_LOCK_MAX_MS = 1100;
 export const TURN_JUMP_TOP_OFFSET_PX = 20;
 export const TURN_HIGHLIGHT_DURATION_MS = 1250;
+export const DEEP_LINK_HIGHLIGHT_DURATION_MS = 1800;
 export const TIMELINE_MAX_HEIGHT_RATIO = 0.58;
 
 export interface TurnAttachmentLike {
@@ -28,6 +29,8 @@ export interface TimelineLikeMessageItem {
 export interface TimelineLikeToolGroupItem {
   kind: "tool_group";
   id: string;
+  groupKey?: string;
+  cards?: ReadonlyArray<{ id: string; taskId?: string }>;
 }
 
 export type TimelineLikeItem =
@@ -623,4 +626,106 @@ export function reduceScrollFollowOnTurnJump(
       (isStreamingActive && targetDistance > attachThresholdPx),
     hasUnreadUpdate: false,
   };
+}
+
+export type ResolvedTimelineDeepLink =
+  | {
+      found: true;
+      domKind: "message" | "execution";
+      targetId: string;
+      needsGroupExpand: boolean;
+      enclosingTurnId: string | null;
+    }
+  | {
+      found: false;
+    };
+
+/**
+ * Resolves a deep-link message or execution target against the assembled workbench
+ * timeline, computing whether a compact ToolCallGroup (>= 4 cards) must be expanded
+ * and locating the enclosing user turn for ConversationTimeline ScrollSpy sync.
+ * If a message ID belongs to a hidden tool-call-only assistant message whose
+ * ToolCallGroup is rendered under the same groupKey, falls back to its first card.
+ */
+export function resolveTimelineDeepLinkTarget(
+  items: ReadonlyArray<TimelineLikeItem>,
+  target:
+    | { kind: "message"; messageId: string }
+    | { kind: "execution"; executionId: string }
+): ResolvedTimelineDeepLink {
+  let lastUserTurnId: string | null = null;
+
+  if (target.kind === "message") {
+    let fallbackGroupCard: {
+      cardId: string;
+      needsExpand: boolean;
+      enclosingTurnId: string | null;
+    } | null = null;
+
+    for (const item of items) {
+      if (item.kind === "message") {
+        if (item.role === "user") {
+          lastUserTurnId = item.id;
+        }
+        if (item.id === target.messageId) {
+          return {
+            found: true,
+            domKind: "message",
+            targetId: item.id,
+            needsGroupExpand: false,
+            enclosingTurnId: item.role === "user" ? item.id : lastUserTurnId,
+          };
+        }
+      } else if (
+        item.kind === "tool_group" &&
+        !fallbackGroupCard &&
+        item.groupKey === target.messageId &&
+        item.cards &&
+        item.cards.length > 0
+      ) {
+        const first = item.cards[0];
+        fallbackGroupCard = {
+          cardId: first.taskId || first.id,
+          needsExpand: item.cards.length >= 4,
+          enclosingTurnId: lastUserTurnId,
+        };
+      }
+    }
+
+    if (fallbackGroupCard) {
+      return {
+        found: true,
+        domKind: "execution",
+        targetId: fallbackGroupCard.cardId,
+        needsGroupExpand: fallbackGroupCard.needsExpand,
+        enclosingTurnId: fallbackGroupCard.enclosingTurnId,
+      };
+    }
+    return { found: false };
+  }
+
+  for (const item of items) {
+    if (item.kind === "message") {
+      if (item.role === "user") {
+        lastUserTurnId = item.id;
+      }
+      continue;
+    }
+    if (item.kind === "tool_group" && item.cards) {
+      const matched = item.cards.find(
+        (c) => c.taskId === target.executionId || c.id === target.executionId
+      );
+      if (matched) {
+        return {
+          found: true,
+          domKind: "execution",
+          targetId: matched.taskId || matched.id,
+          needsGroupExpand: item.cards.length >= 4,
+          enclosingTurnId: lastUserTurnId,
+        };
+      }
+    }
+  }
+
+  return { found: false };
 }

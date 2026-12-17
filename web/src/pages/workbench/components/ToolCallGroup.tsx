@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCheck,
@@ -11,13 +11,19 @@ import type { ApprovalDecisionRequest } from "@/lib/api";
 import { getNodeColorCapsule } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { ToolCallCard } from "@/pages/workbench/components/ToolCallCard";
-import type { ToolCardItem, WorkbenchNode } from "@/pages/workbench/types";
+import type {
+  ForceExpandTaskSignal,
+  ToolCardItem,
+  WorkbenchNode,
+} from "@/pages/workbench/types";
 
 interface ToolCallGroupProps {
   groupId: string;
   cards: ToolCardItem[];
   nodeById: Record<string, WorkbenchNode>;
   highlightedTaskId?: string | null;
+  highlightedTaskTone?: "primary" | "amber";
+  forceExpandTask?: ForceExpandTaskSignal | null;
   onSubmitApproval: (
     taskId: string,
     decision: ApprovalDecisionRequest
@@ -42,6 +48,8 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
   cards,
   nodeById,
   highlightedTaskId,
+  highlightedTaskTone = "amber",
+  forceExpandTask = null,
   onSubmitApproval,
   onSubmitBatchL2,
   onCancelTask,
@@ -58,6 +66,18 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
       return init;
     }
   );
+
+  // One-shot imperative expansion when a deep-link targets a card inside a compact
+  // group (>= 4 cards). Users remain free to collapse the card again afterwards.
+  useEffect(() => {
+    if (!forceExpandTask) return;
+    if (!cards.some((c) => c.taskId === forceExpandTask.taskId)) return;
+    setExpandedRowIds((prev) =>
+      prev[forceExpandTask.taskId]
+        ? prev
+        : { ...prev, [forceExpandTask.taskId]: true }
+    );
+  }, [cards, forceExpandTask]);
 
   const pendingL2Cards = useMemo(
     () => cards.filter((c) => c.status === "pending" && c.riskLevel === "L2"),
@@ -168,6 +188,14 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
                 card={card}
                 node={nodeById[card.nodeId]}
                 highlighted={highlightedTaskId === card.taskId}
+                highlightTone={highlightedTaskTone}
+                forceExpandOutputNonce={
+                  forceExpandTask &&
+                  forceExpandTask.taskId === card.taskId &&
+                  forceExpandTask.expandOutput
+                    ? forceExpandTask.nonce
+                    : undefined
+                }
                 onSubmitApproval={onSubmitApproval}
                 onCancelTask={onCancelTask}
               />
@@ -213,6 +241,14 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
                     card={card}
                     node={node}
                     highlighted={highlightedTaskId === card.taskId}
+                    highlightTone={highlightedTaskTone}
+                    forceExpandOutputNonce={
+                      forceExpandTask &&
+                      forceExpandTask.taskId === card.taskId &&
+                      forceExpandTask.expandOutput
+                        ? forceExpandTask.nonce
+                        : undefined
+                    }
                     onSubmitApproval={onSubmitApproval}
                     onCancelTask={onCancelTask}
                   />

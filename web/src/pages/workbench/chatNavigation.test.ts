@@ -17,8 +17,10 @@ import {
   reduceScrollFollowOnScroll,
   reduceScrollFollowOnTurnJump,
   resolveActiveTurnId,
+  resolveTimelineDeepLinkTarget,
   SCROLL_TO_BOTTOM_SHOW_THRESHOLD_PX,
   shouldShowConversationTimeline,
+  type TimelineLikeItem,
 } from "./chatNavigation.ts";
 
 describe("workbench chatNavigation — turn extraction & timeline visibility", () => {
@@ -515,5 +517,106 @@ describe("workbench chatNavigation — scroll-to-bottom & streaming auto-follow"
     );
     assert.equal(nearBottom.isFollowingBottom, true);
     assert.equal(nearBottom.showScrollToBottom, false);
+  });
+});
+
+describe("workbench chatNavigation — deep-link target resolution (T-10)", () => {
+  const sampleTimeline: ReadonlyArray<TimelineLikeItem> = [
+    { kind: "message", id: "u-1", role: "user", content: "检查 nginx" },
+    { kind: "message", id: "a-1", role: "assistant", content: "我来排查" },
+    {
+      kind: "tool_group",
+      id: "tg-small",
+      groupKey: "a-hidden-1",
+      cards: [
+        { id: "c-1", taskId: "exec-1" },
+        { id: "c-2", taskId: "exec-2" },
+      ],
+    },
+    { kind: "message", id: "u-2", role: "user", content: "继续排查上游" },
+    {
+      kind: "tool_group",
+      id: "tg-compact",
+      groupKey: "a-hidden-2",
+      cards: [
+        { id: "c-3", taskId: "exec-3" },
+        { id: "c-4", taskId: "exec-4" },
+        { id: "c-5", taskId: "exec-5" },
+        { id: "c-6", taskId: "exec-6" },
+      ],
+    },
+    { kind: "message", id: "a-2", role: "assistant", content: "根因已定位" },
+  ];
+
+  it("resolves direct user and assistant message deep links with enclosing turn ID", () => {
+    assert.deepEqual(
+      resolveTimelineDeepLinkTarget(sampleTimeline, { kind: "message", messageId: "u-1" }),
+      {
+        found: true,
+        domKind: "message",
+        targetId: "u-1",
+        needsGroupExpand: false,
+        enclosingTurnId: "u-1",
+      }
+    );
+
+    assert.deepEqual(
+      resolveTimelineDeepLinkTarget(sampleTimeline, { kind: "message", messageId: "a-2" }),
+      {
+        found: true,
+        domKind: "message",
+        targetId: "a-2",
+        needsGroupExpand: false,
+        enclosingTurnId: "u-2",
+      }
+    );
+  });
+
+  it("distinguishes normal (< 4 cards) vs compact (>= 4 cards) ToolCallGroup expansion", () => {
+    assert.deepEqual(
+      resolveTimelineDeepLinkTarget(sampleTimeline, { kind: "execution", executionId: "exec-2" }),
+      {
+        found: true,
+        domKind: "execution",
+        targetId: "exec-2",
+        needsGroupExpand: false,
+        enclosingTurnId: "u-1",
+      }
+    );
+
+    assert.deepEqual(
+      resolveTimelineDeepLinkTarget(sampleTimeline, { kind: "execution", executionId: "exec-5" }),
+      {
+        found: true,
+        domKind: "execution",
+        targetId: "exec-5",
+        needsGroupExpand: true,
+        enclosingTurnId: "u-2",
+      }
+    );
+  });
+
+  it("falls back to first execution card when messageId matches a hidden tool-call-only assistant groupKey", () => {
+    assert.deepEqual(
+      resolveTimelineDeepLinkTarget(sampleTimeline, { kind: "message", messageId: "a-hidden-2" }),
+      {
+        found: true,
+        domKind: "execution",
+        targetId: "exec-3",
+        needsGroupExpand: true,
+        enclosingTurnId: "u-2",
+      }
+    );
+  });
+
+  it("returns found: false for missing message or execution IDs", () => {
+    assert.deepEqual(
+      resolveTimelineDeepLinkTarget(sampleTimeline, { kind: "message", messageId: "missing" }),
+      { found: false }
+    );
+    assert.deepEqual(
+      resolveTimelineDeepLinkTarget(sampleTimeline, { kind: "execution", executionId: "missing" }),
+      { found: false }
+    );
   });
 });

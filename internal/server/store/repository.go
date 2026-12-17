@@ -22,6 +22,7 @@ type Store interface {
 type NodeRepository interface {
 	Create(ctx context.Context, node *Node) error
 	GetByID(ctx context.Context, id string) (*Node, error)
+	ListByIDs(ctx context.Context, ids []string) ([]*Node, error)
 	List(ctx context.Context, filter NodeFilter) ([]*Node, error)
 	Update(ctx context.Context, node *Node) error
 	UpdateSecretHash(ctx context.Context, id, secretHash string) error
@@ -35,6 +36,8 @@ type SessionRepository interface {
 	Create(ctx context.Context, session *Session) error
 	GetByID(ctx context.Context, id string) (*Session, error)
 	List(ctx context.Context) ([]*Session, error)
+	ListFiltered(ctx context.Context, filter SessionFilter) ([]*SessionListRow, int, error)
+	Search(ctx context.Context, filter SessionSearchFilter) (*SessionSearchPage, error)
 	Update(ctx context.Context, session *Session) error
 	UpdateAutoTitle(ctx context.Context, id, title string, updatedAt time.Time) (bool, error)
 	FreezePromptSnapshot(ctx context.Context, id, snapshot, metaJSON string, updatedAt time.Time) error
@@ -46,6 +49,7 @@ type SessionRepository interface {
 	AddNode(ctx context.Context, sn *SessionNode) error
 	RemoveNode(ctx context.Context, sessionID, nodeID string) error
 	ListNodes(ctx context.Context, sessionID string) ([]*SessionNode, error)
+	ListNodesBySessionIDs(ctx context.Context, sessionIDs []string) (map[string][]*SessionNode, error)
 	ReplaceNodes(ctx context.Context, sessionID string, nodes []*SessionNode) error
 }
 

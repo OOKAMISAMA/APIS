@@ -26,6 +26,7 @@ import { ToolCallGroup } from "@/pages/workbench/components/ToolCallGroup";
 import { computeImageBoxSize } from "@/pages/workbench/imageUpload";
 import type { ReasoningExpandedMap } from "@/pages/workbench/timelineHelpers";
 import type {
+  ForceExpandTaskSignal,
   StepLimitState,
   TimelineItem,
   WorkbenchNode,
@@ -39,7 +40,10 @@ interface ChatStreamProps {
   isRunning: boolean;
   stepLimit: StepLimitState;
   highlightedTaskId: string | null;
+  highlightedTaskTone?: "primary" | "amber";
   highlightedTurnId?: string | null;
+  highlightedMessageId?: string | null;
+  forceExpandTask?: ForceExpandTaskSignal | null;
   reserveTimelineSpace?: boolean;
   rollupState?: SessionRollupStateDTO | null;
   reasoningExpandedById?: ReasoningExpandedMap;
@@ -298,6 +302,7 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
       return (
         <div
           data-turn-id={id}
+          data-message-id={id}
           data-testid={`chat-user-turn-${id}`}
           data-turn-highlighted={isHighlighted ? "true" : "false"}
           className="flex min-w-0 scroll-mt-5 items-start justify-end gap-2.5"
@@ -360,6 +365,7 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
     return (
       <div
         data-message-id={id}
+        data-message-highlighted={isHighlighted ? "true" : "false"}
         data-testid={
           isError
             ? "assistant-error-bubble"
@@ -367,7 +373,7 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
               ? "assistant-reasoning-only-bubble"
               : "assistant-message-bubble"
         }
-        className="flex min-w-0 items-start gap-2.5"
+        className="flex min-w-0 scroll-mt-5 items-start gap-2.5"
       >
         <div
           className={
@@ -379,11 +385,11 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
           <Bot className="h-3.5 w-3.5" />
         </div>
         <div
-          className={
-            isError
-              ? "min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border border-rose-500/40 bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground"
-              : "min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border border-border bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground"
-          }
+          className={cn(
+            "min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground transition-shadow duration-300",
+            isError ? "border-rose-500/40" : "border-border",
+            isHighlighted && "apis-message-highlight"
+          )}
         >
           {hasReasoning && (
             <ReasoningPanel
@@ -431,7 +437,10 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   isRunning,
   stepLimit,
   highlightedTaskId,
+  highlightedTaskTone = "amber",
   highlightedTurnId = null,
+  highlightedMessageId = null,
+  forceExpandTask = null,
   reserveTimelineSpace = false,
   rollupState = null,
   reasoningExpandedById = {},
@@ -499,6 +508,8 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   cards={item.cards}
                   nodeById={nodeById}
                   highlightedTaskId={highlightedTaskId}
+                  highlightedTaskTone={highlightedTaskTone}
+                  forceExpandTask={forceExpandTask}
                   onSubmitApproval={onSubmitApproval}
                   onSubmitBatchL2={onSubmitBatchL2}
                   onCancelTask={onCancelTask}
@@ -577,7 +588,11 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   onRemotePreviewLoaded={onRemotePreviewLoaded}
                   onOpenLightbox={onOpenLightbox}
                   isHighlighted={
-                    item.role === "user" && highlightedTurnId === item.id
+                    item.role === "user"
+                      ? highlightedTurnId === item.id ||
+                        highlightedMessageId === item.id
+                      : item.role === "assistant" &&
+                        highlightedMessageId === item.id
                   }
                   isStreaming={item.isStreaming}
                   isError={item.isError}

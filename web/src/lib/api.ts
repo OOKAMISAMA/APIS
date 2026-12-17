@@ -651,8 +651,93 @@ export interface SessionDTO {
   is_running?: boolean;
 }
 
+export interface ListSessionsQuery {
+  q?: string;
+  node_id?: string;
+  from?: string;
+  to?: string;
+  has_pending_approvals?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
 export interface ListSessionsResponse {
   sessions: SessionDTO[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+  has_more?: boolean;
+  server_time?: string;
+}
+
+export type SearchMatchType =
+  | "title"
+  | "user"
+  | "assistant"
+  | "command"
+  | "output";
+
+export type SearchSortMode = "relevance" | "updated_at";
+
+export interface SnippetSegmentDTO {
+  text: string;
+  match: boolean;
+}
+
+export interface SessionSearchHitDTO {
+  match_type: SearchMatchType;
+  command_field?: "original" | "final" | "both" | string;
+  session_id: string;
+  message_id: string | null;
+  execution_id: string | null;
+  node_id?: string;
+  node_name?: string;
+  snippet: string;
+  snippet_segments: SnippetSegmentDTO[];
+  created_at: string;
+  score: number;
+}
+
+export interface SessionSearchGroupDTO {
+  session_id: string;
+  session_title: string;
+  session_updated_at: string;
+  nodes: SessionNodeBinding[];
+  pending_approvals_count: number;
+  match_count: number;
+  matches: SessionSearchHitDTO[];
+}
+
+export interface SessionSearchQuery {
+  q: string;
+  include_commands?: boolean;
+  include_output?: boolean;
+  session_id?: string;
+  node_id?: string;
+  from?: string;
+  to?: string;
+  sort?: SearchSortMode;
+  limit?: number;
+  offset?: number;
+  hits_per_session?: number;
+}
+
+export interface SessionSearchResponse {
+  query: string;
+  terms: string[];
+  sort: SearchSortMode;
+  include_commands: boolean;
+  include_output: boolean;
+  items: SessionSearchGroupDTO[];
+  total_sessions: number;
+  total_hits: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  candidates_capped: boolean;
+  output_scan_truncated: boolean;
+  output_scan_limit_reason?: "row_limit" | "byte_limit" | "timeout" | string;
+  server_time?: string;
 }
 
 export interface CreateSessionRequest {
@@ -1173,8 +1258,20 @@ export const api = {
   },
 
   sessions: {
-    list: (signal?: AbortSignal) =>
-      request<ListSessionsResponse>("/api/v1/sessions", { signal }),
+    list: (query?: ListSessionsQuery, signal?: AbortSignal) =>
+      request<ListSessionsResponse>("/api/v1/sessions", {
+        query: query as Record<string, string | number | boolean | undefined>,
+        signal,
+      }),
+
+    search: (query: SessionSearchQuery, signal?: AbortSignal) =>
+      request<SessionSearchResponse>("/api/v1/sessions/search", {
+        query: query as unknown as Record<
+          string,
+          string | number | boolean | undefined
+        >,
+        signal,
+      }),
 
     create: (payload: CreateSessionRequest) =>
       request<SessionDTO>("/api/v1/sessions", {

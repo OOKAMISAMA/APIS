@@ -510,6 +510,123 @@ type NodeFilter struct {
 	ViaRelayNodeID string
 }
 
+// SessionFilter specifies optional filtering and pagination for SessionRepository.ListFiltered.
+type SessionFilter struct {
+	TitleQuery        string
+	NodeID            string
+	From              *time.Time
+	To                *time.Time
+	RequireSessionIDs bool
+	IncludeSessionIDs []string
+	ExcludeSessionIDs []string
+	Limit             int
+	Offset            int
+}
+
+// SessionListRow pairs a Session summary with a precomputed PromptFrozen flag so
+// list queries avoid reading large system_prompt_snapshot payloads from SQLite.
+type SessionListRow struct {
+	*Session
+	PromptFrozen bool
+}
+
+// SearchMatchType identifies the source entity of a session search hit.
+type SearchMatchType string
+
+const (
+	SearchMatchTitle     SearchMatchType = "title"
+	SearchMatchUser      SearchMatchType = "user"
+	SearchMatchAssistant SearchMatchType = "assistant"
+	SearchMatchCommand   SearchMatchType = "command"
+	SearchMatchOutput    SearchMatchType = "output"
+)
+
+// SearchSortMode controls ordering of session search result groups.
+type SearchSortMode string
+
+const (
+	SearchSortRelevance SearchSortMode = "relevance"
+	SearchSortUpdatedAt SearchSortMode = "updated_at"
+)
+
+// IsValid reports whether m is a supported SearchSortMode.
+func (m SearchSortMode) IsValid() bool {
+	return m == SearchSortRelevance || m == SearchSortUpdatedAt
+}
+
+// SnippetSegment represents a safe plain-text run inside a search snippet,
+// eliminating raw HTML injection and UTF-8/UTF-16 index drift across Go and JS.
+type SnippetSegment struct {
+	Text  string `json:"text"`
+	Match bool   `json:"match"`
+}
+
+// SessionSearchFilter specifies cross-session full-text search criteria and budgets.
+type SessionSearchFilter struct {
+	Query              string
+	Terms              []string
+	IncludeCommands    bool
+	IncludeOutput      bool
+	SessionID          string
+	NodeID             string
+	From               *time.Time
+	To                 *time.Time
+	Sort               SearchSortMode
+	Limit              int
+	Offset             int
+	HitsPerSession     int
+	Now                time.Time
+	SanitizeOutput     func(string) string
+	MaxOutputScanRows  int
+	MaxOutputScanBytes int64
+	MaxOutputHits      int
+	OutputScanTimeout  time.Duration
+	MaxFTSCandidates   int
+	MaxLikePerTable    int
+}
+
+// SessionSearchHit represents a single matched item within a session.
+type SessionSearchHit struct {
+	MatchType       SearchMatchType
+	CommandField    string // "original" | "final" | "both" (only for command hits)
+	SessionID       string
+	MessageID       *string
+	ExecutionID     *string
+	NodeID          string
+	Snippet         string
+	SnippetSegments []SnippetSegment
+	CreatedAt       time.Time
+	Score           float64
+}
+
+// SessionSearchGroup aggregates matched hits belonging to one troubleshooting session.
+type SessionSearchGroup struct {
+	SessionID        string
+	SessionTitle     string
+	SessionUpdatedAt time.Time
+	MatchCount       int
+	BestScore        float64
+	Matches          []SessionSearchHit
+}
+
+// SessionSearchPage holds a paginated cross-session search response from Store.
+type SessionSearchPage struct {
+	Query                 string
+	Terms                 []string
+	Sort                  SearchSortMode
+	IncludeCommands       bool
+	IncludeOutput         bool
+	Items                 []SessionSearchGroup
+	TotalSessions         int
+	TotalHits             int
+	Limit                 int
+	Offset                int
+	HasMore               bool
+	CandidatesCapped      bool
+	OutputScanTruncated   bool
+	OutputScanLimitReason string // "", "row_limit", "byte_limit", "timeout"
+}
+
 // AuditFilter specifies optional filtering and pagination for CommandExecutionRepository.ListAudit.
 type AuditFilter struct {
 	SessionID    string

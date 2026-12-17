@@ -41,6 +41,8 @@ interface ToolCallCardProps {
   card: ToolCardItem;
   node?: WorkbenchNode;
   highlighted?: boolean;
+  highlightTone?: "primary" | "amber";
+  forceExpandOutputNonce?: number;
   onSubmitApproval: (
     taskId: string,
     decision: ApprovalDecisionRequest
@@ -54,6 +56,8 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   card,
   node,
   highlighted = false,
+  highlightTone = "amber",
+  forceExpandOutputNonce,
   onSubmitApproval,
   onCancelTask,
 }) => {
@@ -125,8 +129,17 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   );
   const exceedsCollapseThreshold = outputLines.length > 10;
   const [outputExpanded, setOutputExpanded] = useState(
-    card.status !== "success" || !exceedsCollapseThreshold
+    card.status !== "success" ||
+      !exceedsCollapseThreshold ||
+      (forceExpandOutputNonce !== undefined && forceExpandOutputNonce > 0)
   );
+
+  // One-shot imperative output expansion when deep-linking to an `output` search hit.
+  useEffect(() => {
+    if (forceExpandOutputNonce !== undefined && forceExpandOutputNonce > 0) {
+      setOutputExpanded(true);
+    }
+  }, [forceExpandOutputNonce]);
 
   // Keep failed cards expanded when transitioning to failed; collapse long Exit 0 cards
   const prevStatusRef = useRef(card.status);
@@ -294,15 +307,19 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   return (
     <article
       id={`approval-card-${card.taskId}`}
+      data-execution-id={card.taskId}
       data-testid={`tool-card-${card.taskId}`}
       data-card-status={card.status}
       data-risk-level={card.riskLevel}
       data-pending-approval-card={isPending ? "true" : undefined}
       className={cn(
-        "min-w-0 max-w-full overflow-hidden rounded-xl border border-l-4 transition-all",
+        "min-w-0 max-w-full scroll-mt-5 overflow-hidden rounded-xl border border-l-4 transition-all",
         capsule.border,
         cardBorderClass,
-        highlighted && "ring-2 ring-amber-400 ring-offset-2 ring-offset-background"
+        highlighted &&
+          (highlightTone === "primary"
+            ? "apis-message-highlight ring-2 ring-primary/70 ring-offset-2 ring-offset-background"
+            : "ring-2 ring-amber-400 ring-offset-2 ring-offset-background")
       )}
     >
       {/* Card Header */}

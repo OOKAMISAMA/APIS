@@ -237,7 +237,7 @@ export function ExecutionSnapshotDrawer({
 
   const handleJumpToSession = () => {
     if (!record?.session_id) return;
-    const target = `/workbench?session=${encodeURIComponent(record.session_id)}`;
+    const target = `/workbench?session=${encodeURIComponent(record.session_id)}&exec=${encodeURIComponent(record.id)}`;
     onClose();
     navigate(target);
   };

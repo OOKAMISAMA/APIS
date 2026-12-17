@@ -82,6 +82,7 @@ interface WorkbenchTopBarProps {
   onToggleRightPanel: () => void;
   onOpenMobileSessions: () => void;
   onOpenMobileNodes: () => void;
+  onOpenSearch: () => void;
 }
 
 export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
@@ -117,6 +118,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   onToggleRightPanel,
   onOpenMobileSessions,
   onOpenMobileNodes,
+  onOpenSearch,
 }) => {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(sessionTitle);
@@ -276,9 +278,19 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
               onClick={onOpenMobileSessions}
               data-testid="mobile-sessions-trigger"
               aria-label="打开历史会话列表"
-              className="inline-flex min-h-[38px] min-w-[38px] shrink-0 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground lg:hidden"
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground lg:hidden"
             >
               <History className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenSearch}
+              data-testid="mobile-search-trigger"
+              aria-label="搜索历史会话"
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground lg:hidden"
+            >
+              <Search className="h-4 w-4" />
             </button>
 
             {/* Editable Session Title */}

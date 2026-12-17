@@ -4,6 +4,7 @@ import {
   computeTurnScrollTargetTop,
   createInitialScrollFollowState,
   createScrollSpyLock,
+  DEEP_LINK_HIGHLIGHT_DURATION_MS,
   extractConversationTurns,
   isScrollSpyLocked,
   reduceScrollFollowOnContentGrowth,
@@ -11,6 +12,7 @@ import {
   reduceScrollFollowOnScroll,
   reduceScrollFollowOnTurnJump,
   resolveActiveTurnId,
+  resolveTimelineDeepLinkTarget,
   SCROLL_SPY_LOCK_MAX_MS,
   shouldShowConversationTimeline,
   TIMELINE_MAX_HEIGHT_RATIO,
@@ -22,14 +24,23 @@ import {
   type ScrollSpyLock,
   type TurnAnchorPosition,
 } from "@/pages/workbench/chatNavigation";
-import type { TimelineItem } from "@/pages/workbench/types";
+import type {
+  DeepLinkTarget,
+  ForceExpandTaskSignal,
+  TimelineItem,
+} from "@/pages/workbench/types";
 
 interface UseWorkbenchScrollNavigationParams {
   activeSessionId: string | null;
+  loadedSessionId: string | null;
   loading: boolean;
   sessionLoading: boolean;
   timeline: TimelineItem[];
   isRunning: boolean;
+  pendingDeepLink: DeepLinkTarget | null;
+  onDeepLinkSettled: () => void;
+  onDeepLinkNotFound: (kind: "message" | "execution") => void;
+  onRequestExpandTask: (signal: ForceExpandTaskSignal) => void;
   scrollContainerRef: React.RefObject<HTMLDivElement>;
   contentWrapperRef: React.RefObject<HTMLDivElement>;
   chatViewportRef: React.RefObject<HTMLDivElement>;
@@ -41,9 +52,16 @@ export interface UseWorkbenchScrollNavigationResult {
   timelineMaxHeightPx: number;
   activeTurnId: string | null;
   highlightedTurnId: string | null;
+  highlightedMessageId: string | null;
+  highlightedTaskId: string | null;
+  highlightedTaskTone: "primary" | "amber";
   showScrollToBottom: boolean;
   hasUnreadUpdate: boolean;
   handleSelectTurn: (turnId: string) => void;
+  handleJumpToTaskCard: (
+    taskId: string,
+    options?: { tone?: "primary" | "amber" }
+  ) => void;
   handleJumpToBottom: () => void;
   notifyUserSentMessage: () => void;
 }
@@ -93,6 +111,31 @@ function findTurnElement(
   return null;
 }
 
+function findDeepLinkElement(
+  container: HTMLElement,
+  domKind: "message" | "execution",
+  targetId: string
+): HTMLElement | null {
+  const attr = domKind === "execution" ? "data-execution-id" : "data-message-id";
+  const nodes = container.querySelectorAll<HTMLElement>(`[${attr}]`);
+  for (let i = 0; i < nodes.length; i += 1) {
+    if (nodes[i].getAttribute(attr) === targetId) {
+      return nodes[i];
+    }
+  }
+  if (domKind === "message") {
+    return findTurnElement(container, targetId);
+  }
+  return null;
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 function isInsideScrollableDescendant(
   target: EventTarget | null,
   root: HTMLElement,
@@ -119,15 +162,23 @@ function isInsideScrollableDescendant(
 
 export function useWorkbenchScrollNavigation({
   activeSessionId,
+  loadedSessionId,
   loading,
   sessionLoading,
   timeline,
   isRunning,
+  pendingDeepLink,
+  onDeepLinkSettled,
+  onDeepLinkNotFound,
+  onRequestExpandTask,
   scrollContainerRef,
   contentWrapperRef,
   chatViewportRef,
 }: UseWorkbenchScrollNavigationParams): UseWorkbenchScrollNavigationResult {
   const turns = useMemo(() => extractConversationTurns(timeline), [timeline]);
+  const hasPendingDeepLink = Boolean(pendingDeepLink);
+  const hasPendingDeepLinkRef = useRef(hasPendingDeepLink);
+  hasPendingDeepLinkRef.current = hasPendingDeepLink;
   const isStreamingActive = useMemo(
     () =>
       isRunning ||
@@ -150,6 +201,15 @@ export function useWorkbenchScrollNavigation({
   const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(
     null
   );
+  const [highlightedMessageId, setHighlightedMessageId] = useState<
+    string | null
+  >(null);
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(
+    null
+  );
+  const [highlightedTaskTone, setHighlightedTaskTone] = useState<
+    "primary" | "amber"
+  >("amber");
   const [followState, setFollowState] = useState<ScrollFollowState>(() =>
     createInitialScrollFollowState()
   );
@@ -173,7 +233,34 @@ export function useWorkbenchScrollNavigation({
   );
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const highlightRafRef = useRef<number | null>(null);
+  const deepLinkRafRef = useRef<number | null>(null);
+  const deepLinkDriftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const deepLinkDriftTokenRef = useRef<number>(0);
+  const highlightedMessageIdRef = useRef<string | null>(null);
+  highlightedMessageIdRef.current = highlightedMessageId;
+  const highlightedTaskIdRef = useRef<string | null>(null);
+  highlightedTaskIdRef.current = highlightedTaskId;
   const initializedSessionKeyRef = useRef<string | null>(null);
+  const onDeepLinkSettledRef = useRef(onDeepLinkSettled);
+  onDeepLinkSettledRef.current = onDeepLinkSettled;
+  const onDeepLinkNotFoundRef = useRef(onDeepLinkNotFound);
+  onDeepLinkNotFoundRef.current = onDeepLinkNotFound;
+  const onRequestExpandTaskRef = useRef(onRequestExpandTask);
+  onRequestExpandTaskRef.current = onRequestExpandTask;
+
+  const cancelDeepLinkTimers = useCallback(() => {
+    deepLinkDriftTokenRef.current += 1;
+    if (deepLinkRafRef.current !== null) {
+      cancelAnimationFrame(deepLinkRafRef.current);
+      deepLinkRafRef.current = null;
+    }
+    if (deepLinkDriftTimerRef.current) {
+      clearTimeout(deepLinkDriftTimerRef.current);
+      deepLinkDriftTimerRef.current = null;
+    }
+  }, []);
 
   const commitFollowState = useCallback((next: ScrollFollowState) => {
     if (!sameScrollFollowState(followStateRef.current, next)) {
@@ -204,14 +291,17 @@ export function useWorkbenchScrollNavigation({
       highlightRafRef.current = null;
     }
     setHighlightedTurnId(null);
+    setHighlightedMessageId(null);
+    setHighlightedTaskId(null);
   }, []);
 
   useEffect(() => {
     return () => {
+      cancelDeepLinkTimers();
       clearScrollSpyLock();
       clearHighlight();
     };
-  }, [clearHighlight, clearScrollSpyLock]);
+  }, [cancelDeepLinkTimers, clearHighlight, clearScrollSpyLock]);
 
   // Measure chat viewport container & window size for responsive timeline visibility and max height
   useEffect(() => {
@@ -309,12 +399,26 @@ export function useWorkbenchScrollNavigation({
     initializedSessionKeyRef.current = sessionKey;
 
     clearScrollSpyLock();
-    clearHighlight();
     jumpToBottomActiveRef.current = false;
     userUpwardIntentRef.current = false;
+
+    // When a deep-link jump (msg/exec) is pending for this session, suppress
+    // auto-scroll-to-bottom and immediately detach follow-bottom so ResizeObserver
+    // never yanks the viewport away from the deep-link target.
+    if (hasPendingDeepLinkRef.current) {
+      commitFollowState({
+        isFollowingBottom: false,
+        showScrollToBottom: false,
+        hasUnreadUpdate: false,
+      });
+      return undefined;
+    }
+
+    clearHighlight();
     commitFollowState(createInitialScrollFollowState());
 
     const raf = requestAnimationFrame(() => {
+      if (hasPendingDeepLinkRef.current) return;
       const container = scrollContainerRef.current;
       if (!container) return;
       if (timeline.length > 0) {
@@ -345,12 +449,27 @@ export function useWorkbenchScrollNavigation({
   // Reset initialized marker when sessionId changes so next ready render resets cleanly
   useEffect(() => {
     initializedSessionKeyRef.current = null;
+    cancelDeepLinkTimers();
     clearScrollSpyLock();
     clearHighlight();
     jumpToBottomActiveRef.current = false;
     userUpwardIntentRef.current = false;
-    commitFollowState(createInitialScrollFollowState());
-  }, [activeSessionId, clearHighlight, clearScrollSpyLock, commitFollowState]);
+    commitFollowState(
+      hasPendingDeepLinkRef.current
+        ? {
+            isFollowingBottom: false,
+            showScrollToBottom: false,
+            hasUnreadUpdate: false,
+          }
+        : createInitialScrollFollowState()
+    );
+  }, [
+    activeSessionId,
+    cancelDeepLinkTimers,
+    clearHighlight,
+    clearScrollSpyLock,
+    commitFollowState,
+  ]);
 
   // Main scroll container listeners (ScrollSpy + scroll-to-bottom + manual user intent detection)
   useEffect(() => {
@@ -372,6 +491,12 @@ export function useWorkbenchScrollNavigation({
       if (jumpToBottomActiveRef.current) {
         jumpToBottomActiveRef.current = false;
         programmaticScrollUntilRef.current = 0;
+      }
+      if (deepLinkRafRef.current !== null || deepLinkDriftTimerRef.current) {
+        cancelDeepLinkTimers();
+        if (hasPendingDeepLinkRef.current) {
+          onDeepLinkSettledRef.current();
+        }
       }
     };
 
@@ -674,15 +799,294 @@ export function useWorkbenchScrollNavigation({
     });
   }, [clearScrollSpyLock, commitFollowState, scrollContainerRef]);
 
+  // Deep-link execution: waits for session data, expands compact ToolCallGroup if needed,
+  // waits for DOM stability (double-rAF), scrolls smoothly, and applies unified highlight.
+  useEffect(() => {
+    if (!pendingDeepLink) {
+      return undefined;
+    }
+    if (
+      loading ||
+      sessionLoading ||
+      activeSessionId !== pendingDeepLink.sessionId ||
+      loadedSessionId !== pendingDeepLink.sessionId
+    ) {
+      return undefined;
+    }
+
+    const resolved = resolveTimelineDeepLinkTarget(timeline, pendingDeepLink);
+    if (!resolved.found) {
+      onDeepLinkNotFoundRef.current(pendingDeepLink.kind);
+      onDeepLinkSettledRef.current();
+      return undefined;
+    }
+
+    // Immediately detach follow-bottom before expanding or scrolling.
+    commitFollowState({
+      isFollowingBottom: false,
+      showScrollToBottom: false,
+      hasUnreadUpdate: false,
+    });
+
+    if (
+      resolved.domKind === "execution" &&
+      (resolved.needsGroupExpand ||
+        (pendingDeepLink.kind === "execution" &&
+          Boolean(pendingDeepLink.expandOutput)))
+    ) {
+      onRequestExpandTaskRef.current({
+        taskId: resolved.targetId,
+        expandOutput:
+          pendingDeepLink.kind === "execution" &&
+          Boolean(pendingDeepLink.expandOutput),
+        nonce: pendingDeepLink.nonce,
+      });
+    }
+
+    let cancelled = false;
+    const startedAt = Date.now();
+    const maxWaitMs = 1500;
+
+    const performScrollAndHighlight = (
+      container: HTMLElement,
+      el: HTMLElement
+    ) => {
+      if (cancelled) return;
+      const computeTargetTop = (targetEl: HTMLElement) => {
+        const cRect = container.getBoundingClientRect();
+        const tRect = targetEl.getBoundingClientRect();
+        const elTopInContent = tRect.top - cRect.top + container.scrollTop;
+        const maxScrollTop = Math.max(
+          0,
+          container.scrollHeight - container.clientHeight
+        );
+        const topOffset = Math.max(
+          TURN_JUMP_TOP_OFFSET_PX,
+          Math.min(96, Math.round(container.clientHeight * 0.14))
+        );
+        return computeTurnScrollTargetTop(elTopInContent, maxScrollTop, topOffset);
+      };
+
+      const targetScrollTop = computeTargetTop(el);
+
+      clearScrollSpyLock();
+      jumpToBottomActiveRef.current = false;
+      if (resolved.enclosingTurnId) {
+        scrollSpyLockRef.current = createScrollSpyLock(
+          resolved.enclosingTurnId,
+          Date.now(),
+          SCROLL_SPY_LOCK_MAX_MS
+        );
+        scrollSpyLockTimerRef.current = setTimeout(() => {
+          clearScrollSpyLock();
+        }, SCROLL_SPY_LOCK_MAX_MS);
+        setActiveTurnId(resolved.enclosingTurnId);
+      }
+
+      const metrics = readScrollMetrics(container);
+      const nextFollow = reduceScrollFollowOnTurnJump(metrics, targetScrollTop, {
+        isStreamingActive: isStreamingActiveRef.current,
+      });
+      commitFollowState(nextFollow);
+
+      programmaticScrollUntilRef.current = Date.now() + SCROLL_SPY_LOCK_MAX_MS;
+      const behavior: ScrollBehavior = prefersReducedMotion() ? "auto" : "smooth";
+      container.scrollTo({
+        top: targetScrollTop,
+        behavior,
+      });
+
+      const applyHighlightNow = () => {
+        if (resolved.domKind === "execution") {
+          setHighlightedMessageId(null);
+          setHighlightedTaskTone("primary");
+          setHighlightedTaskId(resolved.targetId);
+        } else {
+          setHighlightedTaskId(null);
+          setHighlightedMessageId(resolved.targetId);
+        }
+        highlightTimerRef.current = setTimeout(() => {
+          highlightTimerRef.current = null;
+          setHighlightedMessageId(null);
+          setHighlightedTaskId(null);
+        }, DEEP_LINK_HIGHLIGHT_DURATION_MS);
+      };
+
+      const isRehighlightingSameTarget =
+        resolved.domKind === "execution"
+          ? highlightedTaskIdRef.current === resolved.targetId
+          : highlightedMessageIdRef.current === resolved.targetId;
+
+      clearHighlight();
+      if (isRehighlightingSameTarget) {
+        highlightRafRef.current = requestAnimationFrame(() => {
+          highlightRafRef.current = null;
+          applyHighlightNow();
+        });
+      } else {
+        applyHighlightNow();
+      }
+
+      // Single post-scroll layout drift correction if fonts/markdown shifted >24px.
+      // Guarded by deepLinkDriftTokenRef (not effect `cancelled`) so settling
+      // pendingDeepLink below does not prematurely abort the drift check.
+      const driftToken = ++deepLinkDriftTokenRef.current;
+      if (deepLinkDriftTimerRef.current) {
+        clearTimeout(deepLinkDriftTimerRef.current);
+      }
+      deepLinkDriftTimerRef.current = setTimeout(() => {
+        deepLinkDriftTimerRef.current = null;
+        if (deepLinkDriftTokenRef.current !== driftToken) return;
+        const currentContainer = scrollContainerRef.current;
+        if (!currentContainer) return;
+        const freshEl = findDeepLinkElement(
+          currentContainer,
+          resolved.domKind,
+          resolved.targetId
+        );
+        if (!freshEl) return;
+        const recalcTop = computeTargetTop(freshEl);
+        if (Math.abs(recalcTop - targetScrollTop) > 24) {
+          programmaticScrollUntilRef.current = Date.now() + 450;
+          currentContainer.scrollTo({ top: recalcTop, behavior: "auto" });
+        }
+      }, 180);
+
+      onDeepLinkSettledRef.current();
+    };
+
+    const pollForElement = () => {
+      if (cancelled) return;
+      const container = scrollContainerRef.current;
+      if (container) {
+        const el = findDeepLinkElement(
+          container,
+          resolved.domKind,
+          resolved.targetId
+        );
+        if (el && el.offsetHeight > 0) {
+          // Wait one additional frame (double-rAF) so expanded layout settles.
+          deepLinkRafRef.current = requestAnimationFrame(() => {
+            deepLinkRafRef.current = null;
+            if (cancelled) return;
+            const latestContainer = scrollContainerRef.current;
+            const latestEl = latestContainer
+              ? findDeepLinkElement(
+                  latestContainer,
+                  resolved.domKind,
+                  resolved.targetId
+                )
+              : null;
+            if (latestContainer && latestEl) {
+              performScrollAndHighlight(latestContainer, latestEl);
+            } else {
+              onDeepLinkNotFoundRef.current(pendingDeepLink.kind);
+              onDeepLinkSettledRef.current();
+            }
+          });
+          return;
+        }
+      }
+
+      if (Date.now() - startedAt >= maxWaitMs) {
+        deepLinkRafRef.current = null;
+        onDeepLinkNotFoundRef.current(pendingDeepLink.kind);
+        onDeepLinkSettledRef.current();
+        return;
+      }
+      deepLinkRafRef.current = requestAnimationFrame(pollForElement);
+    };
+
+    deepLinkRafRef.current = requestAnimationFrame(pollForElement);
+
+    return () => {
+      cancelled = true;
+      if (deepLinkRafRef.current !== null) {
+        cancelAnimationFrame(deepLinkRafRef.current);
+        deepLinkRafRef.current = null;
+      }
+    };
+  }, [
+    activeSessionId,
+    clearHighlight,
+    clearScrollSpyLock,
+    commitFollowState,
+    loadedSessionId,
+    loading,
+    pendingDeepLink,
+    scrollContainerRef,
+    sessionLoading,
+    timeline,
+  ]);
+
+  const handleJumpToTaskCard = useCallback(
+    (taskId: string, options?: { tone?: "primary" | "amber" }) => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const el =
+        findDeepLinkElement(container, "execution", taskId) ??
+        document.getElementById(`approval-card-${taskId}`);
+      if (!el) return;
+
+      const cRect = container.getBoundingClientRect();
+      const tRect = el.getBoundingClientRect();
+      const elTopInContent = tRect.top - cRect.top + container.scrollTop;
+      const maxScrollTop = Math.max(
+        0,
+        container.scrollHeight - container.clientHeight
+      );
+      const topOffset = Math.max(
+        TURN_JUMP_TOP_OFFSET_PX,
+        Math.round(container.clientHeight * 0.2)
+      );
+      const targetScrollTop = computeTurnScrollTargetTop(
+        elTopInContent,
+        maxScrollTop,
+        topOffset
+      );
+
+      clearScrollSpyLock();
+      jumpToBottomActiveRef.current = false;
+      const metrics = readScrollMetrics(container);
+      commitFollowState(
+        reduceScrollFollowOnTurnJump(metrics, targetScrollTop, {
+          isStreamingActive: isStreamingActiveRef.current,
+        })
+      );
+      programmaticScrollUntilRef.current = Date.now() + SCROLL_SPY_LOCK_MAX_MS;
+      container.scrollTo({
+        top: targetScrollTop,
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
+      });
+
+      clearHighlight();
+      const tone = options?.tone ?? "amber";
+      highlightRafRef.current = requestAnimationFrame(() => {
+        highlightRafRef.current = null;
+        setHighlightedTaskTone(tone);
+        setHighlightedTaskId(taskId);
+        highlightTimerRef.current = setTimeout(() => {
+          highlightTimerRef.current = null;
+          setHighlightedTaskId(null);
+        }, DEEP_LINK_HIGHLIGHT_DURATION_MS);
+      });
+    },
+    [clearHighlight, clearScrollSpyLock, commitFollowState, scrollContainerRef]
+  );
+
   return {
     turns,
     showTimeline,
     timelineMaxHeightPx,
     activeTurnId,
     highlightedTurnId,
+    highlightedMessageId,
+    highlightedTaskId,
+    highlightedTaskTone,
     showScrollToBottom: followState.showScrollToBottom,
     hasUnreadUpdate: followState.hasUnreadUpdate,
     handleSelectTurn,
+    handleJumpToTaskCard,
     handleJumpToBottom,
     notifyUserSentMessage,
   };
