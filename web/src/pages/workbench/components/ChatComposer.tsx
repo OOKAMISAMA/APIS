@@ -1,4 +1,10 @@
-import React, { useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertTriangle,
   EyeOff,
@@ -37,6 +43,9 @@ interface ChatComposerProps {
   onAbort: () => void;
 }
 
+const COMPOSER_MIN_HEIGHT_PX = 44;
+const COMPOSER_MAX_HEIGHT_PX = 128; // Matches max-h-32 (8rem)
+
 export const ChatComposer: React.FC<ChatComposerProps> = ({
   disabled = false,
   isRunning,
@@ -56,6 +65,61 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const dragDepthRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaWrapperRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const syncTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+
+    el.style.height = `${COMPOSER_MIN_HEIGHT_PX}px`;
+
+    if (text.length === 0) {
+      el.style.overflowY = "hidden";
+      return;
+    }
+
+    // Keep exact single-line baseline height when text fits in one line
+    // to prevent 1px jumps under fractional display scaling or font metrics.
+    if (el.scrollHeight <= el.clientHeight) {
+      el.style.overflowY = "hidden";
+      return;
+    }
+
+    const computed = window.getComputedStyle(el);
+    const borderY =
+      (parseFloat(computed.borderTopWidth) || 0) +
+      (parseFloat(computed.borderBottomWidth) || 0);
+    const contentHeight = Math.ceil(el.scrollHeight + borderY);
+    const nextHeight = Math.min(
+      Math.max(contentHeight, COMPOSER_MIN_HEIGHT_PX),
+      COMPOSER_MAX_HEIGHT_PX
+    );
+
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY =
+      contentHeight > COMPOSER_MAX_HEIGHT_PX ? "auto" : "hidden";
+  }, [text]);
+
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [syncTextareaHeight]);
+
+  useEffect(() => {
+    const wrapper = textareaWrapperRef.current;
+    if (!wrapper || typeof ResizeObserver === "undefined") return undefined;
+
+    let lastWidth = wrapper.clientWidth;
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth = entries[0]?.contentRect.width ?? wrapper.clientWidth;
+      if (Math.abs(nextWidth - lastWidth) < 0.5) return;
+      lastWidth = nextWidth;
+      syncTextareaHeight();
+    });
+
+    observer.observe(wrapper);
+    return () => observer.disconnect();
+  }, [syncTextareaHeight]);
 
   const readyDrafts = draftAttachments.filter((d) => d.status === "ready");
   const hasUploading = draftAttachments.some(
@@ -357,17 +421,18 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             aria-label={imageBtnTitle}
             data-testid="composer-image-picker-btn"
             className={cn(
-              "inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-input bg-background text-muted-foreground transition-colors",
+              "inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-input bg-background text-muted-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               imageBtnDisabled
                 ? "cursor-not-allowed opacity-45"
                 : "hover:border-primary/50 hover:bg-accent hover:text-foreground"
             )}
           >
-            <ImagePlus className="h-4 w-4" />
+            <ImagePlus className="h-4 w-4 shrink-0" />
           </button>
 
-          <div className="min-w-0 flex-1">
+          <div ref={textareaWrapperRef} className="min-w-0 flex-1">
             <textarea
+              ref={textareaRef}
               value={text}
               onChange={(e) => setText(e.target.value)}
               onPaste={handlePaste}
@@ -391,7 +456,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                       : "描述故障现象或追问...（Enter 发送，Shift+Enter 换行）"
               }
               data-testid="workbench-chat-input"
-              className="max-h-32 min-h-[44px] w-full resize-none rounded-xl border border-input bg-background px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none disabled:opacity-60"
+              className="block max-h-32 min-h-[44px] w-full resize-none overflow-y-hidden rounded-xl border border-input bg-background px-3.5 py-[10px] text-sm leading-[22px] text-foreground placeholder:truncate placeholder:text-muted-foreground focus:border-primary focus:outline-none disabled:opacity-60"
             />
           </div>
 
@@ -400,9 +465,9 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               type="button"
               onClick={onAbort}
               data-testid="workbench-abort-btn"
-              className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-4 text-xs font-bold text-white shadow-sm transition-colors hover:bg-rose-500"
+              className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-transparent bg-rose-600 px-4 text-xs font-bold leading-none text-white shadow-sm transition-colors hover:bg-rose-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <Square className="h-3.5 w-3.5 fill-current" />
+              <Square className="h-3.5 w-3.5 shrink-0 fill-current" />
               <span className="hidden sm:inline">停止生成并中止命令</span>
               <span className="sm:hidden">中止</span>
             </button>
@@ -411,12 +476,12 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               type="submit"
               disabled={!canSend}
               data-testid="workbench-send-btn"
-              className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-transparent bg-primary px-4 text-xs font-semibold leading-none text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45"
             >
               {isSending ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
               ) : (
-                <Send className="h-3.5 w-3.5" />
+                <Send className="h-3.5 w-3.5 shrink-0" />
               )}
               <span>发送</span>
             </button>
