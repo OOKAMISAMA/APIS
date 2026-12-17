@@ -619,3 +619,100 @@ func TestOfflineNodeCreation_AgentServerURLFallbackPriority(t *testing.T) {
 		t.Fatalf("expected reverted env defaults, got:\n%s", outReverted.ConfigYAML)
 	}
 }
+
+func TestRelayValidation_StrictIPNoTokenBurnAndMaxConnsBounds(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	svc, err := api.NewRegistrationService(st, nil, api.RegisterConfig{
+		DefaultServerAddr: "10.0.0.5:8443",
+		DefaultServerURL:  "wss://10.0.0.5:8443/api/v1/agent/ws",
+	})
+	if err != nil {
+		t.Fatalf("NewRegistrationService: %v", err)
+	}
+
+	// 1. Online registration rejects invalid/public/mapped-wildcard/port-0 relay_listen_addr
+	//    STRICTLY BEFORE consuming the one-time register_token.
+	tokResp, err := svc.IssueRegisterToken(ctx)
+	if err != nil {
+		t.Fatalf("IssueRegisterToken: %v", err)
+	}
+
+	invalidAddrs := []string{
+		"0.0.0.0:9443",
+		"[::]:9443",
+		"[::ffff:0.0.0.0]:9443",
+		"8.8.8.8:9443",
+		"[::ffff:8.8.8.8]:9443",
+		"gw.local:9443",
+		"10.0.0.10:0",
+		"10.0.0.10:09443",
+		"224.0.0.1:9443",
+		"10.0.0.10:9443\n",
+	}
+	for _, bad := range invalidAddrs {
+		_, regErr := svc.RegisterAgent(ctx, api.OnlineRegisterRequest{
+			RegisterToken:   tokResp.RegisterToken,
+			Name:            "gw-bad",
+			RelayListenAddr: bad,
+		})
+		if !errors.Is(regErr, api.ErrInvalidRelayListen) {
+			t.Fatalf("RegisterAgent(%q) err = %v, want ErrInvalidRelayListen", bad, regErr)
+		}
+	}
+
+	// Same token must still be unconsumed and succeed with a valid internal IP:port.
+	okReg, err := svc.RegisterAgent(ctx, api.OnlineRegisterRequest{
+		RegisterToken:   tokResp.RegisterToken,
+		Name:            "gw-good",
+		RelayListenAddr: "10.0.1.10:9443",
+	})
+	if err != nil {
+		t.Fatalf("RegisterAgent with valid relay addr after rejected attempts failed (token burned?): %v", err)
+	}
+	gotNode, err := st.Nodes().GetByID(ctx, okReg.NodeID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if gotNode.RelayListenAddr != "10.0.1.10:9443" {
+		t.Fatalf("persisted RelayListenAddr = %q, want 10.0.1.10:9443", gotNode.RelayListenAddr)
+	}
+
+	// 2. Offline node creation rejects self-loop and out-of-range relay_max_connections.
+	_, err = svc.CreateOfflineNode(ctx, api.OfflineNodeRequest{
+		Name:            "gw-self-loop",
+		RelayEnabled:    true,
+		RelayListenAddr: "10.0.0.5:8443",
+	})
+	if !errors.Is(err, api.ErrInvalidRelayListen) {
+		t.Fatalf("CreateOfflineNode(self-loop) err = %v, want ErrInvalidRelayListen", err)
+	}
+
+	for _, badMax := range []int{-1, 1025} {
+		_, err = svc.CreateOfflineNode(ctx, api.OfflineNodeRequest{
+			Name:            "gw-bad-max",
+			RelayEnabled:    true,
+			RelayListenAddr: "10.0.1.11:9443",
+			RelayMaxConns:   badMax,
+		})
+		if !errors.Is(err, api.ErrInvalidRequest) {
+			t.Fatalf("CreateOfflineNode(max=%d) err = %v, want ErrInvalidRequest", badMax, err)
+		}
+	}
+
+	// Valid boundary max_connections = 1024 and IPv6 link-local with %zone succeed.
+	validOut, err := svc.CreateOfflineNode(ctx, api.OfflineNodeRequest{
+		Name:            "gw-v6-zone",
+		RelayEnabled:    true,
+		RelayListenAddr: "[fe80::1%eth0]:9443",
+		RelayMaxConns:   1024,
+	})
+	if err != nil {
+		t.Fatalf("CreateOfflineNode(valid IPv6 zone, 1024): %v", err)
+	}
+	if !strings.Contains(validOut.ConfigYAML, `listen_addr: "[fe80::1%eth0]:9443"`) ||
+		!strings.Contains(validOut.ConfigYAML, "max_connections: 1024") {
+		t.Fatalf("unexpected offline config YAML:\n%s", validOut.ConfigYAML)
+	}
+}

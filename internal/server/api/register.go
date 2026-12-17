@@ -30,6 +30,10 @@ const (
 	// rendered in relay node config.yaml files (Tech Spec Section 4.2).
 	DefaultRelayMaxConnections = 32
 
+	// MaxRelayConnections is the hard upper bound for relay max_connections,
+	// aligned with internal/agent/relay.MaxAllowedConnections.
+	MaxRelayConnections = 1024
+
 	maxRegisterBodyBytes = 1 << 20 // 1 MiB
 )
 
@@ -265,7 +269,7 @@ func (s *RegistrationService) RegisterAgent(ctx context.Context, req OnlineRegis
 	if !connectMode.Valid() {
 		return nil, fmt.Errorf("register agent: invalid connect_mode %q: %w", connectMode, ErrInvalidRequest)
 	}
-	if strings.TrimSpace(req.RelayListenAddr) != "" {
+	if req.RelayListenAddr != "" {
 		if err := validateRelayListenAddr(req.RelayListenAddr); err != nil {
 			return nil, err
 		}
@@ -404,11 +408,17 @@ func (s *RegistrationService) CreateOfflineNode(ctx context.Context, req Offline
 	}
 
 	proxyURL := strings.TrimSpace(req.ProxyURL)
-	relayListenAddr := strings.TrimSpace(req.RelayListenAddr)
+	relayListenAddr := req.RelayListenAddr
 	relayEnabled := req.RelayEnabled || relayListenAddr != ""
 	if relayEnabled {
 		if err := validateRelayListenAddr(relayListenAddr); err != nil {
 			return nil, err
+		}
+		if err := hub.ValidateRelayNotSelfLoop(relayListenAddr, serverAddr); err != nil {
+			return nil, fmt.Errorf("create offline node: %w: %w", err, ErrInvalidRelayListen)
+		}
+		if req.RelayMaxConns < 0 || req.RelayMaxConns > MaxRelayConnections {
+			return nil, fmt.Errorf("create offline node: relay_max_connections %d out of range [1, %d]: %w", req.RelayMaxConns, MaxRelayConnections, ErrInvalidRequest)
 		}
 	}
 
@@ -648,23 +658,11 @@ func randomHex(numBytes int) (string, error) {
 }
 
 // validateRelayListenAddr enforces the Relay Security Rule (AGENTS.md Section 4):
-// relay listen_addr must be a valid host:port bound to a specific interface IP
-// (never 0.0.0.0, ::, or an unspecified empty host).
+// relay listen_addr must be a valid internal/non-public IP:port literal with a
+// production port in [1, 65535] (never 0.0.0.0, ::, hostname, or public IP).
 func validateRelayListenAddr(addr string) error {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return fmt.Errorf("empty relay listen_addr: %w", ErrInvalidRelayListen)
-	}
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || strings.TrimSpace(port) == "" {
-		return fmt.Errorf("invalid relay listen_addr %q: %w", addr, ErrInvalidRelayListen)
-	}
-	host = strings.TrimSpace(host)
-	if host == "" || host == "0.0.0.0" || host == "::" || host == "*" {
-		return fmt.Errorf("wildcard relay listen_addr %q forbidden: %w", addr, ErrInvalidRelayListen)
-	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
-		return fmt.Errorf("unspecified relay listen_addr %q forbidden: %w", addr, ErrInvalidRelayListen)
+	if err := hub.ValidateRelayListenAddr(addr); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRelayListen, err)
 	}
 	return nil
 }

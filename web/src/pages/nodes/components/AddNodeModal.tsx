@@ -35,9 +35,11 @@ import {
   buildUninstallCommand,
   countActiveAdvancedInstallOptions,
   deriveEndpointsFromAgentOrigin,
+  isRelaySelfLoop,
   resolveDefaultAgentServerUrl,
   validateAgentServerUrl,
   validateOnlineInstallOptions,
+  validateRelayMaxConnections,
   type InstallArchOption,
 } from "@/pages/nodes/installCommand";
 import {
@@ -104,6 +106,9 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   const [allowHttp, setAllowHttp] = useState(false);
   const [skipSigVerify, setSkipSigVerify] = useState(false);
   const [skipSystemd, setSkipSystemd] = useState(false);
+  const [onlineRelayEnabled, setOnlineRelayEnabled] = useState(false);
+  const [onlineRelayListenAddr, setOnlineRelayListenAddr] = useState("");
+  const [onlineRelayMaxConns, setOnlineRelayMaxConns] = useState("32");
   const [showUninstallSnippet, setShowUninstallSnippet] = useState(false);
   const [copiedUninstallCmd, setCopiedUninstallCmd] = useState(false);
 
@@ -175,6 +180,13 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
       setOfflineResult(null);
       setCopiedBlock(null);
       setSaveDefaultFeedback(null);
+      // Reset relay toggle & sub-parameters to OFF on close to prevent accidental enablement on reopen.
+      setOnlineRelayEnabled(false);
+      setOnlineRelayListenAddr("");
+      setOnlineRelayMaxConns("32");
+      setRelayEnabled(false);
+      setRelayListenAddr("");
+      setRelayMaxConns("32");
       agentUrlTouchedRef.current = false;
       offlineEndpointTouchedRef.current = false;
       return undefined;
@@ -419,11 +431,24 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
       allowHttp,
       skipSigVerify,
       skipSystemd,
+      relayEnabled: onlineRelayEnabled,
+      relayListenAddr: onlineRelayListenAddr,
+      relayMaxConnections: onlineRelayMaxConns,
     },
     { requireToken: false }
   );
 
   const fieldErrors = onlineValidation.ok ? {} : onlineValidation.fieldErrors;
+  const onlineWarnings = onlineValidation.warnings;
+  const hasAdvancedFieldErrors = Boolean(
+    fieldErrors.downloadBase ||
+      fieldErrors.caFile ||
+      fieldErrors.user ||
+      fieldErrors.signingPubkey ||
+      fieldErrors.allowHttp ||
+      fieldErrors.relayListenAddr ||
+      fieldErrors.relayMaxConnections
+  );
   const activeAdvancedCount = countActiveAdvancedInstallOptions({
     downloadBase: downloadBaseInput,
     caFile: caFileInput,
@@ -432,6 +457,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
     allowHttp,
     skipSigVerify,
     skipSystemd,
+    relayEnabled: onlineRelayEnabled,
   });
 
   const installCommandResult = tokenInfo
@@ -448,6 +474,9 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
         allowHttp,
         skipSigVerify,
         skipSystemd,
+        relayEnabled: onlineRelayEnabled,
+        relayListenAddr: onlineRelayListenAddr,
+        relayMaxConnections: onlineRelayMaxConns,
       })
     : null;
   const installCommand =
@@ -590,16 +619,26 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
         setOfflineError(relayErr);
         return;
       }
+      if (
+        isRelaySelfLoop(relayListenAddr, serverAddr.trim() || defaults.serverAddr)
+      ) {
+        setOfflineError(
+          "监听地址不可与中心端 TCP/TLS 地址（server.addr）相同，避免形成转发自环"
+        );
+        return;
+      }
     }
 
-    const maxConnsNum = Number(relayMaxConns);
-    if (
-      relayEnabled &&
-      relayMaxConns.trim() !== "" &&
-      (!Number.isInteger(maxConnsNum) || maxConnsNum < 1 || maxConnsNum > 1024)
-    ) {
-      setOfflineError("中继最大连接数须为 1 ~ 1024 之间的整数");
-      return;
+    let maxConnsNum: number | undefined;
+    if (relayEnabled) {
+      const maxCheck = validateRelayMaxConnections(relayMaxConns);
+      if (!maxCheck.ok) {
+        setOfflineError(maxCheck.error);
+        return;
+      }
+      if (maxCheck.value !== null) {
+        maxConnsNum = maxCheck.value;
+      }
     }
 
     setOfflineSubmitting(true);
@@ -620,9 +659,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
         relay_enabled: relayEnabled || undefined,
         relay_listen_addr: relayEnabled ? relayListenAddr.trim() : undefined,
         relay_max_connections:
-          relayEnabled && Number.isInteger(maxConnsNum) && maxConnsNum > 0
-            ? maxConnsNum
-            : undefined,
+          relayEnabled && maxConnsNum !== undefined ? maxConnsNum : undefined,
         tags: payloadTags.length > 0 ? payloadTags : undefined,
       });
 
@@ -692,7 +729,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                 添加被管节点
               </h2>
               <p className="truncate text-[11px] text-muted-foreground">
-                支持公网一键接入、HTTP/SOCKS5 代理及 L4 TLS 中继离线部署
+                支持公网一键接入（可选开启 Relay）、HTTP/SOCKS5 代理及 L4 TLS 中继离线部署
               </p>
             </div>
           </div>
@@ -793,6 +830,22 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                           "--"}
                       </span>
                     </div>
+                    {detectedNode.relay_listen_addr?.trim() && (
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-emerald-500/20 pt-2 text-[11px]">
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono font-medium",
+                            SEMANTIC_STYLES.blue.badge
+                          )}
+                        >
+                          <Radio className="h-3 w-3" />
+                          <span>中继监听 {detectedNode.relay_listen_addr}</span>
+                        </span>
+                        <span className="text-[10px] text-muted-foreground">
+                          可在「离线 / 手动配置」中选为上游中继
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <div className="mt-5 flex flex-col justify-center gap-2.5 sm:flex-row">
@@ -1095,6 +1148,17 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                         <span>高级参数配置（安装脚本可选参数）</span>
                       </span>
                       <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        {!showAdvancedOptions && hasAdvancedFieldErrors && (
+                          <span
+                            data-testid="advanced-options-error-badge"
+                            className={cn(
+                              "rounded-full px-2 py-0.5 text-[10px] font-semibold",
+                              SEMANTIC_STYLES.rose.badge
+                            )}
+                          >
+                            参数需修正
+                          </span>
+                        )}
                         {activeAdvancedCount > 0 ? (
                           <span
                             data-testid="advanced-options-count-badge"
@@ -1274,6 +1338,186 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                           </div>
                         </div>
 
+                        {/* Directional L4 TLS Relay Mode */}
+                        <div className="space-y-2.5 border-t border-border/70 pt-3">
+                          <div
+                            className={cn(
+                              "space-y-2.5 rounded-lg border p-3 transition-colors",
+                              onlineRelayEnabled
+                                ? fieldErrors.relayListenAddr ||
+                                  fieldErrors.relayMaxConnections
+                                  ? "border-rose-500/50 bg-rose-500/5"
+                                  : "border-blue-500/45 bg-blue-500/5"
+                                : "border-border bg-background/60"
+                            )}
+                          >
+                            <label className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 sm:min-h-[38px]">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <Radio className="h-4 w-4 shrink-0 text-blue-500" />
+                                <div className="min-w-0">
+                                  <div className="text-xs font-medium text-foreground">
+                                    作为中继节点（开启 Relay 模式，
+                                    <code className="font-mono text-[11px]">
+                                      --enable-relay
+                                    </code>
+                                    ）
+                                  </div>
+                                  <div className="text-[11px] text-muted-foreground">
+                                    仅 L4 TLS 盲转发至固定中心端地址，不解密下游流量
+                                  </div>
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={onlineRelayEnabled}
+                                onChange={(e) => {
+                                  setOnlineRelayEnabled(e.target.checked);
+                                  setCopiedCmd(false);
+                                  setOnlineError(null);
+                                }}
+                                data-testid="online-relay-enabled-checkbox"
+                                className="h-4 w-4 shrink-0 accent-primary"
+                              />
+                            </label>
+
+                            {onlineRelayEnabled && (
+                              <div
+                                data-testid="online-relay-config-fields"
+                                className="space-y-2.5 border-t border-border/70 pt-2.5"
+                              >
+                                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                                  <div className="space-y-1 sm:col-span-2">
+                                    <label
+                                      htmlFor="online-relay-listen"
+                                      className="block text-[11px] font-medium text-foreground"
+                                    >
+                                      内网监听地址（
+                                      <code className="font-mono">
+                                        --relay-listen
+                                      </code>
+                                      ） <span className="text-rose-500">*</span>
+                                    </label>
+                                    <input
+                                      id="online-relay-listen"
+                                      type="text"
+                                      value={onlineRelayListenAddr}
+                                      onChange={(e) => {
+                                        setOnlineRelayListenAddr(e.target.value);
+                                        setCopiedCmd(false);
+                                        setOnlineError(null);
+                                      }}
+                                      placeholder="10.0.1.10:9443（严禁 0.0.0.0 或公网 IP）"
+                                      data-testid="online-relay-listen-input"
+                                      className={cn(
+                                        "min-h-[44px] w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none sm:min-h-[36px]",
+                                        fieldErrors.relayListenAddr
+                                          ? "border-rose-500"
+                                          : "border-input"
+                                      )}
+                                    />
+                                    {fieldErrors.relayListenAddr && (
+                                      <p
+                                        role="alert"
+                                        data-testid="online-relay-listen-error"
+                                        className="text-[11px] text-rose-600 dark:text-rose-400"
+                                      >
+                                        {fieldErrors.relayListenAddr}
+                                      </p>
+                                    )}
+                                  </div>
+
+                                  <div className="space-y-1">
+                                    <label
+                                      htmlFor="online-relay-max-conns"
+                                      className="block text-[11px] font-medium text-foreground"
+                                    >
+                                      最大承载连接数（
+                                      <code className="font-mono">
+                                        --relay-max-connections
+                                      </code>
+                                      ）
+                                    </label>
+                                    <input
+                                      id="online-relay-max-conns"
+                                      type="number"
+                                      min={1}
+                                      max={1024}
+                                      value={onlineRelayMaxConns}
+                                      onChange={(e) => {
+                                        setOnlineRelayMaxConns(e.target.value);
+                                        setCopiedCmd(false);
+                                        setOnlineError(null);
+                                      }}
+                                      placeholder="默认 32"
+                                      data-testid="online-relay-max-conns-input"
+                                      className={cn(
+                                        "min-h-[44px] w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none sm:min-h-[36px]",
+                                        fieldErrors.relayMaxConnections
+                                          ? "border-rose-500"
+                                          : "border-input"
+                                      )}
+                                    />
+                                    {fieldErrors.relayMaxConnections ? (
+                                      <p
+                                        role="alert"
+                                        data-testid="online-relay-max-conns-error"
+                                        className="text-[11px] text-rose-600 dark:text-rose-400"
+                                      >
+                                        {fieldErrors.relayMaxConnections}
+                                      </p>
+                                    ) : (
+                                      <p className="text-[10px] text-muted-foreground">
+                                        默认 32（未修改时命令自动省略）
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <p className="text-[11px] leading-relaxed text-amber-800 dark:text-amber-300">
+                                  安全规范：必须绑定具体内网网卡 IP 与端口，严禁填写{" "}
+                                  <code className="font-mono">0.0.0.0</code>、
+                                  <code className="font-mono">::</code> 或公网 IP。L4
+                                  盲转发端口不含源 IP 鉴权，建议在宿主机防火墙/安全组中仅放行需要接入的下游内网 IP。
+                                </p>
+
+                                {onlineWarnings.relayLoopback && (
+                                  <div
+                                    data-testid="online-relay-loopback-warning"
+                                    className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300"
+                                  >
+                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                    <span>{onlineWarnings.relayLoopback}</span>
+                                  </div>
+                                )}
+
+                                {onlineWarnings.relayPrivilegedPortNonRoot && (
+                                  <div
+                                    data-testid="online-relay-privileged-port-warning"
+                                    className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300"
+                                  >
+                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                    <span>
+                                      {onlineWarnings.relayPrivilegedPortNonRoot}
+                                    </span>
+                                  </div>
+                                )}
+
+                                {onlineWarnings.relayPlaintextHttp && (
+                                  <div
+                                    data-testid="online-relay-plaintext-warning"
+                                    className="flex items-start gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-700 dark:text-rose-300"
+                                  >
+                                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                    <span>
+                                      {onlineWarnings.relayPlaintextHttp}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
                         {/* Boolean Flags */}
                         <div className="space-y-2 border-t border-border/70 pt-3">
                           <label
@@ -1375,6 +1619,28 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {!onlineValidation.ok &&
+                    !showAdvancedOptions &&
+                    hasAdvancedFieldErrors && (
+                      <div
+                        role="alert"
+                        data-testid="collapsed-advanced-error-banner"
+                        className="flex items-center justify-between gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+                      >
+                        <div className="flex min-w-0 items-start gap-2">
+                          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                          <span>高级参数配置有误：{onlineValidation.error}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowAdvancedOptions(true)}
+                          className="shrink-0 rounded-md border border-rose-500/40 bg-background/80 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-500/15 dark:text-rose-200"
+                        >
+                          展开修正
+                        </button>
+                      </div>
+                    )}
 
                   {onlineError && (
                     <div

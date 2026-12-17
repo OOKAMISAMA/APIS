@@ -494,7 +494,19 @@ func (h *Hub) activateAuthenticatedNode(
 		updated.InternalIP = meta.InternalIP
 	}
 	if meta.RelayListenAddr != "" {
-		updated.RelayListenAddr = meta.RelayListenAddr
+		if err := ValidateRelayListenAddr(meta.RelayListenAddr); err != nil {
+			h.cfg.Logger.Warn("SECURITY AUDIT: rejected invalid relay_listen_addr reported by agent; clearing persisted value",
+				"audit_event", "invalid_agent_relay_listen_addr_cleared",
+				"node_id", node.ID,
+				"reported_relay_listen_addr", meta.RelayListenAddr,
+				"err", err,
+			)
+			updated.RelayListenAddr = ""
+		} else {
+			updated.RelayListenAddr = meta.RelayListenAddr
+		}
+	} else if meta.ConnectMode.Valid() {
+		updated.RelayListenAddr = ""
 	}
 	if meta.ViaRelayNodeID != "" {
 		via := meta.ViaRelayNodeID

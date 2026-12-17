@@ -7,7 +7,9 @@ import {
   buildUninstallCommand,
   countActiveAdvancedInstallOptions,
   deriveEndpointsFromAgentOrigin,
+  isRelaySelfLoop,
   normalizeAgentServerUrl,
+  parseRelayListenAddr,
   posixShellQuote,
   resolveDefaultAgentServerUrl,
   validateAgentServerUrl,
@@ -15,6 +17,8 @@ import {
   validateInstallNodeName,
   validateOnlineInstallOptions,
   validatePosixUsername,
+  validateRelayListenAddr,
+  validateRelayMaxConnections,
 } from "./installCommand.ts";
 
 describe("Agent ingress URL normalization & default priority", () => {
@@ -475,6 +479,215 @@ describe("buildManualUpgradeCommand (--upgrade-only)", () => {
     if (skipSig.ok) {
       assert.ok(skipSig.command.includes("--skip-sig-verify"));
       assert.equal(skipSig.command.includes("--signing-pubkey"), false);
+    }
+  });
+});
+
+describe("Online install Relay mode validation, warnings & command generation", () => {
+  it("omits all --relay-* flags when relayEnabled is false and counts relay as 1 active option when enabled", () => {
+    const off = buildOnlineInstallCommand({
+      serverUrl: "https://agent.example.com",
+      token: "tok_relay_off",
+      relayEnabled: false,
+      relayListenAddr: "0.0.0.0:9443",
+      relayMaxConnections: "9999",
+    });
+    assert.equal(off.ok, true);
+    if (!off.ok) return;
+    assert.equal(off.command.includes("--enable-relay"), false);
+    assert.equal(off.command.includes("--relay-listen"), false);
+    assert.equal(off.command.includes("--relay-max-connections"), false);
+
+    assert.equal(countActiveAdvancedInstallOptions({ relayEnabled: false }), 0);
+    assert.equal(countActiveAdvancedInstallOptions({ relayEnabled: true }), 1);
+  });
+
+  it("appends --enable-relay and --relay-listen, omitting default max_connections=32", () => {
+    const defMax = buildOnlineInstallCommand({
+      serverUrl: "https://agent.example.com",
+      token: "tok_relay_1",
+      relayEnabled: true,
+      relayListenAddr: "10.0.1.10:9443",
+      relayMaxConnections: "32",
+    });
+    assert.equal(defMax.ok, true);
+    if (!defMax.ok) return;
+    assert.equal(
+      defMax.command,
+      "curl -fsSL 'https://agent.example.com/install.sh' | sudo sh -s -- " +
+        "--server 'https://agent.example.com' --token 'tok_relay_1' " +
+        "--enable-relay --relay-listen '10.0.1.10:9443'"
+    );
+    assert.equal(defMax.command.includes("--relay-max-connections"), false);
+
+    const customMax = buildOnlineInstallCommand({
+      serverUrl: "https://agent.example.com",
+      token: "tok_relay_2",
+      relayEnabled: true,
+      relayListenAddr: "[fe80::1%eth0]:9443",
+      relayMaxConnections: "64",
+    });
+    assert.equal(customMax.ok, true);
+    if (!customMax.ok) return;
+    assert.ok(customMax.command.includes("--enable-relay"));
+    assert.ok(customMax.command.includes("--relay-listen '[fe80::1%eth0]:9443'"));
+    assert.ok(customMax.command.includes("--relay-max-connections '64'"));
+  });
+
+  it("accepts internal IPv4, CGNAT, link-local, ULA IPv6, and loopback addresses", () => {
+    const validAddrs = [
+      "10.0.1.10:9443",
+      "172.16.0.1:9443",
+      "172.31.255.254:1",
+      "192.168.1.5:65535",
+      "100.64.0.1:9443",
+      "100.127.255.254:9443",
+      "169.254.1.10:9443",
+      "127.0.0.1:9443",
+      "[::1]:9443",
+      "[fc00::1]:9443",
+      "[fd12:3456::1]:9443",
+      "[fe80::1]:9443",
+      "[fe80::1%eth0]:9443",
+      "[::ffff:10.0.0.5]:9443",
+      "[::ffff:192.168.1.1]:9443",
+    ];
+    for (const addr of validAddrs) {
+      assert.equal(
+        validateRelayListenAddr(addr),
+        null,
+        `expected valid internal relay addr: ${addr}`
+      );
+    }
+
+    const lo4 = parseRelayListenAddr("127.0.0.1:9443");
+    assert.equal(lo4.ok, true);
+    if (lo4.ok) assert.equal(lo4.value.isLoopback, true);
+
+    const lo6 = parseRelayListenAddr("[::1]:9443");
+    assert.equal(lo6.ok, true);
+    if (lo6.ok) assert.equal(lo6.value.isLoopback, true);
+  });
+
+  it("rejects wildcard, public IP, IPv4-mapped bypasses, multicast/broadcast, hostnames, bad zones, bad ports, and newline injections", () => {
+    const invalidAddrs = [
+      "",
+      "   ",
+      "0.0.0.0:9443",
+      "[::]:9443",
+      "[::0]:9443",
+      "[0:0:0:0:0:0:0:0]:9443",
+      "*:9443",
+      "[::%eth0]:9443",
+      "[::ffff:0.0.0.0]:9443",
+      "[::ffff:0:0]:9443",
+      "[::ffff:8.8.8.8]:9443",
+      "[::ffff:808:808]:9443",
+      "[::ffff:10.0.0.5%eth0]:9443",
+      "[fd00::1%eth0]:9443",
+      "1.2.3.4:9443",
+      "8.8.8.8:9443",
+      "100.63.255.254:9443",
+      "100.128.0.1:9443",
+      "224.0.0.1:9443",
+      "255.255.255.255:9443",
+      "[ff02::1]:9443",
+      "[2001:db8::1]:9443",
+      "gw.local:9443",
+      "localhost:9443",
+      "10.0.0.1:0",
+      "10.0.0.1:65536",
+      "10.0.0.1:09443",
+      "010.0.0.1:9443",
+      "[10.0.0.1]:9443",
+      "10.0.0.1:9443\n; id",
+      "10.0.0.1:9443 evil",
+      "10.0.0.1 :9443",
+      "10.0.0.1/9443",
+    ];
+    for (const addr of invalidAddrs) {
+      assert.notEqual(
+        validateRelayListenAddr(addr),
+        null,
+        `expected invalid relay addr to be rejected: ${JSON.stringify(addr)}`
+      );
+    }
+
+    // Surrounding spaces trim cleanly (matching validateAgentServerUrl UX), while CR/LF are rejected.
+    const trimmed = parseRelayListenAddr("  10.0.1.10:9443  ");
+    assert.equal(trimmed.ok, true);
+    if (trimmed.ok) assert.equal(trimmed.value.normalized, "10.0.1.10:9443");
+  });
+
+  it("rejects self-loop relay listen_addr matching server.addr and validates max_connections bounds", () => {
+    assert.equal(isRelaySelfLoop("10.0.0.5:8443", "10.0.0.5:8443"), true);
+    assert.equal(isRelaySelfLoop("[::ffff:10.0.0.5]:8443", "10.0.0.5:8443"), true);
+    assert.equal(isRelaySelfLoop("127.0.0.1:9443", "localhost:9443"), true);
+    assert.equal(isRelaySelfLoop("[::1]:9443", "sub.localhost:9443"), true);
+    assert.equal(isRelaySelfLoop("10.0.0.5:9443", "10.0.0.5:8443"), false);
+
+    const selfLoopCmd = buildOnlineInstallCommand({
+      serverUrl: "https://10.0.0.5:8443",
+      token: "tok_loop",
+      relayEnabled: true,
+      relayListenAddr: "10.0.0.5:8443",
+    });
+    assert.equal(selfLoopCmd.ok, false);
+    if (!selfLoopCmd.ok) {
+      assert.ok(selfLoopCmd.fieldErrors.relayListenAddr);
+    }
+
+    assert.equal(validateRelayMaxConnections("").ok, true);
+    assert.equal(validateRelayMaxConnections("1").ok, true);
+    assert.equal(validateRelayMaxConnections("1024").ok, true);
+    for (const bad of ["0", "-1", "1025", "032", "32.5", "abc", "32\n64"]) {
+      assert.equal(
+        validateRelayMaxConnections(bad).ok,
+        false,
+        `expected invalid max_connections to fail: ${JSON.stringify(bad)}`
+      );
+    }
+  });
+
+  it("emits loopback, plaintext HTTP, and non-root privileged port warnings and invalidates stale commands on edit", () => {
+    const warned = validateOnlineInstallOptions(
+      {
+        serverUrl: "http://10.0.0.2:8080",
+        token: "tok_warn",
+        allowHttp: true,
+        user: "apis-agent",
+        relayEnabled: true,
+        relayListenAddr: "127.0.0.1:443",
+        relayMaxConnections: "32",
+      },
+      { requireToken: true }
+    );
+    assert.equal(warned.ok, true);
+    assert.ok(warned.warnings.relayLoopback);
+    assert.ok(warned.warnings.relayPlaintextHttp);
+    assert.ok(warned.warnings.relayPrivilegedPortNonRoot);
+
+    // Simulates editing a previously valid command into an invalid relay addr:
+    // buildOnlineInstallCommand must fail cleanly so UI clears command & disables copy.
+    const invalidated = buildOnlineInstallCommand({
+      serverUrl: "https://agent.example.com",
+      token: "tok_active",
+      relayEnabled: true,
+      relayListenAddr: "8.8.8.8:9443",
+    });
+    assert.equal(invalidated.ok, false);
+    if (!invalidated.ok) {
+      assert.ok(invalidated.fieldErrors.relayListenAddr);
+    }
+
+    // Manual --upgrade-only builder must never include relay flags.
+    const upg = buildManualUpgradeCommand({
+      serverUrl: "https://agent.example.com",
+    });
+    assert.equal(upg.ok, true);
+    if (upg.ok) {
+      assert.equal(upg.command.includes("--enable-relay"), false);
+      assert.equal(upg.command.includes("--relay-listen"), false);
     }
   });
 });

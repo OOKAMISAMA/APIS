@@ -30,6 +30,11 @@ SIGNING_PUBKEY=""
 ALLOW_HTTP="0"
 SKIP_SIG_VERIFY="0"
 SKIP_SYSTEMD="0"
+RELAY_ENABLED="0"
+RELAY_LISTEN_ADDR=""
+RELAY_MAX_CONNECTIONS="32"
+RELAY_MAX_CONNECTIONS_SET="0"
+RELAY_LISTEN_PORT=""
 DERIVED_USE_INSECURE_TRANSPORT="0"
 TMP_DIR=""
 STAGE_BIN=""
@@ -82,6 +87,9 @@ Options:
   --allow-http                Allow insecure http:// for --server / --download-base (INSECURE: LAN/dev only)
   --skip-sig-verify           Skip SHA256SUMS.sig Ed25519 signature verification (INSECURE: unsigned local/dev builds only)
   --skip-systemd              Write binary and config without registering/starting systemd unit
+  --enable-relay              Enable directional L4 TCP/TLS blind-forwarding relay mode (requires --relay-listen)
+  --relay-listen <IP:PORT>    Internal interface IP:port for relay listener (e.g. 10.0.1.10:9443; never 0.0.0.0 or public IP)
+  --relay-max-connections <N> Max concurrent relayed connections (1-1024, default 32; requires --enable-relay)
   --uninstall                 Stop service and remove apis-agent binary, unit, and config
   -h, --help                  Show this help message
 EOF
@@ -201,6 +209,30 @@ parse_args() {
         ;;
       --skip-systemd)
         SKIP_SYSTEMD="1"
+        shift
+        ;;
+      --enable-relay)
+        RELAY_ENABLED="1"
+        shift
+        ;;
+      --relay-listen)
+        [ "$#" -ge 2 ] || die "--relay-listen requires a value"
+        RELAY_LISTEN_ADDR="$2"
+        shift 2
+        ;;
+      --relay-listen=*)
+        RELAY_LISTEN_ADDR="${1#*=}"
+        shift
+        ;;
+      --relay-max-connections)
+        [ "$#" -ge 2 ] || die "--relay-max-connections requires a value"
+        RELAY_MAX_CONNECTIONS="$2"
+        RELAY_MAX_CONNECTIONS_SET="1"
+        shift 2
+        ;;
+      --relay-max-connections=*)
+        RELAY_MAX_CONNECTIONS="${1#*=}"
+        RELAY_MAX_CONNECTIONS_SET="1"
         shift
         ;;
       -h|--help)
@@ -325,6 +357,186 @@ validate_run_user() {
 
   RUN_GROUP="$(id -gn "$RUN_USER" 2>/dev/null || true)"
   [ -n "$RUN_GROUP" ] || die "failed to resolve primary group for user: ${RUN_USER}"
+}
+
+validate_relay_options() {
+  RELAY_LISTEN_PORT=""
+
+  if [ "$ACTION" != "install" ]; then
+    if [ "$RELAY_ENABLED" = "1" ] || [ -n "$RELAY_LISTEN_ADDR" ] || [ "$RELAY_MAX_CONNECTIONS_SET" = "1" ]; then
+      die "--enable-relay, --relay-listen, and --relay-max-connections cannot be used with --upgrade-only or --uninstall"
+    fi
+    return 0
+  fi
+
+  if [ "$RELAY_ENABLED" != "1" ]; then
+    if [ -n "$RELAY_LISTEN_ADDR" ]; then
+      die "--relay-listen requires --enable-relay"
+    fi
+    if [ "$RELAY_MAX_CONNECTIONS_SET" = "1" ]; then
+      die "--relay-max-connections requires --enable-relay"
+    fi
+    return 0
+  fi
+
+  [ -n "$RELAY_LISTEN_ADDR" ] || die "--enable-relay requires --relay-listen <IP:PORT>"
+
+  # Validate --relay-max-connections using pure POSIX case (prevents multiline bypass & integer overflow).
+  case "$RELAY_MAX_CONNECTIONS" in
+    ""|0*|[!123456789]*|*[!0123456789]*)
+      die "invalid --relay-max-connections value: ${RELAY_MAX_CONNECTIONS} (expected integer 1-1024 without leading zeros)"
+      ;;
+  esac
+  if [ "${#RELAY_MAX_CONNECTIONS}" -gt 4 ] || [ "$RELAY_MAX_CONNECTIONS" -lt 1 ] || [ "$RELAY_MAX_CONNECTIONS" -gt 1024 ]; then
+    die "invalid --relay-max-connections value: ${RELAY_MAX_CONNECTIONS} (allowed range: 1-1024)"
+  fi
+
+  # Reject newlines, carriage returns, and ASCII control characters (sentinel pattern).
+  stripped_relay="$(printf '%s' "$RELAY_LISTEN_ADDR" | LC_ALL=C tr -d '\001-\037\177'; printf 'x')"
+  if [ "$stripped_relay" != "${RELAY_LISTEN_ADDR}x" ]; then
+    die "invalid --relay-listen value: must not contain newlines, carriage returns, or control characters"
+  fi
+  case "$RELAY_LISTEN_ADDR" in
+    *" "*|*"	"*|*"/"*|*"?"*|*"#"*|*"@"*|*"\\"*|*"'"*|*'"'*)
+      die "invalid --relay-listen value: whitespace, quotes, and URL delimiters are not allowed"
+      ;;
+  esac
+
+  case "$RELAY_LISTEN_ADDR" in
+    \[*\]:*)
+      relay_host="${RELAY_LISTEN_ADDR#\[}"
+      relay_host="${relay_host%%\]:*}"
+      relay_port="${RELAY_LISTEN_ADDR##*\]:}"
+      case "$relay_host" in
+        ""|*\[*|*\]*)
+          die "invalid --relay-listen IPv6 address: ${RELAY_LISTEN_ADDR}"
+          ;;
+      esac
+      relay_is_ipv6="1"
+      ;;
+    *:*:*)
+      die "invalid --relay-listen value: IPv6 address must be wrapped in brackets (e.g. [fd00::1]:9443)"
+      ;;
+    *:*)
+      relay_host="${RELAY_LISTEN_ADDR%:*}"
+      relay_port="${RELAY_LISTEN_ADDR##*:}"
+      case "$relay_host" in
+        ""|*\[*|*\]*)
+          die "invalid --relay-listen value: ${RELAY_LISTEN_ADDR} (expected internal IP:port)"
+          ;;
+      esac
+      relay_is_ipv6="0"
+      ;;
+    *)
+      die "invalid --relay-listen value: ${RELAY_LISTEN_ADDR} (expected internal IP:port, e.g. 10.0.1.10:9443)"
+      ;;
+  esac
+
+  case "$relay_port" in
+    ""|0*|[!123456789]*|*[!0123456789]*)
+      die "invalid --relay-listen port: ${relay_port} (expected 1-65535 without leading zeros)"
+      ;;
+  esac
+  if [ "${#relay_port}" -gt 5 ] || [ "$relay_port" -lt 1 ] || [ "$relay_port" -gt 65535 ]; then
+    die "invalid --relay-listen port: ${relay_port} (allowed range: 1-65535)"
+  fi
+  RELAY_LISTEN_PORT="$relay_port"
+
+  if [ "$relay_is_ipv6" = "1" ]; then
+    relay_v6_ip="$relay_host"
+    case "$relay_host" in
+      *%*)
+        relay_v6_ip="${relay_host%%%*}"
+        relay_v6_zone="${relay_host#*%}"
+        case "$relay_v6_zone" in
+          ""|*%*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*)
+            die "invalid --relay-listen IPv6 zone identifier in: ${RELAY_LISTEN_ADDR}"
+            ;;
+        esac
+        ;;
+    esac
+    case "$relay_v6_ip" in
+      ""|*[!0123456789abcdefABCDEF:.]*)
+        die "invalid --relay-listen IPv6 literal: ${RELAY_LISTEN_ADDR}"
+        ;;
+    esac
+    case "$relay_v6_ip" in
+      *:*) ;;
+      *) die "invalid --relay-listen IPv6 literal: ${RELAY_LISTEN_ADDR}" ;;
+    esac
+    relay_v6_lower="$(printf '%s' "$relay_v6_ip" | tr '[:upper:]' '[:lower:]')"
+    case "$relay_v6_lower" in
+      ::|::0|0:0:0:0:0:0:0:0|::ffff:0.0.0.0|::ffff:0:0|::ffff:0000:0000)
+        die "forbidden --relay-listen wildcard/unspecified IPv6 address: ${RELAY_LISTEN_ADDR}"
+        ;;
+      ff*)
+        die "forbidden --relay-listen multicast IPv6 address: ${RELAY_LISTEN_ADDR}"
+        ;;
+      ::1|0:0:0:0:0:0:0:1)
+        warn "--relay-listen uses loopback address (${RELAY_LISTEN_ADDR}); only local host connections will be able to reach the relay"
+        ;;
+    esac
+  else
+    case "$relay_host" in
+      *[!0123456789.]*)
+        die "invalid --relay-listen value: ${relay_host} must be an internal IP literal (not a hostname or wildcard)"
+        ;;
+      *.*.*.*.*)
+        die "invalid --relay-listen IPv4 address: ${RELAY_LISTEN_ADDR}"
+        ;;
+      *.*.*.*)
+        ;;
+      *)
+        die "invalid --relay-listen IPv4 address: ${RELAY_LISTEN_ADDR}"
+        ;;
+    esac
+
+    old_ifs="$IFS"
+    IFS='.'
+    set -- $relay_host
+    IFS="$old_ifs"
+    [ "$#" -eq 4 ] || die "invalid --relay-listen IPv4 address: ${RELAY_LISTEN_ADDR}"
+    o1="$1"; o2="$2"; o3="$3"; o4="$4"
+    for oct in "$o1" "$o2" "$o3" "$o4"; do
+      case "$oct" in
+        ""|0[0123456789]*|*[!0123456789]*)
+          die "invalid --relay-listen IPv4 octet '${oct}' in ${RELAY_LISTEN_ADDR}"
+          ;;
+      esac
+      if [ "${#oct}" -gt 3 ] || [ "$oct" -gt 255 ]; then
+        die "invalid --relay-listen IPv4 octet '${oct}' in ${RELAY_LISTEN_ADDR}"
+      fi
+    done
+
+    if [ "$o1" -eq 0 ] && [ "$o2" -eq 0 ] && [ "$o3" -eq 0 ] && [ "$o4" -eq 0 ]; then
+      die "forbidden --relay-listen wildcard address 0.0.0.0 (must bind a specific internal interface IP)"
+    fi
+    if [ "$o1" -eq 255 ] && [ "$o2" -eq 255 ] && [ "$o3" -eq 255 ] && [ "$o4" -eq 255 ]; then
+      die "forbidden --relay-listen broadcast address: ${RELAY_LISTEN_ADDR}"
+    fi
+    if [ "$o1" -ge 224 ] && [ "$o1" -le 239 ]; then
+      die "forbidden --relay-listen multicast address: ${RELAY_LISTEN_ADDR}"
+    fi
+
+    relay_ipv4_internal="0"
+    if [ "$o1" -eq 10 ]; then
+      relay_ipv4_internal="1"
+    elif [ "$o1" -eq 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ]; then
+      relay_ipv4_internal="1"
+    elif [ "$o1" -eq 192 ] && [ "$o2" -eq 168 ]; then
+      relay_ipv4_internal="1"
+    elif [ "$o1" -eq 100 ] && [ "$o2" -ge 64 ] && [ "$o2" -le 127 ]; then
+      relay_ipv4_internal="1"
+    elif [ "$o1" -eq 169 ] && [ "$o2" -eq 254 ]; then
+      relay_ipv4_internal="1"
+    elif [ "$o1" -eq 127 ]; then
+      relay_ipv4_internal="1"
+      warn "--relay-listen uses loopback address (${RELAY_LISTEN_ADDR}); only local host connections will be able to reach the relay"
+    fi
+    if [ "$relay_ipv4_internal" != "1" ]; then
+      die "forbidden --relay-listen non-internal/public IPv4 address: ${RELAY_LISTEN_ADDR} (must bind a private/internal IP)"
+    fi
+  fi
 }
 
 curl_fetch() {
@@ -791,6 +1003,21 @@ do_install() {
   SERVER_URL="$(normalize_url_scheme "$SERVER_URL")"
   validate_http_url "--server" "$SERVER_URL"
   derive_endpoints
+
+  if [ "$RELAY_ENABLED" = "1" ]; then
+    lower_relay="$(printf '%s' "$RELAY_LISTEN_ADDR" | tr '[:upper:]' '[:lower:]')"
+    lower_server="$(printf '%s' "$DERIVED_SERVER_ADDR" | tr '[:upper:]' '[:lower:]')"
+    if [ "$lower_relay" = "$lower_server" ]; then
+      die "--relay-listen (${RELAY_LISTEN_ADDR}) cannot point to the same address as --server (${DERIVED_SERVER_ADDR})"
+    fi
+    if [ "$DERIVED_USE_INSECURE_TRANSPORT" = "1" ]; then
+      warn "Relay mode is enabled with plaintext http:// (--allow-http); relayed command traffic and output will NOT have end-to-end TLS encryption! Use only in fully trusted isolated networks."
+    fi
+    if [ -n "$RUN_USER" ] && [ -n "$RELAY_LISTEN_PORT" ] && [ "$RELAY_LISTEN_PORT" -lt 1024 ]; then
+      warn "--user '${RUN_USER}' with privileged relay port ${RELAY_LISTEN_PORT} (< 1024) may fail to bind under NoNewPrivileges=true; recommend port >= 1024 (e.g. 9443)"
+    fi
+  fi
+
   detect_arch
 
   if [ -z "$DOWNLOAD_BASE" ]; then
@@ -830,6 +1057,9 @@ do_install() {
     "$(json_escape "$INTERNAL_IP")")"
   if [ -n "$TAGS_JSON" ]; then
     REG_PAYLOAD="${REG_PAYLOAD},\"tags\":${TAGS_JSON}"
+  fi
+  if [ "$RELAY_ENABLED" = "1" ]; then
+    REG_PAYLOAD="${REG_PAYLOAD},\"relay_listen_addr\":\"$(json_escape "$RELAY_LISTEN_ADDR")\""
   fi
   REG_PAYLOAD="${REG_PAYLOAD}}"
 
@@ -883,6 +1113,12 @@ do_install() {
       [ -n "$pub_key" ] || continue
       printf '    - "%s"\n' "$(yaml_escape "$pub_key")"
     done
+    if [ "$RELAY_ENABLED" = "1" ]; then
+      printf '\nrelay:\n'
+      printf '  enabled: true\n'
+      printf '  listen_addr: "%s"\n' "$(yaml_escape "$RELAY_LISTEN_ADDR")"
+      printf '  max_connections: %s\n' "$RELAY_MAX_CONNECTIONS"
+    fi
     if [ -n "$CA_FILE" ]; then
       printf '\ntls:\n'
       printf '  ca_file: "%s"\n' "$(yaml_escape "$CA_FILE")"
@@ -908,6 +1144,23 @@ do_install() {
     chmod 0700 "$CONFIG_DIR"
     chmod 0600 "$CONFIG_PATH"
     log "Wrote hardened configuration to ${CONFIG_PATH} (mode 0600)"
+  fi
+
+  if [ "$RELAY_ENABLED" = "1" ]; then
+    log "Validating generated configuration (including relay settings) with apis-agent --check-config..."
+    if [ "$DERIVED_USE_INSECURE_TRANSPORT" = "1" ]; then
+      if ! "$BIN_PATH" -config "$CONFIG_PATH" --allow-insecure-transport --check-config; then
+        err "apis-agent --check-config failed for ${CONFIG_PATH}; aborting before starting service."
+        err "NOTE: online node registration may have already succeeded on the central server (node_id=${NODE_ID}). Please inspect or revoke/delete this node record on the APIS server before re-installing with corrected parameters."
+        exit 1
+      fi
+    else
+      if ! "$BIN_PATH" -config "$CONFIG_PATH" --check-config; then
+        err "apis-agent --check-config failed for ${CONFIG_PATH}; aborting before starting service."
+        err "NOTE: online node registration may have already succeeded on the central server (node_id=${NODE_ID}). Please inspect or revoke/delete this node record on the APIS server before re-installing with corrected parameters."
+        exit 1
+      fi
+    fi
   fi
 
   if [ "$SKIP_SYSTEMD" = "1" ]; then
@@ -992,6 +1245,7 @@ EOF
 
 main() {
   parse_args "$@"
+  validate_relay_options
   case "$ACTION" in
     uninstall)
       do_uninstall

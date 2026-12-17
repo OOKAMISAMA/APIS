@@ -10,6 +10,9 @@
 export type InstallArchOption = "auto" | "amd64" | "arm64";
 export type AgentServerUrlSource = "saved" | "env" | "browser";
 
+export const DEFAULT_RELAY_MAX_CONNECTIONS = 32;
+export const MAX_RELAY_CONNECTIONS = 1024;
+
 export interface OnlineInstallOptions {
   serverUrl: string;
   token: string;
@@ -23,6 +26,9 @@ export interface OnlineInstallOptions {
   allowHttp?: boolean;
   skipSigVerify?: boolean;
   skipSystemd?: boolean;
+  relayEnabled?: boolean;
+  relayListenAddr?: string;
+  relayMaxConnections?: string | number;
 }
 
 export interface InstallValidationFieldErrors {
@@ -36,6 +42,23 @@ export interface InstallValidationFieldErrors {
   user?: string;
   signingPubkey?: string;
   allowHttp?: string;
+  relayListenAddr?: string;
+  relayMaxConnections?: string;
+}
+
+export interface OnlineInstallWarnings {
+  relayLoopback?: string;
+  relayPlaintextHttp?: string;
+  relayPrivilegedPortNonRoot?: string;
+}
+
+export interface ParsedRelayListenAddr {
+  normalized: string;
+  host: string;
+  canonicalIP: string;
+  port: number;
+  isIPv6: boolean;
+  isLoopback: boolean;
 }
 
 export type ValidationResult<T> =
@@ -54,17 +77,496 @@ const WHITESPACE_OR_CONTROL_RE = /[\s\x00-\x1f\x7f]/;
 const POSIX_USERNAME_RE = /^[a-z_][a-z0-9_-]*[$]?$/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const DIGITS_ONLY_RE = /^\d+$/;
+const STRICT_POSITIVE_INT_RE = /^[1-9]\d*$/;
+const IPV6_HEX_GROUP_RE = /^[0-9a-fA-F]{1,4}$/;
+const IPV6_ZONE_RE = /^[a-zA-Z0-9._-]+$/;
+
+function parseIPv4Octets(
+  host: string
+): [number, number, number, number] | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!DIGITS_ONLY_RE.test(part) || part.length > 3) return null;
+    if (part.length > 1 && part.startsWith("0")) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
 
 function isValidIPv4(host: string): boolean {
-  const parts = host.split(".");
-  if (parts.length !== 4) return false;
-  for (const part of parts) {
-    if (!DIGITS_ONLY_RE.test(part) || part.length > 3) return false;
-    if (part.length > 1 && part.startsWith("0")) return false;
-    const n = Number(part);
-    if (!Number.isInteger(n) || n < 0 || n > 255) return false;
+  return parseIPv4Octets(host) !== null;
+}
+
+function parseIPv6ToGroups(ip: string): number[] | null {
+  if (!ip || !ip.includes(":")) return null;
+  if (!/^[0-9a-fA-F:.]+$/.test(ip)) return null;
+
+  const doubleColonParts = ip.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSegment = (seg: string, allowTrailingIPv4: boolean): number[] | null => {
+    if (!seg) return [];
+    const tokens = seg.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (tok.includes(".")) {
+        if (!allowTrailingIPv4 || i !== tokens.length - 1) return null;
+        const octets = parseIPv4Octets(tok);
+        if (!octets) return null;
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!IPV6_HEX_GROUP_RE.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSegment(doubleColonParts[0], true);
+    if (!groups || groups.length !== 8) return null;
+    return groups;
   }
-  return true;
+
+  const left = parseSegment(doubleColonParts[0], false);
+  const right = parseSegment(doubleColonParts[1], true);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function canonicalIPv4Key(octets: [number, number, number, number]): string {
+  return `${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}`;
+}
+
+function canonicalIPv6Key(groups: number[]): string {
+  return groups.map((g) => g.toString(16).padStart(4, "0")).join(":");
+}
+
+function classifyIPv4ForRelay(
+  octets: [number, number, number, number]
+): ValidationResult<{ canonicalIP: string; isLoopback: boolean }> {
+  const [a, b, c, d] = octets;
+  if (a === 0 && b === 0 && c === 0 && d === 0) {
+    return {
+      ok: false,
+      error:
+        "安全红线拦截：严禁监听 0.0.0.0 / :: / * 等通配或未指定地址，必须绑定具体内网网卡 IP",
+    };
+  }
+  if ((a === 255 && b === 255 && c === 255 && d === 255) || (a >= 224 && a <= 239)) {
+    return {
+      ok: false,
+      error: "安全红线拦截：严禁绑定组播或广播地址作为中继监听地址",
+    };
+  }
+
+  const isLoopback = a === 127;
+  const isPrivate =
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168);
+  const isLinkLocal = a === 169 && b === 254;
+  const isCGNAT = a === 100 && b >= 64 && b <= 127;
+
+  if (!(isLoopback || isPrivate || isLinkLocal || isCGNAT)) {
+    return {
+      ok: false,
+      error:
+        "安全红线拦截：仅允许绑定私网 / CGNAT / 链路本地 / 环回 IP，严禁绑定公网 IP",
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      canonicalIP: canonicalIPv4Key(octets),
+      isLoopback,
+    },
+  };
+}
+
+/**
+ * Strictly parses and validates a Relay listen_addr literal aligned with
+ * `internal/agent/relay/config.go` and `internal/server/hub/relay_addr.go`
+ * (production ports strictly in [1, 65535]).
+ */
+export function parseRelayListenAddr(
+  raw: string
+): ValidationResult<ParsedRelayListenAddr> {
+  if (CONTROL_CHAR_RE.test(raw)) {
+    return {
+      ok: false,
+      error: "监听地址不可包含换行符、回车或 ASCII 控制字符",
+    };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: "开启 Relay 模式时必须填写内网监听地址（如 10.0.1.10:9443）",
+    };
+  }
+  if (WHITESPACE_OR_CONTROL_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: "监听地址不可包含空格、换行符或控制字符",
+    };
+  }
+  if (/[/?#@\\]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "监听地址不可包含路径、查询参数或认证符号",
+    };
+  }
+
+  let host = "";
+  let portStr = "";
+  let isBracketed = false;
+
+  if (trimmed.startsWith("[")) {
+    isBracketed = true;
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx <= 1 || trimmed[closeIdx + 1] !== ":") {
+      return {
+        ok: false,
+        error: "IPv6 监听地址格式应为 [具体内网IPv6]:端口（如 [fd00::1]:9443）",
+      };
+    }
+    host = trimmed.slice(1, closeIdx);
+    portStr = trimmed.slice(closeIdx + 2);
+    if (host.includes("[") || host.includes("]")) {
+      return {
+        ok: false,
+        error: "IPv6 监听地址格式无效",
+      };
+    }
+  } else {
+    const firstColon = trimmed.indexOf(":");
+    const lastColon = trimmed.lastIndexOf(":");
+    if (firstColon !== lastColon) {
+      return {
+        ok: false,
+        error: "IPv6 监听地址必须使用方括号包裹（如 [fd00::1]:9443）",
+      };
+    }
+    if (lastColon <= 0) {
+      return {
+        ok: false,
+        error: "监听地址必须为 内网IP:端口 格式（例如 10.0.1.10:9443）",
+      };
+    }
+    host = trimmed.slice(0, lastColon);
+    portStr = trimmed.slice(lastColon + 1);
+    if (host.includes("[") || host.includes("]")) {
+      return {
+        ok: false,
+        error: "监听地址格式无效，请检查方括号位置",
+      };
+    }
+  }
+
+  if (!STRICT_POSITIVE_INT_RE.test(portStr)) {
+    return {
+      ok: false,
+      error: "监听端口必须为 1 ~ 65535 之间的纯数字（不可含前导零或端口 0）",
+    };
+  }
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return {
+      ok: false,
+      error: "监听端口必须在 1 ~ 65535 范围内",
+    };
+  }
+
+  if (isBracketed) {
+    let ipPart = host;
+    let zone = "";
+    const pctIdx = host.indexOf("%");
+    if (pctIdx !== -1) {
+      if (host.indexOf("%", pctIdx + 1) !== -1) {
+        return { ok: false, error: "IPv6 区域标识（%zone）格式无效" };
+      }
+      ipPart = host.slice(0, pctIdx);
+      zone = host.slice(pctIdx + 1);
+      if (!zone || !IPV6_ZONE_RE.test(zone)) {
+        return { ok: false, error: "IPv6 区域标识（%zone）格式无效" };
+      }
+    }
+
+    const groups = parseIPv6ToGroups(ipPart);
+    if (!groups) {
+      return {
+        ok: false,
+        error: "方括号内须为合法 IPv6 字面量（禁止 IPv4、域名或非法格式）",
+      };
+    }
+
+    const isIPv4Mapped =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0xffff;
+
+    if (isIPv4Mapped) {
+      if (zone !== "") {
+        return {
+          ok: false,
+          error: "IPv6 网卡区域标识（%zone）仅允许用于链路本地单播地址（fe80::/10）",
+        };
+      }
+      const mappedOctets: [number, number, number, number] = [
+        (groups[6] >> 8) & 0xff,
+        groups[6] & 0xff,
+        (groups[7] >> 8) & 0xff,
+        groups[7] & 0xff,
+      ];
+      const v4Check = classifyIPv4ForRelay(mappedOctets);
+      if (!v4Check.ok) {
+        return v4Check;
+      }
+      return {
+        ok: true,
+        value: {
+          normalized: trimmed,
+          host,
+          canonicalIP: v4Check.value.canonicalIP,
+          port,
+          isIPv6: true,
+          isLoopback: v4Check.value.isLoopback,
+        },
+      };
+    }
+
+    const isLinkLocalUnicast = (groups[0] & 0xffc0) === 0xfe80;
+    if (zone !== "" && !isLinkLocalUnicast) {
+      return {
+        ok: false,
+        error: "IPv6 网卡区域标识（%zone）仅允许用于链路本地单播地址（fe80::/10）",
+      };
+    }
+    if (groups.every((g) => g === 0)) {
+      return {
+        ok: false,
+        error:
+          "安全红线拦截：严禁监听 0.0.0.0 / :: / * 等通配或未指定地址，必须绑定具体内网网卡 IP",
+      };
+    }
+    if ((groups[0] & 0xff00) === 0xff00) {
+      return {
+        ok: false,
+        error: "安全红线拦截：严禁绑定组播或广播地址作为中继监听地址",
+      };
+    }
+
+    const isLoopback =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1;
+    const isULA = (groups[0] & 0xfe00) === 0xfc00;
+
+    if (!(isLoopback || isULA || isLinkLocalUnicast)) {
+      return {
+        ok: false,
+        error:
+          "安全红线拦截：仅允许绑定内网 ULA / 链路本地 / 环回 IPv6，严禁绑定公网 IPv6",
+      };
+    }
+
+    return {
+      ok: true,
+      value: {
+        normalized: trimmed,
+        host,
+        canonicalIP: canonicalIPv6Key(groups),
+        port,
+        isIPv6: true,
+        isLoopback,
+      },
+    };
+  }
+
+  if (host === "*") {
+    return {
+      ok: false,
+      error:
+        "安全红线拦截：严禁监听 0.0.0.0 / :: / * 等通配或未指定地址，必须绑定具体内网网卡 IP",
+    };
+  }
+
+  const octets = parseIPv4Octets(host);
+  if (!octets) {
+    return {
+      ok: false,
+      error:
+        "监听地址主机须为合法内网 IP 字面量（禁止域名、通配符或含前导零的 IPv4 段）",
+    };
+  }
+
+  const v4Check = classifyIPv4ForRelay(octets);
+  if (!v4Check.ok) {
+    return v4Check;
+  }
+
+  return {
+    ok: true,
+    value: {
+      normalized: trimmed,
+      host,
+      canonicalIP: v4Check.value.canonicalIP,
+      port,
+      isIPv6: false,
+      isLoopback: v4Check.value.isLoopback,
+    },
+  };
+}
+
+/**
+ * Strictly enforces AGENTS.md Section 4 (Relay Mode Security Rule).
+ * Shared by Tab 1 (online install) and Tab 2 (offline/manual setup).
+ */
+export function validateRelayListenAddr(raw: string): string | null {
+  const res = parseRelayListenAddr(raw);
+  return res.ok ? null : res.error;
+}
+
+function canonicalizeTargetHostIP(host: string): string | null {
+  const cleaned =
+    host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  const pctIdx = cleaned.indexOf("%");
+  const ipOnly = pctIdx === -1 ? cleaned : cleaned.slice(0, pctIdx);
+
+  const octets = parseIPv4Octets(ipOnly);
+  if (octets) {
+    return canonicalIPv4Key(octets);
+  }
+  const groups = parseIPv6ToGroups(ipOnly);
+  if (!groups) return null;
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    return canonicalIPv4Key([
+      (groups[6] >> 8) & 0xff,
+      groups[6] & 0xff,
+      (groups[7] >> 8) & 0xff,
+      groups[7] & 0xff,
+    ]);
+  }
+  return canonicalIPv6Key(groups);
+}
+
+/**
+ * Checks whether a valid relay listen_addr loops back to server.addr (`host:port`).
+ */
+export function isRelaySelfLoop(
+  listenAddr: string,
+  serverAddr: string
+): boolean {
+  const parsed = parseRelayListenAddr(listenAddr);
+  if (!parsed.ok) return false;
+
+  const trimmedSrv = serverAddr.trim();
+  if (!trimmedSrv) return false;
+
+  let srvHost = "";
+  let srvPortStr = "";
+  if (trimmedSrv.startsWith("[")) {
+    const closeIdx = trimmedSrv.indexOf("]");
+    if (closeIdx <= 1 || trimmedSrv[closeIdx + 1] !== ":") return false;
+    srvHost = trimmedSrv.slice(0, closeIdx + 1);
+    srvPortStr = trimmedSrv.slice(closeIdx + 2);
+  } else {
+    const lastColon = trimmedSrv.lastIndexOf(":");
+    if (lastColon <= 0 || trimmedSrv.indexOf(":") !== lastColon) return false;
+    srvHost = trimmedSrv.slice(0, lastColon);
+    srvPortStr = trimmedSrv.slice(lastColon + 1);
+  }
+
+  if (!STRICT_POSITIVE_INT_RE.test(srvPortStr)) return false;
+  const srvPort = Number(srvPortStr);
+  if (srvPort !== parsed.value.port) return false;
+
+  const srvCanonicalIP = canonicalizeTargetHostIP(srvHost);
+  if (srvCanonicalIP !== null) {
+    return srvCanonicalIP === parsed.value.canonicalIP;
+  }
+
+  if (parsed.value.isLoopback) {
+    const lowerHost = srvHost.toLowerCase().replace(/\.+$/, "");
+    if (lowerHost === "localhost" || lowerHost.endsWith(".localhost")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates optional relay max_connections (1..1024; empty returns null -> default 32).
+ */
+export function validateRelayMaxConnections(
+  raw?: string | number
+): ValidationResult<number | null> {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw === "number") {
+    if (
+      !Number.isInteger(raw) ||
+      raw < 1 ||
+      raw > MAX_RELAY_CONNECTIONS
+    ) {
+      return {
+        ok: false,
+        error: `中继最大连接数须为 1 ~ ${MAX_RELAY_CONNECTIONS} 之间的整数`,
+      };
+    }
+    return { ok: true, value: raw };
+  }
+
+  if (CONTROL_CHAR_RE.test(raw)) {
+    return {
+      ok: false,
+      error: "中继最大连接数不能包含换行符或控制字符",
+    };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (!STRICT_POSITIVE_INT_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: `中继最大连接数须为 1 ~ ${MAX_RELAY_CONNECTIONS} 之间的正整数（不可含前导零或非数字字符）`,
+    };
+  }
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_RELAY_CONNECTIONS) {
+    return {
+      ok: false,
+      error: `中继最大连接数须为 1 ~ ${MAX_RELAY_CONNECTIONS} 之间的整数`,
+    };
+  }
+  return { ok: true, value: n };
 }
 
 function isValidDnsOrIPv4Host(host: string): boolean {
@@ -457,6 +959,7 @@ export function countActiveAdvancedInstallOptions(
     | "allowHttp"
     | "skipSigVerify"
     | "skipSystemd"
+    | "relayEnabled"
   >
 ): number {
   let count = 0;
@@ -464,6 +967,7 @@ export function countActiveAdvancedInstallOptions(
   if (options.caFile?.trim()) count += 1;
   if (options.user?.trim()) count += 1;
   if (!options.skipSigVerify && options.signingPubkey?.trim()) count += 1;
+  if (options.relayEnabled) count += 1;
   if (options.allowHttp) count += 1;
   if (options.skipSigVerify) count += 1;
   if (options.skipSystemd) count += 1;
@@ -486,19 +990,30 @@ export interface ValidatedOnlineInstallPlan {
   skipSigVerify: boolean;
   skipSystemd: boolean;
   requiresAllowHttp: boolean;
+  relayEnabled: boolean;
+  relayListenAddr: string;
+  relayMaxConnections: number | null;
+  warnings: OnlineInstallWarnings;
 }
 
 export function validateOnlineInstallOptions(
   options: OnlineInstallOptions,
   opts?: { requireToken?: boolean }
 ):
-  | { ok: true; plan: ValidatedOnlineInstallPlan }
-  | { ok: false; error: string; fieldErrors: InstallValidationFieldErrors } {
+  | { ok: true; plan: ValidatedOnlineInstallPlan; warnings: OnlineInstallWarnings }
+  | {
+      ok: false;
+      error: string;
+      fieldErrors: InstallValidationFieldErrors;
+      warnings: OnlineInstallWarnings;
+    } {
   const fieldErrors: InstallValidationFieldErrors = {};
+  const warnings: OnlineInstallWarnings = {};
 
   const serverCheck = validateAgentServerUrl(options.serverUrl);
   let serverUrl = "";
   let serverScheme: "http" | "https" = "https";
+  let derivedServerAddr = "";
   if (!serverCheck.ok || !serverCheck.value) {
     fieldErrors.serverUrl = serverCheck.ok
       ? "请输入有效的 Agent 接入地址"
@@ -506,6 +1021,9 @@ export function validateOnlineInstallOptions(
   } else {
     serverUrl = serverCheck.value.normalized;
     serverScheme = serverCheck.value.scheme;
+    const effPort =
+      serverCheck.value.port || (serverScheme === "https" ? "443" : "80");
+    derivedServerAddr = `${serverCheck.value.host}:${effPort}`;
   }
 
   const token = options.token.trim();
@@ -588,13 +1106,55 @@ export function validateOnlineInstallOptions(
       "接入地址或下载基址使用了明文 http://，须显式开启 --allow-http（仅限隔离内网/开发环境）";
   }
 
+  const relayEnabled = Boolean(options.relayEnabled);
+  let relayListenAddr = "";
+  let relayMaxConnections: number | null = null;
+  if (relayEnabled) {
+    const relayCheck = parseRelayListenAddr(options.relayListenAddr ?? "");
+    if (!relayCheck.ok) {
+      fieldErrors.relayListenAddr = relayCheck.error;
+    } else {
+      relayListenAddr = relayCheck.value.normalized;
+      if (
+        derivedServerAddr &&
+        isRelaySelfLoop(relayListenAddr, derivedServerAddr)
+      ) {
+        fieldErrors.relayListenAddr =
+          "监听地址不可与中心端接入地址（server.addr）相同，避免形成转发自环";
+      } else {
+        if (relayCheck.value.isLoopback) {
+          warnings.relayLoopback =
+            "当前监听环回地址，仅本机可达；其他内网主机无法直连此中继（除非配合本地隧道）。";
+        }
+        if (user && relayCheck.value.port < 1024) {
+          warnings.relayPrivilegedPortNonRoot = `已指定非 root 运行用户（--user ${user}），在 NoNewPrivileges=true 加固下绑定 < 1024 特权端口（${relayCheck.value.port}）可能启动失败，建议改用 9443 等高位端口。`;
+        }
+      }
+    }
+
+    const maxConnsCheck = validateRelayMaxConnections(
+      options.relayMaxConnections
+    );
+    if (!maxConnsCheck.ok) {
+      fieldErrors.relayMaxConnections = maxConnsCheck.error;
+    } else {
+      relayMaxConnections = maxConnsCheck.value;
+    }
+
+    if (serverScheme === "http" || allowHttp) {
+      warnings.relayPlaintextHttp =
+        "当前接入地址或选项启用了明文 http://（--allow-http），经由该中继转发的命令与执行回显将无端到端 TLS 加密，仅限完全可信隔离环境。";
+    }
+  }
+
   const firstError = Object.values(fieldErrors).find(Boolean);
   if (firstError) {
-    return { ok: false, error: firstError, fieldErrors };
+    return { ok: false, error: firstError, fieldErrors, warnings };
   }
 
   return {
     ok: true,
+    warnings,
     plan: {
       serverUrl,
       serverScheme,
@@ -611,6 +1171,10 @@ export function validateOnlineInstallOptions(
       skipSigVerify,
       skipSystemd,
       requiresAllowHttp,
+      relayEnabled,
+      relayListenAddr,
+      relayMaxConnections,
+      warnings,
     },
   };
 }
@@ -674,6 +1238,22 @@ export function buildOnlineInstallCommand(
   }
   if (plan.skipSystemd) {
     scriptArgs.push("--skip-systemd");
+  }
+  if (plan.relayEnabled) {
+    scriptArgs.push(
+      "--enable-relay",
+      "--relay-listen",
+      posixShellQuote(plan.relayListenAddr)
+    );
+    if (
+      plan.relayMaxConnections !== null &&
+      plan.relayMaxConnections !== DEFAULT_RELAY_MAX_CONNECTIONS
+    ) {
+      scriptArgs.push(
+        "--relay-max-connections",
+        posixShellQuote(String(plan.relayMaxConnections))
+      );
+    }
   }
 
   return {
@@ -819,6 +1399,22 @@ export function buildManualUpgradeCommand(
   }
   if (plan.skipSystemd) {
     scriptArgs.push("--skip-systemd");
+  }
+  if (plan.relayEnabled) {
+    scriptArgs.push(
+      "--enable-relay",
+      "--relay-listen",
+      posixShellQuote(plan.relayListenAddr)
+    );
+    if (
+      plan.relayMaxConnections !== null &&
+      plan.relayMaxConnections !== DEFAULT_RELAY_MAX_CONNECTIONS
+    ) {
+      scriptArgs.push(
+        "--relay-max-connections",
+        posixShellQuote(String(plan.relayMaxConnections))
+      );
+    }
   }
 
   return {

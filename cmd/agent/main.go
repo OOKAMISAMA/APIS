@@ -149,6 +149,7 @@ func checkAgentConfig(logger *slog.Logger, opts agentRunOptions) error {
 		return err
 	}
 
+	effectiveRelayListenAddr := ""
 	if cfg.Relay.Enabled {
 		if _, rerr := relay.New(relay.Config{
 			Enabled:        true,
@@ -159,6 +160,7 @@ func checkAgentConfig(logger *slog.Logger, opts agentRunOptions) error {
 		}); rerr != nil {
 			return fmt.Errorf("validate relay config: %w", rerr)
 		}
+		effectiveRelayListenAddr = strings.TrimSpace(cfg.Relay.ListenAddr)
 	}
 
 	if _, err := client.New(client.Config{
@@ -169,9 +171,10 @@ func checkAgentConfig(logger *slog.Logger, opts agentRunOptions) error {
 		AgentVersion:           currentAgentBuildInfo().Version,
 		GitCommit:              currentAgentBuildInfo().GitCommit,
 		OS:                     runtime.GOOS,
+		OSInfo:                 detectOSInfo(),
 		Arch:                   runtime.GOARCH,
 		ViaRelayNodeID:         cfg.RelayVia.NodeID,
-		RelayListenAddr:        cfg.Relay.ListenAddr,
+		RelayListenAddr:        effectiveRelayListenAddr,
 		ProxyURL:               cfg.ProxyURL,
 		RelayViaAddr:           cfg.RelayVia.Addr,
 		TLSConfig:              tlsCfg,
@@ -258,6 +261,7 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 	}
 
 	var activeRelay *relay.Relay
+	effectiveRelayListenAddr := ""
 	if cfg.Relay.Enabled {
 		r, rerr := relay.New(relay.Config{
 			Enabled:        true,
@@ -273,8 +277,9 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 			return rollbackOnInitErr(fmt.Errorf("start relay: %w", serr))
 		}
 		activeRelay = r
+		effectiveRelayListenAddr = resolveEffectiveRelayListenAddr(true, r.Addr(), cfg.Relay.ListenAddr)
 		logger.Info("directional L4 TLS relay started",
-			"listen_addr", r.Addr().String(),
+			"listen_addr", effectiveRelayListenAddr,
 			"target_server_addr", r.TargetAddr(),
 		)
 		defer func() {
@@ -301,7 +306,7 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 
 	internalIP := cfg.Agent.InternalIP
 	if internalIP == "" {
-		internalIP = detectInternalIP(cfg.Relay.ListenAddr)
+		internalIP = detectInternalIP(effectiveRelayListenAddr)
 	}
 
 	var (
@@ -322,7 +327,7 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 		Arch:                   runtime.GOARCH,
 		InternalIP:             internalIP,
 		ViaRelayNodeID:         cfg.RelayVia.NodeID,
-		RelayListenAddr:        cfg.Relay.ListenAddr,
+		RelayListenAddr:        effectiveRelayListenAddr,
 		Capabilities:           []string{protocol.CapSelfUpdateV1},
 		SelfUpdate:             &probe.Capability,
 		ProxyURL:               cfg.ProxyURL,
@@ -637,6 +642,18 @@ func verifySPKIPins(cs tls.ConnectionState, pins [][sha256.Size]byte) error {
 		leafFP = "sha256/" + base64.StdEncoding.EncodeToString(sum[:])
 	}
 	return fmt.Errorf("%w: observed leaf=%s", errSPKIPinMismatch, leafFP)
+}
+
+func resolveEffectiveRelayListenAddr(enabled bool, bound net.Addr, configured string) string {
+	if !enabled {
+		return ""
+	}
+	if bound != nil {
+		if addr := strings.TrimSpace(bound.String()); addr != "" {
+			return addr
+		}
+	}
+	return strings.TrimSpace(configured)
 }
 
 func detectInternalIP(relayListenAddr string) string {

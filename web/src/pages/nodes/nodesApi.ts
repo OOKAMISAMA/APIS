@@ -323,61 +323,7 @@ export function validateProxyUrl(raw: string): string | null {
   return null;
 }
 
-/**
- * Strictly enforces AGENTS.md Section 4 (Relay Mode Security Rule):
- * Relay listen_addr must specify a concrete internal interface IP/host + port,
- * never 0.0.0.0, ::, *, or missing port.
- */
-export function validateRelayListenAddr(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return "开启 Relay 模式时必须填写内网监听地址（如 10.0.1.10:9443）";
-  }
-
-  let host = "";
-  let portStr = "";
-
-  if (trimmed.startsWith("[")) {
-    const closeIdx = trimmed.indexOf("]");
-    if (closeIdx === -1 || trimmed[closeIdx + 1] !== ":") {
-      return "IPv6 监听地址格式应为 [具体内网IPv6]:端口";
-    }
-    host = trimmed.slice(1, closeIdx).trim();
-    portStr = trimmed.slice(closeIdx + 2).trim();
-  } else {
-    const lastColon = trimmed.lastIndexOf(":");
-    if (lastColon <= 0 || trimmed.indexOf(":") !== lastColon) {
-      return "监听地址必须为 内网IP:端口 格式（例如 10.0.1.10:9443）";
-    }
-    host = trimmed.slice(0, lastColon).trim();
-    portStr = trimmed.slice(lastColon + 1).trim();
-  }
-
-  if (!host) {
-    return "监听地址缺少具体绑定的内网 IP";
-  }
-
-  const normalizedHost = host.toLowerCase();
-  if (
-    normalizedHost === "0.0.0.0" ||
-    normalizedHost === "::" ||
-    normalizedHost === "*" ||
-    normalizedHost === "::0" ||
-    normalizedHost === "0:0:0:0:0:0:0:0"
-  ) {
-    return "安全红线拦截：严禁监听 0.0.0.0 / :: / * 等通配地址，必须绑定具体内网网卡 IP";
-  }
-
-  if (!/^\d+$/.test(portStr)) {
-    return "监听端口必须为 1-65535 之间的数字";
-  }
-  const port = Number(portStr);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return "监听端口必须在 1-65535 范围内";
-  }
-
-  return null;
-}
+export { validateRelayListenAddr } from "./installCommand";
 
 export function deriveDefaultServerEndpoints(): {
   serverUrl: string;

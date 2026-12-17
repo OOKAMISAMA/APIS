@@ -284,6 +284,7 @@ curl -fsSL "https://apis.yourdomain.com/install.sh" | sudo sh -s -- \
 - `--name <node_name>`：自定义节点名称（默认取主机 `hostname`）
 - `--download-base <url>`：覆盖二进制与 `SHA256SUMS` 下载基址
 - `--ca-file /path/to/ca.pem`：自签名 CA 环境下指定信任证书（同步写入 `config.yaml`）
+- `--enable-relay --relay-listen <IP:PORT> [--relay-max-connections <1-1024>]`：在联网节点上开启定向 L4 TCP/TLS 盲转发中继模式（`--relay-listen` 必须绑定具体内网网卡 IP 与 `1-65535` 端口，严禁 `0.0.0.0`、`::` 或公网 IP；最大连接数默认 `32`；与 `--upgrade-only` / `--uninstall` 互斥；L4 中继不含源 IP 鉴权，建议在宿主机防火墙/安全组仅放行下游内网 IP）
 - `--uninstall`：停止并移除 `apis-agent.service`、`/usr/local/bin/apis-agent` 与 `/etc/apis-agent`
 
 ### 5.2 离线 / 中继 / 代理节点部署

@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -530,4 +531,182 @@ func TestDeprecatedAgentVersionConfig_LogsWarnAndReportsCompiledVersion(t *testi
 	if decoded.Version != "1.9.0-test" || decoded.Channel != buildinfo.ChannelPrerelease {
 		t.Fatalf("unexpected version json payload: %+v", decoded)
 	}
+}
+
+func TestResolveEffectiveRelayListenAddr_IPv6AndZoneFormatting(t *testing.T) {
+	if got := resolveEffectiveRelayListenAddr(false, &net.TCPAddr{IP: net.ParseIP("10.0.0.5"), Port: 9443}, "10.0.0.5:9443"); got != "" {
+		t.Fatalf("disabled relay must report empty addr, got %q", got)
+	}
+
+	cases := []struct {
+		name  string
+		bound net.Addr
+		cfg   string
+		want  string
+	}{
+		{
+			name:  "IPv4 bound addr",
+			bound: &net.TCPAddr{IP: net.ParseIP("10.0.1.10"), Port: 9443},
+			cfg:   "10.0.1.10:0",
+			want:  "10.0.1.10:9443",
+		},
+		{
+			name:  "IPv6 loopback bound addr",
+			bound: &net.TCPAddr{IP: net.ParseIP("::1"), Port: 9443},
+			cfg:   "[::1]:0",
+			want:  "[::1]:9443",
+		},
+		{
+			name:  "IPv6 ULA bound addr",
+			bound: &net.TCPAddr{IP: net.ParseIP("fd00::10"), Port: 9443},
+			cfg:   "[fd00::10]:9443",
+			want:  "[fd00::10]:9443",
+		},
+		{
+			name:  "IPv6 link-local with zone bound addr",
+			bound: &net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 9443, Zone: "eth0"},
+			cfg:   "[fe80::1%eth0]:9443",
+			want:  "[fe80::1%eth0]:9443",
+		},
+		{
+			name:  "fallback to configured when bound nil",
+			bound: nil,
+			cfg:   " [fe80::1%en0]:9443 ",
+			want:  "[fe80::1%en0]:9443",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveEffectiveRelayListenAddr(true, tc.bound, tc.cfg)
+			if got != tc.want {
+				t.Fatalf("resolveEffectiveRelayListenAddr = %q, want %q", got, tc.want)
+			}
+			host, portStr, err := net.SplitHostPort(got)
+			if err != nil {
+				t.Fatalf("SplitHostPort(%q) failed: %v", got, err)
+			}
+			if host == "" || portStr == "" || portStr == "0" {
+				t.Fatalf("unexpected host=%q port=%q from %q", host, portStr, got)
+			}
+		})
+	}
+}
+
+func TestRunWithContext_RelayListenAddrReporting(t *testing.T) {
+	runCaptureHello := func(t *testing.T, relayYAML string) protocol.AgentMeta {
+		t.Helper()
+		ca := generateTestCA(t, "APIS-Relay-Meta-CA")
+		leaf := generateTestServerLeaf(t, "127.0.0.1", nil, []net.IP{net.ParseIP("127.0.0.1")}, ca)
+		caPath := writeTempPEM(t, "relay-meta-ca.crt", ca.pemData)
+
+		var (
+			mu            sync.Mutex
+			reportedMeta  protocol.AgentMeta
+			receivedHello atomic.Bool
+		)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		wssSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			env, err := protocol.UnmarshalEnvelope(data)
+			if err != nil || env.Type != protocol.TypeAuthHello {
+				return
+			}
+			var hello protocol.AuthHelloPayload
+			if err := env.DecodePayload(&hello); err != nil {
+				return
+			}
+			mu.Lock()
+			reportedMeta = hello.AgentMeta
+			mu.Unlock()
+			receivedHello.Store(true)
+			cancel()
+		}))
+		wssSrv.TLS = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{{Certificate: [][]byte{leaf.der}, PrivateKey: leaf.key}},
+		}
+		wssSrv.StartTLS()
+		defer wssSrv.Close()
+
+		wssURL := "wss" + strings.TrimPrefix(wssSrv.URL, "https") + "/api/v1/agent/ws"
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		content := "server:\n" +
+			"  addr: \"" + wssSrv.Listener.Addr().String() + "\"\n" +
+			"  url: \"" + wssURL + "\"\n" +
+			"auth:\n" +
+			"  node_id: \"node_relay_report\"\n" +
+			"  node_secret: \"sec_relay_report\"\n" +
+			"  server_public_key:\n" +
+			"    - \"" + testEd25519PubKeyB64(t) + "\"\n" +
+			"tls:\n" +
+			"  ca_file: \"" + filepath.ToSlash(caPath) + "\"\n" +
+			relayYAML
+		if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		if err := runWithContext(ctx, logger, agentRunOptions{
+			ConfigPath:         cfgPath,
+			ConfigFlagExplicit: true,
+		}); err != nil {
+			t.Fatalf("runWithContext failed: %v", err)
+		}
+		if !receivedHello.Load() {
+			t.Fatal("expected agent to send AUTH_HELLO")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return reportedMeta
+	}
+
+	t.Run("disabled relay ignores residual listen_addr", func(t *testing.T) {
+		meta := runCaptureHello(t, "relay:\n  enabled: false\n  listen_addr: \"10.0.0.99:9443\"\n")
+		if meta.RelayListenAddr != "" {
+			t.Fatalf("reported RelayListenAddr = %q when relay.enabled=false, want empty", meta.RelayListenAddr)
+		}
+		if meta.InternalIP == "10.0.0.99" {
+			t.Fatalf("disabled relay.listen_addr polluted InternalIP (%q)", meta.InternalIP)
+		}
+	})
+
+	t.Run("enabled relay on IPv4 ephemeral port reports actual bound address", func(t *testing.T) {
+		meta := runCaptureHello(t, "relay:\n  enabled: true\n  listen_addr: \"127.0.0.1:0\"\n")
+		host, portStr, err := net.SplitHostPort(meta.RelayListenAddr)
+		if err != nil {
+			t.Fatalf("invalid reported RelayListenAddr %q: %v", meta.RelayListenAddr, err)
+		}
+		if host != "127.0.0.1" || portStr == "0" || portStr == "" {
+			t.Fatalf("reported RelayListenAddr = %q, want 127.0.0.1:<non-zero-port>", meta.RelayListenAddr)
+		}
+	})
+
+	t.Run("enabled relay on IPv6 loopback reports bracketed bound address", func(t *testing.T) {
+		probe, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback unavailable in test host: %v", err)
+		}
+		_ = probe.Close()
+
+		meta := runCaptureHello(t, "relay:\n  enabled: true\n  listen_addr: \"[::1]:0\"\n")
+		if !strings.HasPrefix(meta.RelayListenAddr, "[::1]:") {
+			t.Fatalf("reported IPv6 RelayListenAddr = %q, want [::1]:<port>", meta.RelayListenAddr)
+		}
+		host, portStr, err := net.SplitHostPort(meta.RelayListenAddr)
+		if err != nil || host != "::1" || portStr == "0" || portStr == "" {
+			t.Fatalf("unexpected IPv6 host/port in %q (err=%v)", meta.RelayListenAddr, err)
+		}
+	})
 }
