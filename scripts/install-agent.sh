@@ -8,6 +8,7 @@ set -eu
 BIN_PATH="/usr/local/bin/apis-agent"
 CONFIG_DIR="/etc/apis-agent"
 CONFIG_PATH="${CONFIG_DIR}/config.yaml"
+WORK_DIR="/var/lib/apis-agent"
 SERVICE_NAME="apis-agent"
 SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 
@@ -27,6 +28,7 @@ CA_FILE=""
 RUN_USER=""
 RUN_GROUP=""
 SIGNING_PUBKEY=""
+SIGNING_PUBKEY_FILE=""
 ALLOW_HTTP="0"
 SKIP_SIG_VERIFY="0"
 SKIP_SYSTEMD="0"
@@ -38,6 +40,7 @@ RELAY_LISTEN_PORT=""
 DERIVED_USE_INSECURE_TRANSPORT="0"
 TMP_DIR=""
 STAGE_BIN=""
+CFG_TMP=""
 
 log() {
   printf '[apis-install] %s\n' "$*"
@@ -57,6 +60,9 @@ die() {
 }
 
 cleanup() {
+  if [ -n "${CFG_TMP:-}" ] && [ -e "$CFG_TMP" ]; then
+    rm -f "$CFG_TMP"
+  fi
   if [ -n "${STAGE_BIN:-}" ] && [ -e "$STAGE_BIN" ]; then
     rm -f "$STAGE_BIN"
   fi
@@ -83,7 +89,8 @@ Options:
   --download-base <URL>       Override Agent binary, SHA256SUMS & SHA256SUMS.sig download base URL (https:// required by default)
   --ca-file <PATH>            Optional custom CA certificate PEM path for TLS verification
   --user <USER>               Run apis-agent systemd unit as an existing non-root user with hardened defaults
-  --signing-pubkey <KEY|FILE> Override Ed25519 release signing public key (44-char Base64 or SPKI PEM file)
+  --signing-pubkey <BASE64>       Override Ed25519 release signing public key (44-char standard Base64 literal)
+  --signing-pubkey-file <PATH>    Override Ed25519 release signing public key from an absolute, root-owned SPKI PEM file
   --allow-http                Allow insecure http:// for --server / --download-base (INSECURE: LAN/dev only)
   --skip-sig-verify           Skip SHA256SUMS.sig Ed25519 signature verification (INSECURE: unsigned local/dev builds only)
   --skip-systemd              Write binary and config without registering/starting systemd unit
@@ -197,6 +204,15 @@ parse_args() {
         ;;
       --signing-pubkey=*)
         SIGNING_PUBKEY="${1#*=}"
+        shift
+        ;;
+      --signing-pubkey-file)
+        [ "$#" -ge 2 ] || die "--signing-pubkey-file requires a value"
+        SIGNING_PUBKEY_FILE="$2"
+        shift 2
+        ;;
+      --signing-pubkey-file=*)
+        SIGNING_PUBKEY_FILE="${1#*=}"
         shift
         ;;
       --allow-http)
@@ -555,21 +571,47 @@ curl_fetch() {
   fi
 }
 
+validate_signing_pubkey_file() {
+  file_path="$1"
+  case "$file_path" in
+    /*) ;;
+    *)
+      die "--signing-pubkey-file must be an absolute path: ${file_path}"
+      ;;
+  esac
+  if [ -L "$file_path" ]; then
+    die "refusing symlink for signing public key file: ${file_path}"
+  fi
+  [ -f "$file_path" ] && [ -r "$file_path" ] || die "signing public key file is not a readable regular file: ${file_path}"
+
+  if [ "$(id -u)" -eq 0 ]; then
+    file_uid="$(stat -c '%u' "$file_path" 2>/dev/null || stat -f '%u' "$file_path" 2>/dev/null || true)"
+    if [ "$file_uid" != "0" ]; then
+      die "signing public key file must be owned by root (uid 0): ${file_path}"
+    fi
+  fi
+}
+
 prepare_signing_pubkey_pem() {
   out_pem="$1"
+
+  if [ -n "$SIGNING_PUBKEY" ] && [ -n "$SIGNING_PUBKEY_FILE" ]; then
+    die "--signing-pubkey and --signing-pubkey-file cannot be used together"
+  fi
+
+  if [ -n "$SIGNING_PUBKEY_FILE" ]; then
+    validate_signing_pubkey_file "$SIGNING_PUBKEY_FILE"
+    cp "$SIGNING_PUBKEY_FILE" "$out_pem"
+    return 0
+  fi
+
   key_input="$SIGNING_PUBKEY"
   if [ -z "$key_input" ]; then
     key_input="$RELEASE_SIGNING_PUBLIC_KEY"
   fi
 
   if [ -z "$key_input" ] || [ "$key_input" = "$RELEASE_SIGNING_PUBLIC_KEY_PLACEHOLDER" ]; then
-    die "release signing public key is not configured (placeholder still set); pass --signing-pubkey <BASE64_OR_PEM_FILE>, or use --skip-sig-verify ONLY for unsigned local/dev builds"
-  fi
-
-  if [ -f "$key_input" ]; then
-    [ -r "$key_input" ] || die "--signing-pubkey file is not readable: ${key_input}"
-    cp "$key_input" "$out_pem"
-    return 0
+    die "release signing public key is not configured (placeholder still set); pass --signing-pubkey <BASE64> or --signing-pubkey-file <ABS_PEM_PATH>, or use --skip-sig-verify ONLY for unsigned local/dev builds"
   fi
 
   case "$key_input" in
@@ -579,14 +621,30 @@ prepare_signing_pubkey_pem() {
       ;;
   esac
 
+  # SEC-08: Always parse strict 44-char Base64 literals FIRST before any
+  # filesystem path check so a file in cwd named after the public key can
+  # never shadow the pinned Ed25519 trust root.
   cleaned_b64="$(printf '%s' "$key_input" | tr -d ' \t\r\n')"
-  if ! printf '%s' "$cleaned_b64" | grep -Eq '^[A-Za-z0-9+/]{43}=$'; then
-    die "invalid Ed25519 signing public key (expected 44-char standard Base64 or readable SPKI PEM file)"
+  if printf '%s' "$cleaned_b64" | grep -Eq '^[A-Za-z0-9+/]{43}=$'; then
+    # RFC 8410 SPKI DER prefix for Ed25519 (OID 1.3.101.112):
+    # hex 302a300506032b6570032100 = 12 bytes = 96 bits = exact 16 Base64 chars "MCowBQYDK2VwAyEA".
+    printf '%s\n' '-----BEGIN PUBLIC KEY-----' "MCowBQYDK2VwAyEA${cleaned_b64}" '-----END PUBLIC KEY-----' > "$out_pem"
+    return 0
   fi
 
-  # RFC 8410 SPKI DER prefix for Ed25519 (OID 1.3.101.112):
-  # hex 302a300506032b6570032100 = 12 bytes = 96 bits = exact 16 Base64 chars "MCowBQYDK2VwAyEA".
-  printf '%s\n' '-----BEGIN PUBLIC KEY-----' "MCowBQYDK2VwAyEA${cleaned_b64}" '-----END PUBLIC KEY-----' > "$out_pem"
+  # Legacy compatibility only for explicit --signing-pubkey with an absolute
+  # path; built-in keys and relative paths are NEVER read from the filesystem.
+  if [ -n "$SIGNING_PUBKEY" ]; then
+    case "$key_input" in
+      /*)
+        validate_signing_pubkey_file "$key_input"
+        cp "$key_input" "$out_pem"
+        return 0
+        ;;
+    esac
+  fi
+
+  die "invalid Ed25519 signing public key (expected 44-char standard Base64 literal, or pass --signing-pubkey-file <ABS_PEM_PATH>)"
 }
 
 verify_sha256sums_signature() {
@@ -844,9 +902,13 @@ do_uninstall() {
     log "Removed ${CONFIG_PATH}"
   fi
 
-  if [ -d "$CONFIG_DIR" ]; then
+  if [ ! -L "$CONFIG_DIR" ] && [ -d "$CONFIG_DIR" ]; then
     rmdir "$CONFIG_DIR" >/dev/null 2>&1 || rm -rf "$CONFIG_DIR"
     log "Removed ${CONFIG_DIR}"
+  fi
+
+  if [ ! -L "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+    rmdir "$WORK_DIR" >/dev/null 2>&1 || true
   fi
 
   log "APIS Agent has been completely uninstalled."
@@ -1094,12 +1156,28 @@ do_install() {
   fi
   [ -n "$SERVER_PUB_KEYS" ] || die "registration response missing server_public_key(s)"
 
-  # Harden permissions strictly before writing credentials.
+  # SEC-09: Harden CONFIG_DIR strictly BEFORE touching CONFIG_PATH.
+  # Reject symlinks and immediately lock directory ownership to root:root 0700
+  # so a non-root user from any prior installation can never swap config.yaml
+  # for a symlink while root writes/chmods/chowns it.
   umask 077
+  if [ -L "$CONFIG_DIR" ]; then
+    die "refusing symlink config directory: ${CONFIG_DIR}"
+  fi
   mkdir -p "$CONFIG_DIR"
+  if [ -L "$CONFIG_DIR" ] || [ ! -d "$CONFIG_DIR" ]; then
+    die "config directory is not a safe directory: ${CONFIG_DIR}"
+  fi
+  chown -h 0:0 "$CONFIG_DIR"
   chmod 0700 "$CONFIG_DIR"
 
-  CFG_TMP="$(mktemp "${TMP_DIR}/config.yaml.XXXXXX")"
+  if [ -L "$CONFIG_PATH" ]; then
+    rm -f "$CONFIG_PATH"
+  fi
+
+  # Stage inside the root-locked CONFIG_DIR so final mv is an atomic same-FS
+  # rename(2) that never follows a destination symlink.
+  CFG_TMP="$(mktemp "${CONFIG_DIR}/.config.yaml.tmp.XXXXXX")"
   chmod 0600 "$CFG_TMP"
   {
     printf 'server:\n'
@@ -1124,26 +1202,52 @@ do_install() {
       printf '  ca_file: "%s"\n' "$(yaml_escape "$CA_FILE")"
     fi
   } > "$CFG_TMP"
-  rm -f "$CONFIG_PATH"
-  install -m 0600 "$CFG_TMP" "$CONFIG_PATH"
-  rm -f "$CFG_TMP"
-  chmod 0600 "$CONFIG_PATH"
+
+  if [ -L "$CFG_TMP" ] || [ ! -f "$CFG_TMP" ]; then
+    die "temporary config file failed safety check: ${CFG_TMP}"
+  fi
 
   if [ -n "$RUN_USER" ]; then
-    chown "${RUN_USER}:${RUN_GROUP}" "$CONFIG_DIR" "$CONFIG_PATH"
-    chmod 0700 "$CONFIG_DIR"
-    chmod 0600 "$CONFIG_PATH"
-    log "Wrote hardened configuration to ${CONFIG_PATH} (owner ${RUN_USER}:${RUN_GROUP}, mode 0600)"
+    # Keep CONFIG_DIR and CONFIG_PATH owned by root:<run-group> (0750 / 0640)
+    # so the managed service user can read config.yaml but cannot unlink,
+    # rename, or plant symlinks inside /etc/apis-agent.
+    chown -h "0:${RUN_GROUP}" "$CFG_TMP"
+    chmod 0640 "$CFG_TMP"
+    mv -f "$CFG_TMP" "$CONFIG_PATH"
+    CFG_TMP=""
+    chown -h "0:${RUN_GROUP}" "$CONFIG_DIR"
+    chmod 0750 "$CONFIG_DIR"
+    log "Wrote hardened configuration to ${CONFIG_PATH} (owner root:${RUN_GROUP}, dir 0750, file 0640)"
     if [ -n "$CA_FILE" ] && command -v su >/dev/null 2>&1; then
       if ! su -s /bin/sh "$RUN_USER" -c 'test -r "$1"' _ "$CA_FILE" 2>/dev/null; then
         warn "user '${RUN_USER}' cannot read --ca-file (${CA_FILE}); ensure it is readable before starting ${SERVICE_NAME}"
       fi
     fi
   else
-    chown 0:0 "$CONFIG_DIR" "$CONFIG_PATH"
+    chown -h 0:0 "$CFG_TMP"
+    chmod 0600 "$CFG_TMP"
+    mv -f "$CFG_TMP" "$CONFIG_PATH"
+    CFG_TMP=""
+    chown -h 0:0 "$CONFIG_DIR"
     chmod 0700 "$CONFIG_DIR"
-    chmod 0600 "$CONFIG_PATH"
-    log "Wrote hardened configuration to ${CONFIG_PATH} (mode 0600)"
+    log "Wrote hardened configuration to ${CONFIG_PATH} (owner root:root, mode 0600)"
+  fi
+
+  # SEC-01: Prepare a dedicated non-'/' WorkingDirectory for the systemd service
+  # so relative commands never execute with cwd='/'.
+  if [ -L "$WORK_DIR" ]; then
+    die "refusing symlink working directory: ${WORK_DIR}"
+  fi
+  mkdir -p "$WORK_DIR"
+  if [ -L "$WORK_DIR" ] || [ ! -d "$WORK_DIR" ]; then
+    die "working directory is not a safe directory: ${WORK_DIR}"
+  fi
+  if [ -n "$RUN_USER" ]; then
+    chown -h "0:${RUN_GROUP}" "$WORK_DIR"
+    chmod 0750 "$WORK_DIR"
+  else
+    chown -h 0:0 "$WORK_DIR"
+    chmod 0700 "$WORK_DIR"
   fi
 
   if [ "$RELAY_ENABLED" = "1" ]; then
@@ -1191,6 +1295,7 @@ Wants=network-online.target
 Type=simple
 User=${RUN_USER}
 Group=${RUN_GROUP}
+WorkingDirectory=${WORK_DIR}
 ExecStart=${EXEC_START}
 Restart=always
 RestartSec=5
@@ -1219,6 +1324,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+WorkingDirectory=${WORK_DIR}
 ExecStart=${EXEC_START}
 Restart=always
 RestartSec=5

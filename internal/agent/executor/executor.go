@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -70,6 +71,7 @@ func (t *runningTask) isProcDone() bool {
 }
 
 type startProcessFunc func(shell string, shellArgs []string, command string, env []string, stdout, stderr io.Writer) (managedProcess, error)
+type startProcessWithDirFunc func(shell string, shellArgs []string, command string, workDir string, env []string, stdout, stderr io.Writer) (managedProcess, error)
 
 // Executor runs non-interactive shell commands in isolated process groups with
 // timeout/cancel escalation (SIGTERM -> grace -> SIGKILL), UTF-8-safe streaming
@@ -77,6 +79,7 @@ type startProcessFunc func(shell string, shellArgs []string, command string, env
 type Executor struct {
 	cfg             Config
 	startFn         startProcessFunc
+	startDirFn      startProcessWithDirFunc
 	mu              sync.RWMutex
 	defaultReporter Reporter
 	tasks           map[string]*runningTask
@@ -95,7 +98,7 @@ func New(cfg Config) *Executor {
 	resolved := cfg.withDefaults()
 	return &Executor{
 		cfg:             resolved,
-		startFn:         startOSProcess,
+		startDirFn:      startOSProcessWithDir,
 		defaultReporter: resolved.Reporter,
 		tasks:           make(map[string]*runningTask),
 		pendingCancels:  make(map[string]time.Time),
@@ -507,14 +510,24 @@ func (e *Executor) Execute(ctx context.Context, req protocol.ExecReqPayload, rep
 		return done
 	}
 
-	// Local defense-in-depth AST guardrail (F-03 / P2-1): unconditionally reject
-	// L3 catastrophic red-line commands, shell AST parse failures, and NUL bytes
-	// strictly before creating OS pipes or spawning any subprocess.
-	if guardRes := l3.Inspect(req.Command); guardRes.Blocked() {
+	// Snapshot a single explicit working directory for both local L3 AST
+	// inspection and subprocess cmd.Dir so neither end guesses independently.
+	effectiveCWD := strings.TrimSpace(e.cfg.WorkDir)
+	if effectiveCWD == "" {
+		if wd, wdErr := os.Getwd(); wdErr == nil {
+			effectiveCWD = strings.TrimSpace(wd)
+		}
+	}
+
+	// Local defense-in-depth AST guardrail (F-03 / P2-1 / SEC-01/02/03):
+	// unconditionally reject L3 catastrophic red-line commands, analysis-limit
+	// truncations, shell AST parse failures, and NUL bytes strictly before
+	// creating OS pipes or spawning any subprocess.
+	if guardRes := l3.InspectWithCWD(req.Command, effectiveCWD); guardRes.Blocked() {
 		task.markProcDone()
 		var errMsg string
 		switch guardRes.Status {
-		case l3.StatusBlockedL3:
+		case l3.StatusBlockedL3, l3.StatusAnalysisTruncated:
 			errMsg = fmt.Sprintf("executor: blocked by local L3 AST guard [%s]: %s",
 				guardRes.Match.RuleID, guardRes.Match.Reason)
 			e.cfg.Logger.Error("CRITICAL: blocked command by local L3 AST guard",
@@ -524,6 +537,7 @@ func (e *Executor) Execute(ctx context.Context, req protocol.ExecReqPayload, rep
 				"rule_id", string(guardRes.Match.RuleID),
 				"reason", guardRes.Match.Reason,
 				"matched_command", guardRes.Match.MatchedCommand,
+				"cwd", effectiveCWD,
 			)
 		case l3.StatusParseError:
 			errMsg = fmt.Sprintf("executor: blocked command due to shell AST parse failure: %v",
@@ -570,7 +584,12 @@ func (e *Executor) Execute(ctx context.Context, req protocol.ExecReqPayload, rep
 	}
 
 	env := buildEnv(e.cfg.BaseEnv, req.Env, e.cfg.Logger, taskID)
-	proc, err := e.startFn(e.cfg.Shell, e.cfg.ShellArgs, req.Command, env, outW, errW)
+	var proc managedProcess
+	if e.startFn != nil {
+		proc, err = e.startFn(e.cfg.Shell, e.cfg.ShellArgs, req.Command, env, outW, errW)
+	} else {
+		proc, err = e.startDirFn(e.cfg.Shell, e.cfg.ShellArgs, req.Command, effectiveCWD, env, outW, errW)
+	}
 	// Always close the parent's copies of pipe write ends right after Start
 	// so pipe readers receive EOF once the subprocess tree exits.
 	_ = outW.Close()

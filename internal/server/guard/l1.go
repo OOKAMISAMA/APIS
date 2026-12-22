@@ -133,8 +133,10 @@ var builtinGroupB = map[string]builtinValidatorEntry{
 // code, or wrap/delegate other commands.
 var forbiddenCustomCommands = map[string]bool{
 	// L3 destructive tools
-	"rm": true, "dd": true, "mkfs": true, "fdisk": true, "sfdisk": true,
-	"cfdisk": true, "gdisk": true, "parted": true, "wipefs": true, "blkdiscard": true,
+	"rm": true, "dd": true, "mkfs": true, "mke2fs": true, "mkswap": true,
+	"mkdosfs": true, "mkntfs": true, "fdisk": true, "sfdisk": true,
+	"cfdisk": true, "gdisk": true, "sgdisk": true, "cgdisk": true,
+	"parted": true, "wipefs": true, "blkdiscard": true,
 	"shutdown": true, "reboot": true, "poweroff": true, "halt": true,
 	"init": true, "telinit": true, "chmod": true, "chown": true,
 	// Generic write / overwrite / download commands
@@ -422,6 +424,14 @@ func checkL1CallExpr(call *syntax.CallExpr, policy *policySnapshot) (failRes Res
 				MatchedCommand: l3.FormatCommandSummary(args),
 			}, false, false
 		}
+		if badArg, hasUnsafeGlob := findUnsafeGroupBGlob(args); hasUnsafeGlob {
+			return Result{
+				Level:          RiskLevelL2,
+				RuleID:         RuleL2ArgNotAllowed,
+				Reason:         fmt.Sprintf("L1 命令 %q 禁止可能展开为选项或文件读取语法的未引号通配符 %s，降级为 L2 审批", cmdName, badArg.Raw),
+				MatchedCommand: l3.FormatCommandSummary(args),
+			}, false, false
+		}
 		if valid, reason := entry.validate(args); !valid {
 			return Result{
 				Level:          RiskLevelL2,
@@ -500,6 +510,28 @@ func checkL1WordParts(w *syntax.Word) (reason string, ok bool) {
 		}
 	}
 	return "", true
+}
+
+// findUnsafeGroupBGlob checks whether any unquoted glob argument of a Group B
+// command could expand into a CLI option (leading '-') or special prefix ('@'),
+// e.g. `sort ?o /tmp/out /etc/hosts` expanding `?o` to `-o` when a file named
+// `-o` exists in cwd.
+func findUnsafeGroupBGlob(args []l3.ResolvedWord) (l3.ResolvedWord, bool) {
+	for i := 1; i < len(args); i++ {
+		w := args[i]
+		if !w.HasGlob {
+			continue
+		}
+		lit := w.Literal
+		if lit == "" {
+			return w, true
+		}
+		switch lit[0] {
+		case '-', '*', '?', '[', '@':
+			return w, true
+		}
+	}
+	return l3.ResolvedWord{}, false
 }
 
 // --- Group B Strict Parameter Validators ---
@@ -652,6 +684,9 @@ func validateCurlL1(args []l3.ResolvedWord) (bool, string) {
 	var urls []string
 
 	for i := 1; i < len(args); i++ {
+		if args[i].HasGlob {
+			return false, fmt.Sprintf("curl 禁止未引号通配符参数 %s，降级为 L2", args[i].Raw)
+		}
 		tok := args[i].Literal
 		if !endOfOpts {
 			if tok == "--" {
@@ -661,9 +696,11 @@ func validateCurlL1(args []l3.ResolvedWord) (bool, string) {
 			if strings.HasPrefix(tok, "--") {
 				flag := tok
 				hasEq := false
+				eqVal := ""
 				if eq := strings.IndexByte(tok, '='); eq >= 0 {
 					flag = tok[:eq]
 					hasEq = true
+					eqVal = tok[eq+1:]
 				}
 				if allowedNoValLong[flag] {
 					if hasEq {
@@ -675,11 +712,19 @@ func validateCurlL1(args []l3.ResolvedWord) (bool, string) {
 					continue
 				}
 				if allowedValLong[flag] {
+					val := eqVal
 					if !hasEq {
 						if i+1 >= len(args) {
 							return false, fmt.Sprintf("curl 选项 %q 缺少参数值，降级为 L2", flag)
 						}
+						if args[i+1].HasGlob {
+							return false, fmt.Sprintf("curl 选项 %q 禁止未引号通配符参数 %s，降级为 L2", flag, args[i+1].Raw)
+						}
 						i++
+						val = args[i].Literal
+					}
+					if flag == "--header" && strings.HasPrefix(strings.TrimSpace(val), "@") {
+						return false, fmt.Sprintf("curl 选项 %q 禁止使用 @file 本地文件读取语法，降级为 L2", flag)
 					}
 					continue
 				}
@@ -695,11 +740,21 @@ func validateCurlL1(args []l3.ResolvedWord) (bool, string) {
 						continue
 					}
 					if allowedValShort[ch] {
+						var val string
 						if j == len(tok)-1 {
 							if i+1 >= len(args) {
 								return false, fmt.Sprintf("curl 选项 -%c 缺少参数值，降级为 L2", ch)
 							}
+							if args[i+1].HasGlob {
+								return false, fmt.Sprintf("curl 选项 -%c 禁止未引号通配符参数 %s，降级为 L2", ch, args[i+1].Raw)
+							}
 							i++
+							val = args[i].Literal
+						} else {
+							val = tok[j+1:]
+						}
+						if ch == 'H' && strings.HasPrefix(strings.TrimSpace(val), "@") {
+							return false, "curl 选项 -H 禁止使用 @file 本地文件读取语法，降级为 L2"
 						}
 						break
 					}
@@ -987,54 +1042,48 @@ func validateSSL1(args []l3.ResolvedWord) (bool, string) {
 }
 
 func validateJournalctlL1(args []l3.ResolvedWord) (bool, string) {
-	forbiddenLong := []string{
-		"--vacuum-size",
-		"--vacuum-time",
-		"--vacuum-files",
-		"--rotate",
-		"--flush",
-		"--relinquish-var",
-		"--smart-relinquish-var",
-		"--sync",
-		"--update-catalog",
-		"--setup-keys",
-		"--force",
+	// Strict allowlist of read-only journalctl options. Any write/mutate/unknown
+	// option (including --cursor-file, --vacuum-*, --rotate, --flush, --sync,
+	// --setup-keys, --follow, or abbreviated long flags) falls back to L2.
+	allowedNoValLong := map[string]bool{
+		"--no-pager": true, "--no-full": true, "--full": true, "--all": true,
+		"--pager-end": true, "--dmesg": true, "--merge": true, "--quiet": true,
+		"--reverse": true, "--catalog": true, "--no-hostname": true, "--utc": true,
+		"--system": true, "--user": true, "--disk-usage": true, "--list-boots": true,
+		"--show-cursor": true, "--fields": true, "--header": true,
+		"--version": true, "--help": true,
+	}
+	// Optional-arg long options: may appear standalone or with `=value`, NEVER consume next token blindly.
+	allowedOptEqLong := map[string]bool{
+		"--boot": true, "--case-sensitive": true,
+	}
+	allowedValLong := map[string]bool{
+		"--unit": true, "--user-unit": true, "--identifier": true, "--priority": true,
+		"--grep": true, "--output": true, "--output-fields": true, "--since": true,
+		"--until": true, "--cursor": true, "--after-cursor": true, "--facility": true,
+		"--field": true, "--lines": true, "--directory": true,
+	}
+	allowedNoValShort := map[byte]bool{
+		'a': true, 'e': true, 'k': true, 'm': true, 'q': true, 'r': true,
+		'x': true, 'h': true, 'l': true, 'N': true,
+	}
+	allowedValShort := map[byte]bool{
+		'u': true, 't': true, 'p': true, 'g': true, 'o': true,
+		'S': true, 'U': true, 'F': true, 'D': true,
 	}
 
+	endOfOpts := false
 	for i := 1; i < len(args); i++ {
-		tok := args[i].Literal
-		if tok == "--" {
-			break
+		if args[i].HasGlob {
+			return false, fmt.Sprintf("journalctl 禁止未引号通配符参数 %s，降级为 L2", args[i].Raw)
 		}
-		if strings.HasPrefix(tok, "--") {
-			flag := tok
-			if eq := strings.IndexByte(tok, '='); eq >= 0 {
-				flag = tok[:eq]
-			}
-			if strings.HasPrefix(flag, "--vacuum") {
-				return false, fmt.Sprintf("journalctl 禁止变更/清理/密钥写入选项 %q，降级为 L2", tok)
-			}
-			for _, bad := range forbiddenLong {
-				if l3.IsLongOptPrefix(flag, bad) {
-					return false, fmt.Sprintf("journalctl 禁止变更/清理/密钥写入选项 %q，降级为 L2", tok)
-				}
-			}
-		}
-	}
-	return true, ""
-}
-
-func validateDmesgL1(args []l3.ResolvedWord) (bool, string) {
-	valShort := map[byte]bool{'f': true, 'l': true, 's': true, 'F': true}
-	valLong := map[string]bool{
-		"--facility": true, "--level": true, "--buffer-size": true,
-		"--file": true, "--time-format": true, "--color": true,
-	}
-
-	for i := 1; i < len(args); i++ {
 		tok := args[i].Literal
+		if endOfOpts {
+			continue
+		}
 		if tok == "--" {
-			break
+			endOfOpts = true
+			continue
 		}
 		if strings.HasPrefix(tok, "--") {
 			flag := tok
@@ -1043,32 +1092,164 @@ func validateDmesgL1(args []l3.ResolvedWord) (bool, string) {
 				flag = tok[:eq]
 				hasEq = true
 			}
-			if l3.IsLongOptPrefix(flag, "--clear") ||
-				l3.IsLongOptPrefix(flag, "--read-clear") ||
-				strings.HasPrefix(flag, "--console") ||
-				l3.IsLongOptPrefix(flag, "--console-level") {
-				return false, fmt.Sprintf("dmesg 禁止清空/控制台变更选项 %q，降级为 L2", tok)
+			if allowedNoValLong[flag] {
+				if hasEq {
+					return false, fmt.Sprintf("journalctl 选项 %q 不支持赋值形式，降级为 L2", tok)
+				}
+				continue
 			}
-			if !hasEq && valLong[flag] {
-				i++
+			if allowedOptEqLong[flag] {
+				// Optional value only via `=val`; standalone form never skips next token.
+				continue
 			}
-			continue
+			if allowedValLong[flag] {
+				if !hasEq {
+					if i+1 >= len(args) {
+						return false, fmt.Sprintf("journalctl 选项 %q 缺少参数值，降级为 L2", flag)
+					}
+					nextTok := args[i+1].Literal
+					if flag == "--lines" && strings.HasPrefix(nextTok, "-") {
+						return false, fmt.Sprintf("journalctl 选项 %q 后紧跟选项 %q（可选值歧义），降级为 L2", flag, nextTok)
+					}
+					i++
+				}
+				continue
+			}
+			return false, fmt.Sprintf("journalctl 选项 %q 不在 L1 严格只读白名单中，降级为 L2", tok)
 		}
 		if len(tok) >= 2 && tok[0] == '-' {
 			for j := 1; j < len(tok); j++ {
 				ch := tok[j]
-				switch ch {
-				case 'c', 'C', 'D', 'E', 'n':
-					return false, fmt.Sprintf("dmesg 禁止清空/控制台变更短选项 -%c（来自 %q），降级为 L2", ch, tok)
+				if allowedNoValShort[ch] {
+					continue
 				}
-				if valShort[ch] {
+				if ch == 'b' {
+					// `-b` has an optional boot offset; do not skip the next token unless attached.
+					if j+1 < len(tok) {
+						break
+					}
+					continue
+				}
+				if ch == 'n' {
+					if j+1 < len(tok) {
+						break
+					}
+					if i+1 < len(args) && !strings.HasPrefix(args[i+1].Literal, "-") {
+						i++
+						break
+					}
+					// Standalone `-n` (default 10 lines) without skipping following flags.
+					continue
+				}
+				if allowedValShort[ch] {
 					if j == len(tok)-1 {
+						if i+1 >= len(args) {
+							return false, fmt.Sprintf("journalctl 选项 -%c 缺少参数值，降级为 L2", ch)
+						}
 						i++
 					}
 					break
 				}
+				return false, fmt.Sprintf("journalctl 短选项 -%c（来自 %q）不在 L1 严格只读白名单中，降级为 L2", ch, tok)
 			}
+			continue
 		}
+	}
+	return true, ""
+}
+
+func validateDmesgL1(args []l3.ResolvedWord) (bool, string) {
+	// Strict allowlist of read-only dmesg options.
+	// `--color[=when]` is an OPTIONAL-argument long option in util-linux:
+	// standalone `--color` MUST NOT skip the following token (blocks `dmesg --color --clear`).
+	allowedNoValLong := map[string]bool{
+		"--ctime": true, "--human": true, "--kernel": true, "--userspace": true,
+		"--decode": true, "--show-delta": true, "--reltime": true, "--raw": true,
+		"--notime": true, "--nopager": true, "--force-prefix": true, "--syslog": true,
+		"--noescape": true, "--json": true, "--help": true, "--version": true,
+	}
+	allowedOptEqLong := map[string]bool{
+		"--color": true,
+	}
+	allowedValLong := map[string]bool{
+		"--facility": true, "--level": true, "--buffer-size": true,
+		"--file": true, "--time-format": true, "--since": true, "--until": true,
+	}
+	allowedNoValShort := map[byte]bool{
+		'T': true, 'H': true, 'k': true, 'u': true, 'x': true,
+		'd': true, 'e': true, 'r': true, 't': true, 'P': true,
+		'L': true, 'S': true, 'h': true, 'V': true,
+	}
+	allowedValShort := map[byte]bool{'f': true, 'l': true, 's': true, 'F': true}
+
+	for i := 1; i < len(args); i++ {
+		if args[i].HasGlob {
+			return false, fmt.Sprintf("dmesg 禁止未引号通配符参数 %s，降级为 L2", args[i].Raw)
+		}
+		tok := args[i].Literal
+		if tok == "--" {
+			if i+1 < len(args) {
+				return false, fmt.Sprintf("dmesg 不支持未知位置参数 %q，降级为 L2", args[i+1].Literal)
+			}
+			break
+		}
+		if strings.HasPrefix(tok, "--") {
+			flag := tok
+			hasEq := false
+			eqVal := ""
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flag = tok[:eq]
+				hasEq = true
+				eqVal = tok[eq+1:]
+			}
+			if allowedNoValLong[flag] {
+				if hasEq {
+					return false, fmt.Sprintf("dmesg 选项 %q 不支持赋值形式，降级为 L2", tok)
+				}
+				continue
+			}
+			if allowedOptEqLong[flag] {
+				if hasEq {
+					switch eqVal {
+					case "auto", "always", "never":
+					default:
+						return false, fmt.Sprintf("dmesg 选项 %q 取值无效，降级为 L2", tok)
+					}
+				}
+				// Never skip next token for standalone `--color`.
+				continue
+			}
+			if allowedValLong[flag] {
+				if !hasEq {
+					if i+1 >= len(args) {
+						return false, fmt.Sprintf("dmesg 选项 %q 缺少参数值，降级为 L2", flag)
+					}
+					i++
+				}
+				continue
+			}
+			return false, fmt.Sprintf("dmesg 选项 %q 不在 L1 严格只读白名单中，降级为 L2", tok)
+		}
+		if len(tok) >= 2 && tok[0] == '-' {
+			for j := 1; j < len(tok); j++ {
+				ch := tok[j]
+				if allowedNoValShort[ch] {
+					continue
+				}
+				if allowedValShort[ch] {
+					if j == len(tok)-1 {
+						if i+1 >= len(args) {
+							return false, fmt.Sprintf("dmesg 选项 -%c 缺少参数值，降级为 L2", ch)
+						}
+						i++
+					}
+					break
+				}
+				return false, fmt.Sprintf("dmesg 短选项 -%c（来自 %q）不在 L1 严格只读白名单中，降级为 L2", ch, tok)
+			}
+			continue
+		}
+		return false, fmt.Sprintf("dmesg 不允许未知位置参数 %q，降级为 L2", tok)
 	}
 	return true, ""
 }

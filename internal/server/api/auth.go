@@ -525,30 +525,48 @@ func (a *authManager) revokeJTI(jti string, expUnix int64) {
 	a.mu.Unlock()
 }
 
-func (a *authManager) extractTokenFromRequest(r *http.Request) (string, bool) {
+type authSource uint8
+
+const (
+	authSourceNone authSource = iota
+	authSourceBearer
+	authSourceCookie
+)
+
+func (a *authManager) extractTokenWithSource(r *http.Request) (string, authSource, bool) {
 	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); authHdr != "" {
 		if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
-			return strings.TrimSpace(authHdr[7:]), true
+			return strings.TrimSpace(authHdr[7:]), authSourceBearer, true
 		}
 		// Explicit non-Bearer Authorization header should not silently fall back to cookie.
-		return "", true
+		return "", authSourceNone, true
 	}
 	if c, err := r.Cookie(authCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
-		return strings.TrimSpace(c.Value), true
+		return strings.TrimSpace(c.Value), authSourceCookie, true
 	}
-	return "", false
+	return "", authSourceNone, false
 }
 
-func (a *authManager) authenticateRequest(r *http.Request) (*jwtClaims, bool) {
-	tok, present := a.extractTokenFromRequest(r)
+func (a *authManager) extractTokenFromRequest(r *http.Request) (string, bool) {
+	tok, _, present := a.extractTokenWithSource(r)
+	return tok, present
+}
+
+func (a *authManager) authenticateRequestWithSource(r *http.Request) (*jwtClaims, authSource, bool) {
+	tok, source, present := a.extractTokenWithSource(r)
 	if !present || tok == "" {
-		return nil, false
+		return nil, authSourceNone, false
 	}
 	claims, err := a.verifyToken(tok)
 	if err != nil {
-		return nil, false
+		return nil, authSourceNone, false
 	}
-	return claims, true
+	return claims, source, true
+}
+
+func (a *authManager) authenticateRequest(r *http.Request) (*jwtClaims, bool) {
+	claims, _, ok := a.authenticateRequestWithSource(r)
+	return claims, ok
 }
 
 func (a *authManager) setAuthCookie(w http.ResponseWriter, token string, expiresAt time.Time) {
@@ -597,26 +615,24 @@ func (a *authManager) isTrustedProxy(addr netip.Addr) bool {
 	return false
 }
 
-// verifySameOriginMutation protects high-impact mutating endpoints against
-// cross-site request forgery (CSRF) while staying compatible with reverse
-// proxies (Nginx, Caddy, Cloudflare Tunnel) behind trusted proxy CIDRs.
-func (a *authManager) verifySameOriginMutation(r *http.Request) error {
-	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
-	if ct == "" {
-		return errInvalidContentType
+func isSafeHTTPMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
 	}
-	mediaType, _, err := mime.ParseMediaType(ct)
-	if err != nil || !strings.EqualFold(strings.TrimSpace(mediaType), "application/json") {
-		return errInvalidContentType
-	}
+}
 
-	// Explicit Authorization: Bearer calls (CLI / automation) do not rely on
-	// ambient browser cookies and are exempt from Cookie-CSRF origin checks.
-	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); len(authHdr) > 7 &&
-		strings.EqualFold(authHdr[:7], "Bearer ") && strings.TrimSpace(authHdr[7:]) != "" {
-		return nil
+func isMultipartAttachmentUploadRoute(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
 	}
+	p := r.URL.Path
+	return strings.HasPrefix(p, "/api/v1/sessions/") && strings.HasSuffix(p, "/attachments")
+}
 
+func (a *authManager) verifyOriginAndFetchSite(r *http.Request) error {
 	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if sfs != "" && sfs != "same-origin" && sfs != "none" {
 		return fmt.Errorf("%w: disallowed Sec-Fetch-Site %q", errCrossOriginRequest, sfs)
@@ -640,6 +656,65 @@ func (a *authManager) verifySameOriginMutation(r *http.Request) error {
 		}
 	}
 	return fmt.Errorf("%w: origin %q does not match allowed origins", errCrossOriginRequest, reqOrigin)
+}
+
+// verifyCookieMutationCSRF enforces same-origin CSRF protection globally for
+// every Cookie-authenticated non-GET/HEAD/OPTIONS request (including JSON
+// mutations, multipart attachment uploads, and bodyless DELETE/POST actions).
+func (a *authManager) verifyCookieMutationCSRF(r *http.Request) error {
+	if err := a.verifyOriginAndFetchSite(r); err != nil {
+		return err
+	}
+
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if isMultipartAttachmentUploadRoute(r) {
+		if ct == "" {
+			return errInvalidContentType
+		}
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil || !strings.EqualFold(strings.TrimSpace(mediaType), "multipart/form-data") {
+			return errInvalidContentType
+		}
+		return nil
+	}
+
+	if ct == "" {
+		// Allow genuinely bodyless mutations (e.g. DELETE /sessions/{id}, POST /auth/logout)
+		// once same-origin Origin/Referer/Sec-Fetch-Site has been verified above;
+		// reject requests carrying an unlabeled payload.
+		if r.ContentLength > 0 || len(r.TransferEncoding) > 0 {
+			return errInvalidContentType
+		}
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(strings.TrimSpace(mediaType), "application/json") {
+		return errInvalidContentType
+	}
+	return nil
+}
+
+// verifySameOriginMutation protects high-impact JSON mutating endpoints against
+// cross-site request forgery (CSRF) while staying compatible with reverse
+// proxies (Nginx, Caddy, Cloudflare Tunnel) behind trusted proxy CIDRs.
+func (a *authManager) verifySameOriginMutation(r *http.Request) error {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return errInvalidContentType
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(strings.TrimSpace(mediaType), "application/json") {
+		return errInvalidContentType
+	}
+
+	// Explicit Authorization: Bearer calls (CLI / automation) do not rely on
+	// ambient browser cookies and are exempt from Cookie-CSRF origin checks.
+	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); len(authHdr) > 7 &&
+		strings.EqualFold(authHdr[:7], "Bearer ") && strings.TrimSpace(authHdr[7:]) != "" {
+		return nil
+	}
+
+	return a.verifyOriginAndFetchSite(r)
 }
 
 func (a *authManager) allowedMutationOrigins(r *http.Request) []string {
@@ -807,29 +882,37 @@ func extractOriginFromReferer(raw string) string {
 	return scheme + "://" + u.Host
 }
 
+func (a *authManager) writeMutationCSRFError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errInvalidContentType) {
+		msg := "Content-Type must be application/json"
+		if isMultipartAttachmentUploadRoute(r) {
+			msg = "Content-Type must be multipart/form-data"
+		}
+		writeAPIJSON(w, http.StatusUnsupportedMediaType, map[string]string{
+			"error": msg,
+			"code":  "invalid_content_type",
+		})
+		return
+	}
+	slog.Warn("blocked cross-origin mutation request",
+		"audit_event", "cross_origin_mutation_blocked",
+		"method", r.Method,
+		"path", r.URL.Path,
+		"host", r.Host,
+		"origin", r.Header.Get("Origin"),
+		"sec_fetch_site", r.Header.Get("Sec-Fetch-Site"),
+		"client_ip", a.clientIP(r),
+		"err", err,
+	)
+	writeAPIJSON(w, http.StatusForbidden, map[string]string{
+		"error": "cross-origin request forbidden",
+		"code":  "cross_origin_forbidden",
+	})
+}
+
 func (s *Server) requireSameOriginMutation(w http.ResponseWriter, r *http.Request) bool {
 	if err := s.auth.verifySameOriginMutation(r); err != nil {
-		if errors.Is(err, errInvalidContentType) {
-			writeAPIJSON(w, http.StatusUnsupportedMediaType, map[string]string{
-				"error": "Content-Type must be application/json",
-				"code":  "invalid_content_type",
-			})
-			return false
-		}
-		slog.Warn("blocked cross-origin mutation request",
-			"audit_event", "cross_origin_mutation_blocked",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"host", r.Host,
-			"origin", r.Header.Get("Origin"),
-			"sec_fetch_site", r.Header.Get("Sec-Fetch-Site"),
-			"client_ip", s.auth.clientIP(r),
-			"err", err,
-		)
-		writeAPIJSON(w, http.StatusForbidden, map[string]string{
-			"error": "cross-origin request forbidden",
-			"code":  "cross_origin_forbidden",
-		})
+		s.auth.writeMutationCSRFError(w, r, err)
 		return false
 	}
 	return true
@@ -968,10 +1051,16 @@ func (a *authManager) middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		claims, ok := a.authenticateRequest(r)
+		claims, source, ok := a.authenticateRequestWithSource(r)
 		if !ok {
 			writeAPIError(w, http.StatusUnauthorized, "unauthorized")
 			return
+		}
+		if source == authSourceCookie && !isSafeHTTPMethod(r.Method) {
+			if err := a.verifyCookieMutationCSRF(r); err != nil {
+				a.writeMutationCSRFError(w, r, err)
+				return
+			}
 		}
 		ctx := context.WithValue(r.Context(), authContextKey{}, claims)
 		next.ServeHTTP(w, r.WithContext(ctx))

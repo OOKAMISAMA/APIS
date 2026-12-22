@@ -20,6 +20,8 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
+const maxRelayTopologyDepth = 64
+
 type pollWakeup struct {
 	hasMessages bool
 	revoked     bool
@@ -153,7 +155,8 @@ func (h *Hub) ServerPublicKeyBase64() string {
 	return h.signingPubKeyB64
 }
 
-// hydrateFromStore seeds in-memory topology mappings from existing node records.
+// hydrateFromStore seeds in-memory topology mappings from existing node records,
+// rejecting self-loops, non-relay targets, or cycles persisted in SQLite.
 func (h *Hub) hydrateFromStore() {
 	initCtx, cancel := context.WithTimeout(h.ctx, 5*time.Second)
 	defer cancel()
@@ -174,9 +177,26 @@ func (h *Hub) hydrateFromStore() {
 		if n.LastHeartbeatAt != nil {
 			sess.lastHeartbeatAt = *n.LastHeartbeatAt
 		}
-		if n.ViaRelayNodeID != nil && *n.ViaRelayNodeID != "" {
-			h.setNodeRelayLocked(sess, *n.ViaRelayNodeID)
+	}
+	for _, n := range nodes {
+		if n.ViaRelayNodeID == nil {
+			continue
 		}
+		via := strings.TrimSpace(*n.ViaRelayNodeID)
+		if via == "" {
+			continue
+		}
+		if reason := h.validateViaRelayInMemoryLocked(n.ID, via); reason != "" {
+			h.cfg.Logger.Warn("SECURITY AUDIT: ignored invalid persisted via_relay_node_id during hub hydrate",
+				"audit_event", "corrupted_persisted_via_relay_ignored",
+				"node_id", n.ID,
+				"via_relay_node_id", via,
+				"reason", reason,
+			)
+			continue
+		}
+		sess := h.nodes[n.ID]
+		h.setNodeRelayLocked(sess, via)
 	}
 }
 
@@ -508,11 +528,28 @@ func (h *Hub) activateAuthenticatedNode(
 	} else if meta.ConnectMode.Valid() {
 		updated.RelayListenAddr = ""
 	}
-	if meta.ViaRelayNodeID != "" {
-		via := meta.ViaRelayNodeID
-		updated.ViaRelayNodeID = &via
+	var candidateVia string
+	if strings.TrimSpace(meta.ViaRelayNodeID) != "" {
+		candidateVia = strings.TrimSpace(meta.ViaRelayNodeID)
 	} else if meta.ConnectMode == protocol.ConnectModeDirect || meta.ConnectMode == protocol.ConnectModeProxy {
 		updated.ViaRelayNodeID = nil
+	} else if updated.ViaRelayNodeID != nil {
+		candidateVia = strings.TrimSpace(*updated.ViaRelayNodeID)
+	}
+	if candidateVia != "" {
+		validVia, rejectReason := h.validateViaRelayCandidate(ctx, node.ID, candidateVia)
+		if rejectReason != "" {
+			h.cfg.Logger.Warn("SECURITY AUDIT: rejected invalid via_relay_node_id reported by agent; clearing persisted value",
+				"audit_event", "invalid_agent_via_relay_cleared",
+				"node_id", node.ID,
+				"reported_via_relay_node_id", candidateVia,
+				"reason", rejectReason,
+			)
+			updated.ViaRelayNodeID = nil
+		} else {
+			via := validVia
+			updated.ViaRelayNodeID = &via
+		}
 	}
 
 	if err := h.store.Nodes().Update(ctx, &updated); err != nil {
@@ -539,6 +576,14 @@ func (h *Hub) activateAuthenticatedNode(
 	sess.connectMode = updated.ConnectMode
 	sess.relayListenAddr = updated.RelayListenAddr
 	sess.lastHeartbeatAt = now
+	if viaRelay != "" && h.wouldCreateRelayCycleLocked(node.ID, viaRelay) {
+		h.cfg.Logger.Warn("SECURITY AUDIT: blocked in-memory relay cycle while activating node",
+			"audit_event", "in_memory_relay_cycle_blocked",
+			"node_id", node.ID,
+			"via_relay_node_id", viaRelay,
+		)
+		viaRelay = ""
+	}
 	h.setNodeRelayLocked(sess, viaRelay)
 
 	if sess.wsConn != nil && sess.wsConn != wsConn {
@@ -934,36 +979,168 @@ func (h *Hub) offlineStatusForNodeLocked(sess *nodeSession) store.NodeStatus {
 	return store.NodeStatusOffline
 }
 
+func (h *Hub) validateViaRelayCandidate(ctx context.Context, nodeID, candidate string) (string, string) {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" {
+		return "", ""
+	}
+	if candidate == nodeID {
+		return "", "self_loop"
+	}
+
+	target, err := h.store.Nodes().GetByID(ctx, candidate)
+	if err != nil {
+		return "", "target_not_found"
+	}
+	if target.SecretHash == RevokedSecretHash {
+		return "", "target_revoked"
+	}
+	if strings.TrimSpace(target.RelayListenAddr) == "" || ValidateRelayListenAddr(target.RelayListenAddr) != nil {
+		return "", "target_not_relay"
+	}
+
+	visited := map[string]struct{}{
+		nodeID:    {},
+		candidate: {},
+	}
+	cur := target
+	for depth := 0; depth < maxRelayTopologyDepth; depth++ {
+		if cur.ViaRelayNodeID == nil {
+			return candidate, ""
+		}
+		nextID := strings.TrimSpace(*cur.ViaRelayNodeID)
+		if nextID == "" {
+			return candidate, ""
+		}
+		if _, seen := visited[nextID]; seen {
+			return "", "cycle_detected"
+		}
+		visited[nextID] = struct{}{}
+		nextNode, nerr := h.store.Nodes().GetByID(ctx, nextID)
+		if nerr != nil {
+			return "", "broken_upstream_chain"
+		}
+		cur = nextNode
+	}
+	return "", "chain_depth_exceeded"
+}
+
+func (h *Hub) validateViaRelayInMemoryLocked(nodeID, candidate string) string {
+	if candidate == "" {
+		return ""
+	}
+	if candidate == nodeID {
+		return "self_loop"
+	}
+	target, ok := h.nodes[candidate]
+	if !ok {
+		return "target_not_found"
+	}
+	if target.revoked {
+		return "target_revoked"
+	}
+	if strings.TrimSpace(target.relayListenAddr) == "" || ValidateRelayListenAddr(target.relayListenAddr) != nil {
+		return "target_not_relay"
+	}
+	if h.wouldCreateRelayCycleLocked(nodeID, candidate) {
+		return "cycle_detected"
+	}
+	return ""
+}
+
+func (h *Hub) wouldCreateRelayCycleLocked(nodeID, candidate string) bool {
+	if candidate == "" {
+		return false
+	}
+	if candidate == nodeID {
+		return true
+	}
+	visited := map[string]struct{}{
+		nodeID:    {},
+		candidate: {},
+	}
+	curID := candidate
+	for depth := 0; depth < maxRelayTopologyDepth; depth++ {
+		sess, ok := h.nodes[curID]
+		if !ok || sess.viaRelayNodeID == "" {
+			return false
+		}
+		nextID := sess.viaRelayNodeID
+		if _, seen := visited[nextID]; seen {
+			return true
+		}
+		visited[nextID] = struct{}{}
+		curID = nextID
+	}
+	return true
+}
+
 func (h *Hub) markDownstreamRelayLostLocked(relayID, reason string, now time.Time) ([]NodeStatusEvent, []string) {
-	downstream := h.relayDownstream[relayID]
-	if len(downstream) == 0 {
+	if len(h.relayDownstream[relayID]) == 0 {
 		return nil, nil
 	}
 
+	type relayHop struct {
+		relayID string
+		depth   int
+	}
+
+	queue := []relayHop{{relayID: relayID, depth: 0}}
+	visitedRelays := map[string]struct{}{relayID: {}}
+	visitedDownstream := map[string]struct{}{relayID: {}}
+
 	var events []NodeStatusEvent
 	var subRelays []string
-	for downID := range downstream {
-		downSess, ok := h.nodes[downID]
-		if !ok {
+
+	for len(queue) > 0 {
+		hop := queue[0]
+		queue = queue[1:]
+
+		if hop.depth >= maxRelayTopologyDepth {
+			h.cfg.Logger.Warn("SECURITY AUDIT: relay_lost downstream traversal hit max depth cap; stopping",
+				"audit_event", "relay_downstream_depth_capped",
+				"root_relay_id", relayID,
+				"current_relay_id", hop.relayID,
+				"depth", hop.depth,
+			)
 			continue
 		}
-		if downSess.status != store.NodeStatusRelayLost {
-			events = append(events, NodeStatusEvent{
-				NodeID:         downID,
-				OldStatus:      downSess.status,
-				NewStatus:      store.NodeStatusRelayLost,
-				ViaRelayNodeID: relayID,
-				Reason:         reason,
-				Timestamp:      now,
-			})
-			downSess.status = store.NodeStatusRelayLost
-		}
-		// Recurse in case of chained relays.
-		if len(h.relayDownstream[downID]) > 0 {
-			subRelays = append(subRelays, downID)
-			subEvents, nestedRelays := h.markDownstreamRelayLostLocked(downID, reason, now)
-			events = append(events, subEvents...)
-			subRelays = append(subRelays, nestedRelays...)
+
+		downstream := h.relayDownstream[hop.relayID]
+		for downID := range downstream {
+			if _, seen := visitedDownstream[downID]; seen {
+				h.cfg.Logger.Warn("SECURITY AUDIT: cycle detected during relay_lost downstream traversal; skipping edge",
+					"audit_event", "relay_downstream_cycle_skipped",
+					"root_relay_id", relayID,
+					"from_relay_id", hop.relayID,
+					"downstream_id", downID,
+				)
+				continue
+			}
+			visitedDownstream[downID] = struct{}{}
+
+			downSess, ok := h.nodes[downID]
+			if !ok {
+				continue
+			}
+			if downSess.status != store.NodeStatusRelayLost {
+				events = append(events, NodeStatusEvent{
+					NodeID:         downID,
+					OldStatus:      downSess.status,
+					NewStatus:      store.NodeStatusRelayLost,
+					ViaRelayNodeID: hop.relayID,
+					Reason:         reason,
+					Timestamp:      now,
+				})
+				downSess.status = store.NodeStatusRelayLost
+			}
+			if len(h.relayDownstream[downID]) > 0 {
+				if _, seenRelay := visitedRelays[downID]; !seenRelay {
+					visitedRelays[downID] = struct{}{}
+					subRelays = append(subRelays, downID)
+					queue = append(queue, relayHop{relayID: downID, depth: hop.depth + 1})
+				}
+			}
 		}
 	}
 	return events, subRelays

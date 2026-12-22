@@ -31,6 +31,7 @@ const (
 	RuleL3RootPermRecursive RuleID = RuleID(l3.RuleRootPermRecursive)
 	RuleL3RawDeviceWrite    RuleID = RuleID(l3.RuleRawDeviceWrite)
 	RuleL3ForkBomb          RuleID = RuleID(l3.RuleForkBomb)
+	RuleL3AnalysisTruncated RuleID = RuleID(l3.RuleAnalysisTruncated)
 
 	// L1 allowlist rule IDs.
 	RuleL1BuiltinAllowlist RuleID = "L1_BUILTIN_ALLOWLIST"
@@ -44,8 +45,12 @@ const (
 	RuleL2Redirection       RuleID = "L2_REDIRECTION"
 	RuleL2DynamicExpansion  RuleID = "L2_DYNAMIC_EXPANSION"
 	RuleL2EnvAssignment     RuleID = "L2_ENV_ASSIGNMENT"
-	RuleL2CommandNotAllowed RuleID = "L2_COMMAND_NOT_ALLOWED"
-	RuleL2ArgNotAllowed     RuleID = "L2_ARG_NOT_ALLOWED"
+	RuleL2CommandNotAllowed     RuleID = "L2_COMMAND_NOT_ALLOWED"
+	RuleL2ArgNotAllowed         RuleID = "L2_ARG_NOT_ALLOWED"
+	RuleL2NoAutoDynamicCommand  RuleID = RuleID(l3.RuleNoAutoDynamicCommand)
+	RuleL2NoAutoDynamicTarget   RuleID = RuleID(l3.RuleNoAutoDynamicTarget)
+	RuleL2NoAutoOpaqueShellPipe RuleID = RuleID(l3.RuleNoAutoOpaqueShellPipe)
+	RuleL2NoAutoInlineInterp    RuleID = RuleID(l3.RuleNoAutoInlineInterpreter)
 )
 
 // Sentinel errors returned when validating user-supplied guard policies.
@@ -60,20 +65,25 @@ var (
 
 // Result holds the deterministic security classification of a shell command.
 type Result struct {
-	Level          RiskLevel `json:"level"`
-	RuleID         RuleID    `json:"rule_id"`
-	Reason         string    `json:"reason"`
-	MatchedCommand string    `json:"matched_command,omitempty"`
+	Level              RiskLevel `json:"level"`
+	RuleID             RuleID    `json:"rule_id"`
+	Reason             string    `json:"reason"`
+	MatchedCommand     string    `json:"matched_command,omitempty"`
+	AutoApproveBlocked bool      `json:"auto_approve_blocked,omitempty"`
 }
 
 // RequiresApproval enforces the core APIS safety invariant: L3 red-line
-// commands always require explicit human approval even when session auto-mode
-// is active; unknown levels fail closed.
+// commands and high-risk no-auto-approve L2 commands (dynamic command/target,
+// opaque/encoded shell pipes, inline interpreters) always require explicit
+// human approval even when session auto-mode is active; unknown levels fail closed.
 func (r Result) RequiresApproval(autoModeActive bool) bool {
 	switch r.Level {
 	case RiskLevelL1:
 		return false
 	case RiskLevelL2:
+		if r.AutoApproveBlocked {
+			return true
+		}
 		return !autoModeActive
 	default: // RiskLevelL3 and any unknown/zero value fail closed.
 		return true

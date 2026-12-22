@@ -1,6 +1,7 @@
 package l3
 
 import (
+	"encoding/base64"
 	"fmt"
 	"path"
 	"strings"
@@ -25,10 +26,16 @@ var protectedSystemDirs = map[string]bool{
 
 var blockDeviceTools = map[string]bool{
 	"mkfs":       true,
+	"mke2fs":     true,
+	"mkswap":     true,
+	"mkdosfs":    true,
+	"mkntfs":     true,
 	"fdisk":      true,
 	"sfdisk":     true,
 	"cfdisk":     true,
 	"gdisk":      true,
+	"sgdisk":     true,
+	"cgdisk":     true,
 	"parted":     true,
 	"wipefs":     true,
 	"blkdiscard": true,
@@ -90,31 +97,82 @@ func BuiltinRuleMetas() []RuleMeta {
 	}
 }
 
+type scanState struct {
+	truncated   bool
+	truncReason string
+	truncCmd    string
+	noAuto      bool
+	noAutoMatch Match
+}
+
+func (s *scanState) markTruncated(reason, cmd string) {
+	if s == nil || s.truncated {
+		return
+	}
+	s.truncated = true
+	s.truncReason = reason
+	if len(cmd) > maxMatchedCommandLen {
+		cmd = cmd[:maxMatchedCommandLen] + "..."
+	}
+	s.truncCmd = cmd
+}
+
+func (s *scanState) markNoAuto(ruleID RuleID, reason, cmd string) {
+	if s == nil || s.noAuto {
+		return
+	}
+	s.noAuto = true
+	if len(cmd) > maxMatchedCommandLen {
+		cmd = cmd[:maxMatchedCommandLen] + "..."
+	}
+	s.noAutoMatch = Match{
+		RuleID:         ruleID,
+		Reason:         reason,
+		MatchedCommand: cmd,
+	}
+}
+
+func normalizeInitialCWD(cwd string) string {
+	trimmed := strings.TrimSpace(cwd)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") {
+		return ""
+	}
+	cleaned := path.Clean(trimmed)
+	norm, unknownBase := normalizeMagicProcPath(cleaned)
+	if unknownBase {
+		return ""
+	}
+	return norm
+}
+
 // Inspect parses command into a Bash AST using mvdan.cc/sh/v3/syntax and
-// evaluates all deterministic L3 catastrophic red-line rules.
-//
-// Evaluation order:
-//  1. Reject NUL bytes, first scanning stripped/truncated payloads for L3 so
-//     an attacker cannot downgrade an L3 command by appending \x00.
-//  2. Parse statement-by-statement and scan all valid leading statements for L3.
-//  3. If strict parsing failed, perform error-recovering L3-only scan so
-//     malformed tails (e.g. `rm -rf / && (`) remain StatusBlockedL3 rather than
-//     downgrading to StatusParseError; otherwise return StatusParseError.
-//  4. Otherwise return StatusAllowed along with the parsed statements so the
-//     server's L1 allowlist engine can reuse them without re-parsing.
+// evaluates all deterministic L3 catastrophic red-line rules assuming an unknown
+// working directory (fail-closed on relative protected targets).
 func Inspect(command string) InspectResult {
+	return InspectWithCWD(command, "")
+}
+
+// InspectWithCWD parses command into a Bash AST and evaluates all deterministic
+// L3 catastrophic red-line rules and no-auto-approve hazards using cwd as the
+// starting POSIX working directory. An empty or non-POSIX cwd is treated as
+// unknown (fail-closed for relative protected targets).
+func InspectWithCWD(command, cwd string) InspectResult {
+	normCWD := normalizeInitialCWD(cwd)
+
 	// Step 0: Reject NUL bytes, while first checking whether stripping/truncating
 	// NUL bytes reveals an L3 catastrophic payload (prevents NUL downgrade).
 	if nulIdx := strings.IndexByte(command, 0); nulIdx >= 0 {
 		stripped := strings.ReplaceAll(command, "\x00", "")
-		if m, hit := checkL3Script(stripped, 0, ""); hit {
+		var nulState scanState
+		if m, hit := checkL3Script(stripped, 0, normCWD, &nulState); hit {
 			return InspectResult{
 				Status: StatusBlockedL3,
 				Match:  m,
 			}
 		}
 		if nulIdx > 0 {
-			if m, hit := checkL3Script(command[:nulIdx], 0, ""); hit {
+			var truncState scanState
+			if m, hit := checkL3Script(command[:nulIdx], 0, normCWD, &truncState); hit {
 				return InspectResult{
 					Status: StatusBlockedL3,
 					Match:  m,
@@ -131,10 +189,21 @@ func Inspect(command string) InspectResult {
 	stmts, parseErr := ParseStmts(command)
 
 	// Step 2: L3 catastrophic red-line scan (highest priority; never exempted).
-	if m, hit := checkL3Stmts(stmts, 0, ""); hit {
+	var state scanState
+	if m, hit := checkL3Stmts(stmts, 0, normCWD, &state); hit {
 		return InspectResult{
 			Status: StatusBlockedL3,
 			Match:  m,
+		}
+	}
+	if state.truncated {
+		return InspectResult{
+			Status: StatusAnalysisTruncated,
+			Match: Match{
+				RuleID:         RuleAnalysisTruncated,
+				Reason:         state.truncReason,
+				MatchedCommand: state.truncCmd,
+			},
 		}
 	}
 
@@ -142,10 +211,21 @@ func Inspect(command string) InspectResult {
 	// scan so malformed tails like `rm -rf / && (` cannot downgrade L3).
 	if parseErr != nil {
 		recovered := ParseRecoverStmts(command)
-		if m, hit := checkL3Stmts(recovered, 0, ""); hit {
+		var recState scanState
+		if m, hit := checkL3Stmts(recovered, 0, normCWD, &recState); hit {
 			return InspectResult{
 				Status: StatusBlockedL3,
 				Match:  m,
+			}
+		}
+		if recState.truncated {
+			return InspectResult{
+				Status: StatusAnalysisTruncated,
+				Match: Match{
+					RuleID:         RuleAnalysisTruncated,
+					Reason:         recState.truncReason,
+					MatchedCommand: recState.truncCmd,
+				},
 			}
 		}
 		return InspectResult{
@@ -155,31 +235,37 @@ func Inspect(command string) InspectResult {
 	}
 
 	return InspectResult{
-		Status: StatusAllowed,
-		Stmts:  stmts,
+		Status:             StatusAllowed,
+		Stmts:              stmts,
+		AutoApproveBlocked: state.noAuto,
+		AutoApproveMatch:   state.noAutoMatch,
 	}
 }
 
 // checkL3Stmts inspects a sequence of statements for L3 catastrophic rules,
 // tracking scope-local `cd` working directories across sequential statements.
-func checkL3Stmts(stmts []*syntax.Stmt, depth int, cwd string) (Match, bool) {
+func checkL3Stmts(stmts []*syntax.Stmt, depth int, cwd string, state *scanState) (Match, bool) {
 	curCWD := cwd
+	return checkL3StmtsMut(stmts, depth, &curCWD, state)
+}
+
+func checkL3StmtsMut(stmts []*syntax.Stmt, depth int, cwd *string, state *scanState) (Match, bool) {
 	for _, stmt := range stmts {
-		if res, hit := checkL3Stmt(stmt, depth, &curCWD); hit {
+		if res, hit := checkL3Stmt(stmt, depth, cwd, state); hit {
 			return res, true
 		}
 	}
 	return Match{}, false
 }
 
-func checkL3Stmt(stmt *syntax.Stmt, depth int, cwd *string) (Match, bool) {
+func checkL3Stmt(stmt *syntax.Stmt, depth int, cwd *string, state *scanState) (Match, bool) {
 	if stmt == nil {
 		return Match{}, false
 	}
 
 	// Inspect all redirections attached to this statement first.
 	for _, r := range stmt.Redirs {
-		if res, hit := checkL3Redirect(r, depth, *cwd); hit {
+		if res, hit := checkL3Redirect(r, depth, *cwd, state); hit {
 			return res, true
 		}
 	}
@@ -192,12 +278,12 @@ func checkL3Stmt(stmt *syntax.Stmt, depth int, cwd *string) (Match, bool) {
 	case *syntax.CallExpr:
 		// First inspect embedded command/process substitutions inside assigns and args.
 		for _, a := range cmd.Assigns {
-			if res, hit := checkL3Embedded(a, depth, *cwd); hit {
+			if res, hit := checkL3Embedded(a, depth, *cwd, state); hit {
 				return res, true
 			}
 		}
 		for _, w := range cmd.Args {
-			if res, hit := checkL3Embedded(w, depth, *cwd); hit {
+			if res, hit := checkL3Embedded(w, depth, *cwd, state); hit {
 				return res, true
 			}
 		}
@@ -206,19 +292,27 @@ func checkL3Stmt(stmt *syntax.Stmt, depth int, cwd *string) (Match, bool) {
 			return Match{}, false
 		}
 		args := ResolveWords(cmd.Args)
-		if res, hit := checkL3CommandArgs(args, depth, *cwd); hit {
+		if res, hit := checkL3CommandArgs(args, depth, *cwd, state); hit {
 			return res, true
 		}
 		// Inspect Bash brace-expanded argument forms (e.g. `rm -rf {/,/tmp}`,
 		// `rm -rf /tmp/{../etc,foo}`, `rm {-rf,-v} /`, `{rm,x} -rf /`).
-		if expandedArgs, ok := expandWordsBraces(cmd.Args); ok && len(expandedArgs) > 0 {
-			if res, hit := checkL3CommandArgs(expandedArgs, depth, *cwd); hit {
-				return res, true
+		if expandedArgs, ok, trunc := expandWordsBraces(cmd.Args); ok {
+			if len(expandedArgs) > 0 {
+				if res, hit := checkL3CommandArgs(expandedArgs, depth, *cwd, state); hit {
+					return res, true
+				}
+			}
+			if trunc {
+				state.markTruncated(
+					fmt.Sprintf("花括号展开超过静态分析安全上限(%d)，无法证明无 L3 危险路径，按 fail-closed 拦截", maxBraceExpansions),
+					PrintNode(cmd),
+				)
 			}
 		}
-		// Inspect heredoc/herestring stdin fed directly into a shell binary
+		// Inspect heredoc/herestring/file stdin fed directly into a shell binary
 		// (e.g. `bash <<< 'rm -rf /'` or `bash <<EOF\nrm -rf /\nEOF`).
-		if res, hit := checkL3ShellStdinRedirs(args, stmt.Redirs, depth, *cwd); hit {
+		if res, hit := checkL3ShellStdinRedirs(args, stmt.Redirs, depth, *cwd, state); hit {
 			return res, true
 		}
 		// Update tracked working directory if this statement is a simple `cd`/`pushd`.
@@ -227,105 +321,163 @@ func checkL3Stmt(stmt *syntax.Stmt, depth int, cwd *string) (Match, bool) {
 
 	case *syntax.BinaryCmd:
 		if cmd.Op == syntax.AndStmt {
-			if res, hit := checkL3Stmt(cmd.X, depth, cwd); hit {
+			xCWD := *cwd
+			if res, hit := checkL3Stmt(cmd.X, depth, &xCWD, state); hit {
 				return res, true
 			}
-			return checkL3Stmt(cmd.Y, depth, cwd)
+			yCWD := xCWD
+			if res, hit := checkL3Stmt(cmd.Y, depth, &yCWD, state); hit {
+				return res, true
+			}
+			if xCWD == yCWD {
+				*cwd = yCWD
+			} else {
+				*cwd = ""
+			}
+			return Match{}, false
 		}
 		if cmd.Op == syntax.OrStmt {
-			// In `cd / || exit 1; rm -rf *`, `cd /` runs in the current shell:
-			// `cmd.Y` only executes if `cmd.X` fails (so Y sees origCWD), while
-			// subsequent statements inherit `leftCWD` if `cmd.X` changed directory.
+			// In `X || Y`, either X succeeds (leaving leftCWD) or X fails and Y runs
+			// (leaving rightCWD). If branches disagree on resulting cwd, join to unknown "".
 			origCWD := *cwd
 			leftCWD := origCWD
-			if res, hit := checkL3Stmt(cmd.X, depth, &leftCWD); hit {
+			if res, hit := checkL3Stmt(cmd.X, depth, &leftCWD, state); hit {
 				return res, true
 			}
 			rightCWD := origCWD
-			if res, hit := checkL3Stmt(cmd.Y, depth, &rightCWD); hit {
+			if leftCWD != origCWD {
+				rightCWD = ""
+			}
+			if res, hit := checkL3Stmt(cmd.Y, depth, &rightCWD, state); hit {
 				return res, true
 			}
-			if leftCWD != origCWD {
+			if leftCWD == rightCWD {
 				*cwd = leftCWD
+			} else {
+				*cwd = ""
 			}
 			return Match{}, false
 		}
 		// Pipelines do not propagate cd to the right-hand side or parent shell.
 		leftCWD := *cwd
-		if res, hit := checkL3Stmt(cmd.X, depth, &leftCWD); hit {
+		if res, hit := checkL3Stmt(cmd.X, depth, &leftCWD, state); hit {
 			return res, true
 		}
 		rightCWD := *cwd
-		if res, hit := checkL3Stmt(cmd.Y, depth, &rightCWD); hit {
+		if res, hit := checkL3Stmt(cmd.Y, depth, &rightCWD, state); hit {
 			return res, true
 		}
 		if cmd.Op == syntax.Pipe || cmd.Op == syntax.PipeAll {
-			if res, hit := checkL3PipeToShell(cmd.X, cmd.Y, depth, *cwd); hit {
+			if res, hit := checkL3PipeToShell(cmd.X, cmd.Y, depth, *cwd, state); hit {
 				return res, true
 			}
 		}
 		return Match{}, false
 
 	case *syntax.Subshell:
-		return checkL3Stmts(cmd.Stmts, depth, *cwd)
+		return checkL3Stmts(cmd.Stmts, depth, *cwd, state)
 
 	case *syntax.Block:
-		for _, s := range cmd.Stmts {
-			if res, hit := checkL3Stmt(s, depth, cwd); hit {
-				return res, true
-			}
-		}
-		return Match{}, false
+		return checkL3StmtsMut(cmd.Stmts, depth, cwd, state)
 
 	case *syntax.IfClause:
 		condCWD := *cwd
-		for _, s := range cmd.Cond {
-			if res, hit := checkL3Stmt(s, depth, &condCWD); hit {
-				return res, true
-			}
+		if res, hit := checkL3StmtsMut(cmd.Cond, depth, &condCWD, state); hit {
+			return res, true
 		}
-		if res, hit := checkL3Stmts(cmd.Then, depth, condCWD); hit {
+		thenCWD := condCWD
+		if res, hit := checkL3StmtsMut(cmd.Then, depth, &thenCWD, state); hit {
 			return res, true
 		}
 		if cmd.Else != nil {
 			elseStmt := &syntax.Stmt{Cmd: cmd.Else}
-			elseCWD := *cwd
-			return checkL3Stmt(elseStmt, depth, &elseCWD)
+			elseCWD := condCWD
+			if res, hit := checkL3Stmt(elseStmt, depth, &elseCWD, state); hit {
+				return res, true
+			}
+			if thenCWD == elseCWD {
+				*cwd = thenCWD
+			} else {
+				*cwd = ""
+			}
+		} else {
+			if thenCWD == condCWD {
+				*cwd = condCWD
+			} else {
+				*cwd = ""
+			}
 		}
 		return Match{}, false
 
 	case *syntax.WhileClause:
-		if res, hit := checkL3Stmts(cmd.Cond, depth, *cwd); hit {
+		origCWD := *cwd
+		condCWD := origCWD
+		if res, hit := checkL3StmtsMut(cmd.Cond, depth, &condCWD, state); hit {
 			return res, true
 		}
-		return checkL3Stmts(cmd.Do, depth, *cwd)
+		doCWD := condCWD
+		if res, hit := checkL3StmtsMut(cmd.Do, depth, &doCWD, state); hit {
+			return res, true
+		}
+		if condCWD != origCWD || doCWD != origCWD {
+			// Loop body/condition can alter cwd across iterations; re-inspect with
+			// unknown cwd and mark post-loop cwd unknown.
+			if res, hit := checkL3Stmts(cmd.Cond, depth, "", state); hit {
+				return res, true
+			}
+			if res, hit := checkL3Stmts(cmd.Do, depth, "", state); hit {
+				return res, true
+			}
+			*cwd = ""
+		}
+		return Match{}, false
 
 	case *syntax.ForClause:
 		if cmd.Loop != nil {
-			if res, hit := checkL3Embedded(cmd.Loop, depth, *cwd); hit {
+			if res, hit := checkL3Embedded(cmd.Loop, depth, *cwd, state); hit {
 				return res, true
 			}
 		}
-		return checkL3Stmts(cmd.Do, depth, *cwd)
+		origCWD := *cwd
+		doCWD := origCWD
+		if res, hit := checkL3StmtsMut(cmd.Do, depth, &doCWD, state); hit {
+			return res, true
+		}
+		if doCWD != origCWD {
+			if res, hit := checkL3Stmts(cmd.Do, depth, "", state); hit {
+				return res, true
+			}
+			*cwd = ""
+		}
+		return Match{}, false
 
 	case *syntax.CaseClause:
 		if cmd.Word != nil {
-			if res, hit := checkL3Embedded(cmd.Word, depth, *cwd); hit {
+			if res, hit := checkL3Embedded(cmd.Word, depth, *cwd, state); hit {
 				return res, true
 			}
 		}
+		origCWD := *cwd
+		anyChanged := false
 		for _, item := range cmd.Items {
 			if item == nil {
 				continue
 			}
 			for _, pat := range item.Patterns {
-				if res, hit := checkL3Embedded(pat, depth, *cwd); hit {
+				if res, hit := checkL3Embedded(pat, depth, origCWD, state); hit {
 					return res, true
 				}
 			}
-			if res, hit := checkL3Stmts(item.Stmts, depth, *cwd); hit {
+			itemCWD := origCWD
+			if res, hit := checkL3StmtsMut(item.Stmts, depth, &itemCWD, state); hit {
 				return res, true
 			}
+			if itemCWD != origCWD {
+				anyChanged = true
+			}
+		}
+		if anyChanged {
+			*cwd = ""
 		}
 		return Match{}, false
 
@@ -334,54 +486,54 @@ func checkL3Stmt(stmt *syntax.Stmt, depth int, cwd *string) (Match, bool) {
 			return res, true
 		}
 		bodyCWD := *cwd
-		return checkL3Stmt(cmd.Body, depth, &bodyCWD)
+		return checkL3Stmt(cmd.Body, depth, &bodyCWD, state)
 
 	case *syntax.TimeClause:
-		return checkL3Stmt(cmd.Stmt, depth, cwd)
+		return checkL3Stmt(cmd.Stmt, depth, cwd, state)
 
 	case *syntax.CoprocClause:
 		if cmd.Name != nil {
-			if res, hit := checkL3Embedded(cmd.Name, depth, *cwd); hit {
+			if res, hit := checkL3Embedded(cmd.Name, depth, *cwd, state); hit {
 				return res, true
 			}
 		}
 		childCWD := *cwd
-		return checkL3Stmt(cmd.Stmt, depth, &childCWD)
+		return checkL3Stmt(cmd.Stmt, depth, &childCWD, state)
 
 	case *syntax.DeclClause:
 		for _, a := range cmd.Args {
-			if res, hit := checkL3Embedded(a, depth, *cwd); hit {
+			if res, hit := checkL3Embedded(a, depth, *cwd, state); hit {
 				return res, true
 			}
 		}
 		return Match{}, false
 
 	case *syntax.ArithmCmd:
-		return checkL3Embedded(cmd, depth, *cwd)
+		return checkL3Embedded(cmd, depth, *cwd, state)
 
 	case *syntax.TestClause:
-		return checkL3Embedded(cmd, depth, *cwd)
+		return checkL3Embedded(cmd, depth, *cwd, state)
 
 	case *syntax.LetClause:
-		return checkL3Embedded(cmd, depth, *cwd)
+		return checkL3Embedded(cmd, depth, *cwd, state)
 
 	case *syntax.TestDecl:
 		if cmd.Description != nil {
-			if res, hit := checkL3Embedded(cmd.Description, depth, *cwd); hit {
+			if res, hit := checkL3Embedded(cmd.Description, depth, *cwd, state); hit {
 				return res, true
 			}
 		}
 		childCWD := *cwd
-		return checkL3Stmt(cmd.Body, depth, &childCWD)
+		return checkL3Stmt(cmd.Body, depth, &childCWD, state)
 
 	default:
-		return checkL3Embedded(cmd, depth, *cwd)
+		return checkL3Embedded(cmd, depth, *cwd, state)
 	}
 }
 
 // checkL3Embedded walks any non-statement AST subtree (such as Word, Assign,
 // Loop, TestExpr, ArithmExpr) and inspects embedded CmdSubst / ProcSubst.
-func checkL3Embedded(node syntax.Node, depth int, cwd string) (Match, bool) {
+func checkL3Embedded(node syntax.Node, depth int, cwd string, state *scanState) (Match, bool) {
 	if node == nil {
 		return Match{}, false
 	}
@@ -395,13 +547,13 @@ func checkL3Embedded(node syntax.Node, depth int, cwd string) (Match, bool) {
 		}
 		switch sub := n.(type) {
 		case *syntax.CmdSubst:
-			if res, ok := checkL3Stmts(sub.Stmts, depth, cwd); ok {
+			if res, ok := checkL3Stmts(sub.Stmts, depth, cwd, state); ok {
 				found = res
 				hit = true
 			}
 			return false
 		case *syntax.ProcSubst:
-			if res, ok := checkL3Stmts(sub.Stmts, depth, cwd); ok {
+			if res, ok := checkL3Stmts(sub.Stmts, depth, cwd, state); ok {
 				found = res
 				hit = true
 			}
@@ -413,25 +565,32 @@ func checkL3Embedded(node syntax.Node, depth int, cwd string) (Match, bool) {
 }
 
 // checkL3Script recursively parses and scans an inline script string (e.g., from
-// `bash -c`, `su -c`, `eval`, or `env -S`) for L3 red-line rules.
-func checkL3Script(script string, depth int, cwd string) (Match, bool) {
-	if depth >= maxScriptRecurseDepth || strings.TrimSpace(script) == "" {
+// `bash -c`, `su -c`, `eval`, or decoded pipe-to-shell) for L3 red-line rules.
+func checkL3Script(script string, depth int, cwd string, state *scanState) (Match, bool) {
+	if strings.TrimSpace(script) == "" {
+		return Match{}, false
+	}
+	if depth >= maxScriptRecurseDepth {
+		state.markTruncated(
+			fmt.Sprintf("嵌套脚本递归分析超过安全深度上限(%d)，无法证明无 L3 危险命令，按 fail-closed 拦截", maxScriptRecurseDepth),
+			script,
+		)
 		return Match{}, false
 	}
 	if strings.IndexByte(script, 0) >= 0 {
 		cleaned := strings.ReplaceAll(script, "\x00", "")
-		if res, hit := checkL3Script(cleaned, depth+1, cwd); hit {
+		if res, hit := checkL3Script(cleaned, depth+1, cwd, state); hit {
 			return res, true
 		}
 		return Match{}, false
 	}
 	stmts, err := ParseStmts(script)
-	if res, hit := checkL3Stmts(stmts, depth+1, cwd); hit {
+	if res, hit := checkL3Stmts(stmts, depth+1, cwd, state); hit {
 		return res, true
 	}
 	if err != nil {
 		recovered := ParseRecoverStmts(script)
-		if res, hit := checkL3Stmts(recovered, depth+1, cwd); hit {
+		if res, hit := checkL3Stmts(recovered, depth+1, cwd, state); hit {
 			return res, true
 		}
 	}
@@ -447,15 +606,29 @@ func isShellBinary(base string) bool {
 	}
 }
 
-func checkL3ShellStdinRedirs(args []ResolvedWord, redirs []*syntax.Redirect, depth int, cwd string) (Match, bool) {
+func isScriptInterpreterBinary(base string) bool {
+	switch base {
+	case "python", "python2", "python3", "perl", "ruby", "node", "nodejs", "php", "lua", "luajit":
+		return true
+	}
+	return strings.HasPrefix(base, "python2.") || strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "perl5")
+}
+
+func checkL3ShellStdinRedirs(args []ResolvedWord, redirs []*syntax.Redirect, depth int, cwd string, state *scanState) (Match, bool) {
 	if len(redirs) == 0 || len(args) == 0 {
 		return Match{}, false
 	}
-	unwrapped, _, effCWD := unwrapCommandArgs(args, cwd)
+	unwrapped, effCWD, trunc, envSInvalid := unwrapCommandArgs(args, cwd)
+	if trunc || envSInvalid {
+		state.markTruncated("包装器展开超出上限或 env -S 参数不可静态判定，按 fail-closed 拦截", FormatCommandSummary(args))
+	}
 	if len(unwrapped) == 0 || unwrapped[0].HasParamExp || unwrapped[0].HasDynamic {
 		return Match{}, false
 	}
-	if !isShellBinary(cmdBaseName(unwrapped[0].Literal)) {
+	base := cmdBaseName(unwrapped[0].Literal)
+	isShell := isShellBinary(base)
+	isInterp := isScriptInterpreterBinary(base)
+	if !isShell && !isInterp {
 		return Match{}, false
 	}
 	for _, r := range redirs {
@@ -464,47 +637,45 @@ func checkL3ShellStdinRedirs(args []ResolvedWord, redirs []*syntax.Redirect, dep
 		}
 		switch r.Op {
 		case syntax.WordHdoc:
+			if isInterp {
+				state.markNoAuto(RuleNoAutoInlineInterpreter, fmt.Sprintf("禁止全自动执行通过标准输入向解释器 %s 传入脚本", base), FormatCommandSummary(args))
+				continue
+			}
 			if r.Word != nil {
 				w := ResolveWord(r.Word)
-				if res, hit := checkL3Script(w.ScriptText, depth, effCWD); hit {
+				if res, hit := checkL3Script(w.ScriptText, depth, effCWD, state); hit {
 					return res, true
 				}
 			}
 		case syntax.Hdoc, syntax.DashHdoc:
+			if isInterp {
+				state.markNoAuto(RuleNoAutoInlineInterpreter, fmt.Sprintf("禁止全自动执行通过 Heredoc 向解释器 %s 传入脚本", base), FormatCommandSummary(args))
+				continue
+			}
 			if r.Hdoc != nil {
 				w := ResolveWord(r.Hdoc)
-				if res, hit := checkL3Script(w.ScriptText, depth, effCWD); hit {
+				if res, hit := checkL3Script(w.ScriptText, depth, effCWD, state); hit {
 					return res, true
 				}
+			}
+		case syntax.RdrIn, syntax.RdrInOut:
+			if isShell {
+				state.markNoAuto(RuleNoAutoOpaqueShellPipe, fmt.Sprintf("禁止全自动执行从外部文件重定向输入至 Shell (%s)", base), FormatCommandSummary(args))
+			} else if isInterp {
+				state.markNoAuto(RuleNoAutoInlineInterpreter, fmt.Sprintf("禁止全自动执行从外部文件重定向输入至解释器 (%s)", base), FormatCommandSummary(args))
 			}
 		}
 	}
 	return Match{}, false
 }
 
-func checkL3PipeToShell(left, right *syntax.Stmt, depth int, cwd string) (Match, bool) {
-	if left == nil || right == nil {
-		return Match{}, false
+func extractStaticEchoOrPrintfPayload(call *syntax.CallExpr, cwd string) (payload string, isStaticProducer bool, ok bool) {
+	if call == nil || len(call.Args) == 0 {
+		return "", false, false
 	}
-	rightCall, ok := right.Cmd.(*syntax.CallExpr)
-	if !ok || len(rightCall.Args) == 0 {
-		return Match{}, false
-	}
-	rightUnwrapped, _, rightCWD := unwrapCommandArgs(ResolveWords(rightCall.Args), cwd)
-	if len(rightUnwrapped) == 0 || rightUnwrapped[0].HasParamExp || rightUnwrapped[0].HasDynamic {
-		return Match{}, false
-	}
-	if !isShellBinary(cmdBaseName(rightUnwrapped[0].Literal)) {
-		return Match{}, false
-	}
-
-	leftCall, ok := left.Cmd.(*syntax.CallExpr)
-	if !ok || len(leftCall.Args) == 0 {
-		return Match{}, false
-	}
-	leftUnwrapped, _, _ := unwrapCommandArgs(ResolveWords(leftCall.Args), cwd)
-	if len(leftUnwrapped) == 0 || leftUnwrapped[0].HasParamExp || leftUnwrapped[0].HasDynamic {
-		return Match{}, false
+	leftUnwrapped, _, trunc, envSInvalid := unwrapCommandArgs(ResolveWords(call.Args), cwd)
+	if trunc || envSInvalid || len(leftUnwrapped) == 0 || leftUnwrapped[0].HasParamExp || leftUnwrapped[0].HasDynamic {
+		return "", false, false
 	}
 
 	base := cmdBaseName(leftUnwrapped[0].Literal)
@@ -513,7 +684,7 @@ func checkL3PipeToShell(left, right *syntax.Stmt, depth int, cwd string) (Match,
 		idx := 1
 		for idx < len(leftUnwrapped) {
 			tok := leftUnwrapped[idx].Literal
-			if len(tok) >= 2 && tok[0] == '-' {
+			if !leftUnwrapped[idx].HasParamExp && !leftUnwrapped[idx].HasDynamic && len(tok) >= 2 && tok[0] == '-' {
 				onlyEchoFlags := true
 				for j := 1; j < len(tok); j++ {
 					if tok[j] != 'n' && tok[j] != 'e' && tok[j] != 'E' {
@@ -529,13 +700,17 @@ func checkL3PipeToShell(left, right *syntax.Stmt, depth int, cwd string) (Match,
 			break
 		}
 		if idx >= len(leftUnwrapped) {
-			return Match{}, false
+			return "", true, false
 		}
+		allStatic := true
 		parts := make([]string, 0, len(leftUnwrapped)-idx)
 		for _, a := range leftUnwrapped[idx:] {
+			if a.HasParamExp || a.HasDynamic {
+				allStatic = false
+			}
 			parts = append(parts, a.ScriptText)
 		}
-		return checkL3Script(strings.Join(parts, " "), depth, rightCWD)
+		return strings.Join(parts, " "), allStatic, true
 
 	case "printf":
 		idx := 1
@@ -543,17 +718,151 @@ func checkL3PipeToShell(left, right *syntax.Stmt, depth int, cwd string) (Match,
 			idx++
 		}
 		if idx >= len(leftUnwrapped) {
-			return Match{}, false
+			return "", true, false
 		}
+		allStatic := true
 		parts := make([]string, 0, len(leftUnwrapped)-idx)
 		for _, a := range leftUnwrapped[idx:] {
+			if a.HasParamExp || a.HasDynamic {
+				allStatic = false
+			}
 			s := strings.ReplaceAll(a.ScriptText, `\n`, "\n")
 			s = strings.ReplaceAll(s, `\t`, "\t")
 			parts = append(parts, s)
 		}
-		return checkL3Script(strings.Join(parts, " "), depth, rightCWD)
+		return strings.Join(parts, " "), allStatic, true
 	}
-	return Match{}, false
+	return "", false, false
+}
+
+func isBase64DecodeCall(call *syntax.CallExpr, cwd string) bool {
+	if call == nil || len(call.Args) == 0 {
+		return false
+	}
+	unwrapped, _, trunc, envSInvalid := unwrapCommandArgs(ResolveWords(call.Args), cwd)
+	if trunc || envSInvalid || len(unwrapped) == 0 || unwrapped[0].HasParamExp || unwrapped[0].HasDynamic {
+		return false
+	}
+	if cmdBaseName(unwrapped[0].Literal) != "base64" {
+		return false
+	}
+	for _, a := range unwrapped[1:] {
+		if a.HasParamExp || a.HasDynamic {
+			continue
+		}
+		tok := a.Literal
+		if tok == "--" {
+			break
+		}
+		if tok == "--decode" || IsLongOptPrefixMin(tok, "--decode", 4) {
+			return true
+		}
+		if len(tok) >= 2 && tok[0] == '-' && !strings.HasPrefix(tok, "--") {
+			if strings.ContainsAny(tok[1:], "dD") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func decodeBase64BestEffort(raw string) (string, bool) {
+	cleaned := strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n':
+			return -1
+		default:
+			return r
+		}
+	}, raw)
+	if cleaned == "" {
+		return "", false
+	}
+	if b, err := base64.StdEncoding.DecodeString(cleaned); err == nil {
+		return string(b), true
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(cleaned); err == nil {
+		return string(b), true
+	}
+	return "", false
+}
+
+func checkL3PipeToShell(left, right *syntax.Stmt, depth int, cwd string, state *scanState) (Match, bool) {
+	if left == nil || right == nil {
+		return Match{}, false
+	}
+	rightCall, ok := right.Cmd.(*syntax.CallExpr)
+	if !ok || len(rightCall.Args) == 0 {
+		return Match{}, false
+	}
+	rightUnwrapped, rightCWD, trunc, envSInvalid := unwrapCommandArgs(ResolveWords(rightCall.Args), cwd)
+	if trunc || envSInvalid {
+		state.markTruncated("管道目标包装器展开超出上限或 env -S 不可静态判定，按 fail-closed 拦截", PrintNode(right))
+	}
+	if len(rightUnwrapped) == 0 || rightUnwrapped[0].HasParamExp || rightUnwrapped[0].HasDynamic {
+		return Match{}, false
+	}
+	rightBase := cmdBaseName(rightUnwrapped[0].Literal)
+	if isScriptInterpreterBinary(rightBase) {
+		state.markNoAuto(
+			RuleNoAutoInlineInterpreter,
+			fmt.Sprintf("禁止全自动执行通过管道向脚本解释器 %s 传入代码", rightBase),
+			PrintNode(right),
+		)
+		return Match{}, false
+	}
+	if !isShellBinary(rightBase) {
+		return Match{}, false
+	}
+
+	// Case 1: Multi-stage pipeline piped into shell (e.g. `printf ... | base64 -d | sh`).
+	if leftBin, isBin := left.Cmd.(*syntax.BinaryCmd); isBin && (leftBin.Op == syntax.Pipe || leftBin.Op == syntax.PipeAll) {
+		state.markNoAuto(
+			RuleNoAutoOpaqueShellPipe,
+			fmt.Sprintf("禁止全自动执行经编码/多级管道输入至 Shell (%s) 的命令", rightBase),
+			PrintNode(left)+" | "+PrintNode(right),
+		)
+		if decCall, ok := leftBin.Y.Cmd.(*syntax.CallExpr); ok && isBase64DecodeCall(decCall, cwd) {
+			if prodCall, ok := leftBin.X.Cmd.(*syntax.CallExpr); ok {
+				if payload, allStatic, hasPayload := extractStaticEchoOrPrintfPayload(prodCall, cwd); hasPayload && allStatic {
+					if decoded, decOK := decodeBase64BestEffort(payload); decOK {
+						if res, hit := checkL3Script(decoded, depth, rightCWD, state); hit {
+							return res, true
+						}
+					}
+				}
+			}
+		}
+		return Match{}, false
+	}
+
+	// Case 2: Single upstream command piped into shell.
+	leftCall, ok := left.Cmd.(*syntax.CallExpr)
+	if !ok || len(leftCall.Args) == 0 {
+		state.markNoAuto(
+			RuleNoAutoOpaqueShellPipe,
+			fmt.Sprintf("禁止全自动执行非静态来源管道输入至 Shell (%s) 的命令", rightBase),
+			PrintNode(left)+" | "+PrintNode(right),
+		)
+		return Match{}, false
+	}
+	payload, allStatic, hasPayload := extractStaticEchoOrPrintfPayload(leftCall, cwd)
+	if !hasPayload {
+		state.markNoAuto(
+			RuleNoAutoOpaqueShellPipe,
+			fmt.Sprintf("禁止全自动执行非静态来源管道输入至 Shell (%s) 的命令", rightBase),
+			PrintNode(left)+" | "+PrintNode(right),
+		)
+		return Match{}, false
+	}
+	if !allStatic {
+		state.markNoAuto(
+			RuleNoAutoOpaqueShellPipe,
+			fmt.Sprintf("禁止全自动执行包含动态内容的管道输入至 Shell (%s)", rightBase),
+			PrintNode(left)+" | "+PrintNode(right),
+		)
+	}
+	return checkL3Script(payload, depth, rightCWD, state)
 }
 
 func updateTrackedCWD(args []ResolvedWord, cwd *string) {
@@ -593,17 +902,17 @@ func updateTrackedCWD(args []ResolvedWord, cwd *string) {
 	*cwd = resolveCDTarget(*cwd, target.Literal)
 }
 
-func checkL3Redirect(r *syntax.Redirect, depth int, cwd string) (Match, bool) {
+func checkL3Redirect(r *syntax.Redirect, depth int, cwd string, state *scanState) (Match, bool) {
 	if r == nil {
 		return Match{}, false
 	}
 	if r.Word != nil {
-		if res, hit := checkL3Embedded(r.Word, depth, cwd); hit {
+		if res, hit := checkL3Embedded(r.Word, depth, cwd, state); hit {
 			return res, true
 		}
 	}
 	if r.Hdoc != nil {
-		if res, hit := checkL3Embedded(r.Hdoc, depth, cwd); hit {
+		if res, hit := checkL3Embedded(r.Hdoc, depth, cwd, state); hit {
 			return res, true
 		}
 	}
@@ -637,6 +946,13 @@ func checkL3Redirect(r *syntax.Redirect, depth int, cwd string) (Match, bool) {
 			MatchedCommand: PrintNode(r),
 		}, true
 	}
+	if (target.HasParamExp || target.HasDynamic) && !isSafeNonDevAbsolutePrefix(target.StaticPrefix) {
+		state.markNoAuto(
+			RuleNoAutoDynamicTarget,
+			fmt.Sprintf("重定向写入动态目标 %s 无法在静态阶段排除块设备/系统路径，禁止全自动放行", target.Raw),
+			PrintNode(r),
+		)
+	}
 	return Match{}, false
 }
 
@@ -660,14 +976,31 @@ func isFDDupTarget(w ResolvedWord) bool {
 	return true
 }
 
-func checkL3CommandArgs(args []ResolvedWord, depth int, cwd string) (Match, bool) {
-	cur, extraScripts, effCWD := unwrapCommandArgs(args, cwd)
-	for _, script := range extraScripts {
-		if res, hit := checkL3Script(script, depth, effCWD); hit {
-			return res, true
-		}
+func checkL3CommandArgs(args []ResolvedWord, depth int, cwd string, state *scanState) (Match, bool) {
+	cur, effCWD, trunc, envSInvalid := unwrapCommandArgs(args, cwd)
+	if trunc {
+		state.markTruncated(
+			fmt.Sprintf("命令包装器嵌套层级超过安全上限(%d)，无法证明无 L3 危险命令，按 fail-closed 拦截", maxWrapperUnwrapDepth),
+			FormatCommandSummary(args),
+		)
+		return Match{}, false
 	}
-	if len(cur) == 0 || cur[0].HasParamExp || cur[0].HasDynamic {
+	if envSInvalid {
+		state.markTruncated(
+			"env -S / --split-string 参数包含动态内容或非法转义语法，无法静态判定，按 fail-closed 拦截",
+			FormatCommandSummary(args),
+		)
+		return Match{}, false
+	}
+	if len(cur) == 0 {
+		return Match{}, false
+	}
+	if cur[0].HasParamExp || cur[0].HasDynamic {
+		state.markNoAuto(
+			RuleNoAutoDynamicCommand,
+			fmt.Sprintf("动态命令名 %s 无法在静态阶段验证安全性，禁止全自动放行", cur[0].Raw),
+			FormatCommandSummary(cur),
+		)
 		return Match{}, false
 	}
 
@@ -695,34 +1028,42 @@ func checkL3CommandArgs(args []ResolvedWord, depth int, cwd string) (Match, bool
 		}, true
 
 	case base == "init" || base == "telinit":
-		return checkL3Init(cur)
+		return checkL3Init(cur, state)
 
 	case base == "systemctl":
-		return checkL3Systemctl(cur)
+		return checkL3Systemctl(cur, state)
 
 	case base == "chmod" || base == "chown":
 		return checkL3RootPerm(base, cur, effCWD)
 
 	case base == "tee" || base == "truncate" || base == "shred":
-		return checkL3RawWriteCommand(base, cur, effCWD)
+		return checkL3RawWriteCommand(base, cur, effCWD, state)
 
 	case base == "cp" || base == "mv":
-		return checkL3CopyMoveRawDevice(base, cur, effCWD)
+		return checkL3CopyMoveRawDevice(base, cur, effCWD, state)
 
 	case isShellBinary(base):
-		return checkL3NestedShell(cur, depth, effCWD)
+		return checkL3NestedShell(cur, depth, effCWD, state)
 
 	case base == "su":
-		return checkL3Su(cur, depth, effCWD)
+		return checkL3Su(cur, depth, effCWD, state)
 
 	case base == "eval":
-		return checkL3Eval(cur, depth, effCWD)
+		return checkL3Eval(cur, depth, effCWD, state)
 
 	case base == "xargs":
-		return checkL3Xargs(cur, depth, effCWD)
+		return checkL3Xargs(cur, depth, effCWD, state)
 
 	case base == "find":
-		return checkL3Find(cur, depth, effCWD)
+		return checkL3Find(cur, depth, effCWD, state)
+
+	case isScriptInterpreterBinary(base):
+		checkNoAutoInlineInterpreter(base, cur, state)
+		return Match{}, false
+
+	case base == "awk" || base == "gawk" || base == "mawk" || base == "nawk":
+		checkNoAutoAwk(base, cur, state)
+		return Match{}, false
 	}
 
 	return Match{}, false
@@ -787,6 +1128,10 @@ func checkL3Rm(args []ResolvedWord, cwd string) (Match, bool) {
 // isProtectedTargetPath checks whether a static path target (resolved against
 // tracked cwd when relative) points directly to a protected system directory or
 // globs/brace-expands immediate children of a protected system directory.
+// When cwd is unknown (""), relative paths are evaluated fail-closed (treating
+// ".", "..", "../...", and root-relative protected targets such as "etc" or "*"
+// as protected). Linux /proc/*/root and /proc/*/cwd magic symlink aliases are
+// normalized before checking.
 func isProtectedTargetPath(w ResolvedWord, cwd string) bool {
 	lit := w.Literal
 	if lit == "" {
@@ -796,12 +1141,22 @@ func isProtectedTargetPath(w ResolvedWord, cwd string) bool {
 	effective := lit
 	if !path.IsAbs(effective) {
 		if cwd == "" {
-			return false
+			relClean := path.Clean(effective)
+			if relClean == "." || relClean == ".." || strings.HasPrefix(relClean, "../") {
+				return true
+			}
+			effective = path.Join("/", effective)
+		} else {
+			effective = path.Join(cwd, effective)
 		}
-		effective = path.Join(cwd, effective)
 	}
 
 	cleaned := path.Clean(effective)
+	cleaned, _ = normalizeMagicProcPath(cleaned)
+	return isProtectedAbsolutePath(cleaned)
+}
+
+func isProtectedAbsolutePath(cleaned string) bool {
 	if protectedSystemDirs[cleaned] {
 		return true
 	}
@@ -858,10 +1213,23 @@ func checkL3DD(args []ResolvedWord, cwd string) (Match, bool) {
 				continue
 			}
 			effective := targetLit
-			if !path.IsAbs(effective) && cwd != "" {
-				effective = path.Join(cwd, effective)
+			if !path.IsAbs(effective) {
+				if cwd == "" {
+					relClean := path.Clean(effective)
+					if relClean == ".." || strings.HasPrefix(relClean, "../") {
+						return Match{
+							RuleID:         RuleBlockDeviceTool,
+							Reason:         fmt.Sprintf("禁止 dd 在未知工作目录下向相对上级路径写入: %s", w.Raw),
+							MatchedCommand: FormatCommandSummary(args),
+						}, true
+					}
+					effective = path.Join("/", effective)
+				} else {
+					effective = path.Join(cwd, effective)
+				}
 			}
 			cleaned := path.Clean(effective)
+			cleaned, _ = normalizeMagicProcPath(cleaned)
 			if isDangerousDDTarget(cleaned) {
 				return Match{
 					RuleID:         RuleBlockDeviceTool,
@@ -911,9 +1279,17 @@ func isSafeNonDevAbsolutePrefix(prefix string) bool {
 	return true
 }
 
-func checkL3Init(args []ResolvedWord) (Match, bool) {
+func checkL3Init(args []ResolvedWord, state *scanState) (Match, bool) {
 	idx := consumeWrapperOptions(args, 1, map[byte]bool{'t': true}, nil)
-	if idx < len(args) && !args[idx].HasParamExp && !args[idx].HasDynamic {
+	if idx < len(args) {
+		if args[idx].HasParamExp || args[idx].HasDynamic {
+			state.markNoAuto(
+				RuleNoAutoDynamicTarget,
+				fmt.Sprintf("禁止全自动执行带动态运行级别参数的 %s %s", cmdBaseName(args[0].Literal), args[idx].Raw),
+				FormatCommandSummary(args),
+			)
+			return Match{}, false
+		}
 		rl := args[idx].Literal
 		if rl == "0" || rl == "6" {
 			return Match{
@@ -926,7 +1302,7 @@ func checkL3Init(args []ResolvedWord) (Match, bool) {
 	return Match{}, false
 }
 
-func checkL3Systemctl(args []ResolvedWord) (Match, bool) {
+func checkL3Systemctl(args []ResolvedWord, state *scanState) (Match, bool) {
 	shortVal := map[byte]bool{
 		'H': true, 'M': true, 'n': true, 'o': true, 'p': true, 's': true, 't': true,
 	}
@@ -972,7 +1348,15 @@ func checkL3Systemctl(args []ResolvedWord) (Match, bool) {
 		positional = append(positional, args[i])
 	}
 
-	if len(positional) == 0 || positional[0].HasParamExp || positional[0].HasDynamic {
+	if len(positional) == 0 {
+		return Match{}, false
+	}
+	if positional[0].HasParamExp || positional[0].HasDynamic {
+		state.markNoAuto(
+			RuleNoAutoDynamicTarget,
+			fmt.Sprintf("systemctl 子命令 %s 为动态表达式，禁止全自动放行", positional[0].Raw),
+			FormatCommandSummary(args),
+		)
 		return Match{}, false
 	}
 
@@ -988,6 +1372,11 @@ func checkL3Systemctl(args []ResolvedWord) (Match, bool) {
 	case "isolate", "start":
 		for _, unit := range positional[1:] {
 			if unit.HasParamExp || unit.HasDynamic {
+				state.markNoAuto(
+					RuleNoAutoDynamicTarget,
+					fmt.Sprintf("systemctl %s 目标单元 %s 为动态表达式，禁止全自动放行", sub, unit.Raw),
+					FormatCommandSummary(args),
+				)
 				continue
 			}
 			switch unit.Literal {
@@ -1125,6 +1514,7 @@ func isRawDeviceOrSysrqTarget(w ResolvedWord, cwd string) bool {
 			return false
 		}
 		cleaned := path.Clean(p)
+		cleaned, _ = normalizeMagicProcPath(cleaned)
 		if cleaned == "/dev" || strings.HasPrefix(cleaned, "/dev/") {
 			return true
 		}
@@ -1138,10 +1528,15 @@ func isRawDeviceOrSysrqTarget(w ResolvedWord, cwd string) bool {
 		return false
 	}
 	effective := w.Literal
-	if !path.IsAbs(effective) && cwd != "" {
-		effective = path.Join(cwd, effective)
+	if !path.IsAbs(effective) {
+		if cwd == "" {
+			effective = path.Join("/", effective)
+		} else {
+			effective = path.Join(cwd, effective)
+		}
 	}
 	cleaned := path.Clean(effective)
+	cleaned, _ = normalizeMagicProcPath(cleaned)
 	if cleaned == "/proc/sysrq-trigger" {
 		return true
 	}
@@ -1160,7 +1555,7 @@ func isRawDeviceOrSysrqTarget(w ResolvedWord, cwd string) bool {
 	return false
 }
 
-func checkL3RawWriteCommand(base string, args []ResolvedWord, cwd string) (Match, bool) {
+func checkL3RawWriteCommand(base string, args []ResolvedWord, cwd string, state *scanState) (Match, bool) {
 	var shortVal map[byte]bool
 	var longVal map[string]bool
 	switch base {
@@ -1210,11 +1605,18 @@ func checkL3RawWriteCommand(base string, args []ResolvedWord, cwd string) (Match
 				MatchedCommand: FormatCommandSummary(args),
 			}, true
 		}
+		if (args[i].HasParamExp || args[i].HasDynamic) && !isSafeNonDevAbsolutePrefix(args[i].StaticPrefix) {
+			state.markNoAuto(
+				RuleNoAutoDynamicTarget,
+				fmt.Sprintf("使用 %s 写入动态目标 %s 无法在静态阶段排除块设备，禁止全自动放行", base, args[i].Raw),
+				FormatCommandSummary(args),
+			)
+		}
 	}
 	return Match{}, false
 }
 
-func checkL3CopyMoveRawDevice(base string, args []ResolvedWord, cwd string) (Match, bool) {
+func checkL3CopyMoveRawDevice(base string, args []ResolvedWord, cwd string, state *scanState) (Match, bool) {
 	var (
 		targetDir  *ResolvedWord
 		positional []ResolvedWord
@@ -1327,12 +1729,21 @@ func checkL3CopyMoveRawDevice(base string, args []ResolvedWord, cwd string) (Mat
 		positional = append(positional, w)
 	}
 
-	if targetDir != nil && isRawDeviceOrSysrqTarget(*targetDir, cwd) {
-		return Match{
-			RuleID:         RuleRawDeviceWrite,
-			Reason:         fmt.Sprintf("禁止 %s 写入原始块设备目标: %s", base, targetDir.Raw),
-			MatchedCommand: FormatCommandSummary(args),
-		}, true
+	if targetDir != nil {
+		if isRawDeviceOrSysrqTarget(*targetDir, cwd) {
+			return Match{
+				RuleID:         RuleRawDeviceWrite,
+				Reason:         fmt.Sprintf("禁止 %s 写入原始块设备目标: %s", base, targetDir.Raw),
+				MatchedCommand: FormatCommandSummary(args),
+			}, true
+		}
+		if (targetDir.HasParamExp || targetDir.HasDynamic) && !isSafeNonDevAbsolutePrefix(targetDir.StaticPrefix) {
+			state.markNoAuto(
+				RuleNoAutoDynamicTarget,
+				fmt.Sprintf("%s 目标目录 %s 为动态路径，禁止全自动放行", base, targetDir.Raw),
+				FormatCommandSummary(args),
+			)
+		}
 	}
 
 	if len(positional) >= 2 {
@@ -1344,11 +1755,18 @@ func checkL3CopyMoveRawDevice(base string, args []ResolvedWord, cwd string) (Mat
 				MatchedCommand: FormatCommandSummary(args),
 			}, true
 		}
+		if (dst.HasParamExp || dst.HasDynamic) && !isSafeNonDevAbsolutePrefix(dst.StaticPrefix) {
+			state.markNoAuto(
+				RuleNoAutoDynamicTarget,
+				fmt.Sprintf("%s 目标路径 %s 为动态路径，禁止全自动放行", base, dst.Raw),
+				FormatCommandSummary(args),
+			)
+		}
 	}
 	return Match{}, false
 }
 
-func checkL3NestedShell(args []ResolvedWord, depth int, cwd string) (Match, bool) {
+func checkL3NestedShell(args []ResolvedWord, depth int, cwd string, state *scanState) (Match, bool) {
 	sawC := false
 	i := 1
 	for i < len(args) {
@@ -1389,12 +1807,12 @@ func checkL3NestedShell(args []ResolvedWord, depth int, cwd string) (Match, bool
 	}
 
 	if sawC && i < len(args) {
-		return checkL3Script(args[i].ScriptText, depth, cwd)
+		return checkL3Script(args[i].ScriptText, depth, cwd, state)
 	}
 	return Match{}, false
 }
 
-func checkL3Su(args []ResolvedWord, depth int, cwd string) (Match, bool) {
+func checkL3Su(args []ResolvedWord, depth int, cwd string, state *scanState) (Match, bool) {
 	shortVal := map[byte]bool{'c': true, 's': true, 'g': true, 'G': true, 'w': true}
 	longVal := map[string]bool{
 		"--command": true, "--shell": true, "--group": true,
@@ -1408,7 +1826,7 @@ func checkL3Su(args []ResolvedWord, depth int, cwd string) (Match, bool) {
 			if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 {
 				flag := w.StaticPrefix[:eq]
 				if IsLongOptPrefixMin(flag, "--command", 4) || IsLongOptPrefixMin(flag, "--session-command", 4) {
-					if res, hit := checkL3Script(w.ScriptText[eq+1:], depth, cwd); hit {
+					if res, hit := checkL3Script(w.ScriptText[eq+1:], depth, cwd, state); hit {
 						return res, true
 					}
 					continue
@@ -1423,7 +1841,7 @@ func checkL3Su(args []ResolvedWord, depth int, cwd string) (Match, bool) {
 		}
 		if tok == "-c" || IsLongOptPrefixMin(tok, "--command", 4) || IsLongOptPrefixMin(tok, "--session-command", 4) {
 			if i+1 < len(args) {
-				if res, hit := checkL3Script(args[i+1].ScriptText, depth, cwd); hit {
+				if res, hit := checkL3Script(args[i+1].ScriptText, depth, cwd, state); hit {
 					return res, true
 				}
 				i++
@@ -1441,11 +1859,11 @@ func checkL3Su(args []ResolvedWord, depth int, cwd string) (Match, bool) {
 			for j := 1; j < len(tok); j++ {
 				if tok[j] == 'c' {
 					if j+1 < len(tok) {
-						if res, hit := checkL3Script(w.ScriptText[j+1:], depth, cwd); hit {
+						if res, hit := checkL3Script(w.ScriptText[j+1:], depth, cwd, state); hit {
 							return res, true
 						}
 					} else if i+1 < len(args) {
-						if res, hit := checkL3Script(args[i+1].ScriptText, depth, cwd); hit {
+						if res, hit := checkL3Script(args[i+1].ScriptText, depth, cwd, state); hit {
 							return res, true
 						}
 						consumedNext = true
@@ -1467,7 +1885,7 @@ func checkL3Su(args []ResolvedWord, depth int, cwd string) (Match, bool) {
 	return Match{}, false
 }
 
-func checkL3Eval(args []ResolvedWord, depth int, cwd string) (Match, bool) {
+func checkL3Eval(args []ResolvedWord, depth int, cwd string, state *scanState) (Match, bool) {
 	start := 1
 	if start < len(args) && args[start].Literal == "--" {
 		start++
@@ -1480,10 +1898,10 @@ func checkL3Eval(args []ResolvedWord, depth int, cwd string) (Match, bool) {
 		parts = append(parts, a.ScriptText)
 	}
 	joined := strings.Join(parts, " ")
-	return checkL3Script(joined, depth, cwd)
+	return checkL3Script(joined, depth, cwd, state)
 }
 
-func checkL3Xargs(args []ResolvedWord, depth int, cwd string) (Match, bool) {
+func checkL3Xargs(args []ResolvedWord, depth int, cwd string, state *scanState) (Match, bool) {
 	shortVal := map[byte]bool{
 		'I': true, 'L': true, 'n': true, 'P': true, 'd': true,
 		'E': true, 's': true, 'a': true, 'R': true, 'S': true, 'J': true,
@@ -1587,14 +2005,18 @@ func checkL3Xargs(args []ResolvedWord, depth int, cwd string) (Match, bool) {
 	}
 
 	// First check the delegated command with any -I placeholder modeled as dynamic.
-	if res, hit := checkL3CommandArgs(target, depth, cwd); hit {
+	if res, hit := checkL3CommandArgs(target, depth, cwd, state); hit {
 		res.MatchedCommand = FormatCommandSummary(args)
 		return res, true
 	}
 
 	// Unwrap any prefix wrappers after xargs (e.g., `xargs sudo rm -rf`) and model
 	// stdin-injected arguments as untrusted dynamic targets for destructive commands.
-	unwrapped, _, effCWD := unwrapCommandArgs(target, cwd)
+	unwrapped, effCWD, trunc, envSInvalid := unwrapCommandArgs(target, cwd)
+	if trunc || envSInvalid {
+		state.markTruncated("xargs 目标包装器展开超出上限或 env -S 参数不可判定，按 fail-closed 拦截", FormatCommandSummary(args))
+		return Match{}, false
+	}
 	if len(unwrapped) == 0 || unwrapped[0].HasParamExp || unwrapped[0].HasDynamic {
 		return Match{}, false
 	}
@@ -1607,7 +2029,7 @@ func checkL3Xargs(args []ResolvedWord, depth int, cwd string) (Match, bool) {
 			Raw:         "<xargs-stdin>",
 			HasParamExp: true,
 		}
-		if res, hit := checkL3CommandArgs(synthetic, depth, effCWD); hit {
+		if res, hit := checkL3CommandArgs(synthetic, depth, effCWD, state); hit {
 			res.MatchedCommand = FormatCommandSummary(args)
 			return res, true
 		}
@@ -1627,7 +2049,7 @@ func checkL3Xargs(args []ResolvedWord, depth int, cwd string) (Match, bool) {
 	return Match{}, false
 }
 
-func checkL3Find(args []ResolvedWord, depth int, cwd string) (Match, bool) {
+func checkL3Find(args []ResolvedWord, depth int, cwd string, state *scanState) (Match, bool) {
 	// Skip leading find flags (-H, -L, -P, -D <debugopts>, -O<level>).
 	i := 1
 	for i < len(args) {
@@ -1716,7 +2138,7 @@ func checkL3Find(args []ResolvedWord, depth int, cwd string) (Match, bool) {
 				i = j
 			}
 			if len(sub) > 0 {
-				if res, hit := checkL3CommandArgs(sub, depth, cwd); hit {
+				if res, hit := checkL3CommandArgs(sub, depth, cwd, state); hit {
 					res.MatchedCommand = FormatCommandSummary(args)
 					return res, true
 				}
@@ -1724,6 +2146,295 @@ func checkL3Find(args []ResolvedWord, depth int, cwd string) (Match, bool) {
 		}
 	}
 	return Match{}, false
+}
+
+// checkNoAutoInlineInterpreter marks inline code execution via scripting
+// interpreters (python -c, perl -e, ruby -e, node -e, php -r, lua -e, etc.) as
+// non-auto-approvable during temporary auto_mode_until while keeping human
+// approval available.
+func checkNoAutoInlineInterpreter(base string, args []ResolvedWord, state *scanState) {
+	isPython := base == "python" || base == "python2" || base == "python3" ||
+		strings.HasPrefix(base, "python2.") || strings.HasPrefix(base, "python3.")
+	isPerl := base == "perl" || strings.HasPrefix(base, "perl5")
+
+	for i := 1; i < len(args); i++ {
+		w := args[i]
+		tok := w.Literal
+		if w.HasParamExp || w.HasDynamic {
+			state.markNoAuto(
+				RuleNoAutoInlineInterpreter,
+				fmt.Sprintf("解释器 %s 包含动态参数 %s，禁止全自动放行", base, w.Raw),
+				FormatCommandSummary(args),
+			)
+			return
+		}
+		if tok == "--" {
+			return
+		}
+		if tok == "-" {
+			state.markNoAuto(
+				RuleNoAutoInlineInterpreter,
+				fmt.Sprintf("解释器 %s 从标准输入执行脚本，禁止全自动放行", base),
+				FormatCommandSummary(args),
+			)
+			return
+		}
+		if strings.HasPrefix(tok, "--") {
+			flag := tok
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flag = tok[:eq]
+			}
+			if (base == "node" || base == "nodejs") && (flag == "--eval" || flag == "--print") {
+				state.markNoAuto(
+					RuleNoAutoInlineInterpreter,
+					fmt.Sprintf("禁止全自动执行 %s 内联脚本选项 %s", base, tok),
+					FormatCommandSummary(args),
+				)
+				return
+			}
+			continue
+		}
+		if len(tok) >= 2 && tok[0] == '-' {
+			switch {
+			case isPython:
+				if strings.ContainsRune(tok[1:], 'c') {
+					state.markNoAuto(
+						RuleNoAutoInlineInterpreter,
+						fmt.Sprintf("禁止全自动执行 %s -c 内联代码", base),
+						FormatCommandSummary(args),
+					)
+					return
+				}
+			case isPerl:
+				if strings.ContainsAny(tok[1:], "eE") {
+					state.markNoAuto(
+						RuleNoAutoInlineInterpreter,
+						fmt.Sprintf("禁止全自动执行 %s -e/-E 内联代码", base),
+						FormatCommandSummary(args),
+					)
+					return
+				}
+			case base == "ruby" || base == "lua" || base == "luajit":
+				if strings.ContainsRune(tok[1:], 'e') {
+					state.markNoAuto(
+						RuleNoAutoInlineInterpreter,
+						fmt.Sprintf("禁止全自动执行 %s -e 内联代码", base),
+						FormatCommandSummary(args),
+					)
+					return
+				}
+			case base == "node" || base == "nodejs":
+				if strings.ContainsAny(tok[1:], "ep") {
+					state.markNoAuto(
+						RuleNoAutoInlineInterpreter,
+						fmt.Sprintf("禁止全自动执行 %s 内联代码选项 %s", base, tok),
+						FormatCommandSummary(args),
+					)
+					return
+				}
+			case base == "php":
+				if strings.ContainsRune(tok[1:], 'r') {
+					state.markNoAuto(
+						RuleNoAutoInlineInterpreter,
+						fmt.Sprintf("禁止全自动执行 %s -r 内联代码", base),
+						FormatCommandSummary(args),
+					)
+					return
+				}
+			}
+			continue
+		}
+		// Reached script file positional argument; stop scanning interpreter flags.
+		return
+	}
+}
+
+// checkNoAutoAwk flags awk/gawk/mawk/nawk invocations that execute shell
+// commands (system(...), command pipes | / |&, getline, external -f script, or
+// dynamic program text) as non-auto-approvable while allowing plain read-only
+// awk formatting (e.g. `awk '{print $1}' /etc/hosts`) to stay normal L2.
+func checkNoAutoAwk(base string, args []ResolvedWord, state *scanState) {
+	hasExplicitProgram := false
+	var programs []ResolvedWord
+	endOfOpts := false
+
+	for i := 1; i < len(args); i++ {
+		w := args[i]
+		tok := w.Literal
+		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				eqVal := ""
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+					eqVal = tok[eq+1:]
+				}
+				if IsLongOptPrefixMin(flag, "--file", 4) || flag == "--include" || flag == "--load" {
+					state.markNoAuto(
+						RuleNoAutoInlineInterpreter,
+						fmt.Sprintf("禁止全自动执行带外部脚本/模块选项 %s 的 %s", tok, base),
+						FormatCommandSummary(args),
+					)
+					return
+				}
+				if IsLongOptPrefixMin(flag, "--source", 4) {
+					hasExplicitProgram = true
+					if hasEq {
+						programs = append(programs, ResolvedWord{Literal: eqVal, Raw: tok})
+					} else if i+1 < len(args) {
+						i++
+						programs = append(programs, args[i])
+					}
+					continue
+				}
+				if !hasEq && (IsLongOptPrefixMin(flag, "--field-separator", 4) || IsLongOptPrefixMin(flag, "--assign", 4)) {
+					i++
+				}
+				continue
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				handled := false
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					switch ch {
+					case 'f', 'i', 'l':
+						state.markNoAuto(
+							RuleNoAutoInlineInterpreter,
+							fmt.Sprintf("禁止全自动执行带外部脚本/扩展选项 -%c 的 %s", ch, base),
+							FormatCommandSummary(args),
+						)
+						return
+					case 'e':
+						hasExplicitProgram = true
+						if j+1 < len(tok) {
+							programs = append(programs, ResolvedWord{Literal: tok[j+1:], Raw: w.Raw})
+						} else if i+1 < len(args) {
+							i++
+							programs = append(programs, args[i])
+						}
+						handled = true
+					case 'F', 'v':
+						if j == len(tok)-1 {
+							i++
+						}
+						handled = true
+					}
+					if handled {
+						break
+					}
+				}
+				continue
+			}
+		}
+		if !hasExplicitProgram {
+			hasExplicitProgram = true
+			programs = append(programs, w)
+			break
+		}
+	}
+
+	for _, prog := range programs {
+		if prog.HasParamExp || prog.HasDynamic {
+			state.markNoAuto(
+				RuleNoAutoInlineInterpreter,
+				fmt.Sprintf("禁止全自动执行带动态程序文本的 %s (%s)", base, prog.Raw),
+				FormatCommandSummary(args),
+			)
+			return
+		}
+		if awkProgramHasExecOrPipe(prog.Literal) {
+			state.markNoAuto(
+				RuleNoAutoInlineInterpreter,
+				fmt.Sprintf("禁止全自动执行包含 system/管道/getline 的 %s 程序", base),
+				FormatCommandSummary(args),
+			)
+			return
+		}
+	}
+}
+
+// awkProgramHasExecOrPipe scans an awk program string (ignoring comments and
+// quoted strings except for command-pipe detection) for `system(...)`,
+// `getline`, coprocess `|&`, or external command pipe `|` (excluding `||`).
+func awkProgramHasExecOrPipe(src string) bool {
+	inDbl := false
+	inRegex := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inDbl {
+			if c == '\\' && i+1 < len(src) {
+				i++
+				continue
+			}
+			if c == '"' {
+				inDbl = false
+			}
+			continue
+		}
+		if inRegex {
+			if c == '\\' && i+1 < len(src) {
+				i++
+				continue
+			}
+			if c == '/' {
+				inRegex = false
+			}
+			continue
+		}
+		if c == '#' {
+			// Skip awk line comment.
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '"' {
+			inDbl = true
+			continue
+		}
+		if c == '|' {
+			// Logical OR `||` is safe; single `|` or `|&` is an external command pipe.
+			if i+1 < len(src) && src[i+1] == '|' {
+				i++
+				continue
+			}
+			return true
+		}
+		if isAwkIdentStart(c) {
+			start := i
+			for i+1 < len(src) && isAwkIdentCont(src[i+1]) {
+				i++
+			}
+			word := src[start : i+1]
+			if word == "getline" {
+				return true
+			}
+			if word == "system" {
+				j := i + 1
+				for j < len(src) && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
+					j++
+				}
+				if j < len(src) && src[j] == '(' {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isAwkIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isAwkIdentCont(b byte) bool {
+	return isAwkIdentStart(b) || (b >= '0' && b <= '9')
 }
 
 // checkL3ForkBomb performs pure AST structural detection of shell fork bombs:
@@ -1787,7 +2498,7 @@ func checkL3ForkBomb(fn *syntax.FuncDecl) (Match, bool) {
 				return false
 			case *syntax.CallExpr:
 				if len(cur.Args) > 0 {
-					unwrapped, _, _ := unwrapCommandArgs(ResolveWords(cur.Args), "")
+					unwrapped, _, _, _ := unwrapCommandArgs(ResolveWords(cur.Args), "")
 					if len(unwrapped) > 0 && !unwrapped[0].HasParamExp && !unwrapped[0].HasDynamic && names[unwrapped[0].Literal] {
 						selfCalls++
 						if inLoop {

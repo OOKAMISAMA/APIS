@@ -62,10 +62,10 @@ import {
 import {
   fetchLLMProviderModels,
   getLLMProviderPresets,
-  isSameOriginBaseURL,
   isValidHttpUrl,
   testLLMProviderConfig,
 } from "./settingsApi";
+import { evaluateCrossOriginCredentialGuard } from "./providerOriginGuard";
 
 interface LLMProviderModalProps {
   open: boolean;
@@ -685,30 +685,24 @@ export function LLMProviderModal({
     };
   };
 
-  const isCrossOriginEdit = Boolean(
-    isEditing &&
-      editingProvider &&
-      baseUrl.trim() &&
-      isValidHttpUrl(baseUrl) &&
-      !isSameOriginBaseURL(baseUrl, editingProvider.base_url)
-  );
-
-  const showCrossOriginKeyWarning = Boolean(
-    isCrossOriginEdit &&
-      editingProvider?.api_key_set &&
-      authType !== "oauth_codex" &&
-      !clearApiKey &&
-      !apiKey.trim()
-  );
-
-  const showCrossOriginOAuthWarning = Boolean(
-    isCrossOriginEdit &&
-      editingProvider?.oauth_connected &&
-      authType === "oauth_codex" &&
-      !oauthState.pendingOAuthId
-  );
-
   const effectiveAuthType = resolveEffectiveAuthType();
+
+  const crossOriginGuard = evaluateCrossOriginCredentialGuard({
+    isEditing,
+    savedBaseUrl: editingProvider?.base_url,
+    draftBaseUrl: baseUrl,
+    savedApiKeySet: editingProvider?.api_key_set,
+    savedOAuthConnected: editingProvider?.oauth_connected,
+    effectiveAuthType,
+    draftApiKey: apiKey,
+    clearApiKey,
+    pendingOAuthId: oauthState.pendingOAuthId,
+  });
+
+  const isCrossOriginEdit = crossOriginGuard.isCrossOriginEdit;
+  const showCrossOriginKeyWarning = crossOriginGuard.requiresNewApiKey;
+  const showCrossOriginOAuthWarning = crossOriginGuard.requiresNewOAuth;
+  const crossOriginSaveBlocked = crossOriginGuard.saveBlocked;
 
   const editProviderOrAuthChanged = Boolean(
     isEditing &&
@@ -830,6 +824,11 @@ export function LLMProviderModal({
     Object.assign(nextErrors, extraRes.extraErrors);
     if (!extraRes.ok) {
       setAdvancedOpen(true);
+    }
+
+    if (crossOriginGuard.saveBlocked && crossOriginGuard.blockReason) {
+      nextErrors.base_url = crossOriginGuard.blockReason;
+      setSubmitError(crossOriginGuard.blockReason);
     }
 
     setErrors(nextErrors);
@@ -1435,7 +1434,7 @@ export function LLMProviderModal({
                   >
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                     <span>
-                      已变更接口地址，测试连接前需在下方重新完成 OAuth 授权绑定。
+                      已变更接口地址，保存更改或测试连接前需在下方重新完成 OAuth 授权绑定，防止旧令牌跨源泄露。
                     </span>
                   </div>
                 )}
@@ -1513,7 +1512,7 @@ export function LLMProviderModal({
                   >
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                     <span>
-                      已变更接口地址，测试连接或拉取模型前请重新输入 API Key（防凭证跨源泄露）。
+                      已变更接口地址，保存更改、测试连接或拉取模型前请重新输入 API Key（或勾选清除密钥切换为无鉴权模式），防止旧凭证跨源泄露。
                     </span>
                   </div>
                 )}
@@ -2136,7 +2135,8 @@ export function LLMProviderModal({
               </Button>
               <Button
                 type="submit"
-                disabled={saving}
+                disabled={saving || crossOriginSaveBlocked}
+                title={crossOriginGuard.blockReason ?? undefined}
                 data-testid="llm-modal-save-btn"
                 className="min-h-[44px] flex-1 gap-1.5 sm:flex-initial md:min-h-[36px]"
               >

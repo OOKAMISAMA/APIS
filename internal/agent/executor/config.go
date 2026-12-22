@@ -69,6 +69,13 @@ type Config struct {
 	Shell     string
 	ShellArgs []string
 
+	// WorkDir sets the explicit working directory for both local L3 AST
+	// inspection (l3.InspectWithCWD) and subprocess execution (cmd.Dir).
+	// When empty, Execute snapshots os.Getwd() once per task and passes the
+	// identical path to both L3 inspection and cmd.Dir (failing closed when
+	// cwd cannot be determined).
+	WorkDir string
+
 	// KillGracePeriod is the wait duration between graceful termination
 	// (SIGTERM to -pgid on Unix) and forced termination (SIGKILL to -pgid).
 	// Defaults to DefaultKillGracePeriod (5s).

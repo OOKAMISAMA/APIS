@@ -21,6 +21,16 @@ const (
 	RuleRawDeviceWrite RuleID = "L3_RAW_DEVICE_WRITE"
 	// RuleForkBomb blocks AST-detected fork bomb function definitions.
 	RuleForkBomb RuleID = "L3_FORK_BOMB"
+	// RuleAnalysisTruncated indicates AST expansion/unwrap/recursion exceeded
+	// deterministic analysis bounds and failed closed.
+	RuleAnalysisTruncated RuleID = "L3_ANALYSIS_TRUNCATED"
+
+	// No-auto-approve L2 hazard rule IDs (cannot be auto-executed during auto_mode_until,
+	// while still permitting explicit human approval).
+	RuleNoAutoDynamicCommand    RuleID = "L2_NO_AUTO_DYNAMIC_COMMAND"
+	RuleNoAutoDynamicTarget     RuleID = "L2_NO_AUTO_DYNAMIC_TARGET"
+	RuleNoAutoOpaqueShellPipe   RuleID = "L2_NO_AUTO_OPAQUE_SHELL_PIPE"
+	RuleNoAutoInlineInterpreter RuleID = "L2_NO_AUTO_INLINE_INTERPRETER"
 )
 
 // RuleMeta describes a built-in read-only L3 red-line rule for UI/settings display.
@@ -46,6 +56,9 @@ const (
 	StatusAllowed InspectStatus = "ALLOWED"
 	// StatusBlockedL3 indicates the command triggered an L3 catastrophic red-line.
 	StatusBlockedL3 InspectStatus = "BLOCKED_L3"
+	// StatusAnalysisTruncated indicates AST expansion, wrapper unwrapping, or
+	// nested script analysis hit a safety bound and cannot prove safety (fail-closed).
+	StatusAnalysisTruncated InspectStatus = "ANALYSIS_TRUNCATED"
 	// StatusParseError indicates the command failed Bash AST parsing (illegal or
 	// obfuscated syntax) without triggering an L3 red-line during error recovery.
 	StatusParseError InspectStatus = "PARSE_ERROR"
@@ -54,12 +67,14 @@ const (
 	StatusInvalidNUL InspectStatus = "INVALID_NUL"
 )
 
-// InspectResult is the deterministic output of Inspect.
+// InspectResult is the deterministic output of Inspect / InspectWithCWD.
 type InspectResult struct {
-	Status   InspectStatus
-	Match    Match
-	ParseErr error
-	Stmts    []*syntax.Stmt
+	Status             InspectStatus
+	Match              Match
+	ParseErr           error
+	Stmts              []*syntax.Stmt
+	AutoApproveBlocked bool
+	AutoApproveMatch   Match
 }
 
 // Blocked reports whether the command MUST be rejected by an execution gate

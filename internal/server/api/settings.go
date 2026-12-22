@@ -1323,6 +1323,9 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 	existing.ApplyDefaults()
 	prevProviderType := existing.ProviderType
 	prevAuthType := existing.AuthType
+	prevBaseURL := strings.TrimSpace(existing.BaseURL)
+	hadAPIKey := strings.TrimSpace(existing.APIKeyEncrypted) != ""
+	hadOAuthTokens := strings.TrimSpace(existing.OAuthTokensEncrypted) != ""
 
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)
@@ -1444,6 +1447,32 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Anti-exfiltration rule (SEC-06): if base_url changes origin (scheme / normalized host /
+	// effective port), unconditionally clear previously persisted credentials and require
+	// explicit new credentials whenever staying on or switching to an authenticated mode.
+	baseURLChangedOrigin := prevBaseURL != "" && !isSameOriginBaseURL(existing.BaseURL, prevBaseURL)
+	if baseURLChangedOrigin {
+		existing.APIKeyEncrypted = ""
+		existing.OAuthTokensEncrypted = ""
+		existing.OAuthAccountID = ""
+		existing.OAuthExpiresAt = nil
+
+		switch existing.AuthType {
+		case store.AuthTypeAPIKey:
+			hasNewKey := !req.ClearAPIKey && req.APIKey != nil && strings.TrimSpace(*req.APIKey) != ""
+			if !hasNewKey && (hadAPIKey || prevAuthType == store.AuthTypeAPIKey) {
+				writeAPIError(w, http.StatusBadRequest, msgCrossOriginKeyRefused)
+				return
+			}
+		case store.AuthTypeOAuthCodex:
+			hasNewOAuth := req.PendingOAuthID != nil && strings.TrimSpace(*req.PendingOAuthID) != ""
+			if !hasNewOAuth && (hadOAuthTokens || prevAuthType == store.AuthTypeOAuthCodex) {
+				writeAPIError(w, http.StatusBadRequest, msgCrossOriginOAuthRefused)
+				return
+			}
+		}
+	}
+
 	// Clean up residual encrypted credentials whenever auth_type changes.
 	if existing.AuthType != prevAuthType {
 		if prevAuthType == store.AuthTypeAPIKey {
@@ -1518,7 +1547,7 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 	if pendingToConsume != "" && s.oauthMgr != nil {
 		_, _ = s.oauthMgr.ConsumePendingOAuth(pendingToConsume)
 	}
-	if prevAuthType == store.AuthTypeOAuthCodex && existing.AuthType != store.AuthTypeOAuthCodex && s.oauthMgr != nil {
+	if ((prevAuthType == store.AuthTypeOAuthCodex && existing.AuthType != store.AuthTypeOAuthCodex) || (baseURLChangedOrigin && prevAuthType == store.AuthTypeOAuthCodex)) && s.oauthMgr != nil {
 		s.oauthMgr.CleanupProvider(existing.ID)
 	}
 

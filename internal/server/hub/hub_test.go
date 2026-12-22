@@ -761,16 +761,17 @@ func TestHub_50ConcurrentVirtualAgents_DispatchAndRelayLost(t *testing.T) {
 	defer cancel()
 
 	type virtualAgent struct {
-		id       string
-		secret   string
-		mode     protocol.ConnectMode
-		viaRelay string
-		conn     *websocket.Conn
-		stopHB   chan struct{}
+		id              string
+		secret          string
+		mode            protocol.ConnectMode
+		viaRelay        string
+		relayListenAddr string
+		conn            *websocket.Conn
+		stopHB          chan struct{}
 	}
 
 	agents := make([]*virtualAgent, 0, totalAgents)
-	agents = append(agents, &virtualAgent{id: relayID, secret: "sec-" + relayID, mode: protocol.ConnectModeDirect, stopHB: make(chan struct{})})
+	agents = append(agents, &virtualAgent{id: relayID, secret: "sec-" + relayID, mode: protocol.ConnectModeDirect, relayListenAddr: "10.10.0.1:9443", stopHB: make(chan struct{})})
 	for i := 1; i <= downstreamCount; i++ {
 		id := fmt.Sprintf("down-%02d", i)
 		agents = append(agents, &virtualAgent{id: id, secret: "sec-" + id, mode: protocol.ConnectModeRelay, viaRelay: relayID, stopHB: make(chan struct{})})
@@ -803,8 +804,9 @@ func TestHub_50ConcurrentVirtualAgents_DispatchAndRelayLost(t *testing.T) {
 		go func() {
 			defer connectWG.Done()
 			c, ack := dialAndAuthWS(t, ctx, wsURL(ts), a.id, a.secret, protocol.AgentMeta{
-				ConnectMode:    a.mode,
-				ViaRelayNodeID: a.viaRelay,
+				ConnectMode:     a.mode,
+				ViaRelayNodeID:  a.viaRelay,
+				RelayListenAddr: a.relayListenAddr,
 			})
 			if !ack.OK {
 				t.Errorf("agent %s auth failed: %+v", a.id, ack)

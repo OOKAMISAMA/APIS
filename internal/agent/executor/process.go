@@ -35,11 +35,18 @@ type osProcess struct {
 }
 
 func startOSProcess(shell string, shellArgs []string, command string, env []string, stdout, stderr io.Writer) (managedProcess, error) {
+	return startOSProcessWithDir(shell, shellArgs, command, "", env, stdout, stderr)
+}
+
+func startOSProcessWithDir(shell string, shellArgs []string, command string, workDir string, env []string, stdout, stderr io.Writer) (managedProcess, error) {
 	args := make([]string, 0, len(shellArgs)+1)
 	args = append(args, shellArgs...)
 	args = append(args, command)
 
 	cmd := exec.Command(shell, args...)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
 	// Explicitly bind stdin to the null device (/dev/null on Unix, NUL on Windows)
 	// so interactive commands immediately observe EOF instead of hanging.
 	cmd.Stdin = nil

@@ -392,9 +392,9 @@ func SplitBracesCopy(w *syntax.Word) *syntax.Word {
 }
 
 // expandWordsBraces performs bounded Bash brace expansion over a CallExpr's
-// argument words strictly for L3 inspection. It returns (expanded, true) only
-// if at least one word contained a valid Bash BraceExp.
-func expandWordsBraces(words []*syntax.Word) ([]ResolvedWord, bool) {
+// argument words strictly for L3 inspection. It returns (expanded, hasBrace, truncated).
+// When truncated is true, expansion hit a safety bound and callers MUST fail closed.
+func expandWordsBraces(words []*syntax.Word) ([]ResolvedWord, bool, bool) {
 	hasAnyBrace := false
 	for _, w := range words {
 		if wordHasBraceExp(w) {
@@ -403,22 +403,26 @@ func expandWordsBraces(words []*syntax.Word) ([]ResolvedWord, bool) {
 		}
 	}
 	if !hasAnyBrace {
-		return nil, false
+		return nil, false, false
 	}
 
 	out := make([]ResolvedWord, 0, len(words)*2)
+	truncated := false
 	for _, w := range words {
-		exp, ok := expandWordBraces(w)
+		exp, ok, wordTrunc := expandWordBraces(w)
+		if wordTrunc {
+			truncated = true
+		}
 		if !ok {
 			out = append(out, ResolveWord(w))
 		} else {
 			out = append(out, exp...)
 		}
-		if len(out) >= maxExpandedArgs {
-			return out[:maxExpandedArgs], true
+		if len(out) > maxExpandedArgs {
+			return out[:maxExpandedArgs], true, true
 		}
 	}
-	return out, true
+	return out, true, truncated
 }
 
 func wordHasBraceExp(w *syntax.Word) bool {
@@ -434,10 +438,10 @@ func wordHasBraceExp(w *syntax.Word) bool {
 	return false
 }
 
-func expandWordBraces(w *syntax.Word) ([]ResolvedWord, bool) {
+func expandWordBraces(w *syntax.Word) ([]ResolvedWord, bool, bool) {
 	cp := SplitBracesCopy(w)
 	if cp == nil {
-		return nil, false
+		return nil, false, false
 	}
 	hasBrace := false
 	for _, p := range cp.Parts {
@@ -447,13 +451,13 @@ func expandWordBraces(w *syntax.Word) ([]ResolvedWord, bool) {
 		}
 	}
 	if !hasBrace {
-		return nil, false
+		return nil, false, false
 	}
 
 	rawOrig := PrintNode(w)
-	results := expandWordPartsBraces(cp.Parts, 0)
+	results, truncated := expandWordPartsBraces(cp.Parts, 0)
 	if len(results) == 0 {
-		return nil, false
+		return nil, false, truncated
 	}
 	out := make([]ResolvedWord, 0, len(results))
 	for _, r := range results {
@@ -467,14 +471,15 @@ func expandWordBraces(w *syntax.Word) ([]ResolvedWord, bool) {
 		}
 		out = append(out, r)
 	}
-	return out, true
+	return out, true, truncated
 }
 
-func expandWordPartsBraces(parts []syntax.WordPart, depth int) []ResolvedWord {
+func expandWordPartsBraces(parts []syntax.WordPart, depth int) ([]ResolvedWord, bool) {
 	if depth > 4 {
-		return nil
+		return nil, true
 	}
 	acc := []ResolvedWord{{}}
+	truncated := false
 	for _, part := range parts {
 		var segs []ResolvedWord
 		switch p := part.(type) {
@@ -493,18 +498,26 @@ func expandWordPartsBraces(parts []syntax.WordPart, depth int) []ResolvedWord {
 				}
 			} else {
 				for _, elem := range p.Elems {
+					if len(segs) >= maxBraceExpansions {
+						truncated = true
+						break
+					}
 					if elem == nil || len(elem.Parts) == 0 {
 						segs = append(segs, ResolvedWord{})
 						continue
 					}
-					sub := expandWordPartsBraces(elem.Parts, depth+1)
+					sub, subTrunc := expandWordPartsBraces(elem.Parts, depth+1)
+					if subTrunc {
+						truncated = true
+					}
 					if len(sub) == 0 {
 						segs = append(segs, ResolveWord(elem))
 					} else {
 						segs = append(segs, sub...)
 					}
-					if len(segs) >= maxBraceExpansions {
+					if len(segs) > maxBraceExpansions {
 						segs = segs[:maxBraceExpansions]
+						truncated = true
 						break
 					}
 				}
@@ -515,21 +528,26 @@ func expandWordPartsBraces(parts []syntax.WordPart, depth int) []ResolvedWord {
 		if len(segs) == 0 {
 			continue
 		}
-		next := make([]ResolvedWord, 0, min(len(acc)*len(segs), maxBraceExpansions))
+		nextCap := len(acc) * len(segs)
+		if nextCap > maxBraceExpansions {
+			nextCap = maxBraceExpansions
+		}
+		next := make([]ResolvedWord, 0, nextCap)
 		for _, a := range acc {
 			for _, b := range segs {
-				next = append(next, concatResolvedWord(a, b))
 				if len(next) >= maxBraceExpansions {
+					truncated = true
 					break
 				}
+				next = append(next, concatResolvedWord(a, b))
 			}
-			if len(next) >= maxBraceExpansions {
+			if truncated {
 				break
 			}
 		}
 		acc = next
 	}
-	return acc
+	return acc, truncated
 }
 
 func concatResolvedWord(a, b ResolvedWord) ResolvedWord {
@@ -684,18 +702,263 @@ func consumeWrapperOptions(args []ResolvedWord, start int, shortValFlags map[byt
 	return i
 }
 
+func isKnownWrapperCommand(base string) bool {
+	switch base {
+	case "sudo", "env", "timeout", "nice", "ionice", "stdbuf", "chroot",
+		"command", "builtin", "exec", "nohup", "setsid", "busybox", "doas", "pkexec":
+		return true
+	default:
+		return false
+	}
+}
+
+// splitEnvSArgs parses a GNU coreutils `env -S` / `--split-string` argument
+// according to GNU env split-string semantics (NOT Bash syntax).
+// Specifically:
+//   - Unquoted whitespace and `\_`, `\t`, `\n`, `\r`, `\f`, `\v` split arguments.
+//   - `\c` terminates parsing of the remaining string.
+//   - `#` at the beginning of a token starts a comment to end of string.
+//   - Single quotes preserve characters literally except `\'` and `\\`.
+//   - Double quotes support `\_` (literal space), `\"`, `\'`, `\\`, `\$`, `\#`,
+//     `\t`, `\n`, `\r`, `\f`, `\v`, `\c`, and `${VAR}` expansion.
+//   - `${...}` or `$VAR` marks the resulting word as HasParamExp=true.
+//   - Unclosed quotes, unknown escapes, or argument count > maxExpandedArgs fail closed (ok=false).
+func splitEnvSArgs(raw string) ([]ResolvedWord, bool) {
+	var (
+		out       []ResolvedWord
+		litBuf    strings.Builder
+		prefixBuf strings.Builder
+		inToken   bool
+		hasParam  bool
+		quoted    bool
+	)
+
+	flushToken := func() bool {
+		if !inToken {
+			return true
+		}
+		if len(out) >= maxExpandedArgs {
+			return false
+		}
+		lit := litBuf.String()
+		out = append(out, ResolvedWord{
+			Literal:      lit,
+			StaticPrefix: prefixBuf.String(),
+			ScriptText:   lit,
+			Raw:          lit,
+			HasParamExp:  hasParam,
+			Quoted:       quoted,
+		})
+		litBuf.Reset()
+		prefixBuf.Reset()
+		inToken = false
+		hasParam = false
+		quoted = false
+		return true
+	}
+
+	writeChar := func(b byte) {
+		inToken = true
+		litBuf.WriteByte(b)
+		if !hasParam {
+			prefixBuf.WriteByte(b)
+		}
+	}
+
+	i := 0
+	for i < len(raw) {
+		c := raw[i]
+		// Unquoted whitespace separates arguments.
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			if !flushToken() {
+				return nil, false
+			}
+			i++
+			continue
+		}
+		// '#' at start of an argument begins a comment to end of string.
+		if c == '#' && !inToken {
+			break
+		}
+		// Single-quoted segment.
+		if c == '\'' {
+			inToken = true
+			quoted = true
+			i++
+			closed := false
+			for i < len(raw) {
+				if raw[i] == '\'' {
+					i++
+					closed = true
+					break
+				}
+				if raw[i] == '\\' && i+1 < len(raw) && (raw[i+1] == '\'' || raw[i+1] == '\\') {
+					writeChar(raw[i+1])
+					i += 2
+					continue
+				}
+				writeChar(raw[i])
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			continue
+		}
+		// Double-quoted segment.
+		if c == '"' {
+			inToken = true
+			quoted = true
+			i++
+			closed := false
+			stopAll := false
+			for i < len(raw) {
+				ch := raw[i]
+				if ch == '"' {
+					i++
+					closed = true
+					break
+				}
+				if ch == '\\' {
+					if i+1 >= len(raw) {
+						return nil, false
+					}
+					next := raw[i+1]
+					i += 2
+					switch next {
+					case '_':
+						writeChar(' ')
+					case 't':
+						writeChar('\t')
+					case 'n':
+						writeChar('\n')
+					case 'r':
+						writeChar('\r')
+					case 'f':
+						writeChar('\f')
+					case 'v':
+						writeChar('\v')
+					case '"', '\'', '\\', '$', '#':
+						writeChar(next)
+					case 'c':
+						stopAll = true
+						closed = true
+					default:
+						return nil, false
+					}
+					if stopAll {
+						break
+					}
+					continue
+				}
+				if ch == '$' && i+1 < len(raw) {
+					if raw[i+1] == '{' {
+						end := strings.IndexByte(raw[i+2:], '}')
+						if end < 0 {
+							return nil, false
+						}
+						hasParam = true
+						inToken = true
+						i = i + 2 + end + 1
+						continue
+					}
+					if isEnvVarStart(raw[i+1]) {
+						hasParam = true
+						inToken = true
+						i += 2
+						for i < len(raw) && isEnvVarCont(raw[i]) {
+							i++
+						}
+						continue
+					}
+				}
+				writeChar(ch)
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			if stopAll {
+				break
+			}
+			continue
+		}
+		// Unquoted backslash escape.
+		if c == '\\' {
+			if i+1 >= len(raw) {
+				return nil, false
+			}
+			next := raw[i+1]
+			i += 2
+			switch next {
+			case '_', 't', 'n', 'r', 'f', 'v':
+				// Outside quotes, GNU env -S treats \_ and whitespace escapes as separators.
+				if !flushToken() {
+					return nil, false
+				}
+			case 'c':
+				// Stop processing the rest of the split string.
+				i = len(raw)
+			case '"', '\'', '\\', '$', '#':
+				writeChar(next)
+			default:
+				return nil, false
+			}
+			continue
+		}
+		// Unquoted ${VAR} or $VAR expansion (from env -S or outer double-quoted bash word).
+		if c == '$' && i+1 < len(raw) {
+			if raw[i+1] == '{' {
+				end := strings.IndexByte(raw[i+2:], '}')
+				if end < 0 {
+					return nil, false
+				}
+				hasParam = true
+				inToken = true
+				i = i + 2 + end + 1
+				continue
+			}
+			if isEnvVarStart(raw[i+1]) {
+				hasParam = true
+				inToken = true
+				i += 2
+				for i < len(raw) && isEnvVarCont(raw[i]) {
+					i++
+				}
+				continue
+			}
+		}
+		writeChar(c)
+		i++
+	}
+	if !flushToken() {
+		return nil, false
+	}
+	return out, true
+}
+
+func isEnvVarStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isEnvVarCont(b byte) bool {
+	return isEnvVarStart(b) || (b >= '0' && b <= '9')
+}
+
 // unwrapCommandArgs peels off known prefix wrappers (sudo, env, timeout, nice,
 // ionice, stdbuf, chroot, command, builtin, exec, nohup, setsid, busybox, doas,
-// pkexec) in a bounded loop for L3 deep inspection. Any scripts passed via
-// `env -S` / `env --split-string` are returned in extraScripts for recursive L3
-// AST inspection. If a wrapper changes directory (e.g. `env -C /`), cwdOut
-// reflects the updated working directory.
-func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWord, extraScripts []string, cwdOut string) {
+// pkexec) in a bounded loop for L3 deep inspection. GNU `env -S` / `--split-string`
+// arguments are tokenized with dedicated GNU env -S semantics and spliced in-place
+// (never re-parsed as Bash source). If wrapper depth exceeds maxWrapperUnwrapDepth
+// or an `env -S` argument is dynamic/malformed, truncated/envSInvalid is returned
+// so callers fail closed.
+func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWord, cwdOut string, truncated bool, envSInvalid bool) {
 	cur := args
 	cwdOut = cwd
+	envSSplices := 0
 	for iter := 0; iter < maxWrapperUnwrapDepth && len(cur) > 0; iter++ {
 		if cur[0].HasParamExp || cur[0].HasDynamic {
-			break
+			return cur, cwdOut, false, false
 		}
 		base := cmdBaseName(cur[0].Literal)
 		switch base {
@@ -789,14 +1052,16 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 				idx++
 			}
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
 		case "env":
+			// Copy cur before in-place -S splicing so caller slices are never mutated.
+			envCur := append([]ResolvedWord(nil), cur...)
 			idx := 1
-			for idx < len(cur) {
-				tok := cur[idx].Literal
+			for idx < len(envCur) {
+				tok := envCur[idx].Literal
 				if tok == "--" {
 					idx++
 					break
@@ -805,29 +1070,58 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 					idx++
 					continue
 				}
+				spliceEnvS := func(valWord ResolvedWord, rawStr string, nextIdx int) bool {
+					if valWord.HasDynamic {
+						envSInvalid = true
+						return false
+					}
+					envSSplices++
+					if envSSplices > maxWrapperUnwrapDepth {
+						truncated = true
+						return false
+					}
+					splitToks, ok := splitEnvSArgs(rawStr)
+					if !ok {
+						envSInvalid = true
+						return false
+					}
+					if len(splitToks)+len(envCur[nextIdx:]) > maxExpandedArgs {
+						truncated = true
+						return false
+					}
+					rebuilt := make([]ResolvedWord, 0, idx+len(splitToks)+len(envCur[nextIdx:]))
+					rebuilt = append(rebuilt, envCur[:idx]...)
+					rebuilt = append(rebuilt, splitToks...)
+					rebuilt = append(rebuilt, envCur[nextIdx:]...)
+					envCur = rebuilt
+					return true
+				}
 				if tok == "-S" || IsLongOptPrefixMin(tok, "--split-string", 4) {
-					if idx+1 < len(cur) {
-						extraScripts = append(extraScripts, cur[idx+1].ScriptText)
-						idx += 2
-					} else {
-						idx++
+					if idx+1 >= len(envCur) {
+						envSInvalid = true
+						return envCur, cwdOut, false, true
+					}
+					if !spliceEnvS(envCur[idx+1], envCur[idx+1].ScriptText, idx+2) {
+						return envCur, cwdOut, truncated, envSInvalid
 					}
 					continue
 				}
-				if eq := strings.IndexByte(cur[idx].StaticPrefix, '='); eq > 0 && IsLongOptPrefixMin(cur[idx].StaticPrefix[:eq], "--split-string", 4) {
-					extraScripts = append(extraScripts, cur[idx].ScriptText[eq+1:])
-					idx++
+				if eq := strings.IndexByte(envCur[idx].StaticPrefix, '='); eq > 0 && IsLongOptPrefixMin(envCur[idx].StaticPrefix[:eq], "--split-string", 4) {
+					if !spliceEnvS(envCur[idx], envCur[idx].ScriptText[eq+1:], idx+1) {
+						return envCur, cwdOut, truncated, envSInvalid
+					}
 					continue
 				}
-				if strings.HasPrefix(cur[idx].StaticPrefix, "-S") && len(cur[idx].ScriptText) > 2 {
-					extraScripts = append(extraScripts, cur[idx].ScriptText[2:])
-					idx++
+				if strings.HasPrefix(envCur[idx].StaticPrefix, "-S") && len(envCur[idx].ScriptText) > 2 {
+					if !spliceEnvS(envCur[idx], envCur[idx].ScriptText[2:], idx+1) {
+						return envCur, cwdOut, truncated, envSInvalid
+					}
 					continue
 				}
 				if tok == "-C" || IsLongOptPrefixMin(tok, "--chdir", 4) {
-					if idx+1 < len(cur) {
-						if !cur[idx+1].HasParamExp && !cur[idx+1].HasDynamic {
-							cwdOut = resolveCDTarget(cwdOut, cur[idx+1].Literal)
+					if idx+1 < len(envCur) {
+						if !envCur[idx+1].HasParamExp && !envCur[idx+1].HasDynamic {
+							cwdOut = resolveCDTarget(cwdOut, envCur[idx+1].Literal)
 						} else {
 							cwdOut = ""
 						}
@@ -838,7 +1132,7 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 					continue
 				}
 				if eq := strings.IndexByte(tok, '='); eq > 0 && IsLongOptPrefixMin(tok[:eq], "--chdir", 4) {
-					if !cur[idx].HasParamExp && !cur[idx].HasDynamic {
+					if !envCur[idx].HasParamExp && !envCur[idx].HasDynamic {
 						cwdOut = resolveCDTarget(cwdOut, tok[eq+1:])
 					} else {
 						cwdOut = ""
@@ -847,7 +1141,7 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 					continue
 				}
 				if strings.HasPrefix(tok, "-C") && len(tok) > 2 {
-					if !cur[idx].HasParamExp && !cur[idx].HasDynamic {
+					if !envCur[idx].HasParamExp && !envCur[idx].HasDynamic {
 						cwdOut = resolveCDTarget(cwdOut, tok[2:])
 					} else {
 						cwdOut = ""
@@ -866,27 +1160,34 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 					}
 					// Single-token short option cluster for env.
 					consumedNext := false
+					spliced := false
 					for j := 1; j < len(tok); j++ {
 						ch := tok[j]
 						if ch == 'S' {
-							if j+1 < len(cur[idx].ScriptText) {
-								extraScripts = append(extraScripts, cur[idx].ScriptText[j+1:])
-							} else if idx+1 < len(cur) {
-								extraScripts = append(extraScripts, cur[idx+1].ScriptText)
-								consumedNext = true
+							if j+1 < len(envCur[idx].ScriptText) {
+								if !spliceEnvS(envCur[idx], envCur[idx].ScriptText[j+1:], idx+1) {
+									return envCur, cwdOut, truncated, envSInvalid
+								}
+							} else if idx+1 < len(envCur) {
+								if !spliceEnvS(envCur[idx+1], envCur[idx+1].ScriptText, idx+2) {
+									return envCur, cwdOut, truncated, envSInvalid
+								}
+							} else {
+								return envCur, cwdOut, false, true
 							}
+							spliced = true
 							break
 						}
 						if ch == 'C' {
 							if j+1 < len(tok) {
-								if !cur[idx].HasParamExp && !cur[idx].HasDynamic {
+								if !envCur[idx].HasParamExp && !envCur[idx].HasDynamic {
 									cwdOut = resolveCDTarget(cwdOut, tok[j+1:])
 								} else {
 									cwdOut = ""
 								}
-							} else if idx+1 < len(cur) {
-								if !cur[idx+1].HasParamExp && !cur[idx+1].HasDynamic {
-									cwdOut = resolveCDTarget(cwdOut, cur[idx+1].Literal)
+							} else if idx+1 < len(envCur) {
+								if !envCur[idx+1].HasParamExp && !envCur[idx+1].HasDynamic {
+									cwdOut = resolveCDTarget(cwdOut, envCur[idx+1].Literal)
 								} else {
 									cwdOut = ""
 								}
@@ -901,6 +1202,9 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 							break
 						}
 					}
+					if spliced {
+						continue
+					}
 					if consumedNext {
 						idx += 2
 					} else {
@@ -914,10 +1218,10 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 				}
 				break
 			}
-			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+			if idx >= len(envCur) {
+				return envCur, cwdOut, false, false
 			}
-			cur = cur[idx:]
+			cur = envCur[idx:]
 
 		case "timeout":
 			idx := consumeWrapperOptions(cur, 1,
@@ -927,7 +1231,7 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 			// Skip the mandatory DURATION positional argument.
 			idx++
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
@@ -937,7 +1241,7 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 				map[string]bool{"--adjustment": true},
 			)
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
@@ -947,7 +1251,7 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 				map[string]bool{"--class": true, "--classdata": true, "--pid": true, "--pgid": true, "--uid": true},
 			)
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
@@ -957,7 +1261,7 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 				map[string]bool{"--input": true, "--output": true, "--error": true},
 			)
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
@@ -969,14 +1273,14 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 			// Skip the mandatory NEWROOT positional argument.
 			idx++
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
 		case "command":
 			idx := consumeWrapperOptions(cur, 1, nil, nil)
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
@@ -986,49 +1290,83 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 				idx++
 			}
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
 		case "exec":
 			idx := consumeWrapperOptions(cur, 1, map[byte]bool{'a': true}, nil)
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
 		case "nohup", "setsid":
 			idx := consumeWrapperOptions(cur, 1, nil, nil)
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
 		case "busybox":
 			if len(cur) < 2 {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[1:]
 
 		case "doas":
 			idx := consumeWrapperOptions(cur, 1, map[byte]bool{'u': true, 'C': true}, nil)
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
 		case "pkexec":
 			idx := consumeWrapperOptions(cur, 1, nil, map[string]bool{"--user": true})
 			if idx >= len(cur) {
-				return cur, extraScripts, cwdOut
+				return cur, cwdOut, false, false
 			}
 			cur = cur[idx:]
 
 		default:
-			return cur, extraScripts, cwdOut
+			return cur, cwdOut, false, false
 		}
 	}
-	return cur, extraScripts, cwdOut
+	if len(cur) > 0 && !cur[0].HasParamExp && !cur[0].HasDynamic && isKnownWrapperCommand(cmdBaseName(cur[0].Literal)) {
+		return cur, cwdOut, true, false
+	}
+	return cur, cwdOut, false, false
+}
+
+// normalizeMagicProcPath resolves Linux procfs magic symlink aliases such as
+// /proc/self/root/etc -> /etc and detects /proc/*/cwd aliases whose base
+// directory is unknown at static analysis time.
+func normalizeMagicProcPath(cleaned string) (normalized string, unknownBase bool) {
+	cur := cleaned
+	for iter := 0; iter < 8; iter++ {
+		if !strings.HasPrefix(cur, "/proc/") {
+			return cur, false
+		}
+		rest := strings.TrimPrefix(cur, "/proc/")
+		slash := strings.IndexByte(rest, '/')
+		if slash <= 0 {
+			return cur, false
+		}
+		afterPid := rest[slash+1:]
+		switch {
+		case afterPid == "root":
+			cur = "/"
+		case strings.HasPrefix(afterPid, "root/"):
+			cur = path.Clean("/" + strings.TrimPrefix(afterPid, "root/"))
+		case afterPid == "cwd":
+			return "/", true
+		case strings.HasPrefix(afterPid, "cwd/"):
+			return path.Clean("/" + strings.TrimPrefix(afterPid, "cwd/")), true
+		default:
+			return cur, false
+		}
+	}
+	return cur, true
 }
 
 // resolveCDTarget updates a tracked POSIX working directory after `cd <target>`.
@@ -1036,11 +1374,18 @@ func resolveCDTarget(cwd, target string) string {
 	if target == "" || target == "-" || target == "~" || strings.HasPrefix(target, "~/") {
 		return ""
 	}
+	var cleaned string
 	if path.IsAbs(target) {
-		return path.Clean(target)
+		cleaned = path.Clean(target)
+	} else {
+		if cwd == "" {
+			return ""
+		}
+		cleaned = path.Clean(path.Join(cwd, target))
 	}
-	if cwd == "" {
+	norm, unknownBase := normalizeMagicProcPath(cleaned)
+	if unknownBase {
 		return ""
 	}
-	return path.Clean(path.Join(cwd, target))
+	return norm
 }
