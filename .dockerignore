@@ -1,6 +1,8 @@
 .git
 .gitignore
 .env
+**/.env*
+private/
 data/
 dist/*
 !dist/release

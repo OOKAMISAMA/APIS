@@ -129,6 +129,22 @@ make build-agent VERSION=1.5.0 AGENT_OUT_DIR=./data/downloads
 > [!WARNING]
 > APIS 的 Web 工作台依赖 **SSE（`GET /api/v1/events`）** 实时推送 AI 推理与终端流，被管端依赖 **WSS（`GET /api/v1/agent/ws`）** 保持长连接。反代必须显式**禁用响应缓冲**并放宽长连接读取超时，否则会出现终端输出卡顿或 Agent 频繁断连。
 
+> [!IMPORTANT]
+> **反代请求头可信边界（Fail-Closed）**：`APIS_TRUST_PROXY_HEADERS` 默认为 `false`，且当 `APIS_TRUSTED_PROXY_CIDRS` 为空时默认**不信任任何私有网段**（避免局域网客户端伪造 `X-Forwarded-For` 绕过登录限速）。部署在反代后时，请在 `.env` 中显式配置最小可信代理地址：
+> - 宿主机同机 Caddy / Nginx（转发至 `127.0.0.1:8080`）：
+>   ```dotenv
+>   APIS_COOKIE_SECURE=true
+>   APIS_TRUST_PROXY_HEADERS=true
+>   APIS_TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128
+>   ```
+> - Docker 同网络反代容器（如 `172.18.0.2`）：
+>   ```dotenv
+>   APIS_COOKIE_SECURE=true
+>   APIS_TRUST_PROXY_HEADERS=true
+>   APIS_TRUSTED_PROXY_CIDRS=172.18.0.2/32
+>   ```
+> - Cloudflare Tunnel（`cloudflared` 运行于同机或专用容器）：同步设置 `APIS_CLIENT_IP_HEADER=CF-Connecting-IP`。
+
 ### 方案 A：Caddy（推荐，自动签发 Let's Encrypt 证书）
 
 创建 `/etc/caddy/Caddyfile`：

@@ -34,9 +34,10 @@ type nodeSession struct {
 	connectMode     protocol.ConnectMode
 	viaRelayNodeID  string
 	relayListenAddr string
-	lastHeartbeatAt time.Time
-	metrics         *protocol.HeartbeatPayload
-	revoked         bool
+	lastHeartbeatAt      time.Time
+	metrics              *protocol.HeartbeatPayload
+	revoked              bool
+	supportsUpgradeSigV2 bool
 
 	wsConn *wsSession
 
@@ -127,7 +128,7 @@ func New(st store.Store, cfg Config) (*Hub, error) {
 		relayDownstream:  make(map[string]map[string]struct{}),
 		tasks:            make(map[string]*activeTask),
 		nodeTasks:        make(map[string]map[string]*activeTask),
-		replayCache:      newNonceReplayCache(cfg.NonceReplayWindow, cfg.MaxReplayEntries),
+		replayCache:      newNonceReplayCacheWithPerNode(cfg.NonceReplayWindow, cfg.MaxReplayEntries, cfg.MaxReplayEntriesPerNode),
 		signingPrivKey:   privKey,
 		signingPubKey:    pubKey,
 		signingPubKeyB64: pubKeyB64,
@@ -174,6 +175,7 @@ func (h *Hub) hydrateFromStore() {
 		sess.connectMode = n.ConnectMode
 		sess.relayListenAddr = n.RelayListenAddr
 		sess.revoked = n.SecretHash == RevokedSecretHash
+		sess.supportsUpgradeSigV2 = hasCapabilityJSON(n.CapabilitiesJSON, protocol.CapUpgradeSigV2)
 		if n.LastHeartbeatAt != nil {
 			sess.lastHeartbeatAt = *n.LastHeartbeatAt
 		}
@@ -576,6 +578,7 @@ func (h *Hub) activateAuthenticatedNode(
 	sess.connectMode = updated.ConnectMode
 	sess.relayListenAddr = updated.RelayListenAddr
 	sess.lastHeartbeatAt = now
+	sess.supportsUpgradeSigV2 = hasCapability(meta.Capabilities, protocol.CapUpgradeSigV2)
 	if viaRelay != "" && h.wouldCreateRelayCycleLocked(node.ID, viaRelay) {
 		h.cfg.Logger.Warn("SECURITY AUDIT: blocked in-memory relay cycle while activating node",
 			"audit_event", "in_memory_relay_cycle_blocked",
@@ -1247,6 +1250,26 @@ func encodeCapabilitiesJSON(caps []string) string {
 		return "[]"
 	}
 	return string(b)
+}
+
+func hasCapability(caps []string, target string) bool {
+	for _, raw := range caps {
+		if strings.TrimSpace(raw) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCapabilityJSON(rawJSON, target string) bool {
+	if strings.TrimSpace(rawJSON) == "" {
+		return false
+	}
+	var caps []string
+	if err := json.Unmarshal([]byte(rawJSON), &caps); err != nil {
+		return false
+	}
+	return hasCapability(caps, target)
 }
 
 func encodeSelfUpdateJSON(cap *protocol.SelfUpdateCapability) string {

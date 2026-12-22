@@ -130,13 +130,14 @@ func (h *Hub) writeAuthError(w http.ResponseWriter, r *http.Request, err error) 
 	}
 }
 
-// authenticateHTTPRequest enforces strict HMAC-SHA256 authentication, ±5m clock
-// skew tolerance, empty query string constraint, and Nonce anti-replay on
-// LongPoll endpoints (/api/v1/agent/report and /api/v1/agent/poll).
-func (h *Hub) authenticateHTTPRequest(r *http.Request, body []byte) (*longPollAuthContext, error) {
+// verifyHTTPRequestAuth enforces strict HMAC-SHA256 authentication, ±5m clock
+// skew tolerance, and empty query string constraint without yet recording the
+// nonce in the replay cache. Callers must subsequently invoke recordHTTPRequestNonce
+// before performing side-effecting operations.
+func (h *Hub) verifyHTTPRequestAuth(r *http.Request, body []byte) (*longPollAuthContext, time.Time, error) {
 	// Reject any unsigned query string smuggling on signed agent endpoints.
 	if r.URL != nil && r.URL.RawQuery != "" {
-		return nil, ErrQueryNotAllowed
+		return nil, time.Time{}, ErrQueryNotAllowed
 	}
 
 	// Explicitly reject deprecated plaintext secret header.
@@ -146,7 +147,7 @@ func (h *Hub) authenticateHTTPRequest(r *http.Request, body []byte) (*longPollAu
 			"path", r.URL.Path,
 			"remote_addr", r.RemoteAddr,
 		)
-		return nil, ErrLegacyAuthRejected
+		return nil, time.Time{}, ErrLegacyAuthRejected
 	}
 
 	nodeID := strings.TrimSpace(r.Header.Get(protocol.HeaderNodeID))
@@ -157,38 +158,30 @@ func (h *Hub) authenticateHTTPRequest(r *http.Request, body []byte) (*longPollAu
 	if protocol.ValidateCanonicalField("node_id", nodeID) != nil ||
 		protocol.ValidateCanonicalField("path", r.URL.Path) != nil ||
 		timestampStr == "" || nonce == "" || signature == "" {
-		return nil, ErrAuthFailed
+		return nil, time.Time{}, ErrAuthFailed
 	}
 
 	reqTSMs, err := strconv.ParseInt(timestampStr, 10, 64)
 	if err != nil {
-		return nil, ErrAuthFailed
+		return nil, time.Time{}, ErrAuthFailed
 	}
 	now := h.cfg.Now()
 	if err := protocol.ValidateClockSkew(now.UnixMilli(), reqTSMs, h.cfg.AuthClockSkew); err != nil {
-		return nil, ErrClockSkew
+		return nil, time.Time{}, ErrClockSkew
 	}
 	if err := protocol.ValidateNonceHex(nonce); err != nil {
-		return nil, ErrAuthFailed
+		return nil, time.Time{}, ErrAuthFailed
 	}
 
 	node, key, err := h.lookupNodeAuthKey(r.Context(), nodeID)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 
-	// Verify HMAC BEFORE recording nonce so unauthenticated traffic cannot fill replayCache.
+	// Verify HMAC BEFORE decoding body or recording nonce so unauthenticated
+	// traffic cannot trigger JSON decoding or fill replayCache.
 	if !protocol.VerifyHTTPRequestSignature(key, r.Method, r.URL.Path, node.ID, timestampStr, nonce, body, signature) {
-		return nil, ErrAuthFailed
-	}
-
-	if h.replayCache != nil && !h.replayCache.CheckAndRecord(node.ID, nonce, now) {
-		h.cfg.Logger.Warn("blocked replayed LongPoll request nonce",
-			"audit_event", "longpoll_nonce_replay_blocked",
-			"node_id", node.ID,
-			"path", r.URL.Path,
-		)
-		return nil, ErrReplayDetected
+		return nil, time.Time{}, ErrAuthFailed
 	}
 
 	return &longPollAuthContext{
@@ -198,7 +191,46 @@ func (h *Hub) authenticateHTTPRequest(r *http.Request, body []byte) (*longPollAu
 		path:         r.URL.Path,
 		timestampStr: timestampStr,
 		nonce:        strings.ToLower(nonce),
-	}, nil
+	}, now, nil
+}
+
+func (h *Hub) recordHTTPRequestNonce(authCtx *longPollAuthContext, now time.Time) error {
+	if h.replayCache != nil && !h.replayCache.CheckAndRecord(authCtx.node.ID, authCtx.nonce, now) {
+		h.cfg.Logger.Warn("blocked replayed LongPoll request nonce",
+			"audit_event", "longpoll_nonce_replay_blocked",
+			"node_id", authCtx.node.ID,
+			"path", authCtx.path,
+		)
+		return ErrReplayDetected
+	}
+	return nil
+}
+
+// authenticateHTTPRequest enforces strict HMAC-SHA256 authentication, ±5m clock
+// skew tolerance, empty query string constraint, and Nonce anti-replay on
+// LongPoll endpoints (/api/v1/agent/report and /api/v1/agent/poll).
+func (h *Hub) authenticateHTTPRequest(r *http.Request, body []byte) (*longPollAuthContext, error) {
+	authCtx, now, err := h.verifyHTTPRequestAuth(r, body)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.recordHTTPRequestNonce(authCtx, now); err != nil {
+		return nil, err
+	}
+	return authCtx, nil
+}
+
+func isAllowedReportEnvelopeType(t protocol.MessageType) bool {
+	switch t {
+	case protocol.TypeAuthReq,
+		protocol.TypeHeartbeat,
+		protocol.TypeExecStream,
+		protocol.TypeExecDone,
+		protocol.TypeUpgradeStatus:
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
@@ -221,19 +253,34 @@ func (h *Hub) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Authenticate HTTP signature & anti-replay BEFORE decoding untrusted body JSON.
-	authCtx, err := h.authenticateHTTPRequest(r, body)
+	// 1. Verify HMAC & clock skew BEFORE decoding untrusted JSON.
+	authCtx, now, err := h.verifyHTTPRequestAuth(r, body)
 	if err != nil {
 		h.writeAuthError(w, r, err)
 		return
 	}
 
+	// 2. Validate bounded JSON envelope structure & supported report message type
+	// BEFORE recording into replayCache so malformed payloads cannot burn quota (SEC-13).
 	env, err := protocol.UnmarshalEnvelope(body)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, httpErrorResponse{
 			ErrorCode: protocol.ErrCodeInvalidMessage,
 			Error:     "invalid protocol envelope",
 		})
+		return
+	}
+	if !isAllowedReportEnvelopeType(env.Type) {
+		writeJSON(w, http.StatusBadRequest, httpErrorResponse{
+			ErrorCode: protocol.ErrCodeInvalidMessage,
+			Error:     "unsupported message type",
+		})
+		return
+	}
+
+	// 3. Enforce per-node + global nonce anti-replay before mutating Hub state.
+	if err := h.recordHTTPRequestNonce(authCtx, now); err != nil {
+		h.writeAuthError(w, r, err)
 		return
 	}
 

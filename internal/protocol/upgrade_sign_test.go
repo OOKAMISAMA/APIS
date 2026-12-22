@@ -44,7 +44,7 @@ func TestBuildUpgradeReqSigningInput_ExactCanonicalFormat(t *testing.T) {
 	mSum := sha256.Sum256([]byte(req.ReleaseManifestText))
 	sSum := sha256.Sum256([]byte(req.ReleaseSumsText))
 	want := strings.Join([]string{
-		DomainUpgradeReqV1,
+		DomainUpgradeReqV2,
 		"node_01",
 		"upg_01abc123",
 		"1765794000000",
@@ -60,9 +60,19 @@ func TestBuildUpgradeReqSigningInput_ExactCanonicalFormat(t *testing.T) {
 		hex.EncodeToString(mSum[:]),
 		hex.EncodeToString(sSum[:]),
 		req.ReleaseSumsSigB64,
+		"reject",
+		"120",
 	}, "|")
 	if string(got) != want {
-		t.Fatalf("canonical input mismatch:\ngot:  %s\nwant: %s", string(got), want)
+		t.Fatalf("canonical v2 input mismatch:\ngot:  %s\nwant: %s", string(got), want)
+	}
+
+	gotV1, err := BuildUpgradeReqSigningInputV1("node_01", req)
+	if err != nil {
+		t.Fatalf("BuildUpgradeReqSigningInputV1: %v", err)
+	}
+	if !strings.HasPrefix(string(gotV1), DomainUpgradeReqV1+"|") {
+		t.Fatalf("expected v1 prefix, got %q", string(gotV1))
 	}
 }
 
@@ -124,6 +134,8 @@ func TestSignAndVerifyUpgradeReq_TamperAndDualKeyRotation(t *testing.T) {
 		{"release_manifest_text", func(r *UpgradeReqPayload) { r.ReleaseManifestText += " " }},
 		{"release_sums_text", func(r *UpgradeReqPayload) { r.ReleaseSumsText += "\n" }},
 		{"release_sums_sig_b64", func(r *UpgradeReqPayload) { r.ReleaseSumsSigB64 = "" }},
+		{"busy_policy", func(r *UpgradeReqPayload) { r.BusyPolicy = UpgradeBusyPolicyDrain }},
+		{"drain_timeout_sec", func(r *UpgradeReqPayload) { r.DrainTimeoutSec = 300 }},
 	}
 	for _, tc := range tamperCases {
 		t.Run("tamper_"+tc.name, func(t *testing.T) {
@@ -133,6 +145,20 @@ func TestSignAndVerifyUpgradeReq_TamperAndDualKeyRotation(t *testing.T) {
 				t.Fatalf("tampering %s should fail with ErrInvalidSignature, got %v", tc.name, err)
 			}
 		})
+	}
+
+	// Domain separation: a legacy v1 signature MUST NEVER verify under v2 VerifyUpgradeReq.
+	v1Sig, err := SignUpgradeReqV1(priv1, "node_01", req)
+	if err != nil {
+		t.Fatalf("SignUpgradeReqV1: %v", err)
+	}
+	v1Req := req
+	v1Req.ServerSig = v1Sig
+	if err := VerifyUpgradeReq([]ed25519.PublicKey{pub1}, "node_01", v1Req); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("SECURITY FAILURE (SEC-16): v1 signature accepted by v2 VerifyUpgradeReq: %v", err)
+	}
+	if err := VerifyUpgradeReqV1([]ed25519.PublicKey{pub1}, "node_01", v1Req); err != nil {
+		t.Fatalf("VerifyUpgradeReqV1 failed on valid v1 signature: %v", err)
 	}
 }
 
@@ -156,6 +182,9 @@ func TestBuildUpgradeReqSigningInput_ValidationCaps(t *testing.T) {
 		}},
 		{"external_download_path", func(r *UpgradeReqPayload) { r.DownloadPath = "https://evil.test/api/v1/agent/upgrades/upg_01abc123/binary" }},
 		{"query_download_path", func(r *UpgradeReqPayload) { r.DownloadPath = ExpectedUpgradeDownloadPath(r.UpgradeID) + "?x=1" }},
+		{"invalid_busy_policy", func(r *UpgradeReqPayload) { r.BusyPolicy = "force_now" }},
+		{"negative_drain_timeout", func(r *UpgradeReqPayload) { r.DrainTimeoutSec = -1 }},
+		{"excessive_drain_timeout", func(r *UpgradeReqPayload) { r.DrainTimeoutSec = MaxUpgradeDrainSec + 1 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

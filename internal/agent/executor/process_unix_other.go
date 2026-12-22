@@ -8,6 +8,40 @@ import (
 	"syscall"
 )
 
+func preparePlatformCmd(*exec.Cmd) string { return "" }
+
+func attachProcessGroup(cmd *exec.Cmd) *platformProcessState {
+	pgid := 0
+	if cmd.Process != nil {
+		pgid = cmd.Process.Pid
+	}
+	return &platformProcessState{pgid: pgid}
+}
+
+func (s *platformProcessState) signalGraceful(_ *exec.Cmd) error {
+	if s == nil || s.pgid <= 0 {
+		return nil
+	}
+	err := syscall.Kill(-s.pgid, syscall.SIGTERM)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
+}
+
+func (s *platformProcessState) signalForce(_ *exec.Cmd) error {
+	if s == nil || s.pgid <= 0 {
+		return nil
+	}
+	err := syscall.Kill(-s.pgid, syscall.SIGKILL)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
+}
+
+func (s *platformProcessState) cleanup() {}
+
 func (s *platformProcessState) waitExit(cmd *exec.Cmd) error {
 	if s == nil {
 		if cmd != nil {

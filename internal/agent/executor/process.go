@@ -54,6 +54,7 @@ func startOSProcessWithDir(shell string, shellArgs []string, command string, wor
 	cmd.Stderr = stderr
 	cmd.Env = env
 
+	taskToken := preparePlatformCmd(cmd)
 	configureProcessGroup(cmd)
 
 	regPID, regToken, err := startManagedCmd(cmd)
@@ -62,6 +63,7 @@ func startOSProcessWithDir(shell string, shellArgs []string, command string, wor
 	}
 
 	state := attachProcessGroup(cmd)
+	state.setTaskScopeToken(taskToken)
 	state.setReaperRegistration(regPID, regToken)
 	return &osProcess{
 		cmd:      cmd,

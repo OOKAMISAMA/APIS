@@ -281,6 +281,7 @@ func TestVerifySameOriginMutation_ReverseProxyMatrix(t *testing.T) {
 	cases := []struct {
 		name         string
 		trustProxy   bool
+		trustedCIDRs []string
 		cookieSecure bool
 		useTLS       bool
 		remoteAddr   string
@@ -417,6 +418,19 @@ func TestVerifySameOriginMutation_ReverseProxyMatrix(t *testing.T) {
 			wantCode: http.StatusOK,
 		},
 		{
+			name:         "trustProxy enabled without CIDRs fails closed and ignores X-Forwarded-Proto",
+			trustProxy:   true,
+			trustedCIDRs: nil,
+			cookieSecure: false,
+			remoteAddr:   "127.0.0.1:50000",
+			host:         "apis.example.com",
+			headers: map[string]string{
+				"X-Forwarded-Proto": "https",
+				"Origin":            "https://apis.example.com",
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
 			name:         "trustProxy disabled ignores X-Forwarded-Proto",
 			trustProxy:   false,
 			cookieSecure: false,
@@ -434,6 +448,11 @@ func TestVerifySameOriginMutation_ReverseProxyMatrix(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, handler, _, _, _, authCookie := newSystemTestServer(t, func(cfg *api.ServerConfig) {
 				cfg.TrustProxyHeaders = tc.trustProxy
+				if tc.trustedCIDRs != nil {
+					cfg.TrustedProxyCIDRs = tc.trustedCIDRs
+				} else if tc.trustProxy && tc.name != "trustProxy enabled without CIDRs fails closed and ignores X-Forwarded-Proto" {
+					cfg.TrustedProxyCIDRs = []string{"127.0.0.1/32", "172.18.0.2/32", "10.0.0.5/32", "172.19.0.4/32"}
+				}
 				cfg.CookieSecure = tc.cookieSecure
 			})
 

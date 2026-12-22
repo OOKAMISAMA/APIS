@@ -175,10 +175,14 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
   const [historyItems, setHistoryItems] = useState<CommandExecutionDTO[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  // SEC-15: Explicit opt-in only for --skip-sig-verify in manual upgrade block (always false by default).
+  const [allowUnsignedManualUpgrade, setAllowUnsignedManualUpgrade] =
+    useState(false);
 
   // Sync tab when drawer opens or switches target
   useEffect(() => {
     setActiveTab(initialTab);
+    setAllowUnsignedManualUpgrade(false);
   }, [initialTab, node?.id]);
 
   // ESC to close
@@ -998,6 +1002,10 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
                     versionComparison.status === "self_update_disabled" ||
                     Boolean(selfUpdateInfo && !selfUpdateInfo.supported);
                   const detectedArch = (effectiveNode.arch ?? "").trim().toLowerCase();
+                  const isUnsignedHostedRelease = Boolean(
+                    systemVersion?.agent_releases.ready &&
+                      !systemVersion.agent_releases.signed
+                  );
                   const manualCmdRes = needsManualCmd && manualServerUrl
                     ? buildManualUpgradeCommand({
                         serverUrl: manualServerUrl,
@@ -1006,10 +1014,8 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
                             ? detectedArch
                             : "auto",
                         allowHttp: manualServerUrl.startsWith("http://"),
-                        skipSigVerify: Boolean(
-                          systemVersion?.agent_releases.ready &&
-                            !systemVersion.agent_releases.signed
-                        ),
+                        // SEC-15: Never auto-inject --skip-sig-verify from !signed; require explicit user opt-in.
+                        skipSigVerify: allowUnsignedManualUpgrade,
                       })
                     : null;
 
@@ -1135,7 +1141,26 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
                                   <span>{copiedBakCmd ? "已复制" : "复制回滚命令"}</span>
                                 </button>
                               </div>
-                              <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-slate-100">
+                              {isUnsignedHostedRelease && (
+                            <div className="space-y-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 p-2 text-[11px] text-rose-700 dark:text-rose-300">
+                              <p className="leading-relaxed">
+                                当前托管发布包无官方 Ed25519 签名。命令默认强制验签；仅在确认信任自建包时手动勾选下方高危确认：
+                              </p>
+                              <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+                                <input
+                                  type="checkbox"
+                                  checked={allowUnsignedManualUpgrade}
+                                  onChange={(e) =>
+                                    setAllowUnsignedManualUpgrade(e.target.checked)
+                                  }
+                                  data-testid="drawer-skip-sig-checkbox"
+                                  className="h-3.5 w-3.5 rounded border-input accent-rose-600"
+                                />
+                                <span>高危确认：附加 --skip-sig-verify（跳过 Ed25519 验签）</span>
+                              </label>
+                            </div>
+                          )}
+                          <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-slate-100">
                                 <pre className="whitespace-pre font-mono text-[11px]">
                                   <code>{MANUAL_BAK_ROLLBACK_COMMAND}</code>
                                 </pre>
@@ -1181,6 +1206,25 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
                               <span>{copiedManualCmd ? "已复制" : "一键复制"}</span>
                             </button>
                           </div>
+                          {isUnsignedHostedRelease && (
+                            <div className="space-y-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 p-2 text-[11px] text-rose-700 dark:text-rose-300">
+                              <p className="leading-relaxed">
+                                当前托管发布包无官方 Ed25519 签名。命令默认强制验签；仅在确认信任自建包时手动勾选下方高危确认：
+                              </p>
+                              <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+                                <input
+                                  type="checkbox"
+                                  checked={allowUnsignedManualUpgrade}
+                                  onChange={(e) =>
+                                    setAllowUnsignedManualUpgrade(e.target.checked)
+                                  }
+                                  data-testid="drawer-skip-sig-checkbox"
+                                  className="h-3.5 w-3.5 rounded border-input accent-rose-600"
+                                />
+                                <span>高危确认：附加 --skip-sig-verify（跳过 Ed25519 验签）</span>
+                              </label>
+                            </div>
+                          )}
                           <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-slate-100">
                             <pre className="whitespace-pre font-mono text-[11px]">
                               <code>{manualCmdRes.command}</code>

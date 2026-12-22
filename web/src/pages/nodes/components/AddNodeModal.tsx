@@ -1886,6 +1886,14 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                       <Download className="h-3.5 w-3.5" />
                       <span className="font-mono">SHA256SUMS</span>
                     </a>
+                    <a
+                      href="/downloads/SHA256SUMS.sig"
+                      download="SHA256SUMS.sig"
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md border border-input bg-background px-2.5 text-xs font-medium text-muted-foreground shadow-sm hover:bg-accent hover:text-foreground sm:min-h-[32px]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span className="font-mono">SHA256SUMS.sig</span>
+                    </a>
                     <Button
                       type="button"
                       size="sm"

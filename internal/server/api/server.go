@@ -65,11 +65,14 @@ type ServerConfig struct {
 	TrustProxyHeaders     bool
 	TrustedProxyCIDRs     []string
 	TrustedClientIPHeader string
-	LoginRateLimitMax     int
-	LoginRateLimitWindow  time.Duration
+	LoginRateLimitMax            int
+	LoginRateLimitWindow         time.Duration
+	MaxPasswordVerifyConcurrency int
 
 	// SSE settings.
 	SSEPingInterval       time.Duration
+	SSEWriteTimeout       time.Duration
+	SSEMaxConnections     int
 	HeartbeatPollInterval time.Duration
 
 	// Session image attachments storage, quotas, and GC.
@@ -200,6 +203,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if broker == nil {
 		broker = NewSSEBroker()
 		ownsSSE = true
+	}
+	if cfg.SSEMaxConnections > 0 {
+		broker.SetMaxSubscribers(cfg.SSEMaxConnections)
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
@@ -393,6 +399,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		go s.pollHubHeartbeats(cfg.HeartbeatPollInterval)
 	}
 
+	s.bgWG.Add(1)
+	go s.runAuthMaintenance(defaultAuthCleanupInterval)
+
 	if s.attachments != nil && !cfg.Attachments.DisableBackgroundGC {
 		gc := attachments.NewGarbageCollector(attachments.GCConfig{
 			DB:           s.store,
@@ -426,6 +435,27 @@ func (s *Server) hydrateGuardPolicy(ctx context.Context) error {
 		return nil
 	}
 	return s.guard.UpdatePolicy(guardCfg)
+}
+
+func (s *Server) runAuthMaintenance(interval time.Duration) {
+	defer s.bgWG.Done()
+	if interval <= 0 {
+		interval = defaultAuthCleanupInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.baseCtx.Done():
+			return
+		case <-ticker.C:
+			s.auth.limiter.sweep(s.now())
+			cleanupCtx, cancel := context.WithTimeout(s.baseCtx, 5*time.Second)
+			s.auth.cleanupExpiredRevocations(cleanupCtx)
+			cancel()
+		}
+	}
 }
 
 func (s *Server) pollHubHeartbeats(interval time.Duration) {

@@ -50,7 +50,9 @@ export const ManualUpgradeModal: React.FC<ManualUpgradeModalProps> = ({
         ? detectedArch
         : "auto"
     );
-    setSkipSigVerify(Boolean(systemVersion?.agent_releases.ready && !systemVersion.agent_releases.signed));
+    // SEC-15: Never auto-enable --skip-sig-verify when hosted releases are unsigned.
+    // Default is strictly false; operator must explicitly opt into the high-risk bypass.
+    setSkipSigVerify(false);
     setCopied(false);
 
     const browserOrigin =
@@ -214,6 +216,23 @@ export const ManualUpgradeModal: React.FC<ManualUpgradeModalProps> = ({
             </label>
           </div>
 
+          {systemVersion?.agent_releases.ready && !systemVersion.agent_releases.signed && (
+            <div
+              data-testid="manual-upgrade-unsigned-warning"
+              className="flex items-start gap-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="space-y-1">
+                <div className="font-semibold">当前托管发布包缺少官方 Ed25519 签名（SHA256SUMS.sig）</div>
+                <p className="leading-relaxed">
+                  出于供应链安全保护，下方命令默认仍强制执行 Ed25519 验签，不会自动注入{" "}
+                  <code>--skip-sig-verify</code>。建议先同步官方签名发布包或使用{" "}
+                  <code>--signing-pubkey</code> 指定自有公钥；仅当确认信任当前私有构建时，才手动勾选下方高危选项。
+                </p>
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
             <label className="inline-flex cursor-pointer items-center gap-2">
               <input
@@ -224,14 +243,15 @@ export const ManualUpgradeModal: React.FC<ManualUpgradeModalProps> = ({
               />
               <span>允许 HTTP（--allow-http，仅限隔离内网）</span>
             </label>
-            <label className="inline-flex cursor-pointer items-center gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-rose-600 dark:text-rose-300">
               <input
                 type="checkbox"
                 checked={skipSigVerify}
                 onChange={(e) => setSkipSigVerify(e.target.checked)}
-                className="h-4 w-4 rounded border-input accent-primary"
+                data-testid="manual-upgrade-skip-sig-checkbox"
+                className="h-4 w-4 rounded border-input accent-rose-600"
               />
-              <span>跳过离线发布签名校验（--skip-sig-verify，私有构建）</span>
+              <span>高危确认：跳过离线 Ed25519 签名校验（--skip-sig-verify，仅限私有构建）</span>
             </label>
           </div>
 

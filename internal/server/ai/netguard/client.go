@@ -238,24 +238,29 @@ func (rt *SafeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		return nil, err
 	}
 
-	// Best-effort secondary local DNS check for non-IP target hostnames when proxying:
-	// if local DNS happens to resolve the hostname (e.g., /etc/hosts or internal DNS),
-	// block hard-denied IPs unconditionally and block non-allowlisted private IPs in strict mode.
-	// If local DNS lookup fails (common in proxy-only corporate/container networks), defer to proxy.
+	// Secondary local DNS check for non-IP target hostnames when proxying (SEC-14):
+	//   - Whenever local DNS resolves the hostname, enforce the full Layer 1 + Layer 2
+	//     policy (ValidateResolvedIP) across ALL policies, including PolicyBalanced cloud
+	//     providers so private targets cannot bypass SSRF policy via a system proxy.
+	//   - When local DNS fails or returns empty, fail closed for PolicyStrict and for
+	//     cloud (non-local-capable) providers under PolicyBalanced unless host:port is
+	//     explicitly allowlisted.
 	host := strings.TrimSpace(req.URL.Hostname())
 	if _, parseErr := netip.ParseAddr(host); parseErr != nil {
 		port := effectivePort(strings.ToLower(req.URL.Scheme), req.URL.Port())
-		if addrs, lookupErr := rt.resolver.LookupNetIP(req.Context(), "ip", host); lookupErr == nil {
+		addrs, lookupErr := rt.resolver.LookupNetIP(req.Context(), "ip", host)
+		if lookupErr == nil && len(addrs) > 0 {
 			for _, addr := range addrs {
 				addr = addr.Unmap().WithZone("")
-				if IsHardBlockedIP(addr) {
-					return nil, fmt.Errorf("validate proxied target %q (%s): %w", host, addr.String(), ErrBlockedIP)
+				if err := rt.validator.ValidateResolvedIP(host, port, addr); err != nil {
+					return nil, fmt.Errorf("validate proxied target %q (%s): %w", host, addr.String(), err)
 				}
-				if rt.validator.Policy() == PolicyStrict {
-					if err := rt.validator.ValidateResolvedIP(host, port, addr); err != nil {
-						return nil, fmt.Errorf("validate proxied target %q: %w", host, err)
-					}
-				}
+			}
+		} else {
+			mustFailClosed := rt.validator.Policy() == PolicyStrict ||
+				(rt.validator.Policy() == PolicyBalanced && !rt.validator.IsLocalCapableProvider())
+			if mustFailClosed && !rt.validator.AllowsHostPortByAllowlist(host, port) {
+				return nil, fmt.Errorf("validate proxied target %q: local dns lookup failed (%v): %w", host, lookupErr, ErrPrivateNetworkNotAllowed)
 			}
 		}
 	}

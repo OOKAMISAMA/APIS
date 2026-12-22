@@ -386,7 +386,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		JWTSecret:             jwtSecret,
 		InitialAdminPassword:  os.Getenv("APIS_INITIAL_ADMIN_PASSWORD"),
 		CookieSecure:          parseBoolEnv("APIS_COOKIE_SECURE", false),
-		TrustProxyHeaders:     parseBoolEnv("APIS_TRUST_PROXY_HEADERS", true),
+		TrustProxyHeaders:     parseBoolEnv("APIS_TRUST_PROXY_HEADERS", false),
 		TrustedProxyCIDRs:     parseCSVEnv("APIS_TRUSTED_PROXY_CIDRS"),
 		TrustedClientIPHeader: strings.TrimSpace(os.Getenv("APIS_CLIENT_IP_HEADER")),
 		HeartbeatPollInterval: hbPollInterval,

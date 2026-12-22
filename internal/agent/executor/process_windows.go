@@ -78,6 +78,10 @@ type platformProcessState struct {
 
 func (s *platformProcessState) setReaperRegistration(int, uint64) {}
 
+func (s *platformProcessState) setTaskScopeToken(string) {}
+
+func preparePlatformCmd(*exec.Cmd) string { return "" }
+
 func defaultShell() (string, []string) {
 	return "cmd.exe", []string{"/C"}
 }

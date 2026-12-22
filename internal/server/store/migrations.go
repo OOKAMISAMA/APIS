@@ -405,6 +405,18 @@ var schemaMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_messages_session_created_seq ON messages(session_id, created_at ASC, seq ASC);`,
 		},
 	},
+	{
+		version: 11,
+		name:    "011_revoked_jtis",
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS revoked_jtis (
+				jti        TEXT PRIMARY KEY,
+				expires_at INTEGER NOT NULL,
+				revoked_at INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_revoked_jtis_expires_at ON revoked_jtis(expires_at);`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

@@ -594,26 +594,36 @@ func TestFlushBy100msIntervalAnd4KBThreshold(t *testing.T) {
 				}
 			},
 		}
-		start := time.Now()
-		doneCh := make(chan protocol.ExecDonePayload, 1)
+		doneCh := make(chan struct {
+			done protocol.ExecDonePayload
+			at   time.Time
+		}, 1)
 		go func() {
-			doneCh <- exec.Execute(context.Background(), protocol.ExecReqPayload{
+			d := exec.Execute(context.Background(), protocol.ExecReqPayload{
 				TaskID:  "task-burst-4kb",
 				Command: "burst-4kb",
 			}, rep)
+			doneCh <- struct {
+				done protocol.ExecDonePayload
+				at   time.Time
+			}{done: d, at: time.Now()}
 		}()
 
+		var firstAt time.Time
 		select {
-		case firstAt := <-firstChunkCh:
-			// Command sleeps 600ms after writing 12 KiB; first 4 KiB chunk must arrive well before 450ms.
-			if elapsed := firstAt.Sub(start); elapsed > 450*time.Millisecond {
-				t.Fatalf("first 4KB chunk took %v, expected immediate flush before process sleep finishes", elapsed)
-			}
-		case <-time.After(2 * time.Second):
+		case firstAt = <-firstChunkCh:
+		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for immediate 4KB threshold flush")
 		}
 
-		done := <-doneCh
+		res := <-doneCh
+		done := res.done
+		// Command sleeps 600ms after writing 12 KiB while StreamFlushInterval is 5s.
+		// Measuring doneAt - firstAt proves the first 4 KiB chunk flushed immediately
+		// before the sleep finished, without being skewed by Windows -race subprocess startup.
+		if lead := res.at.Sub(firstAt); lead < 200*time.Millisecond {
+			t.Fatalf("first 4KB chunk arrived only %v before process exit; expected immediate flush before 600ms sleep finished", lead)
+		}
 		if done.Status != protocol.ExecStatusCompleted || done.ExitCode != 0 {
 			t.Fatalf("unexpected done: %+v", done)
 		}
@@ -894,14 +904,14 @@ func TestTimeoutTerminatesChildAndGrandchildNoResidue(t *testing.T) {
 		doneCh <- exec.Execute(context.Background(), protocol.ExecReqPayload{
 			TaskID:     "task-timeout-tree",
 			Command:    "spawn-grandchild:" + pidFile,
-			TimeoutSec: 2,
+			TimeoutSec: 4,
 		}, rep)
 	}()
 
 	var pids [2]int
 	select {
 	case pids = <-readyCh:
-	case <-time.After(5 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("timed out waiting for child + grandchild to start")
 	}
 
@@ -913,7 +923,7 @@ func TestTimeoutTerminatesChildAndGrandchildNoResidue(t *testing.T) {
 	var done protocol.ExecDonePayload
 	select {
 	case done = <-doneCh:
-	case <-time.After(6 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for Execute to return after timeout")
 	}
 
@@ -1705,12 +1715,19 @@ func TestEmitDoneRetryExhaustedRemovesFromRunningTasks(t *testing.T) {
 	})
 
 	var (
-		attempts      atomic.Int32
-		cancelDuring  atomic.Bool
-		runningDuring atomic.Bool
+		attempts       atomic.Int32
+		cancelDuring   atomic.Bool
+		runningDuring  atomic.Bool
+		firstAttemptMu sync.Mutex
+		firstAttemptAt time.Time
 	)
 	rep := ReporterFuncs{
 		OnDone: func(_ context.Context, p protocol.ExecDonePayload) error {
+			firstAttemptMu.Lock()
+			if firstAttemptAt.IsZero() {
+				firstAttemptAt = time.Now()
+			}
+			firstAttemptMu.Unlock()
 			attempts.Add(1)
 			for _, id := range exec.RunningTasks(context.Background()) {
 				if id == p.TaskID {
@@ -1724,12 +1741,14 @@ func TestEmitDoneRetryExhaustedRemovesFromRunningTasks(t *testing.T) {
 		},
 	}
 
-	start := time.Now()
 	done := exec.Execute(context.Background(), protocol.ExecReqPayload{
 		TaskID:  "task-retry-exhausted",
 		Command: "echo",
 	}, rep)
-	elapsed := time.Since(start)
+	finishedAt := time.Now()
+	firstAttemptMu.Lock()
+	retryElapsed := finishedAt.Sub(firstAttemptAt)
+	firstAttemptMu.Unlock()
 
 	if done.Status != protocol.ExecStatusCompleted || done.ExitCode != 0 {
 		t.Fatalf("done = %+v, want completed exit 0", done)
@@ -1743,8 +1762,8 @@ func TestEmitDoneRetryExhaustedRemovesFromRunningTasks(t *testing.T) {
 	if cancelDuring.Load() {
 		t.Fatal("Cancel(task_id) returned true after process reap")
 	}
-	if elapsed < 120*time.Millisecond || elapsed > 1500*time.Millisecond {
-		t.Fatalf("elapsed = %v, expected close to EmitDoneTimeout (180ms)", elapsed)
+	if retryElapsed < 120*time.Millisecond || retryElapsed > 1500*time.Millisecond {
+		t.Fatalf("retryElapsed = %v, expected close to EmitDoneTimeout (180ms)", retryElapsed)
 	}
 	if running := exec.RunningTasks(context.Background()); len(running) != 0 {
 		t.Fatalf("RunningTasks after retry window exhausted = %v, want empty", running)

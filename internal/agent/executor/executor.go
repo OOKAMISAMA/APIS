@@ -205,13 +205,13 @@ func (e *Executor) Shutdown(ctx context.Context) error {
 	e.mu.Lock()
 	e.shutdown = true
 	e.upgradeDraining = false
+	e.shutdownOnce.Do(func() {
+		close(e.shutdownCh)
+	})
 	if e.drainAbortCh != nil {
 		close(e.drainAbortCh)
 		e.drainAbortCh = nil
 	}
-	e.shutdownOnce.Do(func() {
-		close(e.shutdownCh)
-	})
 	clear(e.pendingCancels)
 	active := make([]*runningTask, 0, len(e.tasks))
 	for _, t := range e.tasks {

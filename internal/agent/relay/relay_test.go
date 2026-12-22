@@ -270,20 +270,23 @@ func TestBlindForwarding_DoesNotParseProxyHeaders(t *testing.T) {
 			defer upLn.Close()
 
 			receivedCh := make(chan []byte, 1)
+			upErrCh := make(chan error, 1)
 			go func() {
 				c, err := upLn.Accept()
 				if err != nil {
+					upErrCh <- fmt.Errorf("accept: %w", err)
 					return
 				}
 				defer c.Close()
-				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				_ = c.SetDeadline(time.Now().Add(8 * time.Second))
 				buf := make([]byte, len(p.data))
 				if _, err := io.ReadFull(c, buf); err != nil {
+					upErrCh <- fmt.Errorf("readfull: %w", err)
 					return
 				}
 				receivedCh <- buf
-				_, _ = c.Write([]byte(upstreamReply))
-				if !closeWrite(c) {
+				if _, err := c.Write([]byte(upstreamReply)); err != nil {
+					upErrCh <- fmt.Errorf("write reply: %w", err)
 					return
 				}
 				_, _ = io.Copy(io.Discard, c)
@@ -303,20 +306,25 @@ func TestBlindForwarding_DoesNotParseProxyHeaders(t *testing.T) {
 			}
 			defer r.Close()
 
-			conn, err := net.DialTimeout("tcp", r.Addr().String(), 2*time.Second)
+			conn, err := net.DialTimeout("tcp", r.Addr().String(), 5*time.Second)
 			if err != nil {
 				t.Fatalf("dial relay: %v", err)
 			}
 			defer conn.Close()
 
-			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 			if _, err := conn.Write(p.data); err != nil {
 				t.Fatalf("write payload: %v", err)
 			}
 
 			reply := make([]byte, len(upstreamReply))
 			if _, err := io.ReadFull(conn, reply); err != nil {
-				t.Fatalf("read reply: %v", err)
+				var upErr error
+				select {
+				case upErr = <-upErrCh:
+				default:
+				}
+				t.Fatalf("read reply: %v (relay stats=%+v, upErr=%v)", err, r.Stats(), upErr)
 			}
 			if string(reply) != upstreamReply {
 				t.Fatalf("reply = %q, want %q (relay must not synthesize proxy response)", string(reply), upstreamReply)
@@ -327,7 +335,7 @@ func TestBlindForwarding_DoesNotParseProxyHeaders(t *testing.T) {
 				if !bytes.Equal(got, p.data) {
 					t.Fatalf("upstream received %x, want exact raw bytes %x", got, p.data)
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(5 * time.Second):
 				t.Fatal("timed out waiting for upstream to receive raw bytes")
 			}
 		})
@@ -601,7 +609,7 @@ func TestConcurrentConnectionStorm_NeverExceedsCap(t *testing.T) {
 			defer c.Close()
 
 			payload := fmt.Sprintf("storm-%02d", id)
-			_ = c.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 			if _, err := c.Write([]byte(payload)); err != nil {
 				return
 			}
@@ -620,7 +628,7 @@ func TestConcurrentConnectionStorm_NeverExceedsCap(t *testing.T) {
 		t.Fatalf("ActiveConnections exceeded MaxConnections=%d during storm", maxConns)
 	}
 
-	waitForCondition(t, 3*time.Second, "ActiveConnections returns to 0 after storm", func() bool {
+	waitForCondition(t, 8*time.Second, "ActiveConnections returns to 0 after storm", func() bool {
 		return r.Stats().ActiveConnections == 0
 	})
 

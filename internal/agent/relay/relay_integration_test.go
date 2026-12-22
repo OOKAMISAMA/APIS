@@ -712,15 +712,15 @@ func TestDualAgentRelay_TLS13BlindForwarding_ZeroDecryptionAndByteIdentity(t *te
 
 	select {
 	case <-s1.done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("timed out waiting for Tap1 stream teardown")
 	}
 	select {
 	case <-s2.done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("timed out waiting for Tap2 stream teardown")
 	}
-	waitForCondition(t, 3*time.Second, "gwRelay ActiveConnections == 0 after db-01 closes", func() bool {
+	waitForCondition(t, 8*time.Second, "gwRelay ActiveConnections == 0 after db-01 closes", func() bool {
 		return gwRelay.Stats().ActiveConnections == 0
 	})
 

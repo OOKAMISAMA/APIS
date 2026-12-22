@@ -15,6 +15,7 @@ type Store interface {
 	LLMProviders() LLMProviderRepository
 	Settings() SettingRepository
 	AgentUpgrades() AgentUpgradeRepository
+	RevokedTokens() RevokedTokenRepository
 	Close() error
 }
 
@@ -128,4 +129,12 @@ type AgentUpgradeRepository interface {
 	List(ctx context.Context, filter AgentUpgradeFilter) ([]*AgentUpgrade, int, error)
 	Transition(ctx context.Context, id string, mutate func(upg *AgentUpgrade) (changed bool, err error)) (*AgentUpgrade, error)
 	UpdateProgress(ctx context.Context, id string, expectedStatus AgentUpgradeStatus, progressPct int) error
+}
+
+// RevokedTokenRepository persists logged-out JWT JTIs until expiration so
+// revoked tokens remain invalid across server restarts.
+type RevokedTokenRepository interface {
+	Revoke(ctx context.Context, jti string, expiresAt, revokedAt time.Time) error
+	ListActive(ctx context.Context, now time.Time) (map[string]time.Time, error)
+	DeleteExpired(ctx context.Context, now time.Time) (int64, error)
 }

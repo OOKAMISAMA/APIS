@@ -134,6 +134,16 @@ func ValidateImageBytes(data []byte, maxBytes int64) (*ValidatedImage, error) {
 		return nil, fmt.Errorf("detected mime %q is not allowed: %w", sniffedMIME, ErrUnsupportedMediaType)
 	}
 
+	if sniffedMIME == "image/png" {
+		animated, pngErr := checkPNGAnimated(data)
+		if pngErr != nil {
+			return nil, fmt.Errorf("invalid png container: %w", ErrUnsupportedMediaType)
+		}
+		if animated {
+			return nil, fmt.Errorf("animated png (apng) is not allowed: %w", ErrUnsupportedMediaType)
+		}
+	}
+
 	if sniffedMIME == "image/webp" {
 		animated, webpErr := checkWebPAnimated(data)
 		if webpErr != nil {
@@ -173,6 +183,34 @@ func ValidateImageBytes(data []byte, maxBytes int64) (*ValidatedImage, error) {
 		SizeBytes: int64(len(data)),
 		SHA256:    hex.EncodeToString(sum[:]),
 	}, nil
+}
+
+// checkPNGAnimated inspects PNG chunks (RFC 2083 + APNG spec) to reject
+// animated PNG files carrying an acTL (Animation Control), fcTL, or fdAT chunk.
+func checkPNGAnimated(data []byte) (bool, error) {
+	pngSig := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	if len(data) < len(pngSig)+12 || !bytes.Equal(data[:8], pngSig) {
+		return false, errors.New("missing PNG signature")
+	}
+
+	offset := 8
+	for offset+12 <= len(data) {
+		chunkLen := binary.BigEndian.Uint32(data[offset : offset+4])
+		chunkType := string(data[offset+4 : offset+8])
+		switch chunkType {
+		case "acTL", "fcTL", "fdAT":
+			return true, nil
+		case "IEND":
+			return false, nil
+		}
+		// Each chunk is 4(len) + 4(type) + chunkLen + 4(crc).
+		next := uint64(offset) + 12 + uint64(chunkLen)
+		if next > uint64(len(data)) {
+			return false, errors.New("truncated PNG chunk")
+		}
+		offset = int(next)
+	}
+	return false, nil
 }
 
 // checkWebPAnimated inspects a RIFF/WEBP container to reject animated multi-frame WebP files.

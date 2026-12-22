@@ -503,6 +503,18 @@ func (v *Validator) isLocalCapableProvider() bool {
 	return v.providerType == store.ProviderTypeOllamaPro || v.providerType == store.ProviderTypeOpenAI
 }
 
+// IsLocalCapableProvider reports whether the configured provider type is allowed
+// to access loopback/RFC1918/ULA targets under PolicyBalanced.
+func (v *Validator) IsLocalCapableProvider() bool {
+	return v.isLocalCapableProvider()
+}
+
+// AllowsHostPortByAllowlist reports whether host:port explicitly matches the
+// configured private-host allowlist.
+func (v *Validator) AllowsHostPortByAllowlist(host, port string) bool {
+	return v.allowlist != nil && v.allowlist.MatchesHostPort(host, port)
+}
+
 // ValidateResolvedIP validates a target IP (from literal URL or DNS resolution) against
 // Layer 1 Hard Denylist and Layer 2 Policy/Allowlist.
 // It always executes addr = addr.Unmap() first to prevent IPv4-mapped IPv6 bypasses.

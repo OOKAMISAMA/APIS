@@ -2479,3 +2479,69 @@ func (r *sqliteAttachmentRepo) GlobalTotalBytes(ctx context.Context) (int64, err
 	}
 	return totalBytes, nil
 }
+
+type sqliteRevokedTokenRepo struct {
+	store *SQLiteStore
+}
+
+func (r *sqliteRevokedTokenRepo) Revoke(ctx context.Context, jti string, expiresAt, revokedAt time.Time) error {
+	jti = strings.TrimSpace(jti)
+	if jti == "" {
+		return fmt.Errorf("revoke jti: %w", ErrInvalidInput)
+	}
+	_, err := r.store.db.ExecContext(
+		ctx,
+		`INSERT OR REPLACE INTO revoked_jtis (jti, expires_at, revoked_at) VALUES (?, ?, ?)`,
+		jti,
+		expiresAt.UTC().UnixMilli(),
+		timeOrNowMillis(revokedAt),
+	)
+	if err != nil {
+		return mapSQLiteErr("revoke jti", err)
+	}
+	return nil
+}
+
+func (r *sqliteRevokedTokenRepo) ListActive(ctx context.Context, now time.Time) (map[string]time.Time, error) {
+	rows, err := r.store.db.QueryContext(
+		ctx,
+		`SELECT jti, expires_at FROM revoked_jtis WHERE expires_at > ?`,
+		timeOrNowMillis(now),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list active revoked jtis: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]time.Time)
+	for rows.Next() {
+		var (
+			jti       string
+			expiresMs int64
+		)
+		if err := rows.Scan(&jti, &expiresMs); err != nil {
+			return nil, fmt.Errorf("scan revoked jti: %w", err)
+		}
+		out[jti] = time.UnixMilli(expiresMs).UTC()
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate revoked jtis: %w", err)
+	}
+	return out, nil
+}
+
+func (r *sqliteRevokedTokenRepo) DeleteExpired(ctx context.Context, now time.Time) (int64, error) {
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`DELETE FROM revoked_jtis WHERE expires_at <= ?`,
+		timeOrNowMillis(now),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired revoked jtis: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete expired revoked jtis rows affected: %w", err)
+	}
+	return affected, nil
+}

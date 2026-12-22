@@ -3,11 +3,15 @@
 package executor
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -166,4 +170,51 @@ func TestLinuxWaitExitFallsBackToReapOnWaitidErrors(t *testing.T) {
 	if err := nilState.reap(nil); err != nil {
 		t.Fatalf("nilState.reap(nil) = %v, want nil", err)
 	}
+}
+
+func TestLinuxSetsidEscapedDescendantKilledOnTimeout(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid binary not available")
+	}
+	ensurePID1ReaperStarted()
+
+	pidFile := filepath.Join(t.TempDir(), "escaped.pid")
+	cmdStr := "setsid sh -c 'echo $$ > " + pidFile + "; trap \"\" TERM; sleep 30' & wait"
+	proc, err := startOSProcess("/bin/sh", []string{"-c"}, cmdStr, os.Environ(), nil, nil)
+	if err != nil {
+		t.Fatalf("startOSProcess: %v", err)
+	}
+	defer proc.Cleanup()
+
+	exitDone := make(chan struct{})
+	go func() {
+		_ = proc.WaitExit()
+		close(exitDone)
+	}()
+
+	var escapedPID int
+	for i := 0; i < 40; i++ {
+		if raw, rerr := os.ReadFile(pidFile); rerr == nil {
+			if n, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && n > 0 {
+				escapedPID = n
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if escapedPID <= 0 {
+		t.Fatal("setsid grandchild did not start in time")
+	}
+
+	_, _ = terminateProcessGroup(proc, exitDone, false, 300*time.Millisecond)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if kerr := syscall.Kill(escapedPID, 0); errors.Is(kerr, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	_ = syscall.Kill(escapedPID, syscall.SIGKILL)
+	t.Fatalf("BUG-06 FAILURE: setsid escaped descendant pid=%d survived terminateProcessGroup", escapedPID)
 }

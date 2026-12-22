@@ -315,16 +315,27 @@ describe("install-agent.sh command builder, default omission & dependencies", ()
       serverUrl: "https://agent.example.com/",
       arch: "arm64",
     });
+    assert.ok(offlineCmd.includes("set -euo pipefail"));
     assert.ok(
       offlineCmd.includes(
-        "curl -fsSLO 'https://agent.example.com/downloads/apis-agent-linux-arm64'"
+        "curl --proto '=https' --proto-redir '=https' -fsSLO 'https://agent.example.com/downloads/apis-agent-linux-arm64'"
       )
     );
     assert.ok(
       offlineCmd.includes(
-        "curl -fsSLO 'https://agent.example.com/downloads/SHA256SUMS'"
+        "curl --proto '=https' --proto-redir '=https' -fsSLO 'https://agent.example.com/downloads/SHA256SUMS'"
       )
     );
+    assert.ok(
+      offlineCmd.includes(
+        "curl --proto '=https' --proto-redir '=https' -fsSLO 'https://agent.example.com/downloads/SHA256SUMS.sig'"
+      )
+    );
+    assert.ok(offlineCmd.includes("openssl pkeyutl -verify -rawin -pubin"));
+    assert.ok(offlineCmd.includes("sha256sum -c -"));
+    assert.equal(offlineCmd.includes("--ignore-missing"), false);
+    // Every step must be chained with `&&` so any failure blocks `sudo install`.
+    assert.ok(offlineCmd.includes("&& \\\n  sudo install -m 0755 ./apis-agent-linux-arm64 /usr/local/bin/apis-agent"));
   });
 });
 

@@ -14,12 +14,27 @@ const (
 	// while avoiding bufio.Scanner's 64 KiB default token limit.
 	DefaultMaxSSELineBytes = 4 * 1024 * 1024
 
+	// DefaultMaxSSEEventDataBytes caps accumulated multi-line `data:` bytes
+	// within a single SSE event frame (BUG-07).
+	DefaultMaxSSEEventDataBytes = 4 * 1024 * 1024
+
+	// DefaultMaxSSEStreamBytes caps total raw bytes read across an entire
+	// streaming LLM response (BUG-07).
+	DefaultMaxSSEStreamBytes = 16 * 1024 * 1024
+
+	// DefaultMaxSSEEvents caps total SSE events dispatched in one response.
+	DefaultMaxSSEEvents = 65536
+
 	defaultSSEReaderBufSize = 64 * 1024
 )
 
 var (
 	// ErrSSELineTooLong is returned when a single SSE line exceeds the configured byte cap.
 	ErrSSELineTooLong = errors.New("wire: sse line exceeds maximum length")
+	// ErrSSEEventTooLarge is returned when accumulated `data:` lines in one SSE event exceed the cap.
+	ErrSSEEventTooLarge = errors.New("wire: sse event exceeds maximum size")
+	// ErrSSEStreamTooLarge is returned when total stream bytes or event count exceed the hard cap.
+	ErrSSEStreamTooLarge = errors.New("wire: sse stream exceeds maximum size")
 )
 
 // SSEEvent represents one decoded Server-Sent Event frame.
@@ -32,22 +47,56 @@ type SSEEvent struct {
 // SSEDecoder is a pure-Go RFC/WHATWG-compliant Server-Sent Events stream decoder
 // built on bufio.Reader with bounded line memory and context cancellation support.
 type SSEDecoder struct {
-	reader       *bufio.Reader
-	maxLineBytes int
-	firstLine    bool
-	eof          bool
+	reader         *bufio.Reader
+	maxLineBytes   int
+	maxEventBytes  int
+	maxStreamBytes int64
+	maxEvents      int
+	totalBytes     int64
+	eventCount     int
+	firstLine      bool
+	eof            bool
 }
 
-// NewSSEDecoder initializes an SSEDecoder with the default 4 MiB per-line cap.
+// NewSSEDecoder initializes an SSEDecoder with default per-line, per-event,
+// total-stream-byte, and total-event-count caps.
 func NewSSEDecoder(r io.Reader) *SSEDecoder {
-	return NewSSEDecoderWithLimit(r, DefaultMaxSSELineBytes)
+	return NewSSEDecoderWithLimits(
+		r,
+		DefaultMaxSSELineBytes,
+		DefaultMaxSSEEventDataBytes,
+		DefaultMaxSSEStreamBytes,
+		DefaultMaxSSEEvents,
+	)
 }
 
-// NewSSEDecoderWithLimit initializes an SSEDecoder with an explicit per-line byte limit.
-// If maxLineBytes <= 0, DefaultMaxSSELineBytes (4 MiB) is used.
+// NewSSEDecoderWithLimit initializes an SSEDecoder with an explicit per-line byte limit
+// and default event/stream caps. If maxLineBytes <= 0, DefaultMaxSSELineBytes (4 MiB) is used.
 func NewSSEDecoderWithLimit(r io.Reader, maxLineBytes int) *SSEDecoder {
+	return NewSSEDecoderWithLimits(
+		r,
+		maxLineBytes,
+		DefaultMaxSSEEventDataBytes,
+		DefaultMaxSSEStreamBytes,
+		DefaultMaxSSEEvents,
+	)
+}
+
+// NewSSEDecoderWithLimits initializes an SSEDecoder with explicit hard caps on
+// single-line length, accumulated single-event data bytes, total raw stream bytes,
+// and total dispatched events. Non-positive arguments use safe defaults.
+func NewSSEDecoderWithLimits(r io.Reader, maxLineBytes, maxEventBytes int, maxStreamBytes int64, maxEvents int) *SSEDecoder {
 	if maxLineBytes <= 0 {
 		maxLineBytes = DefaultMaxSSELineBytes
+	}
+	if maxEventBytes <= 0 {
+		maxEventBytes = DefaultMaxSSEEventDataBytes
+	}
+	if maxStreamBytes <= 0 {
+		maxStreamBytes = DefaultMaxSSEStreamBytes
+	}
+	if maxEvents <= 0 {
+		maxEvents = DefaultMaxSSEEvents
 	}
 	bufSize := defaultSSEReaderBufSize
 	if maxLineBytes+2 < bufSize {
@@ -57,9 +106,12 @@ func NewSSEDecoderWithLimit(r io.Reader, maxLineBytes int) *SSEDecoder {
 		bufSize = 16
 	}
 	return &SSEDecoder{
-		reader:       bufio.NewReaderSize(r, bufSize),
-		maxLineBytes: maxLineBytes,
-		firstLine:    true,
+		reader:         bufio.NewReaderSize(r, bufSize),
+		maxLineBytes:   maxLineBytes,
+		maxEventBytes:  maxEventBytes,
+		maxStreamBytes: maxStreamBytes,
+		maxEvents:      maxEvents,
+		firstLine:      true,
 	}
 }
 
@@ -108,6 +160,10 @@ func (d *SSEDecoder) Next(ctx context.Context) (SSEEvent, error) {
 				if lineEOF {
 					d.eof = true
 				}
+				d.eventCount++
+				if d.maxEvents > 0 && d.eventCount > d.maxEvents {
+					return SSEEvent{}, fmt.Errorf("sse event count %d exceeds limit %d: %w", d.eventCount, d.maxEvents, ErrSSEStreamTooLarge)
+				}
 				return SSEEvent{
 					Event: eventType,
 					Data:  dataBuf.String(),
@@ -141,6 +197,13 @@ func (d *SSEDecoder) Next(ctx context.Context) (SSEEvent, error) {
 			case "event":
 				eventType = value
 			case "data":
+				addLen := len(value)
+				if hasData {
+					addLen++
+				}
+				if d.maxEventBytes > 0 && dataBuf.Len()+addLen > d.maxEventBytes {
+					return SSEEvent{}, fmt.Errorf("sse event data length %d exceeds limit %d: %w", dataBuf.Len()+addLen, d.maxEventBytes, ErrSSEEventTooLarge)
+				}
 				if hasData {
 					dataBuf.WriteByte('\n')
 				}
@@ -156,6 +219,10 @@ func (d *SSEDecoder) Next(ctx context.Context) (SSEEvent, error) {
 		if lineEOF {
 			d.eof = true
 			if hasData {
+				d.eventCount++
+				if d.maxEvents > 0 && d.eventCount > d.maxEvents {
+					return SSEEvent{}, fmt.Errorf("sse event count %d exceeds limit %d: %w", d.eventCount, d.maxEvents, ErrSSEStreamTooLarge)
+				}
 				return SSEEvent{
 					Event: eventType,
 					Data:  dataBuf.String(),
@@ -180,6 +247,12 @@ func (d *SSEDecoder) readLine(ctx context.Context) (string, bool, error) {
 		}
 
 		frag, err := d.reader.ReadSlice('\n')
+		if len(frag) > 0 {
+			d.totalBytes += int64(len(frag))
+			if d.maxStreamBytes > 0 && d.totalBytes > d.maxStreamBytes {
+				return "", false, fmt.Errorf("sse stream bytes %d exceeds limit %d: %w", d.totalBytes, d.maxStreamBytes, ErrSSEStreamTooLarge)
+			}
+		}
 		if err == nil {
 			if len(acc) == 0 {
 				trimmed := trimLineEnding(frag)

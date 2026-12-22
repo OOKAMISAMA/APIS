@@ -1297,32 +1297,48 @@ export function buildUninstallCommand(options: {
 }
 
 /**
- * Builds the offline/manual binary download + checksum install command synced
- * with the configured Agent ingress URL.
+ * Built-in official APIS Ed25519 release signing public key (44-char standard Base64).
+ * Must stay synchronized with RELEASE_SIGNING_PUBLIC_KEY in scripts/install-agent.sh.
+ */
+export const BUILTIN_RELEASE_SIGNING_PUBLIC_KEY =
+  "XPimvt3OFw+nzH3I9LqCNDnh2K1EDgZtJrTig3MK340=";
+
+/**
+ * Builds the hardened offline/manual binary download + Ed25519 signature +
+ * SHA-256 checksum install command synced with the configured Agent ingress URL.
+ * Every step is chained with `set -euo pipefail` and `&&` so any download,
+ * signature, or checksum failure blocks `sudo install` (SEC-15).
  */
 export function buildOfflineBinaryInstallCommand(options: {
   serverUrl?: string;
   arch: "amd64" | "arm64";
+  signingPubkey?: string;
 }): string {
   const binaryFilename = `apis-agent-linux-${options.arch}`;
   const normalized = options.serverUrl
     ? normalizeAgentServerUrl(options.serverUrl)
     : null;
+  const pubkey = (options.signingPubkey ?? BUILTIN_RELEASE_SIGNING_PUBLIC_KEY).trim();
 
-  const lines: string[] = [];
+  const steps: string[] = ["set -euo pipefail"];
   if (normalized) {
-    lines.push(
-      `curl -fsSLO ${posixShellQuote(`${normalized}/downloads/${binaryFilename}`)}`,
-      `curl -fsSLO ${posixShellQuote(`${normalized}/downloads/SHA256SUMS`)}`
+    steps.push(
+      `curl --proto '=https' --proto-redir '=https' -fsSLO ${posixShellQuote(`${normalized}/downloads/${binaryFilename}`)}`,
+      `curl --proto '=https' --proto-redir '=https' -fsSLO ${posixShellQuote(`${normalized}/downloads/SHA256SUMS`)}`,
+      `curl --proto '=https' --proto-redir '=https' -fsSLO ${posixShellQuote(`${normalized}/downloads/SHA256SUMS.sig`)}`
     );
   }
-  lines.push(
-    "sha256sum -c --ignore-missing SHA256SUMS",
+  steps.push(
+    `printf '-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEA%s\\n-----END PUBLIC KEY-----\\n' ${posixShellQuote(pubkey)} > ./release-signing.pub.pem`,
+    `tr -d '\\r\\n' < ./SHA256SUMS.sig | openssl base64 -d -A > ./SHA256SUMS.sig.bin`,
+    `openssl pkeyutl -verify -rawin -pubin -inkey ./release-signing.pub.pem -sigfile ./SHA256SUMS.sig.bin -in ./SHA256SUMS`,
+    `grep -E ${posixShellQuote(`[[:space:]](\\./|\\*)?${binaryFilename}$`)} ./SHA256SUMS | sha256sum -c -`,
+    "rm -f ./release-signing.pub.pem ./SHA256SUMS.sig.bin",
     `sudo install -m 0755 ./${binaryFilename} /usr/local/bin/apis-agent`,
     "sudo mkdir -p /etc/apis-agent",
     "sudo chmod 700 /etc/apis-agent"
   );
-  return lines.join("\n");
+  return `(${steps.join(" && \\\n  ")})`;
 }
 
 export interface ManualUpgradeOptions {

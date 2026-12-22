@@ -22,6 +22,7 @@ type SQLiteStore struct {
 	llmProviders      *sqliteLLMProviderRepo
 	settings          *sqliteSettingRepo
 	agentUpgrades     *sqliteAgentUpgradeRepo
+	revokedTokens     *sqliteRevokedTokenRepo
 }
 
 var _ Store = (*SQLiteStore)(nil)
@@ -71,6 +72,7 @@ func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 	s.llmProviders = &sqliteLLMProviderRepo{store: s}
 	s.settings = &sqliteSettingRepo{store: s}
 	s.agentUpgrades = &sqliteAgentUpgradeRepo{store: s}
+	s.revokedTokens = &sqliteRevokedTokenRepo{store: s}
 
 	if err := s.Migrate(ctx); err != nil {
 		_ = db.Close()
@@ -129,6 +131,9 @@ func (s *SQLiteStore) Settings() SettingRepository { return s.settings }
 
 // AgentUpgrades returns the AgentUpgradeRepository.
 func (s *SQLiteStore) AgentUpgrades() AgentUpgradeRepository { return s.agentUpgrades }
+
+// RevokedTokens returns the RevokedTokenRepository.
+func (s *SQLiteStore) RevokedTokens() RevokedTokenRepository { return s.revokedTokens }
 
 // WithTx executes fn inside an explicit database transaction, rolling back on
 // any error or panic before Commit succeeds.

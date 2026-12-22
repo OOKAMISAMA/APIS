@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -20,6 +21,8 @@ import (
 
 const (
 	defaultSSEPingInterval     = 25 * time.Second
+	defaultSSEWriteTimeout     = 10 * time.Second
+	defaultSSEMaxConnections   = 64
 	defaultSSESubscriberBuf    = 128
 	defaultSSEReplayBufferSize = 256
 	sseEventConnected          = "connected"
@@ -28,6 +31,11 @@ const (
 	sseEventNodeStatus         = "node_status"
 	sseEventNodeHeartbeat      = "node_heartbeat"
 	sseEventNodeUpgradeUpdated = "node_upgrade_updated"
+)
+
+var (
+	errSSEBrokerClosed       = errors.New("api: sse broker closed")
+	errSSETooManyConnections = errors.New("api: too many active SSE connections")
 )
 
 // ConnectedEvent is pushed immediately when a client establishes GET /api/v1/events.
@@ -74,12 +82,13 @@ type sseSubscriber struct {
 // It also retains a bounded short-window replay buffer for Last-Event-ID recovery
 // and marks slow consumers with resync_required whenever their buffer overflows.
 type SSEBroker struct {
-	mu              sync.RWMutex
-	subs            map[uint64]*sseSubscriber
-	history         []sseMessage
-	historyEvicted  bool
-	closed          bool
-	closedCh        chan struct{}
+	mu             sync.RWMutex
+	subs           map[uint64]*sseSubscriber
+	maxSubs        int
+	history        []sseMessage
+	historyEvicted bool
+	closed         bool
+	closedCh       chan struct{}
 
 	nextSubID atomic.Uint64
 	nextMsgID atomic.Uint64
@@ -89,9 +98,23 @@ type SSEBroker struct {
 func NewSSEBroker() *SSEBroker {
 	return &SSEBroker{
 		subs:     make(map[uint64]*sseSubscriber),
+		maxSubs:  defaultSSEMaxConnections,
 		history:  make([]sseMessage, 0, defaultSSEReplayBufferSize),
 		closedCh: make(chan struct{}),
 	}
+}
+
+// SetMaxSubscribers configures the maximum number of simultaneous SSE clients.
+func (b *SSEBroker) SetMaxSubscribers(maxSubs int) {
+	if b == nil {
+		return
+	}
+	if maxSubs <= 0 {
+		maxSubs = defaultSSEMaxConnections
+	}
+	b.mu.Lock()
+	b.maxSubs = maxSubs
+	b.mu.Unlock()
 }
 
 // Close closes the broker and signals all active SSE streams to terminate cleanly.
@@ -117,15 +140,22 @@ func (b *SSEBroker) SubscriberCount() int {
 }
 
 func (b *SSEBroker) subscribe(sessionID string) (*sseSubscriber, bool) {
-	sub, _, _, ok := b.subscribeWithReplay(sessionID, 0)
-	return sub, ok
+	sub, _, _, err := b.subscribeWithReplay(sessionID, 0)
+	return sub, err == nil
 }
 
-func (b *SSEBroker) subscribeWithReplay(sessionID string, lastEventID uint64) (*sseSubscriber, []sseMessage, bool, bool) {
+func (b *SSEBroker) subscribeWithReplay(sessionID string, lastEventID uint64) (*sseSubscriber, []sseMessage, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
-		return nil, nil, false, false
+		return nil, nil, false, errSSEBrokerClosed
+	}
+	maxSubs := b.maxSubs
+	if maxSubs <= 0 {
+		maxSubs = defaultSSEMaxConnections
+	}
+	if len(b.subs) >= maxSubs {
+		return nil, nil, false, errSSETooManyConnections
 	}
 	cleanSession := strings.TrimSpace(sessionID)
 	sub := &sseSubscriber{
@@ -137,11 +167,11 @@ func (b *SSEBroker) subscribeWithReplay(sessionID string, lastEventID uint64) (*
 	b.subs[sub.id] = sub
 
 	if lastEventID == 0 {
-		return sub, nil, false, true
+		return sub, nil, false, nil
 	}
 
 	if b.historyEvicted && (len(b.history) == 0 || lastEventID < b.history[0].id) {
-		return sub, nil, true, true
+		return sub, nil, true, nil
 	}
 	var replay []sseMessage
 	for _, msg := range b.history {
@@ -153,7 +183,7 @@ func (b *SSEBroker) subscribeWithReplay(sessionID string, lastEventID uint64) (*
 		}
 		replay = append(replay, msg)
 	}
-	return sub, replay, false, true
+	return sub, replay, false, nil
 }
 
 func (b *SSEBroker) unsubscribe(sub *sseSubscriber) {
@@ -272,8 +302,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sub, replayMsgs, historyGap, ok := s.sse.subscribeWithReplay(sessionID, lastEventID)
-	if !ok {
+	sub, replayMsgs, historyGap, subErr := s.sse.subscribeWithReplay(sessionID, lastEventID)
+	if subErr != nil {
+		if errors.Is(subErr, errSSETooManyConnections) {
+			w.Header().Set("Retry-After", "5")
+			writeAPIError(w, http.StatusTooManyRequests, "too many active event streams")
+			return
+		}
 		writeAPIError(w, http.StatusServiceUnavailable, "event stream unavailable")
 		return
 	}
@@ -286,36 +321,55 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	writeTimeout := s.cfg.SSEWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultSSEWriteTimeout
+	}
+	rc := http.NewResponseController(w)
+	writeAndFlush := func(id uint64, event string, data []byte) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+		if werr := writeSSEFrame(w, id, event, data); werr != nil {
+			return werr
+		}
+		if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
+			return ferr
+		}
+		flusher.Flush()
+		_ = rc.SetWriteDeadline(time.Time{})
+		return nil
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	if err := writeSSEFrame(w, s.sse.nextMsgID.Add(1), sseEventConnected, connectedData); err != nil {
+	if err := writeAndFlush(s.sse.nextMsgID.Add(1), sseEventConnected, connectedData); err != nil {
 		return
 	}
-	flusher.Flush()
 
 	if historyGap {
 		if resyncData, marshalErr := json.Marshal(ResyncRequiredEvent{
 			Reason:     "history_gap",
 			ServerTime: s.now(),
 		}); marshalErr == nil {
-			if err := writeSSEFrame(w, 0, sseEventResyncRequired, resyncData); err != nil {
+			if err := writeAndFlush(0, sseEventResyncRequired, resyncData); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
-	} else {
+	} else if len(replayMsgs) > 0 {
+		_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 		for _, msg := range replayMsgs {
 			if err := writeSSEFrame(w, msg.id, msg.event, msg.data); err != nil {
 				return
 			}
 		}
-		if len(replayMsgs) > 0 {
-			flusher.Flush()
+		if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
+			return
 		}
+		flusher.Flush()
+		_ = rc.SetWriteDeadline(time.Time{})
 	}
 
 	pingInterval := s.cfg.SSEPingInterval
@@ -332,10 +386,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				Reason:     "queue_overflow",
 				ServerTime: s.now(),
 			}); marshalErr == nil {
-				if err := writeSSEFrame(w, 0, sseEventResyncRequired, resyncData); err != nil {
+				if err := writeAndFlush(0, sseEventResyncRequired, resyncData); err != nil {
 					return
 				}
-				flusher.Flush()
 			}
 		}
 
@@ -347,10 +400,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-sub.resyncNotify:
 			// Handled at top of loop.
 		case msg := <-sub.ch:
-			if err := writeSSEFrame(w, msg.id, msg.event, msg.data); err != nil {
+			if err := writeAndFlush(msg.id, msg.event, msg.data); err != nil {
 				return
 			}
-			flusher.Flush()
 		case <-ticker.C:
 			pingData, err := json.Marshal(map[string]any{
 				"server_time": s.now(),
@@ -358,10 +410,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			if err := writeSSEFrame(w, 0, sseEventPing, pingData); err != nil {
+			if err := writeAndFlush(0, sseEventPing, pingData); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }

@@ -342,9 +342,16 @@ func (c *Client) clearLongPollSession(sess *longPollSession) {
 }
 
 func (c *Client) buildAgentMeta() protocol.AgentMeta {
-	var caps []string
-	if len(c.cfg.Capabilities) > 0 {
-		caps = append([]string(nil), c.cfg.Capabilities...)
+	caps := make([]string, 0, len(c.cfg.Capabilities)+1)
+	hasV2 := false
+	for _, capName := range c.cfg.Capabilities {
+		caps = append(caps, capName)
+		if capName == protocol.CapUpgradeSigV2 {
+			hasV2 = true
+		}
+	}
+	if !hasV2 {
+		caps = append(caps, protocol.CapUpgradeSigV2)
 	}
 	var selfUpdate *protocol.SelfUpdateCapability
 	if c.cfg.SelfUpdate != nil {

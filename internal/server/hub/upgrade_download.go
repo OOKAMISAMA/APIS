@@ -28,7 +28,7 @@ type upgradeDownloadError struct {
 //     (disk swap/deletion/size mismatch returns 409 {"code":"asset_changed"}).
 //   - Sets explicit per-request 180s write deadline via http.ResponseController.
 func (h *Hub) handleUpgradeDownload(w http.ResponseWriter, r *http.Request) {
-	authCtx, err := h.authenticateHTTPRequest(r, nil)
+	authCtx, now, err := h.verifyHTTPRequestAuth(r, nil)
 	if err != nil {
 		h.writeAuthError(w, r, err)
 		return
@@ -40,6 +40,11 @@ func (h *Hub) handleUpgradeDownload(w http.ResponseWriter, r *http.Request) {
 			Error: "invalid upgrade id",
 			Code:  "invalid_upgrade_id",
 		})
+		return
+	}
+
+	if err := h.recordHTTPRequestNonce(authCtx, now); err != nil {
+		h.writeAuthError(w, r, err)
 		return
 	}
 

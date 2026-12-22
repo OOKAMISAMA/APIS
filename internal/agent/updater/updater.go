@@ -254,8 +254,13 @@ func (u *Updater) HandleUpgradeReq(ctx context.Context, req protocol.UpgradeReqP
 	})
 
 	if u.cfg.Executor != nil {
-		drainTimeout := time.Duration(req.EffectiveDrainTimeoutSec()) * time.Second
-		if derr := u.cfg.Executor.BeginUpgradeDrain(upgradeCtx, req.EffectiveBusyPolicy(), drainTimeout); derr != nil {
+		busyPolicy, drainSec, verr := protocol.ValidateUpgradeReqDrainFields(req)
+		if verr != nil {
+			u.reportFailed(ctx, req.UpgradeID, ErrCodeApplyFailed, fmt.Sprintf("invalid upgrade drain parameters: %v", verr))
+			return
+		}
+		drainTimeout := time.Duration(drainSec) * time.Second
+		if derr := u.cfg.Executor.BeginUpgradeDrain(upgradeCtx, busyPolicy, drainTimeout); derr != nil {
 			switch {
 			case errors.Is(derr, executor.ErrExecutorBusy):
 				u.reportFailed(ctx, req.UpgradeID, ErrCodeNodeBusy, derr.Error())

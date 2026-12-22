@@ -20,6 +20,7 @@ const (
 	DomainWSRevokeV1      = "apis-revoke-v1"
 	DomainHTTPRevokeV1    = "apis-http-revoke-v1"
 	DomainUpgradeReqV1    = "apis-upgrade-v1"
+	DomainUpgradeReqV2    = "apis-upgrade-v2"
 	DomainUpgradeCancelV1 = "apis-upgrade-cancel-v1"
 )
 
@@ -407,87 +408,83 @@ func isLowerHexSHA256(s string) bool {
 	return true
 }
 
-// BuildUpgradeReqSigningInput builds the exact canonical byte string signed by
-// the central server for UPGRADE_REQ (16 pipe-delimited fields):
-//
-//	"apis-upgrade-v1|" + node_id + "|" + upgrade_id + "|" + issued_at + "|" + expires_at + "|" + nonce + "|" + target_version + "|" + target_os + "|" + target_arch + "|" + sha256 + "|" + file_size + "|" + download_path + "|" + allow_downgrade + "|" + release_manifest_sha256 + "|" + release_sums_sha256 + "|" + release_sig_b64
-func BuildUpgradeReqSigningInput(nodeID string, req UpgradeReqPayload) ([]byte, error) {
-	if err := ValidateCanonicalField("node_id", nodeID); err != nil {
-		return nil, err
+func validateUpgradeReqBase(nodeID string, req UpgradeReqPayload) (releaseManifestSHA, releaseSumsSHA, releaseSig, allowDowngradeStr string, err error) {
+	if err = ValidateCanonicalField("node_id", nodeID); err != nil {
+		return "", "", "", "", err
 	}
-	if err := ValidateUpgradeID(req.UpgradeID); err != nil {
-		return nil, err
+	if err = ValidateUpgradeID(req.UpgradeID); err != nil {
+		return "", "", "", "", err
 	}
 	if req.IssuedAt <= 0 {
-		return nil, fmt.Errorf("invalid upgrade_req issued_at %d", req.IssuedAt)
+		return "", "", "", "", fmt.Errorf("invalid upgrade_req issued_at %d", req.IssuedAt)
 	}
 	if req.ExpiresAt <= req.IssuedAt {
-		return nil, fmt.Errorf("invalid upgrade_req expires_at %d <= issued_at %d", req.ExpiresAt, req.IssuedAt)
+		return "", "", "", "", fmt.Errorf("invalid upgrade_req expires_at %d <= issued_at %d", req.ExpiresAt, req.IssuedAt)
 	}
 	if req.ExpiresAt-req.IssuedAt > int64(MaxUpgradeExpireSec)*1000 {
-		return nil, fmt.Errorf("upgrade_req expiry window %dms exceeds max %dms", req.ExpiresAt-req.IssuedAt, int64(MaxUpgradeExpireSec)*1000)
+		return "", "", "", "", fmt.Errorf("upgrade_req expiry window %dms exceeds max %dms", req.ExpiresAt-req.IssuedAt, int64(MaxUpgradeExpireSec)*1000)
 	}
-	if err := ValidateNonceHex(req.Nonce); err != nil {
-		return nil, err
+	if err = ValidateNonceHex(req.Nonce); err != nil {
+		return "", "", "", "", err
 	}
-	if err := ValidateCanonicalField("target_version", req.TargetVersion); err != nil {
-		return nil, err
+	if err = ValidateCanonicalField("target_version", req.TargetVersion); err != nil {
+		return "", "", "", "", err
 	}
-	if err := ValidateCanonicalField("target_os", req.TargetOS); err != nil {
-		return nil, err
+	if err = ValidateCanonicalField("target_os", req.TargetOS); err != nil {
+		return "", "", "", "", err
 	}
-	if err := ValidateCanonicalField("target_arch", req.TargetArch); err != nil {
-		return nil, err
+	if err = ValidateCanonicalField("target_arch", req.TargetArch); err != nil {
+		return "", "", "", "", err
 	}
 	if !isLowerHexSHA256(req.SHA256) {
-		return nil, fmt.Errorf("invalid upgrade_req sha256 (must be 64 lowercase hex chars)")
+		return "", "", "", "", fmt.Errorf("invalid upgrade_req sha256 (must be 64 lowercase hex chars)")
 	}
 	if req.FileSize <= 0 || req.FileSize > MaxUpgradeBinaryBytes {
-		return nil, fmt.Errorf("invalid upgrade_req file_size %d", req.FileSize)
+		return "", "", "", "", fmt.Errorf("invalid upgrade_req file_size %d", req.FileSize)
 	}
-	if err := ValidateCanonicalField("download_path", req.DownloadPath); err != nil {
-		return nil, err
+	if err = ValidateCanonicalField("download_path", req.DownloadPath); err != nil {
+		return "", "", "", "", err
 	}
 	if req.DownloadPath != ExpectedUpgradeDownloadPath(req.UpgradeID) {
-		return nil, fmt.Errorf("invalid upgrade_req download_path %q", req.DownloadPath)
+		return "", "", "", "", fmt.Errorf("invalid upgrade_req download_path %q", req.DownloadPath)
 	}
 	if len(req.ReleaseManifestText) > MaxReleaseManifestBytes {
-		return nil, fmt.Errorf("release_manifest_text length %d exceeds max %d", len(req.ReleaseManifestText), MaxReleaseManifestBytes)
+		return "", "", "", "", fmt.Errorf("release_manifest_text length %d exceeds max %d", len(req.ReleaseManifestText), MaxReleaseManifestBytes)
 	}
 	if len(req.ReleaseSumsText) > MaxReleaseSumsBytes {
-		return nil, fmt.Errorf("release_sums_text length %d exceeds max %d", len(req.ReleaseSumsText), MaxReleaseSumsBytes)
+		return "", "", "", "", fmt.Errorf("release_sums_text length %d exceeds max %d", len(req.ReleaseSumsText), MaxReleaseSumsBytes)
 	}
 	if strings.IndexByte(req.ReleaseManifestText, 0) >= 0 {
-		return nil, fmt.Errorf("release_manifest_text contains NUL byte")
+		return "", "", "", "", fmt.Errorf("release_manifest_text contains NUL byte")
 	}
 	if strings.IndexByte(req.ReleaseSumsText, 0) >= 0 {
-		return nil, fmt.Errorf("release_sums_text contains NUL byte")
+		return "", "", "", "", fmt.Errorf("release_sums_text contains NUL byte")
 	}
 
-	releaseManifestSHA := ""
 	if req.ReleaseManifestText != "" {
 		sum := sha256.Sum256([]byte(req.ReleaseManifestText))
 		releaseManifestSHA = hex.EncodeToString(sum[:])
 	}
-	releaseSumsSHA := ""
 	if req.ReleaseSumsText != "" {
 		sum := sha256.Sum256([]byte(req.ReleaseSumsText))
 		releaseSumsSHA = hex.EncodeToString(sum[:])
 	}
-	releaseSig := strings.TrimSpace(req.ReleaseSumsSigB64)
+	releaseSig = strings.TrimSpace(req.ReleaseSumsSigB64)
 	if releaseSig != "" {
-		if err := ValidateCanonicalField("release_sums_sig_b64", releaseSig); err != nil {
-			return nil, err
+		if err = ValidateCanonicalField("release_sums_sig_b64", releaseSig); err != nil {
+			return "", "", "", "", err
 		}
 	}
 
-	allowDowngradeStr := "0"
+	allowDowngradeStr = "0"
 	if req.AllowDowngrade {
 		allowDowngradeStr = "1"
 	}
+	return releaseManifestSHA, releaseSumsSHA, releaseSig, allowDowngradeStr, nil
+}
 
-	var b strings.Builder
-	b.WriteString(DomainUpgradeReqV1)
+func appendUpgradeReqBaseFields(b *strings.Builder, domain, nodeID string, req UpgradeReqPayload, allowDowngradeStr, releaseManifestSHA, releaseSumsSHA, releaseSig string) {
+	b.WriteString(domain)
 	b.WriteByte('|')
 	b.WriteString(nodeID)
 	b.WriteByte('|')
@@ -518,10 +515,63 @@ func BuildUpgradeReqSigningInput(nodeID string, req UpgradeReqPayload) ([]byte, 
 	b.WriteString(releaseSumsSHA)
 	b.WriteByte('|')
 	b.WriteString(releaseSig)
+}
+
+// ValidateUpgradeReqDrainFields validates BusyPolicy and DrainTimeoutSec strictly
+// so invalid or out-of-bounds values are rejected before signing or execution.
+func ValidateUpgradeReqDrainFields(req UpgradeReqPayload) (string, int, error) {
+	rawPolicy := strings.ToLower(strings.TrimSpace(req.BusyPolicy))
+	switch rawPolicy {
+	case "", UpgradeBusyPolicyReject:
+		rawPolicy = UpgradeBusyPolicyReject
+	case UpgradeBusyPolicyDrain:
+		rawPolicy = UpgradeBusyPolicyDrain
+	default:
+		return "", 0, fmt.Errorf("invalid upgrade_req busy_policy %q", req.BusyPolicy)
+	}
+	if req.DrainTimeoutSec < 0 || req.DrainTimeoutSec > MaxUpgradeDrainSec {
+		return "", 0, fmt.Errorf("invalid upgrade_req drain_timeout_sec %d (must be 0..%d)", req.DrainTimeoutSec, MaxUpgradeDrainSec)
+	}
+	return rawPolicy, req.EffectiveDrainTimeoutSec(), nil
+}
+
+// BuildUpgradeReqSigningInputV1 builds the legacy v1 canonical signing input
+// (16 pipe-delimited fields, domain "apis-upgrade-v1") retained exclusively so
+// the Hub can smoothly upgrade existing pre-v2 (v1.6.0) Agents.
+func BuildUpgradeReqSigningInputV1(nodeID string, req UpgradeReqPayload) ([]byte, error) {
+	releaseManifestSHA, releaseSumsSHA, releaseSig, allowDowngradeStr, err := validateUpgradeReqBase(nodeID, req)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	appendUpgradeReqBaseFields(&b, DomainUpgradeReqV1, nodeID, req, allowDowngradeStr, releaseManifestSHA, releaseSumsSHA, releaseSig)
 	return []byte(b.String()), nil
 }
 
-// SignUpgradeReq computes the standard Base64 Ed25519 signature for req targeted at nodeID.
+// BuildUpgradeReqSigningInput builds the exact v2 canonical byte string signed
+// by the central server for UPGRADE_REQ (18 pipe-delimited fields, SEC-16):
+//
+//	"apis-upgrade-v2|" + node_id + "|" + upgrade_id + "|" + issued_at + "|" + expires_at + "|" + nonce + "|" + target_version + "|" + target_os + "|" + target_arch + "|" + sha256 + "|" + file_size + "|" + download_path + "|" + allow_downgrade + "|" + release_manifest_sha256 + "|" + release_sums_sha256 + "|" + release_sig_b64 + "|" + busy_policy + "|" + drain_timeout_sec
+func BuildUpgradeReqSigningInput(nodeID string, req UpgradeReqPayload) ([]byte, error) {
+	releaseManifestSHA, releaseSumsSHA, releaseSig, allowDowngradeStr, err := validateUpgradeReqBase(nodeID, req)
+	if err != nil {
+		return nil, err
+	}
+	busyPolicy, drainTimeoutSec, err := ValidateUpgradeReqDrainFields(req)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	appendUpgradeReqBaseFields(&b, DomainUpgradeReqV2, nodeID, req, allowDowngradeStr, releaseManifestSHA, releaseSumsSHA, releaseSig)
+	b.WriteByte('|')
+	b.WriteString(busyPolicy)
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(drainTimeoutSec))
+	return []byte(b.String()), nil
+}
+
+// SignUpgradeReq computes the standard Base64 Ed25519 v2 signature (apis-upgrade-v2)
+// for req targeted at nodeID, covering BusyPolicy and DrainTimeoutSec (SEC-16).
 func SignUpgradeReq(priv ed25519.PrivateKey, nodeID string, req UpgradeReqPayload) (string, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return "", fmt.Errorf("sign upgrade_req: invalid private key length %d: %w", len(priv), ErrInvalidPrivateKey)
@@ -534,7 +584,24 @@ func SignUpgradeReq(priv ed25519.PrivateKey, nodeID string, req UpgradeReqPayloa
 	return base64.StdEncoding.EncodeToString(sig), nil
 }
 
-// VerifyUpgradeReq verifies req.ServerSig against any of the pinned Ed25519 pubKeys.
+// SignUpgradeReqV1 computes the legacy apis-upgrade-v1 signature solely for
+// Hub backward-compatibility when upgrading legacy Agents that do not yet
+// advertise CapUpgradeSigV2.
+func SignUpgradeReqV1(priv ed25519.PrivateKey, nodeID string, req UpgradeReqPayload) (string, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return "", fmt.Errorf("sign upgrade_req v1: invalid private key length %d: %w", len(priv), ErrInvalidPrivateKey)
+	}
+	input, err := BuildUpgradeReqSigningInputV1(nodeID, req)
+	if err != nil {
+		return "", fmt.Errorf("sign upgrade_req v1: %w", err)
+	}
+	sig := ed25519.Sign(priv, input)
+	return base64.StdEncoding.EncodeToString(sig), nil
+}
+
+// VerifyUpgradeReq strictly verifies req.ServerSig against the v2 canonical
+// domain (apis-upgrade-v2) covering BusyPolicy and DrainTimeoutSec.
+// Legacy v1 signatures are always rejected by new Agents (no downgrade).
 func VerifyUpgradeReq(pubKeys []ed25519.PublicKey, nodeID string, req UpgradeReqPayload) error {
 	sigBytes, err := decodeEd25519Signature(req.ServerSig)
 	if err != nil {
@@ -546,6 +613,23 @@ func VerifyUpgradeReq(pubKeys []ed25519.PublicKey, nodeID string, req UpgradeReq
 	}
 	if !verifyWithAnyKey(pubKeys, input, sigBytes) {
 		return fmt.Errorf("verify upgrade_req: signature mismatch: %w", ErrInvalidSignature)
+	}
+	return nil
+}
+
+// VerifyUpgradeReqV1 verifies legacy apis-upgrade-v1 signatures (used in tests
+// to validate Hub backward-compatibility fallback for pre-v2 Agents).
+func VerifyUpgradeReqV1(pubKeys []ed25519.PublicKey, nodeID string, req UpgradeReqPayload) error {
+	sigBytes, err := decodeEd25519Signature(req.ServerSig)
+	if err != nil {
+		return fmt.Errorf("verify upgrade_req v1: %w", err)
+	}
+	input, err := BuildUpgradeReqSigningInputV1(nodeID, req)
+	if err != nil {
+		return fmt.Errorf("verify upgrade_req v1: %v: %w", err, ErrInvalidSignature)
+	}
+	if !verifyWithAnyKey(pubKeys, input, sigBytes) {
+		return fmt.Errorf("verify upgrade_req v1: signature mismatch: %w", ErrInvalidSignature)
 	}
 	return nil
 }

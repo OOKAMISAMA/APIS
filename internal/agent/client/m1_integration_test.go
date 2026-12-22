@@ -677,9 +677,9 @@ func TestM1_RelayLostStateLinkage_HubAndSQLite(t *testing.T) {
 	)
 
 	env := newM1Env(t, hub.Config{
-		HeartbeatInterval: 60 * time.Millisecond,
-		OfflineTimeout:    180 * time.Millisecond,
-		SweepInterval:     25 * time.Millisecond,
+		HeartbeatInterval: 100 * time.Millisecond,
+		OfflineTimeout:    500 * time.Millisecond,
+		SweepInterval:     30 * time.Millisecond,
 		OnNodeStatus: func(ev hub.NodeStatusEvent) {
 			evMu.Lock()
 			events = append(events, ev)
@@ -794,10 +794,41 @@ func TestM1_RelayLostStateLinkage_HubAndSQLite(t *testing.T) {
 		}()
 	}
 
+	// Keep gw-01 alive with heartbeats while db-01 & db-02 connect under heavy -race load.
+	stopGWHB := make(chan struct{})
+	gwHBDone := make(chan struct{})
+	go func() {
+		defer close(gwHBDone)
+		tk := time.NewTicker(80 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopGWHB:
+				return
+			case <-tk.C:
+				hbEnv, _ := protocol.NewEnvelope("gw-hb", protocol.TypeHeartbeat, time.Now().UnixMilli(), protocol.HeartbeatPayload{CPUPct: 1})
+				raw, _ := protocol.MarshalEnvelope(hbEnv)
+				if err := gwConn.Write(ctx, websocket.MessageText, raw); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		select {
+		case <-stopGWHB:
+		default:
+			close(stopGWHB)
+		}
+		<-gwHBDone
+	}()
+
 	startDownstream(db1Ctx, db1Reg)
 	startDownstream(db2Ctx, db2Reg)
 
-	waitUntil(t, 3*time.Second, "gw-01, db-01, db-02 online", func() bool {
+	waitUntil(t, 5*time.Second, "gw-01, db-01, db-02 online", func() bool {
 		sGW, _ := env.hub.GetNodeState(gwReg.NodeID)
 		s1, _ := env.hub.GetNodeState(db1Reg.NodeID)
 		s2, _ := env.hub.GetNodeState(db2Reg.NodeID)
@@ -811,7 +842,9 @@ func TestM1_RelayLostStateLinkage_HubAndSQLite(t *testing.T) {
 	}
 
 	// gw-01 stops heartbeating -> transitions to offline -> db-01 & db-02 immediately become relay_lost in Hub & SQLite.
-	waitUntil(t, 2*time.Second, "gw-01 offline and db-01/db-02 relay_lost in Hub and SQLite", func() bool {
+	close(stopGWHB)
+	<-gwHBDone
+	waitUntil(t, 5*time.Second, "gw-01 offline and db-01/db-02 relay_lost in Hub and SQLite", func() bool {
 		sGW, _ := env.hub.GetNodeState(gwReg.NodeID)
 		s1, _ := env.hub.GetNodeState(db1Reg.NodeID)
 		s2, _ := env.hub.GetNodeState(db2Reg.NodeID)

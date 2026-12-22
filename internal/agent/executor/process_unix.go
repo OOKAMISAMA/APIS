@@ -14,8 +14,12 @@ type platformProcessState struct {
 	pgid         int
 	managedPID   int
 	reaperToken  uint64
+	taskToken    string
+	cgroupDir    string
 	leaderExited atomic.Bool
 	lastLivePID  atomic.Int32
+	trackedMu    sync.Mutex
+	tracked      map[int]uint64
 	reapOnce     sync.Once
 	reapErr      error
 	reaped       atomic.Bool
@@ -29,6 +33,13 @@ func (s *platformProcessState) setReaperRegistration(pid int, token uint64) {
 	s.reaperToken = token
 }
 
+func (s *platformProcessState) setTaskScopeToken(token string) {
+	if s == nil {
+		return
+	}
+	s.taskToken = token
+}
+
 func defaultShell() (string, []string) {
 	return "/bin/sh", []string{"-c"}
 }
@@ -40,36 +51,6 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
 	}
-}
-
-func attachProcessGroup(cmd *exec.Cmd) *platformProcessState {
-	pgid := 0
-	if cmd.Process != nil {
-		pgid = cmd.Process.Pid
-	}
-	return &platformProcessState{pgid: pgid}
-}
-
-func (s *platformProcessState) signalGraceful(_ *exec.Cmd) error {
-	if s == nil || s.pgid <= 0 {
-		return nil
-	}
-	err := syscall.Kill(-s.pgid, syscall.SIGTERM)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return err
-}
-
-func (s *platformProcessState) signalForce(_ *exec.Cmd) error {
-	if s == nil || s.pgid <= 0 {
-		return nil
-	}
-	err := syscall.Kill(-s.pgid, syscall.SIGKILL)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return err
 }
 
 func (s *platformProcessState) reap(cmd *exec.Cmd) error {
@@ -94,8 +75,6 @@ func (s *platformProcessState) reap(cmd *exec.Cmd) error {
 	})
 	return s.reapErr
 }
-
-func (s *platformProcessState) cleanup() {}
 
 func extractPlatformExitCode(waitErr error) (int, bool) {
 	if waitErr == nil {

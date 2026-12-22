@@ -33,6 +33,7 @@ const (
 
 	// Agent capability identifiers & release signature verification policies.
 	CapSelfUpdateV1            = "self_update_v1"
+	CapUpgradeSigV2            = "upgrade_sig_v2"
 	SelfUpdateVerifyStrict     = "strict"
 	SelfUpdateVerifyServerOnly = "server_only"
 

@@ -29,15 +29,19 @@ var (
 
 // OllamaChatDriver implements the native Ollama /api/chat NDJSON wire protocol.
 type OllamaChatDriver struct {
-	maxLineBytes int
+	maxLineBytes   int
+	maxStreamBytes int64
+	maxChunks      int
 }
 
 var _ Driver = (*OllamaChatDriver)(nil)
 
-// NewOllamaChatDriver constructs a new OllamaChatDriver with the default 4 MiB per-line limit.
+// NewOllamaChatDriver constructs a new OllamaChatDriver with default per-line and total-stream caps.
 func NewOllamaChatDriver() *OllamaChatDriver {
 	return &OllamaChatDriver{
-		maxLineBytes: ollamaDefaultMaxLineBytes,
+		maxLineBytes:   ollamaDefaultMaxLineBytes,
+		maxStreamBytes: DefaultMaxSSEStreamBytes,
+		maxChunks:      DefaultMaxSSEEvents,
 	}
 }
 
@@ -201,10 +205,21 @@ func (d *OllamaChatDriver) StreamChat(
 	ollamaEmit(onEvent, StreamEvent{Type: StreamEventStart})
 
 	maxLineBytes := ollamaDefaultMaxLineBytes
-	if d != nil && d.maxLineBytes > 0 {
-		maxLineBytes = d.maxLineBytes
+	maxStreamBytes := int64(DefaultMaxSSEStreamBytes)
+	maxChunks := DefaultMaxSSEEvents
+	if d != nil {
+		if d.maxLineBytes > 0 {
+			maxLineBytes = d.maxLineBytes
+		}
+		if d.maxStreamBytes > 0 {
+			maxStreamBytes = d.maxStreamBytes
+		}
+		if d.maxChunks > 0 {
+			maxChunks = d.maxChunks
+		}
 	}
-	reader := ollamaNewLineReader(resp.Body, maxLineBytes)
+	reader := ollamaNewLineReaderWithLimit(resp.Body, maxLineBytes, maxStreamBytes)
+	chunkCount := 0
 
 	var (
 		blocks          []ContentBlock
@@ -261,6 +276,15 @@ func (d *OllamaChatDriver) StreamChat(
 
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
+			chunkCount++
+			if maxChunks > 0 && chunkCount > maxChunks {
+				wrapped := fmt.Errorf("ollama_chat: stream chunk count %d exceeds limit %d: %w", chunkCount, maxChunks, ErrSSEStreamTooLarge)
+				ollamaEmit(onEvent, StreamEvent{
+					Type:         StreamEventError,
+					ErrorMessage: wrapped.Error(),
+				})
+				return nil, wrapped
+			}
 			var chunk ollamaChatChunk
 			if err := json.Unmarshal(trimmed, &chunk); err != nil {
 				wrapped := fmt.Errorf("ollama_chat: decode ndjson frame: %w", err)
@@ -825,14 +849,23 @@ func ollamaIsToolsUnsupportedError(apiErr *APIError) bool {
 }
 
 type ollamaLineReader struct {
-	reader       *bufio.Reader
-	maxLineBytes int
-	firstLine    bool
+	reader         *bufio.Reader
+	maxLineBytes   int
+	maxStreamBytes int64
+	totalBytes     int64
+	firstLine      bool
 }
 
 func ollamaNewLineReader(r io.Reader, maxLineBytes int) *ollamaLineReader {
+	return ollamaNewLineReaderWithLimit(r, maxLineBytes, DefaultMaxSSEStreamBytes)
+}
+
+func ollamaNewLineReaderWithLimit(r io.Reader, maxLineBytes int, maxStreamBytes int64) *ollamaLineReader {
 	if maxLineBytes <= 0 {
 		maxLineBytes = ollamaDefaultMaxLineBytes
+	}
+	if maxStreamBytes <= 0 {
+		maxStreamBytes = DefaultMaxSSEStreamBytes
 	}
 	bufSize := ollamaReaderBufSize
 	if maxLineBytes+2 < bufSize {
@@ -842,9 +875,10 @@ func ollamaNewLineReader(r io.Reader, maxLineBytes int) *ollamaLineReader {
 		bufSize = 16
 	}
 	return &ollamaLineReader{
-		reader:       bufio.NewReaderSize(r, bufSize),
-		maxLineBytes: maxLineBytes,
-		firstLine:    true,
+		reader:         bufio.NewReaderSize(r, bufSize),
+		maxLineBytes:   maxLineBytes,
+		maxStreamBytes: maxStreamBytes,
+		firstLine:      true,
 	}
 }
 
@@ -861,6 +895,12 @@ func (r *ollamaLineReader) ollamaReadLine(ctx context.Context) ([]byte, bool, er
 		}
 
 		frag, err := r.reader.ReadSlice('\n')
+		if len(frag) > 0 {
+			r.totalBytes += int64(len(frag))
+			if r.maxStreamBytes > 0 && r.totalBytes > r.maxStreamBytes {
+				return nil, false, fmt.Errorf("stream bytes %d exceeds limit %d: %w", r.totalBytes, r.maxStreamBytes, ErrSSEStreamTooLarge)
+			}
+		}
 		if err == nil {
 			var raw []byte
 			if len(acc) == 0 {

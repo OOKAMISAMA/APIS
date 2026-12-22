@@ -90,8 +90,9 @@ const (
 type Config struct {
 	AuthTimeout         time.Duration
 	AuthClockSkew       time.Duration
-	NonceReplayWindow   time.Duration
-	MaxReplayEntries    int
+	NonceReplayWindow       time.Duration
+	MaxReplayEntries        int
+	MaxReplayEntriesPerNode int
 	HeartbeatInterval   time.Duration
 	OfflineTimeout      time.Duration
 	SweepInterval       time.Duration
@@ -122,6 +123,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxReplayEntries <= 0 {
 		c.MaxReplayEntries = 100000
+	}
+	if c.MaxReplayEntriesPerNode <= 0 {
+		c.MaxReplayEntriesPerNode = defaultMaxReplayEntriesPerNode
+	}
+	if c.MaxReplayEntriesPerNode > c.MaxReplayEntries {
+		c.MaxReplayEntriesPerNode = c.MaxReplayEntries
 	}
 	if c.HeartbeatInterval <= 0 {
 		c.HeartbeatInterval = time.Duration(protocol.DefaultHeartbeatIntervalSec) * time.Second

@@ -10,8 +10,11 @@ import (
 	"os/signal"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
+
+const linuxPrSetChildSubreaper = 36 // PR_SET_CHILD_SUBREAPER (Linux 3.4+, arch-independent)
 
 type wait4Func func(pid int, wstatus *syscall.WaitStatus, options int, rusage *syscall.Rusage) (int, error)
 
@@ -27,6 +30,7 @@ type orphanReaper struct {
 	mu          sync.Mutex
 	managedPIDs map[int]uint64 // pid -> monotonic registration token
 	nextToken   uint64
+	subreaper   atomic.Bool
 
 	startMu   sync.Mutex
 	started   bool
@@ -57,7 +61,52 @@ func newOrphanReaper(procRoot string, getpid func() int, wait4 wait4Func) *orpha
 }
 
 func ensurePID1ReaperStarted() {
+	// BUG-06: Enable PR_SET_CHILD_SUBREAPER (works for non-root --user and
+	// standard containers on Linux 3.4+) so setsid/double-fork grandchildren
+	// reparent to apis-agent instead of PID 1 and are tracked & reaped cleanly.
+	_ = defaultOrphanReaper.EnableSubreaper()
 	defaultOrphanReaper.EnsureStarted()
+}
+
+// EnableSubreaper enables Linux PR_SET_CHILD_SUBREAPER on the current process
+// so orphaned grandchildren reparent to this agent rather than PID 1.
+func (r *orphanReaper) EnableSubreaper() bool {
+	if r == nil {
+		return false
+	}
+	if r.subreaper.Load() {
+		return true
+	}
+	_, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, uintptr(linuxPrSetChildSubreaper), 1, 0, 0, 0, 0)
+	if errno != 0 {
+		return false
+	}
+	r.subreaper.Store(true)
+	return true
+}
+
+func (r *orphanReaper) isActive() bool {
+	return r != nil && (r.getpid() == 1 || r.subreaper.Load())
+}
+
+// SnapshotManagedPIDs returns a copy of currently active managed direct-child
+// PIDs excluding excludePID so descendant cleanup never touches sibling tasks.
+func (r *orphanReaper) SnapshotManagedPIDs(excludePID int) map[int]struct{} {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.managedPIDs) == 0 {
+		return nil
+	}
+	out := make(map[int]struct{}, len(r.managedPIDs))
+	for pid := range r.managedPIDs {
+		if pid != excludePID {
+			out[pid] = struct{}{}
+		}
+	}
+	return out
 }
 
 func startManagedCmd(cmd *exec.Cmd) (pid int, token uint64, err error) {
@@ -68,10 +117,10 @@ func finishManagedPID(pid int, token uint64) {
 	defaultOrphanReaper.Unregister(pid, token)
 }
 
-// EnsureStarted activates the SIGCHLD-driven orphan reaper loop if and only if
-// the current process is PID 1. On normal non-PID-1 hosts it is a no-op.
+// EnsureStarted activates the SIGCHLD-driven orphan reaper loop when running
+// as PID 1 or after PR_SET_CHILD_SUBREAPER is enabled.
 func (r *orphanReaper) EnsureStarted() {
-	if r == nil || r.getpid() != 1 {
+	if !r.isActive() {
 		return
 	}
 
@@ -150,7 +199,7 @@ func (r *orphanReaper) Trigger() {
 //
 // When not running as PID 1, it takes a lock-free fast path directly to cmd.Start().
 func (r *orphanReaper) StartAndRegister(cmd *exec.Cmd) (pid int, token uint64, err error) {
-	if r == nil || r.getpid() != 1 {
+	if !r.isActive() {
 		return 0, 0, cmd.Start()
 	}
 
@@ -170,7 +219,7 @@ func (r *orphanReaper) StartAndRegister(cmd *exec.Cmd) (pid int, token uint64, e
 // to guard against kernel PID reuse after cmd.Wait) and immediately performs a
 // targeted non-blocking orphan reap pass plus an asynchronous trigger.
 func (r *orphanReaper) Unregister(pid int, token uint64) {
-	if r == nil || pid <= 0 || token == 0 || r.getpid() != 1 {
+	if !r.isActive() || pid <= 0 || token == 0 {
 		return
 	}
 
@@ -189,9 +238,10 @@ func (r *orphanReaper) Unregister(pid int, token uint64) {
 // Holding r.mu across the scan and WNOHANG Wait4 calls prevents any race with
 // concurrent StartAndRegister on reused PIDs.
 func (r *orphanReaper) ReapOnce() int {
-	if r == nil || r.getpid() != 1 {
+	if !r.isActive() {
 		return 0
 	}
+	myPID := r.getpid()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -207,7 +257,7 @@ func (r *orphanReaper) ReapOnce() int {
 			continue
 		}
 		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid <= 1 {
+		if err != nil || pid <= 1 || pid == myPID {
 			continue
 		}
 		if _, managed := r.managedPIDs[pid]; managed {
@@ -217,7 +267,7 @@ func (r *orphanReaper) ReapOnce() int {
 		if err != nil {
 			continue
 		}
-		if !statIsOrphanZombie(data, 1) {
+		if !statIsOrphanZombie(data, myPID) {
 			continue
 		}
 		if r.reapPIDNonBlockingLocked(pid) {

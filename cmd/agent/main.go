@@ -328,7 +328,7 @@ func runWithContext(ctx context.Context, logger *slog.Logger, opts agentRunOptio
 		InternalIP:             internalIP,
 		ViaRelayNodeID:         cfg.RelayVia.NodeID,
 		RelayListenAddr:        effectiveRelayListenAddr,
-		Capabilities:           []string{protocol.CapSelfUpdateV1},
+		Capabilities:           []string{protocol.CapSelfUpdateV1, protocol.CapUpgradeSigV2},
 		SelfUpdate:             &probe.Capability,
 		ProxyURL:               cfg.ProxyURL,
 		RelayViaAddr:           cfg.RelayVia.Addr,

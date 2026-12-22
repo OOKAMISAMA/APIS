@@ -220,15 +220,59 @@ func (h *Hub) DispatchUpgrade(ctx context.Context, nodeID string, req protocol.U
 		return fmt.Errorf("generate UPGRADE_REQ nonce: %w", err)
 	}
 	req.Nonce = nonce
-	sig, err := protocol.SignUpgradeReq(h.signingPrivKey, nodeID, req)
-	if err != nil {
-		return fmt.Errorf("sign UPGRADE_REQ: %w", err)
-	}
-	req.ServerSig = sig
 
-	env, err := protocol.NewEnvelope(newMessageID(), protocol.TypeUpgradeReq, nowMs, req)
+	// Inspect target node capability before signing so v2 Agents strictly receive
+	// apis-upgrade-v2 (covering BusyPolicy & DrainTimeoutSec), while legacy v1.6.0
+	// Agents without CapUpgradeSigV2 receive a logged v1 fallback for smooth rollout.
+	h.mu.RLock()
+	if h.closed {
+		h.mu.RUnlock()
+		return ErrHubClosed
+	}
+	sessSnap, ok := h.nodes[nodeID]
+	if !ok {
+		h.mu.RUnlock()
+		return fmt.Errorf("dispatch upgrade to %q: %w", nodeID, ErrNodeOffline)
+	}
+	if sessSnap.revoked {
+		h.mu.RUnlock()
+		return fmt.Errorf("dispatch upgrade to %q: %w", nodeID, ErrNodeRevoked)
+	}
+	if sessSnap.status != store.NodeStatusOnline || (sessSnap.wsConn == nil && sessSnap.transport != TransportLongPoll) {
+		h.mu.RUnlock()
+		return fmt.Errorf("dispatch upgrade to %q: %w", nodeID, ErrNodeOffline)
+	}
+	useV2 := sessSnap.supportsUpgradeSigV2
+	h.mu.RUnlock()
+
+	signAndWrap := func(v2 bool) (*protocol.Envelope, error) {
+		r := req
+		var sig string
+		var serr error
+		if v2 {
+			sig, serr = protocol.SignUpgradeReq(h.signingPrivKey, nodeID, r)
+		} else {
+			h.cfg.Logger.Warn("dispatching legacy apis-upgrade-v1 signature for pre-v2 agent; upgrade agent to enable BusyPolicy/DrainTimeoutSec signing",
+				"audit_event", "upgrade_req_legacy_v1_sig_fallback",
+				"node_id", nodeID,
+				"upgrade_id", r.UpgradeID,
+			)
+			sig, serr = protocol.SignUpgradeReqV1(h.signingPrivKey, nodeID, r)
+		}
+		if serr != nil {
+			return nil, fmt.Errorf("sign UPGRADE_REQ: %w", serr)
+		}
+		r.ServerSig = sig
+		env, eerr := protocol.NewEnvelope(newMessageID(), protocol.TypeUpgradeReq, nowMs, r)
+		if eerr != nil {
+			return nil, fmt.Errorf("build UPGRADE_REQ envelope: %w", eerr)
+		}
+		return env, nil
+	}
+
+	env, err := signAndWrap(useV2)
 	if err != nil {
-		return fmt.Errorf("build UPGRADE_REQ envelope: %w", err)
+		return err
 	}
 
 	h.mu.Lock()
@@ -248,6 +292,24 @@ func (h *Hub) DispatchUpgrade(ctx context.Context, nodeID string, req protocol.U
 	if sess.status != store.NodeStatusOnline || (sess.wsConn == nil && sess.transport != TransportLongPoll) {
 		h.mu.Unlock()
 		return fmt.Errorf("dispatch upgrade to %q: %w", nodeID, ErrNodeOffline)
+	}
+	if sess.supportsUpgradeSigV2 != useV2 {
+		useV2 = sess.supportsUpgradeSigV2
+		h.mu.Unlock()
+		env, err = signAndWrap(useV2)
+		if err != nil {
+			return err
+		}
+		h.mu.Lock()
+		if h.closed {
+			h.mu.Unlock()
+			return ErrHubClosed
+		}
+		sess, ok = h.nodes[nodeID]
+		if !ok || sess.revoked || sess.status != store.NodeStatusOnline || (sess.wsConn == nil && sess.transport != TransportLongPoll) {
+			h.mu.Unlock()
+			return fmt.Errorf("dispatch upgrade to %q: %w", nodeID, ErrNodeOffline)
+		}
 	}
 	err = h.enqueueOutboundLocked(sess, env)
 	h.mu.Unlock()

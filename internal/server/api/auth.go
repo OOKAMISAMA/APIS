@@ -31,15 +31,21 @@ const (
 	settingKeyAdminTokenEpoch = "admin_token_epoch"
 	minAdminPasswordRunes     = 8
 	maxAdminPasswordRunes     = 256
-	defaultJWTTTL             = 24 * time.Hour
-	defaultLoginRateMax       = 5
-	defaultLoginRateWindow    = 1 * time.Minute
+	defaultJWTTTL               = 24 * time.Hour
+	defaultLoginRateMax         = 5
+	defaultLoginRateWindow      = 1 * time.Minute
+	defaultLoginRateMaxBuckets  = 10000
+	defaultMaxArgon2Concurrency = 4
+	defaultArgon2WaitTimeout    = 5 * time.Second
+	defaultAuthCleanupInterval  = 10 * time.Minute
 )
 
 var (
 	errInvalidToken       = errors.New("api: invalid token")
 	errExpiredToken       = errors.New("api: token expired")
 	errRevokedToken       = errors.New("api: token revoked")
+	errTokenEpochChanged  = errors.New("api: token epoch changed")
+	errAuthBusy           = errors.New("api: authentication verifier busy")
 	errInvalidContentType = errors.New("api: invalid content type")
 	errCrossOriginRequest = errors.New("api: cross-origin mutation forbidden")
 )
@@ -100,11 +106,19 @@ type authChangePasswordRequest struct {
 	NewPassword     string `json:"new_password"`
 }
 
+type loginAttemptBucket struct {
+	failures []time.Time
+	inFlight int
+	lastSeen time.Time
+}
+
 type loginRateLimiter struct {
-	mu       sync.Mutex
-	maxFails int
-	window   time.Duration
-	attempts map[string][]time.Time
+	mu         sync.Mutex
+	maxFails   int
+	window     time.Duration
+	maxBuckets int
+	lastSweep  time.Time
+	buckets    map[string]*loginAttemptBucket
 }
 
 func newLoginRateLimiter(maxFails int, window time.Duration) *loginRateLimiter {
@@ -115,103 +129,204 @@ func newLoginRateLimiter(maxFails int, window time.Duration) *loginRateLimiter {
 		window = defaultLoginRateWindow
 	}
 	return &loginRateLimiter{
-		maxFails: maxFails,
-		window:   window,
-		attempts: make(map[string][]time.Time),
+		maxFails:   maxFails,
+		window:     window,
+		maxBuckets: defaultLoginRateMaxBuckets,
+		buckets:    make(map[string]*loginAttemptBucket),
 	}
 }
 
-// allow checks whether ip is currently allowed to attempt login.
-// If blocked, returns (false, retryAfterSeconds).
-func (l *loginRateLimiter) allow(ip string, now time.Time) (bool, int) {
+// reserve atomically checks whether ip is within maxFails (counting both recent
+// failures and currently in-flight login verifications) and reserves one slot.
+// Callers MUST pair every allowed reservation with commitFailure, releaseSuccess,
+// or releaseNeutral.
+func (l *loginRateLimiter) reserve(ip string, now time.Time) (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if len(l.buckets) > 0 && (l.lastSweep.IsZero() || now.Sub(l.lastSweep) >= l.window || len(l.buckets) >= l.maxBuckets) {
+		l.sweepLocked(now)
+	}
+
+	cutoff := now.Add(-l.window)
+	b := l.pruneBucketLocked(ip, cutoff)
+	if b != nil && len(b.failures)+b.inFlight >= l.maxFails {
+		retrySec := 1
+		if len(b.failures) > 0 {
+			retryDur := b.failures[0].Add(l.window).Sub(now)
+			if s := int(math.Ceil(retryDur.Seconds())); s > retrySec {
+				retrySec = s
+			}
+		}
+		return false, retrySec
+	}
+
+	if b == nil {
+		if len(l.buckets) >= l.maxBuckets {
+			l.sweepLocked(now)
+			if len(l.buckets) >= l.maxBuckets {
+				if !l.evictOldestIdleLocked() {
+					return false, 1
+				}
+			}
+		}
+		b = &loginAttemptBucket{}
+		l.buckets[ip] = b
+	}
+	b.inFlight++
+	b.lastSeen = now
+	return true, 0
+}
+
+func (l *loginRateLimiter) commitFailure(ip string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	cutoff := now.Add(-l.window)
-	list := l.pruneLocked(ip, cutoff)
-	if len(list) < l.maxFails {
-		return true, 0
+	b := l.pruneBucketLocked(ip, cutoff)
+	if b == nil {
+		if len(l.buckets) >= l.maxBuckets {
+			l.sweepLocked(now)
+			if len(l.buckets) >= l.maxBuckets && !l.evictOldestIdleLocked() {
+				return
+			}
+		}
+		b = &loginAttemptBucket{}
+		l.buckets[ip] = b
 	}
-
-	oldest := list[0]
-	retryDur := oldest.Add(l.window).Sub(now)
-	retrySec := int(math.Ceil(retryDur.Seconds()))
-	if retrySec < 1 {
-		retrySec = 1
+	if b.inFlight > 0 {
+		b.inFlight--
 	}
-	return false, retrySec
+	b.failures = append(b.failures, now)
+	b.lastSeen = now
 }
 
-func (l *loginRateLimiter) recordFailure(ip string, now time.Time) {
+func (l *loginRateLimiter) releaseSuccess(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	cutoff := now.Add(-l.window)
-	list := l.pruneLocked(ip, cutoff)
-	l.attempts[ip] = append(list, now)
+	b := l.buckets[ip]
+	if b == nil {
+		return
+	}
+	if b.inFlight > 0 {
+		b.inFlight--
+	}
+	b.failures = nil
+	if b.inFlight == 0 {
+		delete(l.buckets, ip)
+	}
 }
 
-func (l *loginRateLimiter) reset(ip string) {
+func (l *loginRateLimiter) releaseNeutral(ip string, now time.Time) {
 	l.mu.Lock()
-	delete(l.attempts, ip)
+	defer l.mu.Unlock()
+
+	b := l.buckets[ip]
+	if b == nil {
+		return
+	}
+	if b.inFlight > 0 {
+		b.inFlight--
+	}
+	l.pruneBucketLocked(ip, now.Add(-l.window))
+}
+
+func (l *loginRateLimiter) sweep(now time.Time) {
+	l.mu.Lock()
+	l.sweepLocked(now)
 	l.mu.Unlock()
 }
 
-func (l *loginRateLimiter) pruneLocked(ip string, cutoff time.Time) []time.Time {
-	list := l.attempts[ip]
-	if len(list) == 0 {
+func (l *loginRateLimiter) bucketCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.buckets)
+}
+
+func (l *loginRateLimiter) sweepLocked(now time.Time) {
+	cutoff := now.Add(-l.window)
+	for ip := range l.buckets {
+		l.pruneBucketLocked(ip, cutoff)
+	}
+	l.lastSweep = now
+}
+
+func (l *loginRateLimiter) evictOldestIdleLocked() bool {
+	var (
+		victimIP   string
+		victimTime time.Time
+		found      bool
+	)
+	for ip, b := range l.buckets {
+		if b.inFlight > 0 {
+			continue
+		}
+		if !found || b.lastSeen.Before(victimTime) {
+			victimIP = ip
+			victimTime = b.lastSeen
+			found = true
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(l.buckets, victimIP)
+	return true
+}
+
+func (l *loginRateLimiter) pruneBucketLocked(ip string, cutoff time.Time) *loginAttemptBucket {
+	b := l.buckets[ip]
+	if b == nil {
 		return nil
 	}
-	idx := 0
-	for idx < len(list) && !list[idx].After(cutoff) {
-		idx++
+	if len(b.failures) > 0 {
+		idx := 0
+		for idx < len(b.failures) && !b.failures[idx].After(cutoff) {
+			idx++
+		}
+		if idx == len(b.failures) {
+			b.failures = nil
+		} else if idx > 0 {
+			trimmed := make([]time.Time, len(b.failures)-idx)
+			copy(trimmed, b.failures[idx:])
+			b.failures = trimmed
+		}
 	}
-	if idx == len(list) {
-		delete(l.attempts, ip)
+	if len(b.failures) == 0 && b.inFlight == 0 {
+		delete(l.buckets, ip)
 		return nil
 	}
-	if idx > 0 {
-		trimmed := make([]time.Time, len(list)-idx)
-		copy(trimmed, list[idx:])
-		l.attempts[ip] = trimmed
-		return trimmed
-	}
-	return list
+	return b
 }
 
 type authManager struct {
-	store          store.Store
-	jwtSecret      []byte
-	jwtTTL         time.Duration
-	cookieSecure   bool
-	trustProxy     bool
-	trustedProxies []netip.Prefix
-	clientIPHeader string
-	nowFn          func() time.Time
-	limiter        *loginRateLimiter
+	store            store.Store
+	jwtSecret        []byte
+	jwtTTL           time.Duration
+	cookieSecure     bool
+	trustProxy       bool
+	trustedProxies   []netip.Prefix
+	clientIPHeader   string
+	nowFn            func() time.Time
+	limiter          *loginRateLimiter
+	argon2Sem        chan struct{}
+	argon2Wait       time.Duration
+	verifyPasswordFn func(password, encodedHash string) (bool, error)
 
 	mu         sync.RWMutex
 	tokenEpoch int64
 	revokedJTI map[string]time.Time // jti -> expiresAt
 
-	// passwordMu serializes admin password initialization and changes.
-	passwordMu sync.Mutex
-}
-
-var defaultTrustedProxyPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("127.0.0.0/8"),
-	netip.MustParsePrefix("::1/128"),
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("fc00::/7"),
+	// passwordMu serializes admin password initialization/changes against login
+	// (passwordHash, tokenEpoch) snapshots without holding locks during Argon2.
+	passwordMu sync.RWMutex
 }
 
 func parseTrustedProxyCIDRs(raw []string) ([]netip.Prefix, error) {
 	if len(raw) == 0 {
-		out := make([]netip.Prefix, len(defaultTrustedProxyPrefixes))
-		copy(out, defaultTrustedProxyPrefixes)
-		return out, nil
+		// Fail-closed: do NOT implicitly trust arbitrary RFC1918/ULA/loopback peers.
+		return nil, nil
 	}
 	prefixes := make([]netip.Prefix, 0, len(raw))
 	for _, entry := range raw {
@@ -235,9 +350,7 @@ func parseTrustedProxyCIDRs(raw []string) ([]netip.Prefix, error) {
 		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
 	}
 	if len(prefixes) == 0 {
-		out := make([]netip.Prefix, len(defaultTrustedProxyPrefixes))
-		copy(out, defaultTrustedProxyPrefixes)
-		return out, nil
+		return nil, nil
 	}
 	return prefixes, nil
 }
@@ -266,6 +379,9 @@ func newAuthManager(st store.Store, cfg ServerConfig, nowFn func() time.Time) (*
 		if err != nil {
 			return nil, err
 		}
+		if len(trustedProxies) == 0 {
+			slog.Warn("APIS_TRUST_PROXY_HEADERS is enabled without APIS_TRUSTED_PROXY_CIDRS; ignoring forwarded headers (fail-closed)")
+		}
 	}
 
 	clientIPHeader := strings.TrimSpace(cfg.TrustedClientIPHeader)
@@ -273,18 +389,26 @@ func newAuthManager(st store.Store, cfg ServerConfig, nowFn func() time.Time) (*
 		clientIPHeader = http.CanonicalHeaderKey(clientIPHeader)
 	}
 
+	argon2Conc := cfg.MaxPasswordVerifyConcurrency
+	if argon2Conc <= 0 {
+		argon2Conc = defaultMaxArgon2Concurrency
+	}
+
 	am := &authManager{
-		store:          st,
-		jwtSecret:      secret,
-		jwtTTL:         ttl,
-		cookieSecure:   cfg.CookieSecure,
-		trustProxy:     cfg.TrustProxyHeaders,
-		trustedProxies: trustedProxies,
-		clientIPHeader: clientIPHeader,
-		nowFn:          nowFn,
-		limiter:        newLoginRateLimiter(cfg.LoginRateLimitMax, cfg.LoginRateLimitWindow),
-		tokenEpoch:     1,
-		revokedJTI:     make(map[string]time.Time),
+		store:            st,
+		jwtSecret:        secret,
+		jwtTTL:           ttl,
+		cookieSecure:     cfg.CookieSecure,
+		trustProxy:       cfg.TrustProxyHeaders,
+		trustedProxies:   trustedProxies,
+		clientIPHeader:   clientIPHeader,
+		nowFn:            nowFn,
+		limiter:          newLoginRateLimiter(cfg.LoginRateLimitMax, cfg.LoginRateLimitWindow),
+		argon2Sem:        make(chan struct{}, argon2Conc),
+		argon2Wait:       defaultArgon2WaitTimeout,
+		verifyPasswordFn: store.VerifyPassword,
+		tokenEpoch:       1,
+		revokedJTI:       make(map[string]time.Time),
 	}
 
 	initCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -292,6 +416,20 @@ func newAuthManager(st store.Store, cfg ServerConfig, nowFn func() time.Time) (*
 
 	if epoch, err := am.loadTokenEpoch(initCtx); err == nil && epoch > 0 {
 		am.tokenEpoch = epoch
+	}
+
+	if st != nil && st.RevokedTokens() != nil {
+		now := nowFn().UTC()
+		_, _ = st.RevokedTokens().DeleteExpired(initCtx, now)
+		activeRevoked, err := st.RevokedTokens().ListActive(initCtx, now)
+		if err != nil {
+			return nil, fmt.Errorf("load revoked jwt tokens: %w", err)
+		}
+		for jti, exp := range activeRevoked {
+			if exp.After(now) {
+				am.revokedJTI[jti] = exp
+			}
+		}
 	}
 
 	if pw := cfg.InitialAdminPassword; pw != "" {
@@ -414,7 +552,46 @@ func (a *authManager) bumpTokenEpoch(ctx context.Context) (int64, error) {
 	return newEpoch, nil
 }
 
+func (a *authManager) currentEpoch() int64 {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.tokenEpoch
+}
+
+func (a *authManager) acquireArgon2Slot(ctx context.Context) (func(), error) {
+	wait := a.argon2Wait
+	if wait <= 0 {
+		wait = defaultArgon2WaitTimeout
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case a.argon2Sem <- struct{}{}:
+		return func() { <-a.argon2Sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, errAuthBusy
+	}
+}
+
+func (a *authManager) verifyPassword(password, storedHash string) (bool, error) {
+	if a.verifyPasswordFn != nil {
+		return a.verifyPasswordFn(password, storedHash)
+	}
+	return store.VerifyPassword(password, storedHash)
+}
+
 func (a *authManager) issueToken() (string, time.Time, error) {
+	return a.issueTokenWithExpectedEpoch(nil)
+}
+
+func (a *authManager) issueTokenIfEpochUnchanged(expectedEpoch int64) (string, time.Time, error) {
+	return a.issueTokenWithExpectedEpoch(&expectedEpoch)
+}
+
+func (a *authManager) issueTokenWithExpectedEpoch(expectedEpoch *int64) (string, time.Time, error) {
 	jti, err := randomHex(16)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("generate jti: %w", err)
@@ -424,6 +601,10 @@ func (a *authManager) issueToken() (string, time.Time, error) {
 
 	a.mu.RLock()
 	epoch := a.tokenEpoch
+	if expectedEpoch != nil && epoch != *expectedEpoch {
+		a.mu.RUnlock()
+		return "", time.Time{}, errTokenEpochChanged
+	}
 	a.mu.RUnlock()
 
 	headerJSON, err := json.Marshal(jwtHeader{Alg: "HS256", Typ: "JWT"})
@@ -506,9 +687,9 @@ func (a *authManager) verifyToken(token string) (*jwtClaims, error) {
 	return &claims, nil
 }
 
-func (a *authManager) revokeJTI(jti string, expUnix int64) {
+func (a *authManager) revokeJTI(ctx context.Context, jti string, expUnix int64) error {
 	if jti == "" {
-		return
+		return nil
 	}
 	now := a.nowFn().UTC()
 	exp := time.Unix(expUnix, 0).UTC()
@@ -523,6 +704,30 @@ func (a *authManager) revokeJTI(jti string, expUnix int64) {
 		a.revokedJTI[jti] = exp
 	}
 	a.mu.Unlock()
+
+	if exp.After(now) && a.store != nil && a.store.RevokedTokens() != nil {
+		if err := a.store.RevokedTokens().Revoke(ctx, jti, exp, now); err != nil {
+			return fmt.Errorf("persist revoked jti: %w", err)
+		}
+	}
+	return nil
+}
+
+func (a *authManager) cleanupExpiredRevocations(ctx context.Context) {
+	now := a.nowFn().UTC()
+	a.mu.Lock()
+	for id, expAt := range a.revokedJTI {
+		if !expAt.After(now) {
+			delete(a.revokedJTI, id)
+		}
+	}
+	a.mu.Unlock()
+
+	if a.store != nil && a.store.RevokedTokens() != nil {
+		if _, err := a.store.RevokedTokens().DeleteExpired(ctx, now); err != nil {
+			slog.Warn("cleanup expired revoked jtis failed", "err", err)
+		}
+	}
 }
 
 type authSource uint8
@@ -1147,12 +1352,20 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type loginOutcome uint8
+
+const (
+	loginOutcomeNeutral loginOutcome = iota
+	loginOutcomeFailure
+	loginOutcomeSuccess
+)
+
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
 	ip := s.auth.clientIP(r)
 	now := s.now()
-	if allowed, retryAfter := s.auth.limiter.allow(ip, now); !allowed {
+	if allowed, retryAfter := s.auth.limiter.reserve(ip, now); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeAPIJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error":               "too many login attempts, please try again later",
@@ -1161,13 +1374,31 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	outcome := loginOutcomeNeutral
+	defer func() {
+		switch outcome {
+		case loginOutcomeFailure:
+			s.auth.limiter.commitFailure(ip, s.now())
+		case loginOutcomeSuccess:
+			s.auth.limiter.releaseSuccess(ip)
+		default:
+			s.auth.limiter.releaseNeutral(ip, s.now())
+		}
+	}()
+
 	var req authLoginRequest
 	if err := decodeJSONBody(r.Body, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
+	// Atomically snapshot (storedHash, tokenEpoch) under passwordMu.RLock so a
+	// concurrent password change cannot allow an old password to mint a token
+	// carrying the post-change epoch (SEC-12).
+	s.auth.passwordMu.RLock()
 	storedHash, err := s.auth.getPasswordHash(r.Context())
+	startEpoch := s.auth.currentEpoch()
+	s.auth.passwordMu.RUnlock()
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusConflict, "admin password is not initialized")
@@ -1178,25 +1409,35 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if u := strings.TrimSpace(req.Username); u != "" && u != adminUsername {
-		s.auth.limiter.recordFailure(ip, now)
+		outcome = loginOutcomeFailure
 		writeAPIError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 
-	ok, err := store.VerifyPassword(req.Password, storedHash)
-	if err != nil || !ok {
-		s.auth.limiter.recordFailure(ip, now)
-		writeAPIError(w, http.StatusUnauthorized, "invalid credentials")
-		return
-	}
-
-	s.auth.limiter.reset(ip)
-
-	token, exp, err := s.auth.issueToken()
+	releaseSlot, err := s.auth.acquireArgon2Slot(r.Context())
 	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		writeAPIError(w, http.StatusServiceUnavailable, "authentication service busy, please retry")
+		return
+	}
+	ok, err := s.auth.verifyPassword(req.Password, storedHash)
+	releaseSlot()
+	if err != nil || !ok {
+		outcome = loginOutcomeFailure
+		writeAPIError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+
+	token, exp, err := s.auth.issueTokenIfEpochUnchanged(startEpoch)
+	if err != nil {
+		if errors.Is(err, errTokenEpochChanged) {
+			writeAPIError(w, http.StatusUnauthorized, "credentials changed, please sign in again")
+			return
+		}
 		writeAPIError(w, http.StatusInternalServerError, "failed to issue token")
 		return
 	}
+	outcome = loginOutcomeSuccess
 	s.auth.setAuthCookie(w, token, exp)
 	writeAPIJSON(w, http.StatusOK, AuthTokenResponse{
 		Token:     token,
@@ -1207,7 +1448,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if claims, ok := claimsFromContext(r.Context()); ok {
-		s.auth.revokeJTI(claims.JTI, claims.Exp)
+		if err := s.auth.revokeJTI(r.Context(), claims.JTI, claims.Exp); err != nil {
+			slog.Error("failed to persist revoked jwt on logout", "err", err)
+			writeAPIError(w, http.StatusInternalServerError, "failed to revoke session")
+			return
+		}
 	}
 	s.auth.clearAuthCookie(w)
 	writeAPIJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -1252,13 +1497,27 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	ok, err := store.VerifyPassword(req.CurrentPassword, storedHash)
+	releaseVerify, err := s.auth.acquireArgon2Slot(r.Context())
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		writeAPIError(w, http.StatusServiceUnavailable, "authentication service busy, please retry")
+		return
+	}
+	ok, err := s.auth.verifyPassword(req.CurrentPassword, storedHash)
+	releaseVerify()
 	if err != nil || !ok {
 		writeAPIError(w, http.StatusBadRequest, "current password is incorrect")
 		return
 	}
 
+	releaseHash, err := s.auth.acquireArgon2Slot(r.Context())
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		writeAPIError(w, http.StatusServiceUnavailable, "authentication service busy, please retry")
+		return
+	}
 	newHash, err := store.HashPassword(req.NewPassword)
+	releaseHash()
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to hash new password")
 		return

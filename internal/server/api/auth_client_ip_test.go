@@ -51,6 +51,7 @@ func TestClientIP_TrustProxyAndSpoofingPrevention(t *testing.T) {
 	t.Run("untrusted_public_peer_cannot_spoof_headers", func(t *testing.T) {
 		am := newTestAuthManagerForIP(t, ServerConfig{
 			TrustProxyHeaders:     true,
+			TrustedProxyCIDRs:     []string{"127.0.0.1/32", "::1/128"},
 			TrustedClientIPHeader: "CF-Connecting-IP",
 		})
 
@@ -68,6 +69,7 @@ func TestClientIP_TrustProxyAndSpoofingPrevention(t *testing.T) {
 	t.Run("xff_right_to_left_blocks_leftmost_spoofing", func(t *testing.T) {
 		am := newTestAuthManagerForIP(t, ServerConfig{
 			TrustProxyHeaders: true,
+			TrustedProxyCIDRs: []string{"127.0.0.1/32", "10.0.0.5/32", "172.18.0.2/32"},
 		})
 
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
@@ -86,6 +88,7 @@ func TestClientIP_TrustProxyAndSpoofingPrevention(t *testing.T) {
 	t.Run("xff_multi_header_smuggling_uses_rightmost_untrusted", func(t *testing.T) {
 		am := newTestAuthManagerForIP(t, ServerConfig{
 			TrustProxyHeaders: true,
+			TrustedProxyCIDRs: []string{"172.18.0.0/16"},
 		})
 
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
@@ -101,6 +104,7 @@ func TestClientIP_TrustProxyAndSpoofingPrevention(t *testing.T) {
 	t.Run("malformed_rightmost_xff_does_not_fall_through_to_leftmost_spoof", func(t *testing.T) {
 		am := newTestAuthManagerForIP(t, ServerConfig{
 			TrustProxyHeaders: true,
+			TrustedProxyCIDRs: []string{"127.0.0.1/32"},
 		})
 
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
@@ -116,6 +120,7 @@ func TestClientIP_TrustProxyAndSpoofingPrevention(t *testing.T) {
 	t.Run("all_private_xff_returns_leftmost_lan_client", func(t *testing.T) {
 		am := newTestAuthManagerForIP(t, ServerConfig{
 			TrustProxyHeaders: true,
+			TrustedProxyCIDRs: []string{"127.0.0.1/32", "172.18.0.2/32"},
 		})
 
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
@@ -130,6 +135,7 @@ func TestClientIP_TrustProxyAndSpoofingPrevention(t *testing.T) {
 	t.Run("explicit_cf_connecting_ip_header_precedence", func(t *testing.T) {
 		am := newTestAuthManagerForIP(t, ServerConfig{
 			TrustProxyHeaders:     true,
+			TrustedProxyCIDRs:     []string{"127.0.0.1/32", "::1/128"},
 			TrustedClientIPHeader: "cf-connecting-ip",
 		})
 
@@ -146,6 +152,7 @@ func TestClientIP_TrustProxyAndSpoofingPrevention(t *testing.T) {
 	t.Run("ipv6_and_ipv4_mapped_canonicalization", func(t *testing.T) {
 		am := newTestAuthManagerForIP(t, ServerConfig{
 			TrustProxyHeaders:     true,
+			TrustedProxyCIDRs:     []string{"127.0.0.1/32", "::1/128"},
 			TrustedClientIPHeader: "CF-Connecting-IP",
 		})
 
@@ -217,6 +224,7 @@ func TestLoginRateLimit_CannotBypassWithSpoofedLeftmostXFF(t *testing.T) {
 		Store:                st,
 		InitialAdminPassword: "StrongPassword!2026",
 		TrustProxyHeaders:    true,
+		TrustedProxyCIDRs:    []string{"127.0.0.1/32"},
 		LoginRateLimitMax:    5,
 		LoginRateLimitWindow: time.Minute,
 		Now:                  func() time.Time { return now },
