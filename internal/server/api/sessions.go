@@ -698,7 +698,8 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 			TitleSource: store.SessionTitleSourceManual,
 			UpdatedAt:   &updatedAt,
 		})
-	} else if fresh, err := s.store.Sessions().GetByID(r.Context(), id); err == nil && fresh != nil {
+	}
+	if fresh, err := s.store.Sessions().GetByID(r.Context(), id); err == nil && fresh != nil {
 		sess = fresh
 	}
 
@@ -869,6 +870,9 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, http.StatusInternalServerError, "failed to update session nodes")
 		return
 	}
+	if len(removedIDs) > 0 && s.orchestrator != nil {
+		s.orchestrator.RevokePendingApprovalsForNodes(r.Context(), id, removedIDs)
+	}
 
 	var dividerParts []string
 	if len(addedNames) > 0 {
@@ -889,8 +893,7 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 		if strings.TrimSpace(sess.SystemPromptSnapshot) != "" {
 			_ = ai.SyncFrozenMetaNodeChanges(r.Context(), s.store, id, addedInfos, removedIDs, now)
 		}
-		sess.UpdatedAt = now
-		_ = s.store.Sessions().Update(r.Context(), sess)
+		_ = s.store.Sessions().TouchUpdatedAt(r.Context(), id, now)
 	}
 
 	nodes, err := s.buildSessionNodes(r.Context(), id)
@@ -1010,8 +1013,7 @@ func (s *Server) handleAddSessionNodes(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(sess.SystemPromptSnapshot) != "" {
 			_ = ai.SyncFrozenMetaNodeChanges(r.Context(), s.store, id, addedInfos, nil, now)
 		}
-		sess.UpdatedAt = now
-		_ = s.store.Sessions().Update(r.Context(), sess)
+		_ = s.store.Sessions().TouchUpdatedAt(r.Context(), id, now)
 	}
 
 	nodes, err := s.buildSessionNodes(r.Context(), id)
@@ -1056,6 +1058,9 @@ func (s *Server) handleRemoveSessionNode(w http.ResponseWriter, r *http.Request)
 		writeAPIError(w, http.StatusInternalServerError, "failed to remove node from session")
 		return
 	}
+	if s.orchestrator != nil {
+		s.orchestrator.RevokePendingApprovalsForNodes(r.Context(), id, []string{nodeID})
+	}
 
 	now := s.now()
 	blocksJSON := ""
@@ -1069,8 +1074,7 @@ func (s *Server) handleRemoveSessionNode(w http.ResponseWriter, r *http.Request)
 	if strings.TrimSpace(sess.SystemPromptSnapshot) != "" {
 		_ = ai.SyncFrozenMetaNodeChanges(r.Context(), s.store, id, nil, []string{nodeID}, now)
 	}
-	sess.UpdatedAt = now
-	_ = s.store.Sessions().Update(r.Context(), sess)
+	_ = s.store.Sessions().TouchUpdatedAt(r.Context(), id, now)
 
 	nodes, err := s.buildSessionNodes(r.Context(), id)
 	if err != nil {
@@ -1190,6 +1194,20 @@ func (s *Server) releaseAsyncSessionSlot(sessionID string, reservation *ai.Sessi
 	s.bgWG.Done()
 }
 
+func (s *Server) resolveSessionMaxStepsLimit(ctx context.Context, sess *store.Session) int {
+	limit := ai.DefaultMaxToolSteps
+	if prov := s.resolveSessionProvider(ctx, sess); prov != nil && prov.MaxToolSteps > 0 {
+		limit = prov.MaxToolSteps
+	}
+	if limit <= 0 {
+		limit = ai.DefaultMaxToolSteps
+	}
+	if limit > ai.MaxAllowedToolSteps {
+		limit = ai.MaxAllowedToolSteps
+	}
+	return limit
+}
+
 func (s *Server) handlePostSessionMessage(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
@@ -1246,6 +1264,14 @@ func (s *Server) handlePostSessionMessage(w http.ResponseWriter, r *http.Request
 	}
 	if err := s.validateSessionProviderReady(r.Context(), sess); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.MaxSteps < 0 || req.MaxSteps > ai.MaxAllowedToolSteps {
+		writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("max_steps must be between 1 and %d", ai.MaxAllowedToolSteps))
+		return
+	}
+	if maxLimit := s.resolveSessionMaxStepsLimit(r.Context(), sess); req.MaxSteps > maxLimit {
+		writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("max_steps cannot exceed active provider limit (%d)", maxLimit))
 		return
 	}
 
@@ -1365,6 +1391,25 @@ func (s *Server) handleContinueSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.validateSessionProviderReady(r.Context(), sess); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.ExtraSteps < 0 || req.ExtraSteps > ai.MaxAllowedToolSteps {
+		writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("extra_steps must be between 1 and %d", ai.MaxAllowedToolSteps))
+		return
+	}
+	if maxLimit := s.resolveSessionMaxStepsLimit(r.Context(), sess); req.ExtraSteps > maxLimit {
+		writeAPIError(w, http.StatusBadRequest, fmt.Sprintf("extra_steps cannot exceed active provider limit (%d)", maxLimit))
+		return
+	}
+	if err := s.orchestrator.ValidateContinueEligible(id); err != nil {
+		switch {
+		case errors.Is(err, ai.ErrSessionNotPaused):
+			writeAPIError(w, http.StatusConflict, "session is not paused at step limit")
+		case errors.Is(err, ai.ErrContinueLimitExceeded):
+			writeAPIError(w, http.StatusConflict, "session has reached the maximum continue limit")
+		default:
+			writeAPIError(w, http.StatusInternalServerError, "failed to validate continue eligibility")
+		}
 		return
 	}
 
@@ -1551,20 +1596,13 @@ func (s *Server) handleSessionAutoMode(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		} else {
-			sess, err := s.store.Sessions().GetByID(r.Context(), id)
-			if err != nil {
+			now := s.now()
+			until = now.Add(dur)
+			if err := s.store.Sessions().SetAutoModeUntil(r.Context(), id, &until, now); err != nil {
 				if errors.Is(err, store.ErrNotFound) {
 					writeAPIError(w, http.StatusNotFound, "session not found")
 					return
 				}
-				writeAPIError(w, http.StatusInternalServerError, "failed to load session")
-				return
-			}
-			now := s.now()
-			until = now.Add(dur)
-			sess.AutoModeUntil = &until
-			sess.UpdatedAt = now
-			if err := s.store.Sessions().Update(r.Context(), sess); err != nil {
 				writeAPIError(w, http.StatusInternalServerError, "failed to enable auto mode")
 				return
 			}
@@ -1603,19 +1641,12 @@ func (s *Server) handleSessionAutoMode(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	} else {
-		sess, err := s.store.Sessions().GetByID(r.Context(), id)
-		if err != nil {
+		now := s.now()
+		if err := s.store.Sessions().SetAutoModeUntil(r.Context(), id, nil, now); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeAPIError(w, http.StatusNotFound, "session not found")
 				return
 			}
-			writeAPIError(w, http.StatusInternalServerError, "failed to load session")
-			return
-		}
-		now := s.now()
-		sess.AutoModeUntil = nil
-		sess.UpdatedAt = now
-		if err := s.store.Sessions().Update(r.Context(), sess); err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "failed to disable auto mode")
 			return
 		}
@@ -1867,6 +1898,8 @@ func (s *Server) handleSubmitApproval(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusBadRequest, "invalid approval decision")
 		case errors.Is(err, ai.ErrApprovalNotFound):
 			writeAPIError(w, http.StatusNotFound, "pending approval not found")
+		case errors.Is(err, ai.ErrNodeRemovedFromScope):
+			writeAPIError(w, http.StatusConflict, "target node has been removed from session scope; pending approval has been revoked")
 		default:
 			writeAPIError(w, http.StatusInternalServerError, "failed to submit approval")
 		}
@@ -1994,6 +2027,8 @@ func (s *Server) handleBatchApproval(w http.ResponseWriter, r *http.Request) {
 					writeAPIError(w, http.StatusBadRequest, "invalid approval decision")
 				case errors.Is(err, ai.ErrApprovalNotFound):
 					writeAPIError(w, http.StatusNotFound, "pending approval not found")
+				case errors.Is(err, ai.ErrNodeRemovedFromScope):
+					writeAPIError(w, http.StatusConflict, "target node has been removed from session scope; pending approval has been revoked")
 				default:
 					writeAPIError(w, http.StatusInternalServerError, "failed to submit batch approval")
 				}

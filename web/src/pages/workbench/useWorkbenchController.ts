@@ -739,7 +739,11 @@ export function useWorkbenchController() {
   const loadSessionDetail = useCallback(
     async (
       sessionId: string,
-      options?: { preserveStoppedRunState?: boolean; silent?: boolean }
+      options?: {
+        preserveStoppedRunState?: boolean;
+        silent?: boolean;
+        preserveStreamingDraft?: boolean;
+      }
     ): Promise<"ok" | "not_found" | "error" | "aborted"> => {
       if (isDemoMode && demoRef.current) {
         clearDemoStreamTimers();
@@ -841,8 +845,10 @@ export function useWorkbenchController() {
 
         setAutoModeUntil(detail.session.auto_mode_until ?? null);
         autoExpiredHandledRef.current = null;
-        setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
-        resetStreamingDraft(null);
+        if (!(options?.preserveStreamingDraft && backendIsRunning)) {
+          setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
+          resetStreamingDraft(null);
+        }
         const normalizedLoaded = normalizeSessionItem(detail.session);
         const inSidebar = sessionsRef.current.some((s) => s.id === sessionId);
         if (inSidebar) {
@@ -1193,6 +1199,46 @@ export function useWorkbenchController() {
       useSSEStore.getState().switchSession(null);
     };
   }, [activeSessionId, isDemoMode]);
+
+  // BUG-02: Rehydrate active session detail + pending approvals safely whenever SSE
+  // reconnects (connectedSeq advances) or server flags resync_required (queue overflow / gap).
+  const sseConnectedSeq = useSSEStore((s) => s.connectedSeq);
+  const sseResyncSeq = useSSEStore((s) => s.resyncSeq);
+  const lastResyncConnectedSeqRef = useRef(sseConnectedSeq);
+  const lastResyncGapSeqRef = useRef(sseResyncSeq);
+
+  useEffect(() => {
+    if (isDemoMode) return;
+    const connectedAdvanced =
+      sseConnectedSeq > 0 && sseConnectedSeq !== lastResyncConnectedSeqRef.current;
+    const resyncAdvanced =
+      sseResyncSeq > 0 && sseResyncSeq !== lastResyncGapSeqRef.current;
+
+    lastResyncConnectedSeqRef.current = sseConnectedSeq;
+    lastResyncGapSeqRef.current = sseResyncSeq;
+
+    if (!activeSessionId) return;
+    if (resyncAdvanced) {
+      void loadSessionDetail(activeSessionId, {
+        silent: true,
+        preserveStreamingDraft: true,
+      });
+      return;
+    }
+    if (connectedAdvanced && loadedSessionId === activeSessionId) {
+      void loadSessionDetail(activeSessionId, {
+        silent: true,
+        preserveStreamingDraft: true,
+      });
+    }
+  }, [
+    activeSessionId,
+    isDemoMode,
+    loadSessionDetail,
+    loadedSessionId,
+    sseConnectedSeq,
+    sseResyncSeq,
+  ]);
 
   // Subscribe to AI & command streaming events for active session
   useEffect(() => {

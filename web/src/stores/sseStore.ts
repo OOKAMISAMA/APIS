@@ -81,6 +81,8 @@ function summarizeEvent(envelope: APISSEEventEnvelope): {
   switch (envelope.type) {
     case "connected":
       return { summary: "SSE 实时事件通道握手成功" };
+    case "resync_required":
+      return { summary: "SSE 检测到断线或慢消费缺口，正在同步最新状态" };
     case "node_status": {
       const status = typeof raw.new_status === "string" ? raw.new_status : "";
       const relay =
@@ -191,6 +193,8 @@ export interface SSEState {
   retryCount: number;
   activeSessionId: string | null;
   lastConnectedAt: string | null;
+  connectedSeq: number;
+  resyncSeq: number;
   badgesHydrated: boolean;
 
   // Global navigation badge state
@@ -230,6 +234,8 @@ export const useSSEStore = create<SSEState>((set, get) => ({
   retryCount: 0,
   activeSessionId: null,
   lastConnectedAt: null,
+  connectedSeq: 0,
+  resyncSeq: 0,
   badgesHydrated: false,
 
   pendingApprovalsCount: 0,
@@ -265,6 +271,8 @@ export const useSSEStore = create<SSEState>((set, get) => ({
       status: "disconnected",
       retryCount: 0,
       activeSessionId: null,
+      connectedSeq: 0,
+      resyncSeq: 0,
       badgesHydrated: false,
       pendingApprovalsCount: 0,
       offlineNodesCount: 0,
@@ -366,10 +374,12 @@ export const useSSEStore = create<SSEState>((set, get) => ({
 
     if (envelope.type === "connected") {
       const payload = (envelope.payload ?? {}) as Partial<SSEConnectedPayload>;
+      const isReconnect = get().connectedSeq > 0;
       set((state) => ({
         status: "connected",
         retryCount: 0,
         lastConnectedAt: payload.server_time ?? new Date().toISOString(),
+        connectedSeq: state.connectedSeq + 1,
         badgesHydrated: true,
         pendingApprovalsCount:
           typeof payload.pending_approvals_count === "number"
@@ -392,6 +402,21 @@ export const useSSEStore = create<SSEState>((set, get) => ({
           MAX_RECENT_EVENTS
         ),
       }));
+      if (isReconnect) {
+        void get().hydrateSummary();
+      }
+      return;
+    }
+
+    if (envelope.type === "resync_required") {
+      set((state) => ({
+        resyncSeq: state.resyncSeq + 1,
+        recentEvents: [record, ...state.recentEvents].slice(
+          0,
+          MAX_RECENT_EVENTS
+        ),
+      }));
+      void get().hydrateSummary();
       return;
     }
 

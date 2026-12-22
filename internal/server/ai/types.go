@@ -26,6 +26,26 @@ const (
 	// resuming a step-limit-paused session.
 	DefaultContinueSteps = 10
 
+	// MaxAllowedToolSteps is the global hard ceiling for per-turn tool steps and
+	// client-supplied max_steps/extra_steps overrides (matches Provider 1..100).
+	MaxAllowedToolSteps = 100
+
+	// DefaultMaxContinueRuns bounds how many times ContinueTurn may resume a single
+	// troubleshooting turn chain before requiring a new user prompt.
+	DefaultMaxContinueRuns = 5
+
+	// DefaultMaxCumulativeSteps bounds total tool-calling steps accumulated across
+	// a single user turn and all of its ContinueTurn continuations.
+	DefaultMaxCumulativeSteps = 100
+
+	// DefaultMaxToolCallsPerTurn caps the maximum number of tool_calls accepted
+	// from a single assistant response to prevent unbounded fan-out per step.
+	DefaultMaxToolCallsPerTurn = 16
+
+	// DefaultMaxConcurrentToolCalls bounds how many tool_calls execute concurrently
+	// within a single assistant turn.
+	DefaultMaxConcurrentToolCalls = 4
+
 	// DefaultAutoModeDuration is the default temporary session auto-mode window
 	// (PRD Section 3.3.3).
 	DefaultAutoModeDuration = 15 * time.Minute
@@ -48,10 +68,14 @@ var (
 	ErrSessionBusy            = errors.New("ai: session already has an active run")
 	ErrNoActiveRun            = errors.New("ai: session has no active run")
 	ErrApprovalNotFound       = errors.New("ai: pending approval not found")
+	ErrNodeRemovedFromScope   = errors.New("ai: target node is no longer in session scope")
 	ErrInvalidApproval        = errors.New("ai: invalid approval decision")
 	ErrL3ConfirmationRequired = errors.New("ai: L3 red-line command requires explicit high-risk confirmation")
 	ErrNoLLMClient            = errors.New("ai: no LLM client or provider configured")
 	ErrAborted                = errors.New("ai: orchestration run aborted")
+	ErrSessionNotPaused       = errors.New("ai: session is not paused at step limit")
+	ErrContinueLimitExceeded  = errors.New("ai: session continue limit exceeded")
+	ErrTooManyToolCalls       = errors.New("ai: assistant response exceeded maximum tool calls per turn")
 	ErrAffinityNotSupported   = errors.New("ai: active provider does not support affinity routing")
 	ErrNoSafeRollupCut        = errors.New("ai: no safe rollup cut point found")
 	ErrRollupNotEligible      = errors.New("ai: context window too small or insufficient history for rollup")
@@ -234,9 +258,10 @@ type PendingApproval struct {
 	Reason     string          `json:"reason"`
 	TimeoutSec int             `json:"timeout_sec"`
 	RiskLevel  guard.RiskLevel `json:"risk_level"`
-	RuleID     guard.RuleID    `json:"rule_id"`
-	RiskReason string          `json:"risk_reason"`
-	CreatedAt  time.Time       `json:"created_at"`
+	RuleID          guard.RuleID    `json:"rule_id"`
+	RiskReason      string          `json:"risk_reason"`
+	ScopeGeneration int64           `json:"scope_generation,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
 }
 
 // RunStatus identifies the terminal state of a RunTurn/ContinueTurn/SummarizeTurn call.

@@ -374,12 +374,14 @@ func TestSessionMessageAndAuditRepositories(t *testing.T) {
 		t.Fatalf("RemoveNode(missing) err = %v, want ErrNotFound", err)
 	}
 
-	// Update session clearing AutoModeUntil.
+	// Update session metadata (Update must NOT touch auto_mode_until) and clear AutoModeUntil via SetAutoModeUntil.
 	sess.Title = "Updated Title"
-	sess.AutoModeUntil = nil
 	sess.UpdatedAt = base.Add(time.Minute)
 	if err := s.Sessions().Update(ctx, sess); err != nil {
 		t.Fatalf("Update session: %v", err)
+	}
+	if err := s.Sessions().SetAutoModeUntil(ctx, sess.ID, nil, base.Add(time.Minute)); err != nil {
+		t.Fatalf("SetAutoModeUntil(nil): %v", err)
 	}
 	sessList, err := s.Sessions().List(ctx)
 	if err != nil || len(sessList) != 1 || sessList[0].Title != "Updated Title" || sessList[0].AutoModeUntil != nil {
@@ -1552,7 +1554,7 @@ func TestSessionTitleSourceAndAtomicUpdateAutoTitle(t *testing.T) {
 		t.Fatalf("second UpdateAutoTitle = (%v, %v), want (false, nil)", updatedAgain, err)
 	}
 
-	// 4. Stale non-manual Session.Update (e.g. touching updated_at/auto_mode_until) must NOT clobber auto title.
+	// 4. Stale non-manual Session.Update must NOT clobber auto title or overwrite auto_mode_until.
 	autoUntil := now.Add(15 * time.Minute)
 	stale := &Session{
 		ID:            sessDefault.ID,
@@ -1568,8 +1570,8 @@ func TestSessionTitleSourceAndAtomicUpdateAutoTitle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetByID: %v", err)
 	}
-	if got.Title != "Nginx 502 网关排查" || got.TitleSource != SessionTitleSourceAuto || got.AutoModeUntil == nil {
-		t.Fatalf("stale Update clobbered auto title or missed auto_mode_until: %+v", got)
+	if got.Title != "Nginx 502 网关排查" || got.TitleSource != SessionTitleSourceAuto || got.AutoModeUntil != nil {
+		t.Fatalf("stale Update clobbered auto title or unexpectedly wrote auto_mode_until: %+v", got)
 	}
 
 	// 5. Explicit manual rename locks title_source = 'manual'.

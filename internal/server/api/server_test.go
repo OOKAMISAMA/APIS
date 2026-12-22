@@ -1664,6 +1664,10 @@ func (f *fakeCodexOAuthService) RevokeProvider(ctx context.Context, providerID s
 	return nil
 }
 
+func (f *fakeCodexOAuthService) ApplyOAuthCredentials(ctx context.Context, providerID, tokensEncrypted, accountID string, expiresAt *time.Time) error {
+	return f.repo.UpdateOAuthTokens(ctx, providerID, tokensEncrypted, accountID, expiresAt)
+}
+
 func (f *fakeCodexOAuthService) CleanupProvider(providerID string) {
 	f.mu.Lock()
 	f.cleanedUp = append(f.cleanedUp, providerID)

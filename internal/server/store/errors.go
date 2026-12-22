@@ -10,6 +10,7 @@ var (
 	ErrInvalidCiphertext    = errors.New("store: invalid or corrupted ciphertext")
 	ErrInvalidPasswordHash  = errors.New("store: invalid argon2id password hash format")
 	ErrAttachmentBound      = errors.New("store: attachment already bound to message")
+	ErrConflict             = errors.New("store: optimistic concurrency conflict")
 	ErrSessionQuotaExceeded = errors.New("store: session attachment quota exceeded")
 	ErrStorageQuotaExceeded = errors.New("store: global attachment storage quota exceeded")
 )

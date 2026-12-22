@@ -21,7 +21,9 @@ import (
 const (
 	defaultSSEPingInterval     = 25 * time.Second
 	defaultSSESubscriberBuf    = 128
+	defaultSSEReplayBufferSize = 256
 	sseEventConnected          = "connected"
+	sseEventResyncRequired     = "resync_required"
 	sseEventPing               = "ping"
 	sseEventNodeStatus         = "node_status"
 	sseEventNodeHeartbeat      = "node_heartbeat"
@@ -35,6 +37,13 @@ type ConnectedEvent struct {
 	RelayLostNodesCount   int       `json:"relay_lost_nodes_count"`
 	HasLLMProvider        bool      `json:"has_llm_provider"`
 	ServerTime            time.Time `json:"server_time"`
+}
+
+// ResyncRequiredEvent notifies an SSE client that events were dropped due to slow
+// consumption or a reconnect history gap, instructing it to safely re-fetch state.
+type ResyncRequiredEvent struct {
+	Reason     string    `json:"reason"`
+	ServerTime time.Time `json:"server_time"`
 }
 
 // NodeHeartbeatEvent is pushed over SSE as `event: node_heartbeat`.
@@ -53,18 +62,24 @@ type sseMessage struct {
 }
 
 type sseSubscriber struct {
-	id        uint64
-	sessionID string
-	ch        chan sseMessage
+	id           uint64
+	sessionID    string
+	ch           chan sseMessage
+	resyncNeeded atomic.Bool
+	resyncNotify chan struct{}
 }
 
 // SSEBroker fans out real-time AI, node status, and heartbeat events to active
 // HTTP SSE clients using non-blocking sends so slow consumers never stall senders.
+// It also retains a bounded short-window replay buffer for Last-Event-ID recovery
+// and marks slow consumers with resync_required whenever their buffer overflows.
 type SSEBroker struct {
-	mu       sync.RWMutex
-	subs     map[uint64]*sseSubscriber
-	closed   bool
-	closedCh chan struct{}
+	mu              sync.RWMutex
+	subs            map[uint64]*sseSubscriber
+	history         []sseMessage
+	historyEvicted  bool
+	closed          bool
+	closedCh        chan struct{}
 
 	nextSubID atomic.Uint64
 	nextMsgID atomic.Uint64
@@ -74,6 +89,7 @@ type SSEBroker struct {
 func NewSSEBroker() *SSEBroker {
 	return &SSEBroker{
 		subs:     make(map[uint64]*sseSubscriber),
+		history:  make([]sseMessage, 0, defaultSSEReplayBufferSize),
 		closedCh: make(chan struct{}),
 	}
 }
@@ -101,18 +117,43 @@ func (b *SSEBroker) SubscriberCount() int {
 }
 
 func (b *SSEBroker) subscribe(sessionID string) (*sseSubscriber, bool) {
+	sub, _, _, ok := b.subscribeWithReplay(sessionID, 0)
+	return sub, ok
+}
+
+func (b *SSEBroker) subscribeWithReplay(sessionID string, lastEventID uint64) (*sseSubscriber, []sseMessage, bool, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
-		return nil, false
+		return nil, nil, false, false
 	}
+	cleanSession := strings.TrimSpace(sessionID)
 	sub := &sseSubscriber{
-		id:        b.nextSubID.Add(1),
-		sessionID: strings.TrimSpace(sessionID),
-		ch:        make(chan sseMessage, defaultSSESubscriberBuf),
+		id:           b.nextSubID.Add(1),
+		sessionID:    cleanSession,
+		ch:           make(chan sseMessage, defaultSSESubscriberBuf),
+		resyncNotify: make(chan struct{}, 1),
 	}
 	b.subs[sub.id] = sub
-	return sub, true
+
+	if lastEventID == 0 {
+		return sub, nil, false, true
+	}
+
+	if b.historyEvicted && (len(b.history) == 0 || lastEventID < b.history[0].id) {
+		return sub, nil, true, true
+	}
+	var replay []sseMessage
+	for _, msg := range b.history {
+		if msg.id <= lastEventID {
+			continue
+		}
+		if msg.sessionID != "" && cleanSession != "" && cleanSession != msg.sessionID {
+			continue
+		}
+		replay = append(replay, msg)
+	}
+	return sub, replay, false, true
 }
 
 func (b *SSEBroker) unsubscribe(sub *sseSubscriber) {
@@ -135,17 +176,24 @@ func (b *SSEBroker) Publish(eventName, sessionID string, payload any) {
 	if err != nil {
 		return
 	}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
 	msg := sseMessage{
 		id:        b.nextMsgID.Add(1),
 		event:     eventName,
 		sessionID: strings.TrimSpace(sessionID),
 		data:      raw,
 	}
-
-	b.mu.RLock()
-	if b.closed {
-		b.mu.RUnlock()
-		return
+	if len(b.history) >= defaultSSEReplayBufferSize {
+		copy(b.history, b.history[1:])
+		b.history[len(b.history)-1] = msg
+		b.historyEvicted = true
+	} else {
+		b.history = append(b.history, msg)
 	}
 	for _, sub := range b.subs {
 		if msg.sessionID != "" && sub.sessionID != "" && sub.sessionID != msg.sessionID {
@@ -154,10 +202,15 @@ func (b *SSEBroker) Publish(eventName, sessionID string, payload any) {
 		select {
 		case sub.ch <- msg:
 		default:
-			// Slow consumer: drop newest event instead of blocking publishers.
+			// Slow consumer: flag resync_required so client knows to rehydrate safely.
+			sub.resyncNeeded.Store(true)
+			select {
+			case sub.resyncNotify <- struct{}{}:
+			default:
+			}
 		}
 	}
-	b.mu.RUnlock()
+	b.mu.Unlock()
 }
 
 // PublishAIEvent publishes an ai.Event using its EventType as the SSE event name.
@@ -208,7 +261,18 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
-	sub, ok := s.sse.subscribe(sessionID)
+	var lastEventID uint64
+	rawLastID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if rawLastID == "" {
+		rawLastID = strings.TrimSpace(r.URL.Query().Get("last_event_id"))
+	}
+	if rawLastID != "" {
+		if parsed, parseErr := strconv.ParseUint(rawLastID, 10, 64); parseErr == nil {
+			lastEventID = parsed
+		}
+	}
+
+	sub, replayMsgs, historyGap, ok := s.sse.subscribeWithReplay(sessionID, lastEventID)
 	if !ok {
 		writeAPIError(w, http.StatusServiceUnavailable, "event stream unavailable")
 		return
@@ -233,6 +297,27 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
+	if historyGap {
+		if resyncData, marshalErr := json.Marshal(ResyncRequiredEvent{
+			Reason:     "history_gap",
+			ServerTime: s.now(),
+		}); marshalErr == nil {
+			if err := writeSSEFrame(w, 0, sseEventResyncRequired, resyncData); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	} else {
+		for _, msg := range replayMsgs {
+			if err := writeSSEFrame(w, msg.id, msg.event, msg.data); err != nil {
+				return
+			}
+		}
+		if len(replayMsgs) > 0 {
+			flusher.Flush()
+		}
+	}
+
 	pingInterval := s.cfg.SSEPingInterval
 	if pingInterval <= 0 {
 		pingInterval = defaultSSEPingInterval
@@ -242,11 +327,25 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	for {
+		if sub.resyncNeeded.Swap(false) {
+			if resyncData, marshalErr := json.Marshal(ResyncRequiredEvent{
+				Reason:     "queue_overflow",
+				ServerTime: s.now(),
+			}); marshalErr == nil {
+				if err := writeSSEFrame(w, 0, sseEventResyncRequired, resyncData); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
+		}
+
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.sse.closedCh:
 			return
+		case <-sub.resyncNotify:
+			// Handled at top of loop.
 		case msg := <-sub.ch:
 			if err := writeSSEFrame(w, msg.id, msg.event, msg.data); err != nil {
 				return

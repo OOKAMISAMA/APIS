@@ -134,6 +134,7 @@ type pkceFlowEntry struct {
 	createdAt    time.Time
 	expiresAt    time.Time
 	seq          uint64
+	revokeGen    uint64
 }
 
 type pendingOAuthEntry struct {
@@ -159,12 +160,16 @@ type refreshResult struct {
 
 type refreshCall struct {
 	done   chan struct{}
+	cancel context.CancelFunc
 	result refreshResult
 }
 
 type providerCoordinator struct {
-	mu       sync.Mutex
-	inflight *refreshCall
+	mu            sync.Mutex
+	inflight      *refreshCall
+	exclusive     bool
+	exclusiveDone chan struct{}
+	revokeGen     uint64
 }
 
 // codexOption is unexported so production callers cannot override official OAuth endpoints
@@ -392,13 +397,22 @@ func (m *CodexOAuthManager) StartPKCEFlow(providerID string) (*PKCEFlowStartResu
 
 	now := m.now().UTC()
 	expiresAt := now.Add(m.flowTTL)
+	cleanProviderID := strings.TrimSpace(providerID)
+	var revokeGen uint64
+	if cleanProviderID != "" {
+		coord := m.getCoordinator(cleanProviderID)
+		coord.mu.Lock()
+		revokeGen = coord.revokeGen
+		coord.mu.Unlock()
+	}
 	entry := &pkceFlowEntry{
 		flowID:       flowID,
-		providerID:   strings.TrimSpace(providerID),
+		providerID:   cleanProviderID,
 		codeVerifier: codeVerifier,
 		state:        state,
 		createdAt:    now,
 		expiresAt:    expiresAt,
+		revokeGen:    revokeGen,
 	}
 
 	m.flowsMu.Lock()
@@ -512,6 +526,20 @@ func (m *CodexOAuthManager) ExchangeCode(ctx context.Context, flowID, code, stat
 		if m.repo == nil {
 			return nil, fmt.Errorf("persist oauth tokens: nil provider repository: %w", ErrInvalidConfig)
 		}
+		coord := m.getCoordinator(flow.providerID)
+		release, acqErr := m.acquireProviderExclusive(ctx, coord)
+		if acqErr != nil {
+			return nil, fmt.Errorf("persist oauth tokens: %w", acqErr)
+		}
+		defer release()
+
+		coord.mu.Lock()
+		revoked := coord.revokeGen != flow.revokeGen
+		coord.mu.Unlock()
+		if revoked {
+			return nil, fmt.Errorf("授权会话已被撤销，请重新发起 OAuth 登录: %w", ErrFlowNotFound)
+		}
+
 		if err := m.repo.UpdateOAuthTokens(ctx, flow.providerID, encrypted, accountID, &expiresAt); err != nil {
 			return nil, fmt.Errorf("persist oauth tokens: %w", err)
 		}
@@ -700,8 +728,9 @@ func (m *CodexOAuthManager) ManualRefresh(ctx context.Context, providerID string
 	}, nil
 }
 
-// RevokeProvider clears stored OAuth credentials for providerID and removes its in-memory
-// refresh coordinator lock entry.
+// RevokeProvider cancels and awaits any in-flight refresh for providerID, purges
+// any pending PKCE flows bound to providerID, and clears stored OAuth credentials
+// under the per-provider exclusive coordination domain.
 func (m *CodexOAuthManager) RevokeProvider(ctx context.Context, providerID string) error {
 	if ctx == nil {
 		return fmt.Errorf("revoke oauth provider: nil context: %w", ErrInvalidConfig)
@@ -714,23 +743,87 @@ func (m *CodexOAuthManager) RevokeProvider(ctx context.Context, providerID strin
 		return fmt.Errorf("revoke oauth provider: empty provider_id: %w", ErrInvalidConfig)
 	}
 
+	m.deleteFlowsForProvider(cleanID)
+
+	coord := m.getCoordinator(cleanID)
+	release, err := m.acquireProviderExclusive(ctx, coord)
+	if err != nil {
+		return fmt.Errorf("revoke oauth provider: %w", err)
+	}
+	defer release()
+
+	coord.mu.Lock()
+	coord.revokeGen++
+	coord.mu.Unlock()
+
+	// Purge again in case a PKCE flow was started concurrently before revokeGen incremented.
+	m.deleteFlowsForProvider(cleanID)
+
 	if err := m.repo.UpdateOAuthTokens(ctx, cleanID, "", "", nil); err != nil {
 		return fmt.Errorf("revoke oauth provider: %w", err)
 	}
-	m.CleanupProvider(cleanID)
 	m.logger.Info("codex oauth revoked for provider", slog.String("provider_id", cleanID))
 	return nil
 }
 
-// CleanupProvider removes the per-provider coordinator entry when a provider is deleted.
+// ApplyOAuthCredentials persists explicitly supplied OAuth credentials (e.g. from a
+// pending draft during provider update) under the per-provider exclusive coordinator,
+// canceling and awaiting any in-flight refresh first so stale refreshes cannot overwrite.
+func (m *CodexOAuthManager) ApplyOAuthCredentials(
+	ctx context.Context,
+	providerID string,
+	tokensEncrypted string,
+	accountID string,
+	expiresAt *time.Time,
+) error {
+	if ctx == nil {
+		return fmt.Errorf("apply oauth credentials: nil context: %w", ErrInvalidConfig)
+	}
+	if m.repo == nil {
+		return fmt.Errorf("apply oauth credentials: nil provider repository: %w", ErrInvalidConfig)
+	}
+	cleanID := strings.TrimSpace(providerID)
+	if cleanID == "" {
+		return fmt.Errorf("apply oauth credentials: empty provider_id: %w", ErrInvalidConfig)
+	}
+
+	coord := m.getCoordinator(cleanID)
+	release, err := m.acquireProviderExclusive(ctx, coord)
+	if err != nil {
+		return fmt.Errorf("apply oauth credentials: %w", err)
+	}
+	defer release()
+
+	if err := m.repo.UpdateOAuthTokens(ctx, cleanID, tokensEncrypted, accountID, expiresAt); err != nil {
+		return fmt.Errorf("apply oauth credentials: %w", err)
+	}
+	return nil
+}
+
+// CleanupProvider cancels any in-flight refresh, purges PKCE flows bound to providerID,
+// and removes the per-provider coordinator entry when a provider is deleted.
 func (m *CodexOAuthManager) CleanupProvider(providerID string) {
 	cleanID := strings.TrimSpace(providerID)
 	if cleanID == "" {
 		return
 	}
+	m.deleteFlowsForProvider(cleanID)
+
 	m.locksMu.Lock()
-	delete(m.providerLocks, cleanID)
+	coord, ok := m.providerLocks[cleanID]
+	if ok {
+		delete(m.providerLocks, cleanID)
+	}
 	m.locksMu.Unlock()
+
+	if ok && coord != nil {
+		coord.mu.Lock()
+		coord.revokeGen++
+		if coord.inflight != nil && coord.inflight.cancel != nil {
+			coord.inflight.cancel()
+		}
+		coord.mu.Unlock()
+	}
 }
 
 // ComputeOAuthStatus returns the UI status enum ("disconnected", "valid", "expiring_soon", "expired").
@@ -779,10 +872,78 @@ func (m *CodexOAuthManager) getCoordinator(providerID string) *providerCoordinat
 	return coord
 }
 
+// acquireProviderExclusive serializes exclusive OAuth mutations (RevokeProvider,
+// ExchangeCode, ApplyOAuthCredentials) for a single provider, canceling and waiting
+// for any in-flight refresh goroutine to fully terminate before returning.
+func (m *CodexOAuthManager) acquireProviderExclusive(ctx context.Context, coord *providerCoordinator) (func(), error) {
+	for {
+		coord.mu.Lock()
+		if !coord.exclusive {
+			coord.exclusive = true
+			coord.exclusiveDone = make(chan struct{})
+			break
+		}
+		waitCh := coord.exclusiveDone
+		coord.mu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	// Cancel and wait for any in-flight refresh to exit completely while holding exclusive.
+	for {
+		call := coord.inflight
+		if call == nil {
+			coord.mu.Unlock()
+			break
+		}
+		if call.cancel != nil {
+			call.cancel()
+		}
+		coord.mu.Unlock()
+
+		// Always wait for the in-flight refresh goroutine to finish so it cannot
+		// perform any trailing DB write after this exclusive operation starts.
+		<-call.done
+
+		coord.mu.Lock()
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			coord.mu.Lock()
+			done := coord.exclusiveDone
+			coord.exclusive = false
+			coord.exclusiveDone = nil
+			coord.mu.Unlock()
+			if done != nil {
+				close(done)
+			}
+		})
+	}, nil
+}
+
+func (m *CodexOAuthManager) deleteFlowsForProvider(providerID string) {
+	cleanID := strings.TrimSpace(providerID)
+	if cleanID == "" {
+		return
+	}
+	m.flowsMu.Lock()
+	for id, entry := range m.flows {
+		if entry.providerID == cleanID {
+			delete(m.flows, id)
+		}
+	}
+	m.flowsMu.Unlock()
+}
+
 // coordinateRefresh deduplicates concurrent refreshes per providerID without holding any mutex
 // across network or database I/O. The actual refresh + DB write runs in a detached goroutine
 // with an independent timeout derived from m.baseCtx so caller cancellation cannot lose a
-// newly rotated refresh_token.
+// newly rotated refresh_token, while still being cancelable by RevokeProvider/ExchangeCode.
 func (m *CodexOAuthManager) coordinateRefresh(
 	callerCtx context.Context,
 	providerID string,
@@ -791,35 +952,49 @@ func (m *CodexOAuthManager) coordinateRefresh(
 ) (TokenPair, error) {
 	coord := m.getCoordinator(providerID)
 
-	coord.mu.Lock()
-	if coord.inflight != nil {
-		call := coord.inflight
-		coord.mu.Unlock()
-		return awaitRefreshCall(callerCtx, call)
-	}
-
-	call := &refreshCall{done: make(chan struct{})}
-	coord.inflight = call
-	coord.mu.Unlock()
-
-	go func() {
-		defer func() {
-			coord.mu.Lock()
-			if coord.inflight == call {
-				coord.inflight = nil
-			}
+	for {
+		coord.mu.Lock()
+		if coord.exclusive {
+			waitCh := coord.exclusiveDone
 			coord.mu.Unlock()
-			close(call.done)
-		}()
+			select {
+			case <-waitCh:
+				continue
+			case <-callerCtx.Done():
+				return TokenPair{}, fmt.Errorf("await oauth exclusive op: %w", callerCtx.Err())
+			}
+		}
+		if coord.inflight != nil {
+			call := coord.inflight
+			coord.mu.Unlock()
+			return awaitRefreshCall(callerCtx, call)
+		}
 
 		refreshCtx, cancel := context.WithTimeout(m.baseCtx, m.refreshTimeout)
-		defer cancel()
+		call := &refreshCall{
+			done:   make(chan struct{}),
+			cancel: cancel,
+		}
+		coord.inflight = call
+		coord.mu.Unlock()
 
-		tok, err := m.executeRefreshWithDoubleCheck(refreshCtx, providerID, mode, failedAccessToken)
-		call.result = refreshResult{token: tok, err: err}
-	}()
+		go func() {
+			defer cancel()
+			defer func() {
+				coord.mu.Lock()
+				if coord.inflight == call {
+					coord.inflight = nil
+				}
+				coord.mu.Unlock()
+				close(call.done)
+			}()
 
-	return awaitRefreshCall(callerCtx, call)
+			tok, err := m.executeRefreshWithDoubleCheck(refreshCtx, providerID, mode, failedAccessToken)
+			call.result = refreshResult{token: tok, err: err}
+		}()
+
+		return awaitRefreshCall(callerCtx, call)
+	}
 }
 
 func awaitRefreshCall(callerCtx context.Context, call *refreshCall) (TokenPair, error) {
@@ -837,8 +1012,8 @@ func (m *CodexOAuthManager) executeRefreshWithDoubleCheck(
 	mode refreshMode,
 	failedAccessToken string,
 ) (TokenPair, error) {
-	// Double-check latest persisted credentials from SQLite.
-	stored, err := m.loadStoredTokens(ctx, providerID)
+	// Double-check latest persisted credentials and CAS snapshot from SQLite.
+	stored, expectedVersion, expectedEncrypted, err := m.loadStoredTokensWithMeta(ctx, providerID)
 	if err != nil {
 		return TokenPair{}, err
 	}
@@ -912,7 +1087,13 @@ func (m *CodexOAuthManager) executeRefreshWithDoubleCheck(
 		return TokenPair{}, err
 	}
 
-	if err := m.repo.UpdateOAuthTokens(ctx, providerID, encrypted, accountID, &newExpiresAt); err != nil {
+	if err := ctx.Err(); err != nil {
+		return TokenPair{}, fmt.Errorf("persist refreshed oauth tokens canceled: %w", err)
+	}
+	if _, err := m.repo.UpdateOAuthTokensCAS(ctx, providerID, expectedVersion, expectedEncrypted, encrypted, accountID, &newExpiresAt); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return TokenPair{}, fmt.Errorf("persist refreshed oauth tokens superseded by concurrent change: %w", ErrOAuthNotConnected)
+		}
 		return TokenPair{}, fmt.Errorf("persist refreshed oauth tokens: %w", err)
 	}
 
@@ -929,17 +1110,22 @@ func (m *CodexOAuthManager) executeRefreshWithDoubleCheck(
 }
 
 func (m *CodexOAuthManager) loadStoredTokens(ctx context.Context, providerID string) (storedOAuthTokens, error) {
+	stored, _, _, err := m.loadStoredTokensWithMeta(ctx, providerID)
+	return stored, err
+}
+
+func (m *CodexOAuthManager) loadStoredTokensWithMeta(ctx context.Context, providerID string) (storedOAuthTokens, int64, string, error) {
 	provider, err := m.repo.GetByID(ctx, providerID)
 	if err != nil {
-		return storedOAuthTokens{}, fmt.Errorf("load oauth provider: %w", err)
+		return storedOAuthTokens{}, 0, "", fmt.Errorf("load oauth provider: %w", err)
 	}
 	if provider == nil || strings.TrimSpace(provider.OAuthTokensEncrypted) == "" {
-		return storedOAuthTokens{}, fmt.Errorf("load oauth provider: %w", ErrOAuthNotConnected)
+		return storedOAuthTokens{}, 0, "", fmt.Errorf("load oauth provider: %w", ErrOAuthNotConnected)
 	}
 
 	stored, err := m.decryptStoredTokens(provider.OAuthTokensEncrypted)
 	if err != nil {
-		return storedOAuthTokens{}, err
+		return storedOAuthTokens{}, 0, "", err
 	}
 	if stored.AccountID == "" {
 		stored.AccountID = strings.TrimSpace(provider.OAuthAccountID)
@@ -947,7 +1133,7 @@ func (m *CodexOAuthManager) loadStoredTokens(ctx context.Context, providerID str
 	if stored.ExpiresAt == 0 && provider.OAuthExpiresAt != nil {
 		stored.ExpiresAt = provider.OAuthExpiresAt.UTC().Unix()
 	}
-	return stored, nil
+	return stored, provider.OAuthVersion, provider.OAuthTokensEncrypted, nil
 }
 
 func (m *CodexOAuthManager) encryptStoredTokens(tokens storedOAuthTokens) (string, error) {

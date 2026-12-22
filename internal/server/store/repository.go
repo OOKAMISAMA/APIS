@@ -39,6 +39,9 @@ type SessionRepository interface {
 	ListFiltered(ctx context.Context, filter SessionFilter) ([]*SessionListRow, int, error)
 	Search(ctx context.Context, filter SessionSearchFilter) (*SessionSearchPage, error)
 	Update(ctx context.Context, session *Session) error
+	SetAutoModeUntil(ctx context.Context, id string, until *time.Time, updatedAt time.Time) error
+	ClearAutoModeIfExpired(ctx context.Context, id string, now time.Time) (bool, error)
+	TouchUpdatedAt(ctx context.Context, id string, updatedAt time.Time) error
 	UpdateAutoTitle(ctx context.Context, id, title string, updatedAt time.Time) (bool, error)
 	FreezePromptSnapshot(ctx context.Context, id, snapshot, metaJSON string, updatedAt time.Time) error
 	UpdatePromptSnapshotMeta(ctx context.Context, id, metaJSON string, updatedAt time.Time) error
@@ -94,7 +97,9 @@ type LLMProviderRepository interface {
 	GetDefault(ctx context.Context) (*LLMProvider, error)
 	List(ctx context.Context) ([]*LLMProvider, error)
 	Update(ctx context.Context, provider *LLMProvider) error
+	UpdateConfig(ctx context.Context, provider *LLMProvider) error
 	UpdateOAuthTokens(ctx context.Context, id, tokensEncrypted, accountID string, expiresAt *time.Time) error
+	UpdateOAuthTokensCAS(ctx context.Context, id string, expectedVersion int64, expectedEncrypted, tokensEncrypted, accountID string, expiresAt *time.Time) (int64, error)
 	SetDefault(ctx context.Context, id string) error
 	Delete(ctx context.Context, id string) error
 }

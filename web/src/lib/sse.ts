@@ -41,6 +41,7 @@ export type AISSEEventType = (typeof AI_SSE_EVENT_TYPES)[number];
 
 export const ALL_SSE_EVENT_TYPES = [
   "connected",
+  "resync_required",
   "node_status",
   "node_heartbeat",
   "node_upgrade_updated",
@@ -48,6 +49,11 @@ export const ALL_SSE_EVENT_TYPES = [
 ] as const;
 
 export type APISSEEventType = (typeof ALL_SSE_EVENT_TYPES)[number];
+
+export interface SSEResyncRequiredPayload {
+  reason?: "queue_overflow" | "history_gap" | string;
+  server_time?: string;
+}
 
 export interface SSEConnectedPayload {
   pending_approvals_count: number;
@@ -196,6 +202,7 @@ export class APISSEClient {
   private eventSource: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private sessionId: string | null;
+  private lastEventId: string | null = null;
   private status: SSEConnectionStatus = "disconnected";
   private retryCount = 0;
   private closed = true;
@@ -240,25 +247,35 @@ export class APISSEClient {
     this.teardownSource();
     this.clearReconnectTimer();
 
+    if (this.sessionId !== (targetSession ?? null)) {
+      this.lastEventId = null;
+    }
     this.sessionId = targetSession ?? null;
     this.closed = false;
     this.retryCount = 0;
     this.generation += 1;
 
-    this.openEventSource(this.generation, "connecting");
+    this.openEventSource(this.generation, "connecting", false);
   }
 
   /**
-   * Switches active session_id subscription safely by closing the prior stream
-   * and immediately opening a fresh stream to avoid cross-session event leakage.
+   * Switches active session_id subscription safely by closing the prior stream,
+   * clearing any pending reconnect timer, bumping generation, and immediately
+   * opening a fresh stream with the new session_id URL (BUG-02).
    */
   switchSession(sessionId: string | null): void {
-    if (this.sessionId === sessionId && !this.closed) {
+    const targetSession = sessionId ?? null;
+    if (this.sessionId === targetSession && !this.closed) {
       return;
     }
-    this.sessionId = sessionId;
+    this.teardownSource();
+    this.clearReconnectTimer();
+    this.sessionId = targetSession;
+    this.lastEventId = null;
     if (!this.closed) {
-      this.connect(sessionId);
+      this.retryCount = 0;
+      this.generation += 1;
+      this.openEventSource(this.generation, "connecting", false);
     }
   }
 
@@ -269,22 +286,31 @@ export class APISSEClient {
     this.closed = true;
     this.generation += 1;
     this.retryCount = 0;
+    this.lastEventId = null;
     this.clearReconnectTimer();
     this.teardownSource();
     this.updateStatus("disconnected");
   }
 
-  private buildURL(): string {
-    if (!this.sessionId) {
+  private buildURL(includeLastEventId: boolean): string {
+    const params: string[] = [];
+    if (this.sessionId) {
+      params.push(`session_id=${encodeURIComponent(this.sessionId)}`);
+    }
+    if (includeLastEventId && this.lastEventId) {
+      params.push(`last_event_id=${encodeURIComponent(this.lastEventId)}`);
+    }
+    if (params.length === 0) {
       return this.endpoint;
     }
     const separator = this.endpoint.includes("?") ? "&" : "?";
-    return `${this.endpoint}${separator}session_id=${encodeURIComponent(this.sessionId)}`;
+    return `${this.endpoint}${separator}${params.join("&")}`;
   }
 
   private openEventSource(
     gen: number,
-    initialStatus: "connecting" | "reconnecting"
+    initialStatus: "connecting" | "reconnecting",
+    includeLastEventId: boolean
   ): void {
     if (this.closed || gen !== this.generation) {
       return;
@@ -298,7 +324,9 @@ export class APISSEClient {
 
     let es: EventSource;
     try {
-      es = new EventSource(this.buildURL(), { withCredentials: true });
+      es = new EventSource(this.buildURL(includeLastEventId), {
+        withCredentials: true,
+      });
     } catch {
       this.scheduleReconnect(gen);
       return;
@@ -321,6 +349,12 @@ export class APISSEClient {
           return;
         }
         const messageEvent = rawEvent as MessageEvent<string>;
+        if (
+          typeof messageEvent.lastEventId === "string" &&
+          messageEvent.lastEventId.trim() !== ""
+        ) {
+          this.lastEventId = messageEvent.lastEventId.trim();
+        }
         let payload: unknown = {};
         if (typeof messageEvent.data === "string" && messageEvent.data.trim()) {
           try {
@@ -370,7 +404,7 @@ export class APISSEClient {
       if (this.closed || gen !== this.generation) {
         return;
       }
-      this.openEventSource(gen, "reconnecting");
+      this.openEventSource(gen, "reconnecting", true);
     }, delayMs);
   }
 

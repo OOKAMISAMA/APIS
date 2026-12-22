@@ -106,6 +106,22 @@ func (r *mockProviderRepo) Update(_ context.Context, p *store.LLMProvider) error
 	return nil
 }
 
+func (r *mockProviderRepo) UpdateConfig(_ context.Context, p *store.LLMProvider) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	existing, ok := r.providers[p.ID]
+	if !ok {
+		return store.ErrNotFound
+	}
+	cp := *p
+	cp.OAuthTokensEncrypted = existing.OAuthTokensEncrypted
+	cp.OAuthAccountID = existing.OAuthAccountID
+	cp.OAuthExpiresAt = existing.OAuthExpiresAt
+	cp.OAuthVersion = existing.OAuthVersion
+	r.providers[p.ID] = &cp
+	return nil
+}
+
 func (r *mockProviderRepo) UpdateOAuthTokens(_ context.Context, id, tokensEncrypted, accountID string, expiresAt *time.Time) error {
 	r.mu.Lock()
 	p, ok := r.providers[id]
@@ -121,6 +137,7 @@ func (r *mockProviderRepo) UpdateOAuthTokens(_ context.Context, id, tokensEncryp
 	} else {
 		p.OAuthExpiresAt = nil
 	}
+	p.OAuthVersion++
 	r.updateCalls++
 	cb := r.onUpdate
 	r.mu.Unlock()
@@ -129,6 +146,37 @@ func (r *mockProviderRepo) UpdateOAuthTokens(_ context.Context, id, tokensEncryp
 		cb(id)
 	}
 	return nil
+}
+
+func (r *mockProviderRepo) UpdateOAuthTokensCAS(_ context.Context, id string, expectedVersion int64, expectedEncrypted, tokensEncrypted, accountID string, expiresAt *time.Time) (int64, error) {
+	r.mu.Lock()
+	p, ok := r.providers[id]
+	if !ok {
+		r.mu.Unlock()
+		return 0, store.ErrNotFound
+	}
+	if p.OAuthVersion != expectedVersion || p.OAuthTokensEncrypted != expectedEncrypted {
+		r.mu.Unlock()
+		return 0, store.ErrConflict
+	}
+	p.OAuthTokensEncrypted = tokensEncrypted
+	p.OAuthAccountID = accountID
+	if expiresAt != nil {
+		ts := *expiresAt
+		p.OAuthExpiresAt = &ts
+	} else {
+		p.OAuthExpiresAt = nil
+	}
+	p.OAuthVersion++
+	ver := p.OAuthVersion
+	r.updateCalls++
+	cb := r.onUpdate
+	r.mu.Unlock()
+
+	if cb != nil {
+		cb(id)
+	}
+	return ver, nil
 }
 
 func (r *mockProviderRepo) SetDefault(_ context.Context, _ string) error { return nil }

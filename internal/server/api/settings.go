@@ -1485,12 +1485,26 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	// Track whether this edit intentionally mutates OAuth credentials.
+	// Editing normal provider metadata (name, model, temperature, etc.) MUST use
+	// column-level UpdateConfig so stale snapshots never overwrite concurrent
+	// OAuth token refreshes or revocations (SEC-07).
+	clearOAuth := false
+	var pendingOAuthCreds *oauth.PendingOAuthCredentials
 	var pendingToConsume string
+
+	if baseURLChangedOrigin && (prevAuthType == store.AuthTypeOAuthCodex || hadOAuthTokens) {
+		clearOAuth = true
+	}
+	if existing.AuthType != prevAuthType && prevAuthType == store.AuthTypeOAuthCodex {
+		clearOAuth = true
+	}
+
 	switch existing.AuthType {
 	case store.AuthTypeAPIKey:
-		existing.OAuthTokensEncrypted = ""
-		existing.OAuthAccountID = ""
-		existing.OAuthExpiresAt = nil
+		if prevAuthType == store.AuthTypeOAuthCodex || hadOAuthTokens {
+			clearOAuth = true
+		}
 
 		if req.ClearAPIKey {
 			existing.APIKeyEncrypted = ""
@@ -1509,9 +1523,9 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 
 	case store.AuthTypeNone:
 		existing.APIKeyEncrypted = ""
-		existing.OAuthTokensEncrypted = ""
-		existing.OAuthAccountID = ""
-		existing.OAuthExpiresAt = nil
+		if prevAuthType == store.AuthTypeOAuthCodex || hadOAuthTokens {
+			clearOAuth = true
+		}
 
 	case store.AuthTypeOAuthCodex:
 		existing.APIKeyEncrypted = ""
@@ -1527,15 +1541,13 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 				s.writeCodexOAuthError(w, peekErr)
 				return
 			}
-			existing.OAuthTokensEncrypted = creds.TokensEncrypted
-			existing.OAuthAccountID = creds.AccountID
-			exp := creds.ExpiresAt.UTC()
-			existing.OAuthExpiresAt = &exp
+			pendingOAuthCreds = creds
 			pendingToConsume = pendingID
+			clearOAuth = false
 		}
 	}
 
-	if err := s.store.LLMProviders().Update(r.Context(), existing); err != nil {
+	if err := s.store.LLMProviders().UpdateConfig(r.Context(), existing); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "llm provider not found")
 			return
@@ -1544,11 +1556,34 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if pendingToConsume != "" && s.oauthMgr != nil {
-		_, _ = s.oauthMgr.ConsumePendingOAuth(pendingToConsume)
+	if pendingOAuthCreds != nil {
+		exp := pendingOAuthCreds.ExpiresAt.UTC()
+		if s.oauthMgr != nil {
+			if err := s.oauthMgr.ApplyOAuthCredentials(r.Context(), existing.ID, pendingOAuthCreds.TokensEncrypted, pendingOAuthCreds.AccountID, &exp); err != nil {
+				writeAPIError(w, http.StatusInternalServerError, "failed to persist oauth credentials")
+				return
+			}
+		} else if err := s.store.LLMProviders().UpdateOAuthTokens(r.Context(), existing.ID, pendingOAuthCreds.TokensEncrypted, pendingOAuthCreds.AccountID, &exp); err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to persist oauth credentials")
+			return
+		}
+		if pendingToConsume != "" && s.oauthMgr != nil {
+			_, _ = s.oauthMgr.ConsumePendingOAuth(pendingToConsume)
+		}
+	} else if clearOAuth {
+		if s.oauthMgr != nil {
+			if err := s.oauthMgr.RevokeProvider(r.Context(), existing.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+				writeAPIError(w, http.StatusInternalServerError, "failed to clear oauth credentials")
+				return
+			}
+		} else if err := s.store.LLMProviders().UpdateOAuthTokens(r.Context(), existing.ID, "", "", nil); err != nil && !errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusInternalServerError, "failed to clear oauth credentials")
+			return
+		}
 	}
-	if ((prevAuthType == store.AuthTypeOAuthCodex && existing.AuthType != store.AuthTypeOAuthCodex) || (baseURLChangedOrigin && prevAuthType == store.AuthTypeOAuthCodex)) && s.oauthMgr != nil {
-		s.oauthMgr.CleanupProvider(existing.ID)
+
+	if fresh, loadErr := s.store.LLMProviders().GetByID(r.Context(), existing.ID); loadErr == nil && fresh != nil {
+		existing = fresh
 	}
 
 	writeAPIJSON(w, http.StatusOK, s.toLLMProviderResponse(existing))

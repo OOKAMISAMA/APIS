@@ -404,7 +404,7 @@ const sessionSelectColumns = `
 	id, title, title_source, llm_provider_id, auto_mode_until,
 	system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
 	cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
-	created_at, updated_at`
+	scope_generation, created_at, updated_at`
 
 func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error {
 	if session == nil || session.ID == "" {
@@ -485,6 +485,7 @@ func scanSession(scanner rowScanner) (*Session, error) {
 		&s.CacheStatsJSON,
 		&s.RollupAnchorMessageID,
 		&s.RollupSummaryText,
+		&s.ScopeGeneration,
 		&createdAt,
 		&updatedAt,
 	)
@@ -544,7 +545,7 @@ const sessionListSelectColumns = `
 	CASE WHEN TRIM(s.system_prompt_snapshot) != '' THEN 1 ELSE 0 END AS prompt_frozen,
 	s.prompt_snapshot_meta_json, s.affinity_epoch,
 	s.cache_stats_json, s.rollup_anchor_message_id, s.rollup_summary_text,
-	s.created_at, s.updated_at`
+	s.scope_generation, s.created_at, s.updated_at`
 
 func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 	var (
@@ -568,6 +569,7 @@ func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 		&s.CacheStatsJSON,
 		&s.RollupAnchorMessageID,
 		&s.RollupSummaryText,
+		&s.ScopeGeneration,
 		&createdAt,
 		&updatedAt,
 	)
@@ -685,10 +687,9 @@ func (r *sqliteSessionRepo) ListFiltered(ctx context.Context, filter SessionFilt
 }
 
 // Update updates only interactive user-facing session metadata (title, llm_provider_id,
-// auto_mode_until, updated_at) and never clobbers prompt snapshot, affinity_epoch,
-// cache_stats_json, or rollup columns managed by atomic column-level methods.
-// Non-manual updates (e.g. touching updated_at or auto_mode_until with a stale Session
-// struct) never overwrite a title that has already transitioned to 'auto' or 'manual'.
+// updated_at) and NEVER overwrites auto_mode_until, prompt snapshot, affinity_epoch,
+// cache_stats_json, rollup columns, or scope_generation managed by atomic column-level methods.
+// Non-manual updates never overwrite a title that has already transitioned to 'auto' or 'manual'.
 func (r *sqliteSessionRepo) Update(ctx context.Context, session *Session) error {
 	if session == nil || session.ID == "" {
 		return fmt.Errorf("update session: %w", ErrInvalidInput)
@@ -704,14 +705,12 @@ func (r *sqliteSessionRepo) Update(ctx context.Context, session *Session) error 
 		SET title = CASE WHEN ? = 1 OR title_source = 'default' THEN ? ELSE title END,
 			title_source = CASE WHEN ? = 1 THEN 'manual' ELSE title_source END,
 			llm_provider_id = ?,
-			auto_mode_until = ?,
 			updated_at = ?
 		WHERE id = ?`,
 		isManual,
 		session.Title,
 		isManual,
 		nullableStringToSQL(session.LLMProviderID),
-		nullableTimeToSQL(session.AutoModeUntil),
 		updatedAt,
 		session.ID,
 	)
@@ -719,6 +718,71 @@ func (r *sqliteSessionRepo) Update(ctx context.Context, session *Session) error 
 		return mapSQLiteErr("update session", err)
 	}
 	return ensureRowsAffected(res, "update session")
+}
+
+// SetAutoModeUntil atomically updates only auto_mode_until and updated_at for a session.
+func (r *sqliteSessionRepo) SetAutoModeUntil(ctx context.Context, id string, until *time.Time, updatedAt time.Time) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("set auto mode until: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE sessions SET auto_mode_until = ?, updated_at = ? WHERE id = ?`,
+		nullableTimeToSQL(until),
+		timeOrNowMillis(updatedAt),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("set auto mode until", err)
+	}
+	return ensureRowsAffected(res, "set auto mode until")
+}
+
+// ClearAutoModeIfExpired atomically clears auto_mode_until ONLY if it is currently set
+// and less than or equal to now, preventing a stale expiry timer from clearing a newly
+// re-enabled auto-mode window.
+func (r *sqliteSessionRepo) ClearAutoModeIfExpired(ctx context.Context, id string, now time.Time) (bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, fmt.Errorf("clear expired auto mode: %w", ErrInvalidInput)
+	}
+	nowMS := timeOrNowMillis(now)
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE sessions
+		SET auto_mode_until = NULL, updated_at = ?
+		WHERE id = ? AND auto_mode_until IS NOT NULL AND auto_mode_until <= ?`,
+		nowMS,
+		id,
+		nowMS,
+	)
+	if err != nil {
+		return false, mapSQLiteErr("clear expired auto mode", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("clear expired auto mode rows affected: %w", err)
+	}
+	return affected > 0, nil
+}
+
+// TouchUpdatedAt updates only sessions.updated_at without touching title, provider, or auto_mode_until.
+func (r *sqliteSessionRepo) TouchUpdatedAt(ctx context.Context, id string, updatedAt time.Time) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("touch session updated_at: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE sessions SET updated_at = ? WHERE id = ?`,
+		timeOrNowMillis(updatedAt),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("touch session updated_at", err)
+	}
+	return ensureRowsAffected(res, "touch session updated_at")
 }
 
 // UpdateAutoTitle atomically persists an LLM-generated session title ONLY if the
@@ -944,31 +1008,44 @@ func (r *sqliteSessionRepo) AddNode(ctx context.Context, sn *SessionNode) error 
 	if sn == nil || sn.SessionID == "" || sn.NodeID == "" {
 		return fmt.Errorf("add session node: %w", ErrInvalidInput)
 	}
-	_, err := r.store.db.ExecContext(
-		ctx,
-		`INSERT INTO session_nodes (session_id, node_id, color_token, added_at) VALUES (?, ?, ?, ?)`,
-		sn.SessionID,
-		sn.NodeID,
-		sn.ColorToken,
-		timeOrNowMillis(sn.AddedAt),
-	)
-	if err != nil {
-		return mapSQLiteErr("add session node", err)
-	}
-	return nil
+	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO session_nodes (session_id, node_id, color_token, added_at) VALUES (?, ?, ?, ?)`,
+			sn.SessionID,
+			sn.NodeID,
+			sn.ColorToken,
+			timeOrNowMillis(sn.AddedAt),
+		)
+		if err != nil {
+			return mapSQLiteErr("add session node", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET scope_generation = scope_generation + 1 WHERE id = ?`, sn.SessionID); err != nil {
+			return mapSQLiteErr("bump scope generation on add node", err)
+		}
+		return nil
+	})
 }
 
 func (r *sqliteSessionRepo) RemoveNode(ctx context.Context, sessionID, nodeID string) error {
-	res, err := r.store.db.ExecContext(
-		ctx,
-		`DELETE FROM session_nodes WHERE session_id = ? AND node_id = ?`,
-		sessionID,
-		nodeID,
-	)
-	if err != nil {
-		return mapSQLiteErr("remove session node", err)
-	}
-	return ensureRowsAffected(res, "remove session node")
+	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM session_nodes WHERE session_id = ? AND node_id = ?`,
+			sessionID,
+			nodeID,
+		)
+		if err != nil {
+			return mapSQLiteErr("remove session node", err)
+		}
+		if err := ensureRowsAffected(res, "remove session node"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET scope_generation = scope_generation + 1 WHERE id = ?`, sessionID); err != nil {
+			return mapSQLiteErr("bump scope generation on remove node", err)
+		}
+		return nil
+	})
 }
 
 func (r *sqliteSessionRepo) ListNodes(ctx context.Context, sessionID string) ([]*SessionNode, error) {
@@ -1087,6 +1164,9 @@ func (r *sqliteSessionRepo) ReplaceNodes(ctx context.Context, sessionID string, 
 				return mapSQLiteErr("insert session node", err)
 			}
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET scope_generation = scope_generation + 1 WHERE id = ?`, sessionID); err != nil {
+			return mapSQLiteErr("bump scope generation on replace nodes", err)
+		}
 		return nil
 	})
 }
@@ -1101,21 +1181,37 @@ func (r *sqliteMessageRepo) Create(ctx context.Context, msg *Message) error {
 	if msg == nil || msg.ID == "" || msg.SessionID == "" || msg.Role == "" {
 		return fmt.Errorf("create message: %w", ErrInvalidInput)
 	}
-	_, err := r.store.db.ExecContext(
-		ctx,
-		`INSERT INTO messages (id, session_id, role, content, tool_calls_json, blocks_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		msg.ID,
-		msg.SessionID,
-		string(msg.Role),
-		msg.Content,
-		defaultIfEmpty(msg.ToolCallsJSON, "[]"),
-		msg.BlocksJSON,
-		timeOrNowMillis(msg.CreatedAt),
-	)
+	var assignedSeq int64
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?`,
+			msg.SessionID,
+		).Scan(&assignedSeq); err != nil {
+			return fmt.Errorf("allocate message seq: %w", err)
+		}
+		_, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO messages (id, session_id, role, content, tool_calls_json, blocks_json, seq, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			msg.ID,
+			msg.SessionID,
+			string(msg.Role),
+			msg.Content,
+			defaultIfEmpty(msg.ToolCallsJSON, "[]"),
+			msg.BlocksJSON,
+			assignedSeq,
+			timeOrNowMillis(msg.CreatedAt),
+		)
+		if err != nil {
+			return mapSQLiteErr("create message", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return mapSQLiteErr("create message", err)
+		return err
 	}
+	msg.Seq = assignedSeq
 	return nil
 }
 
@@ -1125,7 +1221,7 @@ func scanMessage(scanner rowScanner) (*Message, error) {
 		role      string
 		createdAt int64
 	)
-	err := scanner.Scan(&m.ID, &m.SessionID, &role, &m.Content, &m.ToolCallsJSON, &m.BlocksJSON, &createdAt)
+	err := scanner.Scan(&m.ID, &m.SessionID, &role, &m.Content, &m.ToolCallsJSON, &m.BlocksJSON, &m.Seq, &createdAt)
 	if err != nil {
 		return nil, err
 	}
@@ -1137,7 +1233,7 @@ func scanMessage(scanner rowScanner) (*Message, error) {
 func (r *sqliteMessageRepo) GetByID(ctx context.Context, id string) (*Message, error) {
 	row := r.store.db.QueryRowContext(
 		ctx,
-		`SELECT id, session_id, role, content, tool_calls_json, blocks_json, created_at FROM messages WHERE id = ?`,
+		`SELECT id, session_id, role, content, tool_calls_json, blocks_json, seq, created_at FROM messages WHERE id = ?`,
 		id,
 	)
 	msg, err := scanMessage(row)
@@ -1150,8 +1246,8 @@ func (r *sqliteMessageRepo) GetByID(ctx context.Context, id string) (*Message, e
 func (r *sqliteMessageRepo) ListBySession(ctx context.Context, sessionID string) ([]*Message, error) {
 	rows, err := r.store.db.QueryContext(
 		ctx,
-		`SELECT id, session_id, role, content, tool_calls_json, blocks_json, created_at
-		FROM messages WHERE session_id = ? ORDER BY created_at ASC, id ASC`,
+		`SELECT id, session_id, role, content, tool_calls_json, blocks_json, seq, created_at
+		FROM messages WHERE session_id = ? ORDER BY created_at ASC, seq ASC, rowid ASC`,
 		sessionID,
 	)
 	if err != nil {
@@ -1520,6 +1616,7 @@ func scanLLMProvider(scanner rowScanner) (*LLMProvider, error) {
 		&p.OAuthTokensEncrypted,
 		&p.OAuthAccountID,
 		&oauthExpiresAt,
+		&p.OAuthVersion,
 		&p.ModelID,
 		&p.Temperature,
 		&p.MaxToolSteps,
@@ -1539,7 +1636,7 @@ func scanLLMProvider(scanner rowScanner) (*LLMProvider, error) {
 
 const llmProviderSelectColumns = `
 	id, name, provider_type, wire_api, auth_type, base_url, api_key_encrypted,
-	oauth_tokens_encrypted, oauth_account_id, oauth_expires_at,
+	oauth_tokens_encrypted, oauth_account_id, oauth_expires_at, oauth_version,
 	model_id, temperature, max_tool_steps, extra_config_json, is_default`
 
 func (r *sqliteLLMProviderRepo) GetByID(ctx context.Context, id string) (*LLMProvider, error) {
@@ -1615,6 +1712,7 @@ func (r *sqliteLLMProviderRepo) Update(ctx context.Context, provider *LLMProvide
 				name = ?, provider_type = ?, wire_api = ?, auth_type = ?,
 				base_url = ?, api_key_encrypted = ?,
 				oauth_tokens_encrypted = ?, oauth_account_id = ?, oauth_expires_at = ?,
+				oauth_version = oauth_version + 1,
 				model_id = ?, temperature = ?, max_tool_steps = ?, extra_config_json = ?, is_default = ?
 			WHERE id = ?`,
 			normalized.Name,
@@ -1649,6 +1747,63 @@ func (r *sqliteLLMProviderRepo) Update(ctx context.Context, provider *LLMProvide
 	return nil
 }
 
+// UpdateConfig updates non-OAuth provider configuration columns only, preserving
+// oauth_tokens_encrypted, oauth_account_id, oauth_expires_at, and oauth_version
+// so concurrent refreshes or revocations are never overwritten by a stale row snapshot.
+func (r *sqliteLLMProviderRepo) UpdateConfig(ctx context.Context, provider *LLMProvider) error {
+	if provider == nil || provider.ID == "" {
+		return fmt.Errorf("update llm provider config: %w", ErrInvalidInput)
+	}
+
+	normalized := *provider
+	normalized.ApplyDefaults()
+	if err := normalized.Validate(); err != nil {
+		return fmt.Errorf("update llm provider config: %w", err)
+	}
+
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if normalized.IsDefault {
+			if _, err := tx.ExecContext(ctx, `UPDATE llm_providers SET is_default = 0 WHERE is_default = 1 AND id != ?`, normalized.ID); err != nil {
+				return fmt.Errorf("clear previous default llm provider: %w", err)
+			}
+		}
+
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE llm_providers SET
+				name = ?, provider_type = ?, wire_api = ?, auth_type = ?,
+				base_url = ?, api_key_encrypted = ?,
+				model_id = ?, temperature = ?, max_tool_steps = ?, extra_config_json = ?, is_default = ?
+			WHERE id = ?`,
+			normalized.Name,
+			string(normalized.ProviderType),
+			string(normalized.WireAPI),
+			string(normalized.AuthType),
+			normalized.BaseURL,
+			normalized.APIKeyEncrypted,
+			normalized.ModelID,
+			normalized.Temperature,
+			normalized.MaxToolSteps,
+			normalized.ExtraConfigJSON,
+			boolToSQL(normalized.IsDefault),
+			normalized.ID,
+		)
+		if err != nil {
+			return mapSQLiteErr("update llm provider config", err)
+		}
+		return ensureRowsAffected(res, "update llm provider config")
+	})
+	if err != nil {
+		return err
+	}
+
+	provider.ProviderType = normalized.ProviderType
+	provider.WireAPI = normalized.WireAPI
+	provider.AuthType = normalized.AuthType
+	provider.ExtraConfigJSON = normalized.ExtraConfigJSON
+	return nil
+}
+
 func (r *sqliteLLMProviderRepo) UpdateOAuthTokens(ctx context.Context, id, tokensEncrypted, accountID string, expiresAt *time.Time) error {
 	if strings.TrimSpace(id) == "" {
 		return fmt.Errorf("update llm provider oauth tokens: %w", ErrInvalidInput)
@@ -1657,7 +1812,8 @@ func (r *sqliteLLMProviderRepo) UpdateOAuthTokens(ctx context.Context, id, token
 	res, err := r.store.db.ExecContext(
 		ctx,
 		`UPDATE llm_providers SET
-			oauth_tokens_encrypted = ?, oauth_account_id = ?, oauth_expires_at = ?
+			oauth_tokens_encrypted = ?, oauth_account_id = ?, oauth_expires_at = ?,
+			oauth_version = oauth_version + 1
 		WHERE id = ?`,
 		tokensEncrypted,
 		accountID,
@@ -1668,6 +1824,60 @@ func (r *sqliteLLMProviderRepo) UpdateOAuthTokens(ctx context.Context, id, token
 		return mapSQLiteErr("update llm provider oauth tokens", err)
 	}
 	return ensureRowsAffected(res, "update llm provider oauth tokens")
+}
+
+// UpdateOAuthTokensCAS atomically updates OAuth credentials and increments oauth_version
+// ONLY when both oauth_version and oauth_tokens_encrypted match the expected prior snapshot.
+// Returns ErrNotFound if the provider does not exist, or ErrConflict if a concurrent
+// revoke/rotation superseded the expected state.
+func (r *sqliteLLMProviderRepo) UpdateOAuthTokensCAS(
+	ctx context.Context,
+	id string,
+	expectedVersion int64,
+	expectedEncrypted string,
+	tokensEncrypted string,
+	accountID string,
+	expiresAt *time.Time,
+) (int64, error) {
+	if strings.TrimSpace(id) == "" {
+		return 0, fmt.Errorf("cas update llm provider oauth tokens: %w", ErrInvalidInput)
+	}
+	var newVersion int64
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var curVersion int64
+		if err := tx.QueryRowContext(ctx, `SELECT oauth_version FROM llm_providers WHERE id = ?`, id).Scan(&curVersion); err != nil {
+			return mapSQLiteErr("cas check llm provider", err)
+		}
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE llm_providers SET
+				oauth_tokens_encrypted = ?, oauth_account_id = ?, oauth_expires_at = ?,
+				oauth_version = oauth_version + 1
+			WHERE id = ? AND oauth_version = ? AND oauth_tokens_encrypted = ?`,
+			tokensEncrypted,
+			accountID,
+			nullableTimeToSQL(expiresAt),
+			id,
+			expectedVersion,
+			expectedEncrypted,
+		)
+		if err != nil {
+			return mapSQLiteErr("cas update llm provider oauth tokens", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("cas update llm provider oauth tokens rows affected: %w", err)
+		}
+		if affected == 0 {
+			return fmt.Errorf("cas update llm provider oauth tokens: %w", ErrConflict)
+		}
+		newVersion = expectedVersion + 1
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return newVersion, nil
 }
 
 func (r *sqliteLLMProviderRepo) SetDefault(ctx context.Context, id string) error {
@@ -2054,21 +2264,31 @@ func (r *sqliteAttachmentRepo) CreateMessageWithAttachments(
 			loaded = append(loaded, att)
 		}
 
-		// Persist message row.
+		// Persist message row with monotonic per-session seq.
+		var assignedSeq int64
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?`,
+			msg.SessionID,
+		).Scan(&assignedSeq); err != nil {
+			return fmt.Errorf("allocate message seq: %w", err)
+		}
 		if _, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO messages (id, session_id, role, content, tool_calls_json, blocks_json, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO messages (id, session_id, role, content, tool_calls_json, blocks_json, seq, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			msg.ID,
 			msg.SessionID,
 			string(msg.Role),
 			msg.Content,
 			defaultIfEmpty(msg.ToolCallsJSON, "[]"),
 			msg.BlocksJSON,
+			assignedSeq,
 			timeOrNowMillis(msg.CreatedAt),
 		); err != nil {
 			return mapSQLiteErr("insert message", err)
 		}
+		msg.Seq = assignedSeq
 
 		// Atomically bind every attachment to msg.ID.
 		msgIDCopy := msg.ID

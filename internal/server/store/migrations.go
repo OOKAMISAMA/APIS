@@ -387,6 +387,24 @@ var schemaMigrations = []migration{
 				WHERE NOT EXISTS (SELECT 1 FROM search_documents_fts f WHERE f.rowid = d.doc_id);`,
 		},
 	},
+	{
+		version: 10,
+		name:    "010_batch2_consistency",
+		stmts: []string{
+			`ALTER TABLE llm_providers ADD COLUMN oauth_version INTEGER NOT NULL DEFAULT 0 CHECK (oauth_version >= 0);`,
+			`ALTER TABLE sessions ADD COLUMN scope_generation INTEGER NOT NULL DEFAULT 0 CHECK (scope_generation >= 0);`,
+			`ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;`,
+			`UPDATE messages
+				SET seq = (
+					SELECT rn FROM (
+						SELECT rowid AS rid, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY created_at ASC, rowid ASC) AS rn
+						FROM messages
+					) ordered
+					WHERE ordered.rid = messages.rowid
+				);`,
+			`CREATE INDEX IF NOT EXISTS idx_messages_session_created_seq ON messages(session_id, created_at ASC, seq ASC);`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

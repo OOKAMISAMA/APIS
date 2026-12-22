@@ -249,6 +249,7 @@ type Session struct {
 	CacheStatsJSON         string
 	RollupAnchorMessageID  string
 	RollupSummaryText      string
+	ScopeGeneration        int64
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
 }
@@ -335,6 +336,7 @@ type Message struct {
 	Content       string
 	ToolCallsJSON string
 	BlocksJSON    string
+	Seq           int64
 	CreatedAt     time.Time
 }
 
@@ -424,6 +426,7 @@ type LLMProvider struct {
 	OAuthTokensEncrypted string
 	OAuthAccountID       string
 	OAuthExpiresAt       *time.Time
+	OAuthVersion         int64
 	ModelID              string
 	Temperature          float64
 	MaxToolSteps         int

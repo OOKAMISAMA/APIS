@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { afterEach, describe, it } from "node:test";
+import { APISSEClient, ALL_SSE_EVENT_TYPES, type APISSEEventEnvelope } from "./sse.ts";
+
+class MockEventSource {
+  static instances: MockEventSource[] = [];
+
+  readonly url: string;
+  readonly options?: EventSourceInit;
+  closed = false;
+  onopen: ((this: EventSource, ev: Event) => unknown) | null = null;
+  onerror: ((this: EventSource, ev: Event) => unknown) | null = null;
+  private listeners = new Map<string, Array<(ev: Event) => void>>();
+
+  constructor(url: string | URL, init?: EventSourceInit) {
+    this.url = String(url);
+    this.options = init;
+    MockEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, listener: (ev: Event) => void): void {
+    const arr = this.listeners.get(type) ?? [];
+    arr.push(listener);
+    this.listeners.set(type, arr);
+  }
+
+  removeEventListener(type: string, listener: (ev: Event) => void): void {
+    const arr = this.listeners.get(type);
+    if (!arr) return;
+    this.listeners.set(
+      type,
+      arr.filter((fn) => fn !== listener)
+    );
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  emitOpen(): void {
+    this.onopen?.call(this as unknown as EventSource, new Event("open"));
+  }
+
+  emitError(): void {
+    this.onerror?.call(this as unknown as EventSource, new Event("error"));
+  }
+
+  emitEvent(type: string, data: unknown, lastEventId = ""): void {
+    const arr = this.listeners.get(type) ?? [];
+    const ev = {
+      type,
+      data: typeof data === "string" ? data : JSON.stringify(data),
+      lastEventId,
+    } as unknown as MessageEvent<string>;
+    for (const fn of arr) {
+      fn(ev);
+    }
+  }
+}
+
+const origEventSource = (globalThis as Record<string, unknown>).EventSource;
+
+function installMockEventSource(): void {
+  MockEventSource.instances = [];
+  (globalThis as Record<string, unknown>).EventSource = MockEventSource;
+}
+
+afterEach(() => {
+  MockEventSource.instances = [];
+  if (origEventSource === undefined) {
+    delete (globalThis as Record<string, unknown>).EventSource;
+  } else {
+    (globalThis as Record<string, unknown>).EventSource = origEventSource;
+  }
+});
+
+describe("APISSEClient BUG-02 switchSession & resync_required", () => {
+  it("destroys old EventSource and reconnects with new session_id URL on switchSession", () => {
+    installMockEventSource();
+    const events: APISSEEventEnvelope[] = [];
+    const client = new APISSEClient({
+      endpoint: "/api/v1/events",
+      onEvent: (ev) => events.push(ev),
+    });
+
+    client.connect(null);
+    assert.equal(MockEventSource.instances.length, 1);
+    assert.equal(MockEventSource.instances[0].url, "/api/v1/events");
+    MockEventSource.instances[0].emitOpen();
+
+    // Switching from global stream to session A MUST close old source and open ?session_id=sess_A
+    client.switchSession("sess_A");
+    assert.equal(MockEventSource.instances[0].closed, true);
+    assert.equal(
+      MockEventSource.instances.length,
+      2,
+      "BUG-02: switchSession returned early without creating a new EventSource"
+    );
+    assert.equal(MockEventSource.instances[1].url, "/api/v1/events?session_id=sess_A");
+    MockEventSource.instances[1].emitOpen();
+
+    // Switching from session A to session B MUST close A's source and open ?session_id=sess_B
+    client.switchSession("sess_B");
+    assert.equal(MockEventSource.instances[1].closed, true);
+    assert.equal(MockEventSource.instances.length, 3);
+    assert.equal(MockEventSource.instances[2].url, "/api/v1/events?session_id=sess_B");
+
+    // Stale events emitted on old EventSource MUST be ignored due to bumped generation
+    MockEventSource.instances[1].emitEvent("approval_required", {
+      session_id: "sess_A",
+      task_id: "stale_task",
+    });
+    assert.equal(events.length, 0);
+
+    client.close();
+  });
+
+  it("clears pending reconnect timer when switching sessions during backoff", async () => {
+    installMockEventSource();
+    const client = new APISSEClient({
+      endpoint: "/api/v1/events",
+      backoffScheduleMs: [50],
+      jitterRatio: 0,
+    });
+
+    client.connect("sess_A");
+    assert.equal(MockEventSource.instances.length, 1);
+    MockEventSource.instances[0].emitError();
+    assert.equal(client.getStatus(), "reconnecting");
+
+    // Switch session while reconnect timer is pending
+    client.switchSession("sess_B");
+    assert.equal(MockEventSource.instances.length, 2);
+    assert.equal(MockEventSource.instances[1].url, "/api/v1/events?session_id=sess_B");
+
+    // Wait longer than the old backoff timer; no stale reconnect should fire
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(MockEventSource.instances.length, 2);
+    client.close();
+  });
+
+  it("registers and dispatches resync_required SSE event", () => {
+    installMockEventSource();
+    assert.ok(
+      (ALL_SSE_EVENT_TYPES as readonly string[]).includes("resync_required"),
+      "resync_required must be registered in ALL_SSE_EVENT_TYPES"
+    );
+
+    const events: APISSEEventEnvelope[] = [];
+    const client = new APISSEClient({
+      endpoint: "/api/v1/events",
+      onEvent: (ev) => events.push(ev),
+    });
+    client.connect("sess_A");
+    MockEventSource.instances[0].emitEvent("resync_required", {
+      reason: "queue_overflow",
+      server_time: "2026-12-22T10:00:00Z",
+    });
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "resync_required");
+    client.close();
+  });
+});

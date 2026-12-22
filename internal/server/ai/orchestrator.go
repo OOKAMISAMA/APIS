@@ -49,6 +49,10 @@ type OrchestratorConfig struct {
 	MasterKey                   []byte
 	TruncateConfig              TruncateConfig
 	DefaultMaxSteps             int
+	MaxToolCallsPerTurn         int
+	MaxConcurrentToolCalls      int
+	MaxContinueRuns             int
+	MaxCumulativeSteps          int
 	MaxHydrationConcurrency     int
 	MaxAttachmentsPerMessage    int
 	Now                         func() time.Time
@@ -171,8 +175,10 @@ func (r *activeSessionRun) snapshotTasks() map[string]string {
 }
 
 type approvalOutcome struct {
-	decision ApprovalDecision
-	reeval   *guard.Result
+	decision     ApprovalDecision
+	reeval       *guard.Result
+	scopeRevoked bool
+	revokeReason string
 }
 
 type pendingEntry struct {
@@ -184,6 +190,12 @@ type autoTimerEntry struct {
 	gen   uint64
 	until time.Time
 	timer *time.Timer
+}
+
+type sessionStepState struct {
+	paused          bool
+	continueCount   int
+	cumulativeSteps int
 }
 
 // Orchestrator drives multi-node ReAct troubleshooting loops, deterministic
@@ -203,6 +215,10 @@ type Orchestrator struct {
 	masterKey                []byte
 	truncateCfg              TruncateConfig
 	defaultMaxSteps          int
+	maxToolCallsPerTurn      int
+	maxConcurrentToolCalls   int
+	maxContinueRuns          int
+	maxCumulativeSteps       int
 	nowFn                    func() time.Time
 	sleepFn                  func(ctx context.Context, d time.Duration) error
 	warmingInterval          time.Duration
@@ -221,6 +237,8 @@ type Orchestrator struct {
 	activeRuns     map[string]*activeSessionRun
 	pending        map[string]*pendingEntry
 	autoTimers     map[string]*autoTimerEntry
+	autoModeLocks  map[string]*sync.Mutex
+	stepStates     map[string]*sessionStepState
 	titleInFlight  map[string]struct{}
 	titleAttempted map[string]struct{}
 	timerSeq       uint64
@@ -242,6 +260,25 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 	maxSteps := cfg.DefaultMaxSteps
 	if maxSteps <= 0 {
 		maxSteps = DefaultMaxToolSteps
+	}
+	if maxSteps > MaxAllowedToolSteps {
+		maxSteps = MaxAllowedToolSteps
+	}
+	maxToolCallsPerTurn := cfg.MaxToolCallsPerTurn
+	if maxToolCallsPerTurn <= 0 {
+		maxToolCallsPerTurn = DefaultMaxToolCallsPerTurn
+	}
+	maxConcurrentToolCalls := cfg.MaxConcurrentToolCalls
+	if maxConcurrentToolCalls <= 0 {
+		maxConcurrentToolCalls = DefaultMaxConcurrentToolCalls
+	}
+	maxContinueRuns := cfg.MaxContinueRuns
+	if maxContinueRuns <= 0 {
+		maxContinueRuns = DefaultMaxContinueRuns
+	}
+	maxCumulativeSteps := cfg.MaxCumulativeSteps
+	if maxCumulativeSteps <= 0 {
+		maxCumulativeSteps = DefaultMaxCumulativeSteps
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -310,6 +347,10 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		masterKey:                keyCopy,
 		truncateCfg:              cfg.TruncateConfig.withDefaults(),
 		defaultMaxSteps:          maxSteps,
+		maxToolCallsPerTurn:      maxToolCallsPerTurn,
+		maxConcurrentToolCalls:   maxConcurrentToolCalls,
+		maxContinueRuns:          maxContinueRuns,
+		maxCumulativeSteps:       maxCumulativeSteps,
 		nowFn:                    nowFn,
 		sleepFn:                  sleepFn,
 		warmingInterval:          cfg.CacheWarmingInterval,
@@ -324,6 +365,8 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		activeRuns:               make(map[string]*activeSessionRun),
 		pending:                  make(map[string]*pendingEntry),
 		autoTimers:               make(map[string]*autoTimerEntry),
+		autoModeLocks:            make(map[string]*sync.Mutex),
+		stepStates:               make(map[string]*sessionStepState),
 		titleInFlight:            make(map[string]struct{}),
 		titleAttempted:           make(map[string]struct{}),
 	}, nil
@@ -453,8 +496,7 @@ func (o *Orchestrator) PrepareUserMessage(
 	}
 
 	if len(attachmentIDs) == 0 {
-		sess, err := o.store.Sessions().GetByID(ctx, sessionID)
-		if err != nil {
+		if _, err := o.store.Sessions().GetByID(ctx, sessionID); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return nil, nil, fmt.Errorf("prepare user message %q: %w", sessionID, ErrSessionNotFound)
 			}
@@ -473,8 +515,7 @@ func (o *Orchestrator) PrepareUserMessage(
 		if err := o.store.Messages().Create(ctx, userMsg); err != nil {
 			return nil, nil, fmt.Errorf("persist user message: %w", err)
 		}
-		sess.UpdatedAt = now
-		if err := o.store.Sessions().Update(ctx, sess); err != nil {
+		if err := o.store.Sessions().TouchUpdatedAt(ctx, sessionID, now); err != nil {
 			return nil, nil, fmt.Errorf("touch session updated_at: %w", err)
 		}
 		return userMsg, nil, nil
@@ -652,6 +693,7 @@ func (o *Orchestrator) RunPreparedTurn(
 	}
 
 	maxSteps := o.resolveMaxSteps(opts.MaxSteps, sess, runCtx)
+	o.resetStepState(sessionID)
 	return o.runLoop(runCtx, reservation.run, sessionID, resolved, maxSteps, opts.EventSink)
 }
 
@@ -704,7 +746,51 @@ func (o *Orchestrator) RunTurn(
 	}
 
 	maxSteps := o.resolveMaxSteps(opts.MaxSteps, sess, runCtx)
+	o.resetStepState(sessionID)
 	return o.runLoop(runCtx, run, sessionID, resolved, maxSteps, opts.EventSink)
+}
+
+// ValidateContinueEligible reports whether sessionID is currently paused at its
+// step limit and still has remaining continuation budget.
+func (o *Orchestrator) ValidateContinueEligible(sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return fmt.Errorf("validate continue: empty session_id: %w", ErrInvalidConfig)
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	st, ok := o.stepStates[sessionID]
+	if !ok || !st.paused {
+		return fmt.Errorf("session %q: %w", sessionID, ErrSessionNotPaused)
+	}
+	if st.continueCount >= o.maxContinueRuns || st.cumulativeSteps >= o.maxCumulativeSteps {
+		return fmt.Errorf("session %q: %w", sessionID, ErrContinueLimitExceeded)
+	}
+	return nil
+}
+
+func (o *Orchestrator) resetStepState(sessionID string) {
+	o.mu.Lock()
+	o.stepStates[sessionID] = &sessionStepState{}
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) clearSessionStepState(sessionID string) {
+	o.mu.Lock()
+	delete(o.stepStates, sessionID)
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) markSessionPausedStepLimit(sessionID string, stepsUsed int) {
+	o.mu.Lock()
+	st, ok := o.stepStates[sessionID]
+	if !ok {
+		st = &sessionStepState{}
+		o.stepStates[sessionID] = st
+	}
+	st.paused = true
+	st.cumulativeSteps += stepsUsed
+	o.mu.Unlock()
 }
 
 // ContinueTurn resumes a step-limit-paused session for extraSteps (default 10)
@@ -745,7 +831,39 @@ func (o *Orchestrator) ContinueTurn(
 	}
 	defer o.releaseSessionRun(sessionID, run)
 
-	return o.runLoop(runCtx, run, sessionID, resolved, extraSteps, opts.EventSink)
+	// Atomically verify paused_step_limit state and claim a continuation slot.
+	var remainingBudget int
+	o.mu.Lock()
+	st, ok := o.stepStates[sessionID]
+	if !ok || !st.paused {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("continue turn %q: %w", sessionID, ErrSessionNotPaused)
+	}
+	if st.continueCount >= o.maxContinueRuns || st.cumulativeSteps >= o.maxCumulativeSteps {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("continue turn %q: %w", sessionID, ErrContinueLimitExceeded)
+	}
+	st.paused = false
+	st.continueCount++
+	remainingBudget = o.maxCumulativeSteps - st.cumulativeSteps
+	o.mu.Unlock()
+
+	providerLimit := o.resolveMaxSteps(0, sess, runCtx)
+	effectiveSteps := extraSteps
+	if effectiveSteps > providerLimit {
+		effectiveSteps = providerLimit
+	}
+	if effectiveSteps > MaxAllowedToolSteps {
+		effectiveSteps = MaxAllowedToolSteps
+	}
+	if remainingBudget > 0 && effectiveSteps > remainingBudget {
+		effectiveSteps = remainingBudget
+	}
+	if effectiveSteps <= 0 {
+		effectiveSteps = 1
+	}
+
+	return o.runLoop(runCtx, run, sessionID, resolved, effectiveSteps, opts.EventSink)
 }
 
 // SummarizeTurn forces a single tool-free LLM completion over existing session
@@ -970,6 +1088,17 @@ func (o *Orchestrator) CancelTask(ctx context.Context, sessionID, taskID string)
 	return o.dispatcher.CancelCommand(ctx, nodeID, taskID)
 }
 
+func (o *Orchestrator) getAutoModeLock(sessionID string) *sync.Mutex {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	m, ok := o.autoModeLocks[sessionID]
+	if !ok {
+		m = &sync.Mutex{}
+		o.autoModeLocks[sessionID] = m
+	}
+	return m
+}
+
 // EnableAutoMode activates temporary session-scoped auto-mode for duration
 // (default 15 minutes). L2 commands are auto-approved while active; L3 red-line
 // commands remain strictly blocked.
@@ -989,23 +1118,20 @@ func (o *Orchestrator) EnableAutoMode(
 		duration = DefaultAutoModeDuration
 	}
 
-	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
-	if err != nil {
+	autoMu := o.getAutoModeLock(sessionID)
+	autoMu.Lock()
+	now := o.now()
+	until := now.Add(duration)
+	if err := o.store.Sessions().SetAutoModeUntil(ctx, sessionID, &until, now); err != nil {
+		autoMu.Unlock()
 		if errors.Is(err, store.ErrNotFound) {
 			return time.Time{}, fmt.Errorf("enable auto mode %q: %w", sessionID, ErrSessionNotFound)
 		}
-		return time.Time{}, fmt.Errorf("enable auto mode load session %q: %w", sessionID, err)
-	}
-
-	now := o.now()
-	until := now.Add(duration)
-	sess.AutoModeUntil = &until
-	sess.UpdatedAt = now
-	if err := o.store.Sessions().Update(ctx, sess); err != nil {
 		return time.Time{}, fmt.Errorf("enable auto mode persist %q: %w", sessionID, err)
 	}
-
 	o.scheduleAutoModeTimer(sessionID, until, duration)
+	autoMu.Unlock()
+
 	o.emit(nil, Event{
 		Type:      EventAutoModeChanged,
 		SessionID: sessionID,
@@ -1026,22 +1152,19 @@ func (o *Orchestrator) DisableAutoMode(ctx context.Context, sessionID string) er
 		return fmt.Errorf("disable auto mode: empty session_id: %w", ErrInvalidConfig)
 	}
 
-	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
-	if err != nil {
+	autoMu := o.getAutoModeLock(sessionID)
+	autoMu.Lock()
+	now := o.now()
+	if err := o.store.Sessions().SetAutoModeUntil(ctx, sessionID, nil, now); err != nil {
+		autoMu.Unlock()
 		if errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("disable auto mode %q: %w", sessionID, ErrSessionNotFound)
 		}
-		return fmt.Errorf("disable auto mode load session %q: %w", sessionID, err)
-	}
-
-	now := o.now()
-	sess.AutoModeUntil = nil
-	sess.UpdatedAt = now
-	if err := o.store.Sessions().Update(ctx, sess); err != nil {
 		return fmt.Errorf("disable auto mode persist %q: %w", sessionID, err)
 	}
-
 	o.cancelAutoModeTimer(sessionID)
+	autoMu.Unlock()
+
 	o.emit(nil, Event{
 		Type:      EventAutoModeChanged,
 		SessionID: sessionID,
@@ -1067,9 +1190,70 @@ func (o *Orchestrator) ListPendingApprovals(sessionID string) []PendingApproval 
 	return out
 }
 
+// RevokePendingApprovalsForNodes invalidates all pending command approvals in
+// sessionID whose target node is in removedNodeIDs, immediately unblocking waiters
+// so they emit rejection/revocation events and never dispatch to removed nodes.
+func (o *Orchestrator) RevokePendingApprovalsForNodes(
+	ctx context.Context,
+	sessionID string,
+	removedNodeIDs []string,
+) int {
+	sessionID = strings.TrimSpace(sessionID)
+	if o == nil || sessionID == "" || len(removedNodeIDs) == 0 {
+		return 0
+	}
+	removedSet := make(map[string]struct{}, len(removedNodeIDs))
+	for _, nid := range removedNodeIDs {
+		if clean := strings.TrimSpace(nid); clean != "" {
+			removedSet[clean] = struct{}{}
+		}
+	}
+	if len(removedSet) == 0 {
+		return 0
+	}
+
+	var revoked []*pendingEntry
+	o.mu.Lock()
+	for taskID, entry := range o.pending {
+		if entry.info.SessionID != sessionID {
+			continue
+		}
+		if _, match := removedSet[entry.info.NodeID]; match {
+			delete(o.pending, taskID)
+			revoked = append(revoked, entry)
+		}
+	}
+	o.mu.Unlock()
+
+	for _, entry := range revoked {
+		entry.decisionCh <- approvalOutcome{
+			scopeRevoked: true,
+			revokeReason: "节点已移出当前会话作用域，待审批命令已自动作废",
+		}
+	}
+	return len(revoked)
+}
+
+func (o *Orchestrator) isNodeInSessionScope(ctx context.Context, sessionID, nodeID string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bindings, err := o.store.Sessions().ListNodes(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	for _, b := range bindings {
+		if b != nil && b.NodeID == nodeID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // SubmitApproval delivers a human decision (approve, modify, or reject) for a
 // pending L2/L3 command. Modified commands are re-evaluated by Guard; L3 commands
-// always require ConfirmHighRisk=true.
+// always require ConfirmHighRisk=true. Live session node scope is re-verified
+// before accepting any decision so removed nodes can never receive commands.
 func (o *Orchestrator) SubmitApproval(ctx context.Context, decision ApprovalDecision) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -1087,6 +1271,31 @@ func (o *Orchestrator) SubmitApproval(ctx context.Context, decision ApprovalDeci
 	}
 	info := entry.info
 	o.mu.Unlock()
+
+	// Live scope verification (BUG-04): ensure the target node is still bound to the session.
+	checkCtx := ctx
+	if checkCtx == nil {
+		checkCtx = o.baseCtx
+	}
+	inScope, scopeErr := o.isNodeInSessionScope(checkCtx, info.SessionID, info.NodeID)
+	if scopeErr != nil {
+		return fmt.Errorf("submit approval %q verify scope: %w", decision.TaskID, scopeErr)
+	}
+	if !inScope {
+		o.mu.Lock()
+		cur, stillExists := o.pending[decision.TaskID]
+		if stillExists && cur == entry {
+			delete(o.pending, decision.TaskID)
+			o.mu.Unlock()
+			entry.decisionCh <- approvalOutcome{
+				scopeRevoked: true,
+				revokeReason: "节点已移出当前会话作用域，待审批命令已自动作废",
+			}
+		} else {
+			o.mu.Unlock()
+		}
+		return fmt.Errorf("submit approval %q node %q: %w", decision.TaskID, info.NodeID, ErrNodeRemovedFromScope)
+	}
 
 	var reeval *guard.Result
 	switch decision.Action {
@@ -1154,7 +1363,7 @@ func (o *Orchestrator) SubmitBatchApproval(
 			RejectReason: rejectReason,
 		}
 		if submitErr := o.SubmitApproval(ctx, dec); submitErr != nil {
-			if errors.Is(submitErr, ErrApprovalNotFound) {
+			if errors.Is(submitErr, ErrApprovalNotFound) || errors.Is(submitErr, ErrNodeRemovedFromScope) {
 				continue
 			}
 			return applied, skippedL3, submitErr
@@ -1384,6 +1593,17 @@ func (o *Orchestrator) runLoop(
 		visibleContent := extractVisibleText(resp.Blocks)
 		reasoningContent := ExtractReasoningText(resp.Blocks)
 		toolCalls := extractToolCalls(resp.Blocks)
+		if len(toolCalls) > o.maxToolCallsPerTurn {
+			o.clearSessionStepState(sessionID)
+			msg := fmt.Sprintf("模型单轮返回了 %d 个工具调用，超过系统上限（%d），已拦截本次响应，请重试或缩小排查范围。", len(toolCalls), o.maxToolCallsPerTurn)
+			o.emit(sink, Event{
+				Type:      EventRunError,
+				SessionID: sessionID,
+				Timestamp: o.now(),
+				Error:     msg,
+			})
+			return nil, fmt.Errorf("step %d: %d tool calls exceeds limit %d: %w", stepsUsed+1, len(toolCalls), o.maxToolCallsPerTurn, ErrTooManyToolCalls)
+		}
 		toolCallsJSON := "[]"
 		if len(toolCalls) > 0 {
 			rawTC, marshalErr := json.Marshal(toolCalls)
@@ -1435,6 +1655,7 @@ func (o *Orchestrator) runLoop(
 
 		// If the LLM produced no tool calls, the troubleshooting turn is complete.
 		if len(toolCalls) == 0 {
+			o.clearSessionStepState(sessionID)
 			o.emit(sink, Event{
 				Type:      EventRunCompleted,
 				SessionID: sessionID,
@@ -1482,14 +1703,22 @@ func (o *Orchestrator) runLoop(
 		baseReq.Messages = nil
 		msgs = nil
 
-		// Execute all tool calls in this round concurrently and collect results
-		// in their original order.
+		// Execute all tool calls in this round with bounded concurrency and collect
+		// results in their original order (BUG-05).
 		results := make([]toolExecOutcome, len(toolCalls))
+		sem := make(chan struct{}, o.maxConcurrentToolCalls)
 		var wg sync.WaitGroup
 		for i, tc := range toolCalls {
 			wg.Add(1)
 			go func(idx int, call ToolCall) {
 				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-runCtx.Done():
+					results[idx] = toolExecOutcome{text: "命令执行已被中止。", isError: true}
+					return
+				}
+				defer func() { <-sem }()
 				text, isErr := o.executeSingleToolCall(runCtx, run, sessionID, assistantMsg.ID, call, scopedNodes, sink)
 				results[idx] = toolExecOutcome{text: text, isError: isErr}
 			}(i, tc)
@@ -1498,6 +1727,7 @@ func (o *Orchestrator) runLoop(
 		run.stopAllWarmers()
 
 		if runCtx.Err() != nil {
+			o.clearSessionStepState(sessionID)
 			o.emit(sink, Event{
 				Type:      EventRunAborted,
 				SessionID: sessionID,
@@ -1525,6 +1755,10 @@ func (o *Orchestrator) runLoop(
 				return nil, fmt.Errorf("marshal tool result blocks for %q: %w", tc.ID, marshalErr)
 			}
 
+			toolCreatedAt := o.now()
+			if toolCreatedAt.Before(assistantMsg.CreatedAt) {
+				toolCreatedAt = assistantMsg.CreatedAt
+			}
 			toolMsg := &store.Message{
 				ID:            newID("msg"),
 				SessionID:     sessionID,
@@ -1532,7 +1766,7 @@ func (o *Orchestrator) runLoop(
 				Content:       results[i].text,
 				ToolCallsJSON: marshalToolMessageMeta(tc.ID, tc.Function.Name),
 				BlocksJSON:    toolBlocksJSON,
-				CreatedAt:     o.now(),
+				CreatedAt:     toolCreatedAt,
 			}
 			if err := o.store.Messages().Create(runCtx, toolMsg); err != nil {
 				return nil, fmt.Errorf("persist tool message for %q: %w", tc.ID, err)
@@ -1542,6 +1776,7 @@ func (o *Orchestrator) runLoop(
 		stepsUsed++
 	}
 
+	o.markSessionPausedStepLimit(sessionID, stepsUsed)
 	o.emit(sink, Event{
 		Type:      EventStepLimitReached,
 		SessionID: sessionID,
@@ -1619,24 +1854,74 @@ func (o *Orchestrator) executeSingleToolCall(
 		}
 	} else {
 		timeoutSec := protocol.ExecReqPayload{TimeoutSec: args.TimeoutSec}.EffectiveTimeoutSec()
+		var scopeGen int64
+		if curSess, sessErr := o.store.Sessions().GetByID(runCtx, sessionID); sessErr == nil && curSess != nil {
+			scopeGen = curSess.ScopeGeneration
+		}
 		pendingInfo := PendingApproval{
-			TaskID:     taskID,
-			SessionID:  sessionID,
-			MessageID:  assistantMsgID,
-			ToolCallID: tc.ID,
-			NodeID:     args.NodeID,
-			Command:    originalCmd,
-			Reason:     args.Reason,
-			TimeoutSec: timeoutSec,
-			RiskLevel:  guardRes.Level,
-			RuleID:     guardRes.RuleID,
-			RiskReason: guardRes.Reason,
-			CreatedAt:  createdAt,
+			TaskID:          taskID,
+			SessionID:       sessionID,
+			MessageID:       assistantMsgID,
+			ToolCallID:      tc.ID,
+			NodeID:          args.NodeID,
+			Command:         originalCmd,
+			Reason:          args.Reason,
+			TimeoutSec:      timeoutSec,
+			RiskLevel:       guardRes.Level,
+			RuleID:          guardRes.RuleID,
+			RiskReason:      guardRes.Reason,
+			ScopeGeneration: scopeGen,
+			CreatedAt:       createdAt,
 		}
 
 		outcome, waitErr := o.waitForApproval(runCtx, run, pendingInfo, sink)
 		if waitErr != nil {
 			return "命令审批已取消（会话中止）。", true
+		}
+
+		if outcome.scopeRevoked {
+			revokeReason := outcome.revokeReason
+			if revokeReason == "" {
+				revokeReason = "节点已移出当前会话作用域，待审批命令已自动作废"
+			}
+			o.emit(sink, Event{
+				Type:      EventApprovalResolved,
+				SessionID: sessionID,
+				MessageID: assistantMsgID,
+				TaskID:    taskID,
+				NodeID:    args.NodeID,
+				Timestamp: o.now(),
+				Action:    ApprovalActionReject,
+				Content:   revokeReason,
+				RiskLevel: finalRisk,
+			})
+			execRec := &store.CommandExecution{
+				ID:              taskID,
+				SessionID:       sessionID,
+				MessageID:       &assistantMsgID,
+				NodeID:          args.NodeID,
+				OriginalCommand: originalCmd,
+				FinalCommand:    originalCmd,
+				RiskLevel:       store.RiskLevel(guardRes.Level),
+				TriggerType:     store.TriggerRejected,
+				RejectReason:    revokeReason,
+				Status:          "rejected",
+				CreatedAt:       createdAt,
+			}
+			_ = o.store.CommandExecutions().Create(runCtx, execRec)
+			o.emit(sink, Event{
+				Type:      EventCommandDone,
+				SessionID: sessionID,
+				MessageID: assistantMsgID,
+				TaskID:    taskID,
+				NodeID:    args.NodeID,
+				Timestamp: o.now(),
+				Command:   originalCmd,
+				RiskLevel: guardRes.Level,
+				Trigger:   store.TriggerRejected,
+				Status:    "rejected",
+			})
+			return fmt.Sprintf("错误: 节点 %q 已从当前会话作用域移出，待审批命令已作废且未执行。", args.NodeID), true
 		}
 
 		o.emit(sink, Event{
@@ -1695,6 +1980,43 @@ func (o *Orchestrator) executeSingleToolCall(
 		case ApprovalActionApprove:
 			trigger = store.TriggerApproved
 		}
+	}
+
+	// Live scope recheck right before DispatchCommand (BUG-04): guarantees a node
+	// removed concurrently during approval or tool queuing NEVER receives a command.
+	stillInScope, scopeErr := o.isNodeInSessionScope(runCtx, sessionID, args.NodeID)
+	if scopeErr != nil || !stillInScope {
+		revokeReason := "节点已移出当前会话作用域，拒绝下发命令"
+		if trigger == store.TriggerApproved || trigger == store.TriggerModified {
+			execRec := &store.CommandExecution{
+				ID:              taskID,
+				SessionID:       sessionID,
+				MessageID:       &assistantMsgID,
+				NodeID:          args.NodeID,
+				OriginalCommand: originalCmd,
+				FinalCommand:    finalCmd,
+				RiskLevel:       store.RiskLevel(finalRisk),
+				TriggerType:     store.TriggerRejected,
+				RejectReason:    revokeReason,
+				Status:          "rejected",
+				CreatedAt:       createdAt,
+			}
+			_ = o.store.CommandExecutions().Create(runCtx, execRec)
+			o.emit(sink, Event{
+				Type:      EventCommandDone,
+				SessionID: sessionID,
+				MessageID: assistantMsgID,
+				TaskID:    taskID,
+				NodeID:    args.NodeID,
+				Timestamp: o.now(),
+				Command:   finalCmd,
+				RiskLevel: finalRisk,
+				Trigger:   store.TriggerRejected,
+				Status:    "rejected",
+				Error:     revokeReason,
+			})
+		}
+		return fmt.Sprintf("错误: 节点 %q 已从当前会话作用域移出，拒绝下发命令。", args.NodeID), true
 	}
 
 	req := protocol.ExecReqPayload{
@@ -1946,21 +2268,28 @@ func (o *Orchestrator) waitForApproval(
 }
 
 func (o *Orchestrator) checkAutoModeActive(ctx context.Context, sessionID string, sink func(Event)) bool {
+	autoMu := o.getAutoModeLock(sessionID)
+	autoMu.Lock()
 	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
 	if err != nil || sess.AutoModeUntil == nil {
+		autoMu.Unlock()
 		return false
 	}
 
 	now := o.now()
 	if now.Before(*sess.AutoModeUntil) {
+		autoMu.Unlock()
 		return true
 	}
 
-	// Expired: clear AutoModeUntil in SQLite and notify listeners.
-	sess.AutoModeUntil = nil
-	sess.UpdatedAt = now
-	if updateErr := o.store.Sessions().Update(ctx, sess); updateErr == nil {
+	// Expired: atomically clear AutoModeUntil in SQLite only if still expired.
+	cleared, clearErr := o.store.Sessions().ClearAutoModeIfExpired(ctx, sessionID, now)
+	if clearErr == nil && cleared {
 		o.cancelAutoModeTimer(sessionID)
+	}
+	autoMu.Unlock()
+
+	if clearErr == nil && cleared {
 		o.emit(sink, Event{
 			Type:      EventAutoModeExpired,
 			SessionID: sessionID,
@@ -2005,20 +2334,26 @@ func (o *Orchestrator) cancelAutoModeTimer(sessionID string) {
 }
 
 func (o *Orchestrator) onAutoModeTimerFired(sessionID string, gen uint64, until time.Time) {
+	autoMu := o.getAutoModeLock(sessionID)
+	autoMu.Lock()
+
 	o.mu.Lock()
 	if o.closed {
 		o.mu.Unlock()
+		autoMu.Unlock()
 		return
 	}
 	entry, ok := o.autoTimers[sessionID]
 	if !ok || entry.gen != gen {
 		o.mu.Unlock()
+		autoMu.Unlock()
 		return
 	}
 	// Guard against premature wall-clock triggers when tests use a deterministic clock.
 	now := o.now()
 	if now.Before(until) {
 		o.mu.Unlock()
+		autoMu.Unlock()
 		return
 	}
 	delete(o.autoTimers, sessionID)
@@ -2027,17 +2362,9 @@ func (o *Orchestrator) onAutoModeTimerFired(sessionID string, gen uint64, until 
 	ctx, cancel := context.WithTimeout(o.baseCtx, 5*time.Second)
 	defer cancel()
 
-	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
-	if err != nil || sess.AutoModeUntil == nil {
-		return
-	}
-	if now.Before(*sess.AutoModeUntil) {
-		return
-	}
-
-	sess.AutoModeUntil = nil
-	sess.UpdatedAt = now
-	if err := o.store.Sessions().Update(ctx, sess); err != nil {
+	cleared, err := o.store.Sessions().ClearAutoModeIfExpired(ctx, sessionID, now)
+	autoMu.Unlock()
+	if err != nil || !cleared {
 		return
 	}
 
@@ -2285,18 +2612,30 @@ func (o *Orchestrator) resolveLLMClient(
 }
 
 func (o *Orchestrator) resolveMaxSteps(override int, sess *store.Session, ctx context.Context) int {
-	if override > 0 {
-		return override
-	}
-	if sess.LLMProviderID != nil && *sess.LLMProviderID != "" {
+	providerLimit := 0
+	if sess != nil && sess.LLMProviderID != nil && *sess.LLMProviderID != "" {
 		if p, err := o.store.LLMProviders().GetByID(ctx, *sess.LLMProviderID); err == nil && p.MaxToolSteps > 0 {
-			return p.MaxToolSteps
+			providerLimit = p.MaxToolSteps
 		}
 	}
-	if p, err := o.store.LLMProviders().GetDefault(ctx); err == nil && p.MaxToolSteps > 0 {
-		return p.MaxToolSteps
+	if providerLimit <= 0 {
+		if p, err := o.store.LLMProviders().GetDefault(ctx); err == nil && p.MaxToolSteps > 0 {
+			providerLimit = p.MaxToolSteps
+		}
 	}
-	return o.defaultMaxSteps
+	if providerLimit <= 0 {
+		providerLimit = o.defaultMaxSteps
+	}
+	if providerLimit <= 0 {
+		providerLimit = DefaultMaxToolSteps
+	}
+	if providerLimit > MaxAllowedToolSteps {
+		providerLimit = MaxAllowedToolSteps
+	}
+	if override > 0 && override < providerLimit {
+		return override
+	}
+	return providerLimit
 }
 
 // preparePromptState runs strictly BEFORE LLM inference (outside retryable buildPromptMessages)

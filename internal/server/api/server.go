@@ -34,6 +34,7 @@ type CodexOAuthService interface {
 	ConsumePendingOAuth(id string) (*oauth.PendingOAuthCredentials, error)
 	ManualRefresh(ctx context.Context, providerID string) (*oauth.ExchangeResult, error)
 	RevokeProvider(ctx context.Context, providerID string) error
+	ApplyOAuthCredentials(ctx context.Context, providerID, tokensEncrypted, accountID string, expiresAt *time.Time) error
 	CleanupProvider(providerID string)
 }
 
