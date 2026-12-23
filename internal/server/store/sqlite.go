@@ -21,8 +21,10 @@ type SQLiteStore struct {
 	commandExecutions *sqliteCommandExecutionRepo
 	llmProviders      *sqliteLLMProviderRepo
 	settings          *sqliteSettingRepo
-	agentUpgrades     *sqliteAgentUpgradeRepo
-	revokedTokens     *sqliteRevokedTokenRepo
+	agentUpgrades      *sqliteAgentUpgradeRepo
+	revokedTokens      *sqliteRevokedTokenRepo
+	serviceTokens      *sqliteServiceTokenRepo
+	externalExecutions *sqliteExternalExecutionRepo
 }
 
 var _ Store = (*SQLiteStore)(nil)
@@ -73,6 +75,8 @@ func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 	s.settings = &sqliteSettingRepo{store: s}
 	s.agentUpgrades = &sqliteAgentUpgradeRepo{store: s}
 	s.revokedTokens = &sqliteRevokedTokenRepo{store: s}
+	s.serviceTokens = &sqliteServiceTokenRepo{store: s}
+	s.externalExecutions = &sqliteExternalExecutionRepo{store: s}
 
 	if err := s.Migrate(ctx); err != nil {
 		_ = db.Close()
@@ -134,6 +138,12 @@ func (s *SQLiteStore) AgentUpgrades() AgentUpgradeRepository { return s.agentUpg
 
 // RevokedTokens returns the RevokedTokenRepository.
 func (s *SQLiteStore) RevokedTokens() RevokedTokenRepository { return s.revokedTokens }
+
+// ServiceTokens returns the ServiceTokenRepository.
+func (s *SQLiteStore) ServiceTokens() ServiceTokenRepository { return s.serviceTokens }
+
+// ExternalExecutions returns the ExternalExecutionRepository.
+func (s *SQLiteStore) ExternalExecutions() ExternalExecutionRepository { return s.externalExecutions }
 
 // WithTx executes fn inside an explicit database transaction, rolling back on
 // any error or panic before Commit succeeds.

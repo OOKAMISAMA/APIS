@@ -778,12 +778,19 @@ const (
 )
 
 func (a *authManager) extractTokenWithSource(r *http.Request) (string, authSource, bool) {
-	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); authHdr != "" {
-		if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
-			return strings.TrimSpace(authHdr[7:]), authSourceBearer, true
-		}
-		// Explicit non-Bearer Authorization header should not silently fall back to cookie.
+	vals := r.Header.Values("Authorization")
+	if len(vals) > 1 {
+		// Reject duplicate Authorization headers without falling back to cookie.
 		return "", authSourceNone, true
+	}
+	if len(vals) == 1 {
+		if authHdr := strings.TrimSpace(vals[0]); authHdr != "" {
+			if len(authHdr) > 6 && strings.EqualFold(authHdr[:6], "bearer") && (authHdr[6] == ' ' || authHdr[6] == '\t') {
+				return strings.TrimSpace(authHdr[7:]), authSourceBearer, true
+			}
+			// Explicit non-Bearer Authorization header should not silently fall back to cookie.
+			return "", authSourceNone, true
+		}
 	}
 	if c, err := r.Cookie(authCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
 		return strings.TrimSpace(c.Value), authSourceCookie, true
@@ -1348,20 +1355,79 @@ func isPublicAPIPath(path string) bool {
 }
 
 func (a *authManager) middleware(next http.Handler) http.Handler {
+	return a.middlewareWithServiceToken(nil, next)
+}
+
+func (a *authManager) middlewareWithServiceToken(stAuth *serviceTokenAuth, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Reject CORS-safelisted simple MIME types (text/plain, form-urlencoded)
-		// on all JSON API mutating routes globally (R-06 defense-in-depth).
-		if strings.HasPrefix(r.URL.Path, "/api/v1/") &&
-			!strings.HasPrefix(r.URL.Path, "/api/v1/agent/") &&
+		// 1. Path normalization anti-confusion gate for all /api/v1/* requests.
+		if isAPIV1Target(r.URL) && hasMalformedAPIPath(r.URL) {
+			writeAPIErrorCode(w, http.StatusBadRequest, errCodeInvalidRequestPath, "invalid request path")
+			return
+		}
+		canonPath := canonicalAPIPath(r.URL)
+
+		// 2. Reject CORS-safelisted simple MIME types (text/plain, form-urlencoded)
+		// on all JSON API mutating routes globally (R-06 defense-in-depth, covering
+		// both Web Admin and External Agent routes).
+		if strings.HasPrefix(canonPath, "/api/v1/") &&
+			!strings.HasPrefix(canonPath, "/api/v1/agent/") &&
 			!isSafeHTTPMethod(r.Method) &&
 			isDisallowedSimpleMIMEForJSON(r) {
+			if isExternalAgentAPIPath(canonPath) {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Pragma", "no-cache")
+			}
 			a.writeMutationCSRFError(w, r, errInvalidContentType)
 			return
 		}
-		if isPublicAPIPath(r.URL.Path) {
+
+		// 3. Reject multiple Authorization headers across API routes to prevent header smuggling.
+		if strings.HasPrefix(canonPath, "/api/v1/") &&
+			!strings.HasPrefix(canonPath, "/api/v1/agent/") &&
+			len(r.Header.Values("Authorization")) > 1 {
+			if isExternalAgentAPIPath(canonPath) {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Pragma", "no-cache")
+				if stAuth != nil {
+					stAuth.limiter.recordFailure(a.clientIP(r), a.nowFn().UTC())
+				}
+			}
+			writeAPIErrorCode(w, http.StatusBadRequest, errCodeMultipleAuthorizationHeaders, "multiple Authorization headers are not allowed")
+			return
+		}
+
+		// 4. External Agent Domain physical dispatch (/api/v1/mcp and /api/v1/external/*).
+		if isExternalAgentAPIPath(canonPath) {
+			if stAuth == nil {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Pragma", "no-cache")
+				writeAPIErrorCode(w, http.StatusUnauthorized, errCodeServiceTokenRequired, "service token authentication is required")
+				return
+			}
+			stAuth.middleware(next).ServeHTTP(w, r)
+			return
+		}
+
+		// 5. Public and Agent-protocol routes.
+		if isPublicAPIPath(canonPath) {
 			next.ServeHTTP(w, r)
 			return
 		}
+
+		// 6. Web Admin Domain hard-reject: Agent Service Tokens are strictly forbidden.
+		if isServiceTokenBearer(r) {
+			slog.Warn("blocked service token on admin route",
+				"audit_event", "service_token_forbidden_on_admin_route",
+				"method", r.Method,
+				"path", canonPath,
+				"client_ip", a.clientIP(r),
+			)
+			writeAPIErrorCode(w, http.StatusForbidden, errCodeServiceTokenForbiddenOnAdminRoute, "service token is forbidden on admin routes")
+			return
+		}
+
+		// 7. Web Admin JWT / Cookie authentication and Cookie CSRF protection.
 		claims, source, ok := a.authenticateRequestWithSource(r)
 		if !ok {
 			writeAPIError(w, http.StatusUnauthorized, "unauthorized")

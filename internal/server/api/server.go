@@ -67,9 +67,12 @@ type ServerConfig struct {
 	TrustProxyHeaders     bool
 	TrustedProxyCIDRs     []string
 	TrustedClientIPHeader string
-	LoginRateLimitMax            int
-	LoginRateLimitWindow         time.Duration
-	MaxPasswordVerifyConcurrency int
+	LoginRateLimitMax              int
+	LoginRateLimitWindow           time.Duration
+	MaxPasswordVerifyConcurrency   int
+	ServiceTokenRateLimitMax       int
+	ServiceTokenRateLimitWindow    time.Duration
+	ServiceTokenRateLimitLockout   time.Duration
 
 	// SSE settings.
 	SSEPingInterval       time.Duration
@@ -121,9 +124,10 @@ type Server struct {
 	clientFactory *providers.ClientFactory
 	modelFetcher  *providers.ModelFetcher
 	oauthMgr      CodexOAuthService
-	ownedPool     *netguard.TransportPool
-	auth          *authManager
-	sse           *SSEBroker
+	ownedPool        *netguard.TransportPool
+	auth             *authManager
+	serviceTokenAuth *serviceTokenAuth
+	sse              *SSEBroker
 	ownsSSE       bool
 	attachments   attachments.AttachmentStore
 	ownedAttDir   string
@@ -199,6 +203,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("new api server init auth: %w", err)
 	}
+	stAuth := newServiceTokenAuth(cfg.Store, authMgr, cfg, nowFn)
 
 	broker := cfg.SSEBroker
 	ownsSSE := false
@@ -219,6 +224,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	cleanupOnErr := func() {
 		baseCancel()
+		stAuth.close()
 		if ownsSSE {
 			broker.Close()
 		}
@@ -363,9 +369,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		clientFactory:  clientFactory,
 		modelFetcher:   modelFetcher,
 		oauthMgr:       oauthMgr,
-		ownedPool:      ownedPool,
-		auth:           authMgr,
-		sse:            broker,
+		ownedPool:        ownedPool,
+		auth:             authMgr,
+		serviceTokenAuth: stAuth,
+		sse:              broker,
 		ownsSSE:        ownsSSE,
 		attachments:    attStore,
 		ownedAttDir:    ownedAttDir,
@@ -452,7 +459,11 @@ func (s *Server) runAuthMaintenance(interval time.Duration) {
 		case <-s.baseCtx.Done():
 			return
 		case <-ticker.C:
-			s.auth.limiter.sweep(s.now())
+			now := s.now()
+			s.auth.limiter.sweep(now)
+			if s.serviceTokenAuth != nil {
+				s.serviceTokenAuth.sweep(now)
+			}
 			cleanupCtx, cancel := context.WithTimeout(s.baseCtx, 5*time.Second)
 			s.auth.cleanupExpiredRevocations(cleanupCtx)
 			cancel()
@@ -575,6 +586,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/settings/cache-warming", s.handlePutSettings)
 	mux.HandleFunc("PUT /api/v1/settings/global-context", s.handlePutGlobalContext)
 	mux.HandleFunc("PUT /api/v1/settings/security", s.handlePutSecurityPolicy)
+	mux.HandleFunc("GET /api/v1/settings/service-tokens", s.handleListServiceTokens)
+	mux.HandleFunc("POST /api/v1/settings/service-tokens", s.handleCreateServiceToken)
+	mux.HandleFunc("POST /api/v1/settings/service-tokens/{id}/revoke", s.handleRevokeServiceToken)
 	mux.HandleFunc("GET /api/v1/settings/llm-providers/presets", s.handleGetLLMProviderPresets)
 	mux.HandleFunc("POST /api/v1/settings/llm-providers/models", s.handleFetchLLMProviderModels)
 	mux.HandleFunc("POST /api/v1/settings/llm-providers/codex/oauth/start", s.handleCodexOAuthStart)
@@ -593,9 +607,17 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 }
 
-// AuthMiddleware wraps h with the APIS admin JWT/Cookie authentication guard.
+// AuthMiddleware wraps h with APIS route-domain isolation:
+//   - Web Admin routes enforce human administrator JWT/Cookie auth and hard-reject Service Tokens (403).
+//   - External Agent routes (/api/v1/mcp and /api/v1/external/*) enforce Agent Service Token auth only.
 func (s *Server) AuthMiddleware(h http.Handler) http.Handler {
-	return s.auth.middleware(h)
+	return s.auth.middlewareWithServiceToken(s.serviceTokenAuth, h)
+}
+
+// ServiceTokenAuthMiddleware wraps h with the standalone External Agent Domain
+// Service Token authentication guard (for mounting /api/v1/mcp and /api/v1/external/*).
+func (s *Server) ServiceTokenAuthMiddleware(h http.Handler) http.Handler {
+	return s.serviceTokenAuth.middleware(h)
 }
 
 // Handler builds and returns the complete http.Handler with routes and auth middleware.
@@ -617,6 +639,9 @@ func (s *Server) Close() error {
 	s.runsMu.Unlock()
 
 	s.baseCancel()
+	if s.serviceTokenAuth != nil {
+		s.serviceTokenAuth.close()
+	}
 	if s.ownsUpgrades && s.upgrades != nil {
 		_ = s.upgrades.Close()
 	}

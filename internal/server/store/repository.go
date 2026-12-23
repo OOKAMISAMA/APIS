@@ -16,6 +16,8 @@ type Store interface {
 	Settings() SettingRepository
 	AgentUpgrades() AgentUpgradeRepository
 	RevokedTokens() RevokedTokenRepository
+	ServiceTokens() ServiceTokenRepository
+	ExternalExecutions() ExternalExecutionRepository
 	Close() error
 }
 
@@ -140,4 +142,35 @@ type RevokedTokenRepository interface {
 	Revoke(ctx context.Context, jti string, expiresAt, revokedAt time.Time) error
 	ListActive(ctx context.Context, now time.Time) (map[string]time.Time, error)
 	DeleteExpired(ctx context.Context, now time.Time) (int64, error)
+}
+
+// ServiceTokenRepository manages zero-trust external Agent Service Tokens.
+type ServiceTokenRepository interface {
+	Create(ctx context.Context, token *ServiceToken) error
+	GetByID(ctx context.Context, id string) (*ServiceToken, error)
+	GetByHash(ctx context.Context, tokenHash string) (*ServiceToken, error)
+	List(ctx context.Context) ([]*ServiceToken, error)
+	Revoke(ctx context.Context, id string, revokedAt time.Time) (int64, error)
+	TouchLastUsed(ctx context.Context, id string, usedAt time.Time, ip string) error
+	RemoveNodeFromScopes(ctx context.Context, nodeID string) (int64, error)
+}
+
+// ExternalExecutionRepository manages external MCP/REST execution audit records
+// and atomic approval/execution state transitions.
+type ExternalExecutionRepository interface {
+	Create(ctx context.Context, exec *ExternalExecution) error
+	GetByID(ctx context.Context, id string) (*ExternalExecution, error)
+	GetByIdempotencyKey(ctx context.Context, serviceTokenID, idempotencyKey string) (*ExternalExecution, error)
+	List(ctx context.Context, filter ExternalExecutionFilter) ([]*ExternalExecution, int, error)
+	CountPendingApprovals(ctx context.Context, now time.Time) (int, error)
+	TransitionPendingToRunning(
+		ctx context.Context,
+		id, approvedBy string,
+		now time.Time,
+		verifyFn func(exec *ExternalExecution, token *ServiceToken) error,
+	) (*ExternalExecution, error)
+	TransitionPendingToRejected(ctx context.Context, id, reason string, now time.Time) (*ExternalExecution, error)
+	TransitionToCanceled(ctx context.Context, id, reason string, now time.Time) (*ExternalExecution, ExternalExecutionStatus, error)
+	MarkRunningResult(ctx context.Context, id string, result ExternalExecutionResult) (*ExternalExecution, error)
+	ExpirePendingBefore(ctx context.Context, cutoff time.Time) (int64, error)
 }

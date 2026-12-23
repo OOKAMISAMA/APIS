@@ -238,3 +238,20 @@ func VerifyNodeSecret(secret, expectedHashHex string) bool {
 	}
 	return subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) == 1
 }
+
+// HashServiceToken returns the lowercase SHA-256 hex digest of a raw Agent Service Token.
+func HashServiceToken(rawToken string) string {
+	sum := sha256.Sum256([]byte(rawToken))
+	return hex.EncodeToString(sum[:])
+}
+
+// VerifyServiceTokenHash performs a constant-time comparison between a computed
+// SHA-256 hex digest and a stored token_hash hex digest.
+func VerifyServiceTokenHash(actualHashHex, expectedHashHex string) bool {
+	actual := strings.ToLower(strings.TrimSpace(actualHashHex))
+	expected := strings.ToLower(strings.TrimSpace(expectedHashHex))
+	if actual == "" || expected == "" || len(actual) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) == 1
+}

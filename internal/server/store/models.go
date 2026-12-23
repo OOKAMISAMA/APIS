@@ -809,3 +809,291 @@ type AgentUpgradeFilter struct {
 	Limit   int
 	Offset  int
 }
+
+// Resource ID prefixes for Phase 1 external service tokens and executions.
+const (
+	ServiceTokenIDPrefix      = "st_"
+	ExternalExecutionIDPrefix = "ext_"
+)
+
+// Well-known capabilities permitted on Agent Service Tokens.
+// Privileged administrative capabilities (e.g. exec:approve, settings:write) are strictly disallowed.
+const (
+	ServiceTokenCapNodesRead     = "nodes:read"
+	ServiceTokenCapExecPropose   = "exec:propose"
+	ServiceTokenCapAuditRead     = "audit:read"
+	ServiceTokenCapHistorySearch = "history:search"
+)
+
+// IsValidServiceTokenCapability reports whether cap is in the strict allowlist of
+// capabilities permitted for Agent Service Tokens.
+func IsValidServiceTokenCapability(cap string) bool {
+	switch cap {
+	case ServiceTokenCapNodesRead,
+		ServiceTokenCapExecPropose,
+		ServiceTokenCapAuditRead,
+		ServiceTokenCapHistorySearch:
+		return true
+	default:
+		return false
+	}
+}
+
+// L2ApprovalPolicy controls how L2 mutation proposals from an Agent Service Token are approved.
+type L2ApprovalPolicy string
+
+const (
+	L2ApprovalPolicyAPISOOB         L2ApprovalPolicy = "apis_oob"
+	L2ApprovalPolicyClientDelegated L2ApprovalPolicy = "client_delegated"
+)
+
+// IsValid reports whether p is a recognized L2ApprovalPolicy.
+func (p L2ApprovalPolicy) IsValid() bool {
+	return p == L2ApprovalPolicyAPISOOB || p == L2ApprovalPolicyClientDelegated
+}
+
+// ExternalOriginKind identifies the external ingress surface that created an execution.
+type ExternalOriginKind string
+
+const (
+	ExternalOriginMCP  ExternalOriginKind = "external_mcp"
+	ExternalOriginREST ExternalOriginKind = "external_rest"
+)
+
+// IsValid reports whether o is a recognized ExternalOriginKind.
+func (o ExternalOriginKind) IsValid() bool {
+	return o == ExternalOriginMCP || o == ExternalOriginREST
+}
+
+// ExternalToolName identifies the external tool or REST endpoint invoked.
+type ExternalToolName string
+
+const (
+	ExternalToolExecReadonly ExternalToolName = "apis_exec_readonly"
+	ExternalToolExecMutate   ExternalToolName = "apis_exec_mutate"
+	ExternalToolREST         ExternalToolName = "rest"
+)
+
+// IsValid reports whether t is a recognized ExternalToolName.
+func (t ExternalToolName) IsValid() bool {
+	switch t {
+	case ExternalToolExecReadonly, ExternalToolExecMutate, ExternalToolREST:
+		return true
+	default:
+		return false
+	}
+}
+
+// ExternalApprovalMode records the audit approval mode of an external execution.
+type ExternalApprovalMode string
+
+const (
+	ExternalApprovalModeNoneL1          ExternalApprovalMode = "none_l1"
+	ExternalApprovalModeAPISOOB         ExternalApprovalMode = "apis_oob"
+	ExternalApprovalModeClientDelegated ExternalApprovalMode = "client_delegated"
+	ExternalApprovalModeBlocked         ExternalApprovalMode = "blocked"
+)
+
+// IsValid reports whether m is a recognized ExternalApprovalMode.
+func (m ExternalApprovalMode) IsValid() bool {
+	switch m {
+	case ExternalApprovalModeNoneL1,
+		ExternalApprovalModeAPISOOB,
+		ExternalApprovalModeClientDelegated,
+		ExternalApprovalModeBlocked:
+		return true
+	default:
+		return false
+	}
+}
+
+// ExternalExecutionStatus represents the 8-state lifecycle of an external execution.
+type ExternalExecutionStatus string
+
+const (
+	ExternalExecStatusBlocked         ExternalExecutionStatus = "blocked"
+	ExternalExecStatusPendingApproval ExternalExecutionStatus = "pending_approval"
+	ExternalExecStatusRunning         ExternalExecutionStatus = "running"
+	ExternalExecStatusCompleted       ExternalExecutionStatus = "completed"
+	ExternalExecStatusFailed          ExternalExecutionStatus = "failed"
+	ExternalExecStatusRejected        ExternalExecutionStatus = "rejected"
+	ExternalExecStatusExpired         ExternalExecutionStatus = "expired"
+	ExternalExecStatusCanceled        ExternalExecutionStatus = "canceled"
+)
+
+// IsValid reports whether s is one of the 8 supported ExternalExecutionStatus values.
+func (s ExternalExecutionStatus) IsValid() bool {
+	switch s {
+	case ExternalExecStatusBlocked,
+		ExternalExecStatusPendingApproval,
+		ExternalExecStatusRunning,
+		ExternalExecStatusCompleted,
+		ExternalExecStatusFailed,
+		ExternalExecStatusRejected,
+		ExternalExecStatusExpired,
+		ExternalExecStatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminal reports whether s is a terminal external execution state.
+func (s ExternalExecutionStatus) IsTerminal() bool {
+	switch s {
+	case ExternalExecStatusBlocked,
+		ExternalExecStatusCompleted,
+		ExternalExecStatusFailed,
+		ExternalExecStatusRejected,
+		ExternalExecStatusExpired,
+		ExternalExecStatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+// ServiceToken maps to the `service_tokens` table.
+type ServiceToken struct {
+	ID               string
+	Name             string
+	ActorLabel       string
+	TokenHash        string
+	TokenPrefix      string
+	NodeScopeJSON    string
+	MaxRiskLevel     RiskLevel
+	L2ApprovalPolicy L2ApprovalPolicy
+	CapabilitiesJSON string
+	AllowedCIDRs     string
+	ExpiresAt        time.Time
+	RevokedAt        *time.Time
+	LastUsedAt       *time.Time
+	LastUsedIP       string
+	CreatedBy        string
+	CreatedAt        time.Time
+}
+
+// NodeScopeIDs decodes NodeScopeJSON into a slice of node IDs.
+func (t *ServiceToken) NodeScopeIDs() []string {
+	if t == nil {
+		return []string{}
+	}
+	return decodeStringSliceJSON(t.NodeScopeJSON)
+}
+
+// HasNodeInScope reports whether nodeID is present in the token's node_scope_json.
+func (t *ServiceToken) HasNodeInScope(nodeID string) bool {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return false
+	}
+	for _, id := range t.NodeScopeIDs() {
+		if id == nodeID {
+			return true
+		}
+	}
+	return false
+}
+
+// Capabilities decodes CapabilitiesJSON into a slice of capability names.
+func (t *ServiceToken) Capabilities() []string {
+	if t == nil {
+		return []string{}
+	}
+	return decodeStringSliceJSON(t.CapabilitiesJSON)
+}
+
+// HasCapability reports whether cap is granted by the token's capabilities_json.
+func (t *ServiceToken) HasCapability(cap string) bool {
+	for _, c := range t.Capabilities() {
+		if c == cap {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowedCIDRList splits comma-separated AllowedCIDRs into a clean slice.
+func (t *ServiceToken) AllowedCIDRList() []string {
+	if t == nil || strings.TrimSpace(t.AllowedCIDRs) == "" {
+		return []string{}
+	}
+	parts := strings.Split(t.AllowedCIDRs, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func decodeStringSliceJSON(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return []string{}
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil || out == nil {
+		return []string{}
+	}
+	return out
+}
+
+// ExternalExecution maps to the `external_executions` table.
+type ExternalExecution struct {
+	ID                string
+	OriginKind        ExternalOriginKind
+	ServiceTokenID    string
+	ActorLabel        string
+	ToolName          ExternalToolName
+	IdempotencyKey    string
+	NodeID            string
+	Command           string
+	CommandSHA256     string
+	Reason            string
+	RiskLevel         RiskLevel
+	GuardRule         string
+	GuardReason       string
+	ApprovalMode      ExternalApprovalMode
+	Status            ExternalExecutionStatus
+	ApprovalExpiresAt *time.Time
+	ApprovedBy        string
+	ApprovedAt        *time.Time
+	RejectReason      string
+	ExitCode          *int
+	OutputText        string
+	OutputTruncated   bool
+	DurationMS        int64
+	StartedAt         *time.Time
+	FinishedAt        *time.Time
+	CreatedAt         time.Time
+}
+
+// ExternalExecutionFilter specifies filtering and pagination for ExternalExecutionRepository.List.
+type ExternalExecutionFilter struct {
+	ServiceTokenID string
+	NodeID         string
+	Status         ExternalExecutionStatus
+	Statuses       []ExternalExecutionStatus
+	RiskLevel      RiskLevel
+	ApprovalMode   ExternalApprovalMode
+	OriginKind     ExternalOriginKind
+	ToolName       ExternalToolName
+	CommandQuery   string
+	From           *time.Time
+	To             *time.Time
+	Limit          int
+	Offset         int
+}
+
+// ExternalExecutionResult carries terminal execution output persisted by MarkRunningResult.
+type ExternalExecutionResult struct {
+	Status          ExternalExecutionStatus
+	ExitCode        *int
+	OutputText      string
+	OutputTruncated bool
+	DurationMS      int64
+	RejectReason    string
+	FinishedAt      time.Time
+}

@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -387,11 +389,38 @@ func (r *sqliteNodeRepo) UpdateStatusByRelay(ctx context.Context, relayNodeID st
 }
 
 func (r *sqliteNodeRepo) Delete(ctx context.Context, id string) error {
-	res, err := r.store.db.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, id)
-	if err != nil {
-		return mapSQLiteErr("delete node", err)
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("delete node: %w", ErrInvalidInput)
 	}
-	return ensureRowsAffected(res, "delete node")
+	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, id)
+		if err != nil {
+			return mapSQLiteErr("delete node", err)
+		}
+		if err := ensureRowsAffected(res, "delete node"); err != nil {
+			return err
+		}
+
+		if _, err := removeNodeFromServiceTokenScopesTx(ctx, tx, id); err != nil {
+			return fmt.Errorf("prune deleted node from service token scopes: %w", err)
+		}
+
+		nowMS := time.Now().UTC().UnixMilli()
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE external_executions
+			 SET status = 'canceled',
+			     reject_reason = 'node_deleted',
+			     finished_at = ?
+			 WHERE node_id = ? AND status = 'pending_approval'`,
+			nowMS,
+			id,
+		); err != nil {
+			return fmt.Errorf("cancel pending external executions for deleted node: %w", err)
+		}
+		return nil
+	})
 }
 
 // --- SessionRepository ---
@@ -2765,6 +2794,960 @@ func (r *sqliteRevokedTokenRepo) DeleteExpired(ctx context.Context, now time.Tim
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return 0, fmt.Errorf("delete expired revoked jtis rows affected: %w", err)
+	}
+	return affected, nil
+}
+
+// --- ServiceTokenRepository ---
+
+type sqliteServiceTokenRepo struct {
+	store *SQLiteStore
+}
+
+const serviceTokenSelectColumns = `
+	id, name, actor_label, token_hash, token_prefix, node_scope_json,
+	max_risk_level, l2_approval_policy, capabilities_json, allowed_cidrs,
+	expires_at, revoked_at, last_used_at, last_used_ip, created_by, created_at`
+
+func scanServiceToken(scanner rowScanner) (*ServiceToken, error) {
+	var (
+		t           ServiceToken
+		maxRisk     string
+		l2Policy    string
+		expiresAt   int64
+		revokedAt   sql.NullInt64
+		lastUsedAt  sql.NullInt64
+		createdAt   int64
+	)
+	err := scanner.Scan(
+		&t.ID,
+		&t.Name,
+		&t.ActorLabel,
+		&t.TokenHash,
+		&t.TokenPrefix,
+		&t.NodeScopeJSON,
+		&maxRisk,
+		&l2Policy,
+		&t.CapabilitiesJSON,
+		&t.AllowedCIDRs,
+		&expiresAt,
+		&revokedAt,
+		&lastUsedAt,
+		&t.LastUsedIP,
+		&t.CreatedBy,
+		&createdAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	t.MaxRiskLevel = RiskLevel(maxRisk)
+	t.L2ApprovalPolicy = L2ApprovalPolicy(l2Policy)
+	t.ExpiresAt = time.UnixMilli(expiresAt).UTC()
+	t.RevokedAt = nullableTimeFromSQL(revokedAt)
+	t.LastUsedAt = nullableTimeFromSQL(lastUsedAt)
+	t.CreatedAt = time.UnixMilli(createdAt).UTC()
+	return &t, nil
+}
+
+func (r *sqliteServiceTokenRepo) Create(ctx context.Context, token *ServiceToken) error {
+	if token == nil ||
+		strings.TrimSpace(token.ID) == "" ||
+		strings.TrimSpace(token.Name) == "" ||
+		strings.TrimSpace(token.ActorLabel) == "" ||
+		strings.TrimSpace(token.TokenHash) == "" ||
+		strings.TrimSpace(token.TokenPrefix) == "" ||
+		strings.TrimSpace(token.CreatedBy) == "" ||
+		token.ExpiresAt.IsZero() {
+		return fmt.Errorf("create service token: %w", ErrInvalidInput)
+	}
+	maxRisk := token.MaxRiskLevel
+	if maxRisk == "" {
+		maxRisk = RiskLevelL1
+	}
+	if maxRisk != RiskLevelL1 && maxRisk != RiskLevelL2 {
+		return fmt.Errorf("create service token: invalid max_risk_level %q: %w", maxRisk, ErrInvalidInput)
+	}
+	policy := token.L2ApprovalPolicy
+	if policy == "" {
+		policy = L2ApprovalPolicyAPISOOB
+	}
+	if !policy.IsValid() {
+		return fmt.Errorf("create service token: invalid l2_approval_policy %q: %w", policy, ErrInvalidInput)
+	}
+	if maxRisk == RiskLevelL1 && policy != L2ApprovalPolicyAPISOOB {
+		return fmt.Errorf("create service token: L1 token cannot use %q policy: %w", policy, ErrInvalidInput)
+	}
+
+	nodeScopeJSON := defaultIfEmpty(strings.TrimSpace(token.NodeScopeJSON), "[]")
+	capsJSON := defaultIfEmpty(strings.TrimSpace(token.CapabilitiesJSON), "[]")
+	if !json.Valid([]byte(nodeScopeJSON)) || !json.Valid([]byte(capsJSON)) {
+		return fmt.Errorf("create service token: invalid scope or capabilities json: %w", ErrInvalidInput)
+	}
+
+	createdAt := timeOrNowMillis(token.CreatedAt)
+	_, err := r.store.db.ExecContext(
+		ctx,
+		`INSERT INTO service_tokens (
+			id, name, actor_label, token_hash, token_prefix, node_scope_json,
+			max_risk_level, l2_approval_policy, capabilities_json, allowed_cidrs,
+			expires_at, revoked_at, last_used_at, last_used_ip, created_by, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		token.ID,
+		token.Name,
+		token.ActorLabel,
+		strings.ToLower(strings.TrimSpace(token.TokenHash)),
+		token.TokenPrefix,
+		nodeScopeJSON,
+		string(maxRisk),
+		string(policy),
+		capsJSON,
+		strings.TrimSpace(token.AllowedCIDRs),
+		token.ExpiresAt.UTC().UnixMilli(),
+		nullableTimeToSQL(token.RevokedAt),
+		nullableTimeToSQL(token.LastUsedAt),
+		strings.TrimSpace(token.LastUsedIP),
+		token.CreatedBy,
+		createdAt,
+	)
+	if err != nil {
+		return mapSQLiteErr("create service token", err)
+	}
+	return nil
+}
+
+func (r *sqliteServiceTokenRepo) GetByID(ctx context.Context, id string) (*ServiceToken, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("get service token by id: %w", ErrInvalidInput)
+	}
+	row := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT `+serviceTokenSelectColumns+` FROM service_tokens WHERE id = ?`,
+		id,
+	)
+	tok, err := scanServiceToken(row)
+	if err != nil {
+		return nil, mapSQLiteErr("get service token by id", err)
+	}
+	return tok, nil
+}
+
+func (r *sqliteServiceTokenRepo) GetByHash(ctx context.Context, tokenHash string) (*ServiceToken, error) {
+	tokenHash = strings.ToLower(strings.TrimSpace(tokenHash))
+	if tokenHash == "" {
+		return nil, fmt.Errorf("get service token by hash: %w", ErrInvalidInput)
+	}
+	row := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT `+serviceTokenSelectColumns+` FROM service_tokens WHERE token_hash = ?`,
+		tokenHash,
+	)
+	tok, err := scanServiceToken(row)
+	if err != nil {
+		return nil, mapSQLiteErr("get service token by hash", err)
+	}
+	return tok, nil
+}
+
+func (r *sqliteServiceTokenRepo) List(ctx context.Context) ([]*ServiceToken, error) {
+	rows, err := r.store.db.QueryContext(
+		ctx,
+		`SELECT `+serviceTokenSelectColumns+` FROM service_tokens ORDER BY created_at DESC, id ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list service tokens: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]*ServiceToken, 0)
+	for rows.Next() {
+		tok, scanErr := scanServiceToken(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan service token: %w", scanErr)
+		}
+		result = append(result, tok)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate service tokens: %w", err)
+	}
+	return result, nil
+}
+
+func (r *sqliteServiceTokenRepo) Revoke(ctx context.Context, id string, revokedAt time.Time) (int64, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return 0, fmt.Errorf("revoke service token: %w", ErrInvalidInput)
+	}
+
+	var canceledCount int64
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var existingRevoked sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT revoked_at FROM service_tokens WHERE id = ?`, id).Scan(&existingRevoked); err != nil {
+			return mapSQLiteErr("revoke service token", err)
+		}
+
+		revokedMS := timeOrNowMillis(revokedAt)
+		if !existingRevoked.Valid {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE service_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
+				revokedMS,
+				id,
+			); err != nil {
+				return fmt.Errorf("mark service token revoked: %w", err)
+			}
+		}
+
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE external_executions
+			 SET status = 'canceled',
+			     reject_reason = 'token_revoked',
+			     finished_at = ?
+			 WHERE service_token_id = ? AND status = 'pending_approval'`,
+			revokedMS,
+			id,
+		)
+		if err != nil {
+			return fmt.Errorf("cancel pending approvals for revoked token: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("cancel pending approvals rows affected: %w", err)
+		}
+		canceledCount = affected
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return canceledCount, nil
+}
+
+func (r *sqliteServiceTokenRepo) TouchLastUsed(ctx context.Context, id string, usedAt time.Time, ip string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("touch service token last used: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE service_tokens SET last_used_at = ?, last_used_ip = ? WHERE id = ?`,
+		timeOrNowMillis(usedAt),
+		strings.TrimSpace(ip),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("touch service token last used", err)
+	}
+	return ensureRowsAffected(res, "touch service token last used")
+}
+
+func (r *sqliteServiceTokenRepo) RemoveNodeFromScopes(ctx context.Context, nodeID string) (int64, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return 0, fmt.Errorf("remove node from service token scopes: %w", ErrInvalidInput)
+	}
+	var updated int64
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		n, txErr := removeNodeFromServiceTokenScopesTx(ctx, tx, nodeID)
+		if txErr != nil {
+			return txErr
+		}
+		updated = n
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return updated, nil
+}
+
+func removeNodeFromServiceTokenScopesTx(ctx context.Context, tx *sql.Tx, nodeID string) (int64, error) {
+	rows, err := tx.QueryContext(
+		ctx,
+		`SELECT id, node_scope_json FROM service_tokens WHERE revoked_at IS NULL`,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("select active service tokens for scope pruning: %w", err)
+	}
+
+	type pendingUpdate struct {
+		id        string
+		scopeJSON string
+	}
+	var updates []pendingUpdate
+
+	for rows.Next() {
+		var id, rawScope string
+		if scanErr := rows.Scan(&id, &rawScope); scanErr != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("scan service token scope: %w", scanErr)
+		}
+		scopeIDs := decodeStringSliceJSON(rawScope)
+		filtered := make([]string, 0, len(scopeIDs))
+		removed := false
+		for _, candidate := range scopeIDs {
+			if candidate == nodeID {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, candidate)
+		}
+		if !removed {
+			continue
+		}
+		encoded, marshalErr := json.Marshal(filtered)
+		if marshalErr != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("marshal pruned node_scope_json for token %q: %w", id, marshalErr)
+		}
+		updates = append(updates, pendingUpdate{
+			id:        id,
+			scopeJSON: string(encoded),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("iterate active service tokens for scope pruning: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("close active service tokens rows: %w", err)
+	}
+
+	for _, u := range updates {
+		if _, execErr := tx.ExecContext(
+			ctx,
+			`UPDATE service_tokens SET node_scope_json = ? WHERE id = ?`,
+			u.scopeJSON,
+			u.id,
+		); execErr != nil {
+			return 0, fmt.Errorf("update pruned node_scope_json for token %q: %w", u.id, execErr)
+		}
+	}
+	return int64(len(updates)), nil
+}
+
+// --- ExternalExecutionRepository ---
+
+type sqliteExternalExecutionRepo struct {
+	store *SQLiteStore
+}
+
+const externalExecutionSelectColumns = `
+	id, origin_kind, service_token_id, actor_label, tool_name, idempotency_key,
+	node_id, command, command_sha256, reason, risk_level, guard_rule, guard_reason,
+	approval_mode, status, approval_expires_at, approved_by, approved_at, reject_reason,
+	exit_code, output_text, output_truncated, duration_ms, started_at, finished_at, created_at`
+
+func scanExternalExecution(scanner rowScanner) (*ExternalExecution, error) {
+	var (
+		e                 ExternalExecution
+		originKind        string
+		toolName          string
+		riskLevel         string
+		approvalMode      string
+		status            string
+		approvalExpiresAt sql.NullInt64
+		approvedAt        sql.NullInt64
+		exitCode          sql.NullInt64
+		outputTruncated   int
+		startedAt         sql.NullInt64
+		finishedAt        sql.NullInt64
+		createdAt         int64
+	)
+	err := scanner.Scan(
+		&e.ID,
+		&originKind,
+		&e.ServiceTokenID,
+		&e.ActorLabel,
+		&toolName,
+		&e.IdempotencyKey,
+		&e.NodeID,
+		&e.Command,
+		&e.CommandSHA256,
+		&e.Reason,
+		&riskLevel,
+		&e.GuardRule,
+		&e.GuardReason,
+		&approvalMode,
+		&status,
+		&approvalExpiresAt,
+		&e.ApprovedBy,
+		&approvedAt,
+		&e.RejectReason,
+		&exitCode,
+		&e.OutputText,
+		&outputTruncated,
+		&e.DurationMS,
+		&startedAt,
+		&finishedAt,
+		&createdAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	e.OriginKind = ExternalOriginKind(originKind)
+	e.ToolName = ExternalToolName(toolName)
+	e.RiskLevel = RiskLevel(riskLevel)
+	e.ApprovalMode = ExternalApprovalMode(approvalMode)
+	e.Status = ExternalExecutionStatus(status)
+	e.ApprovalExpiresAt = nullableTimeFromSQL(approvalExpiresAt)
+	e.ApprovedAt = nullableTimeFromSQL(approvedAt)
+	e.ExitCode = nullableIntFromSQL(exitCode)
+	e.OutputTruncated = outputTruncated != 0
+	e.StartedAt = nullableTimeFromSQL(startedAt)
+	e.FinishedAt = nullableTimeFromSQL(finishedAt)
+	e.CreatedAt = time.UnixMilli(createdAt).UTC()
+	return &e, nil
+}
+
+func (r *sqliteExternalExecutionRepo) Create(ctx context.Context, exec *ExternalExecution) error {
+	if exec == nil ||
+		strings.TrimSpace(exec.ID) == "" ||
+		strings.TrimSpace(exec.ServiceTokenID) == "" ||
+		strings.TrimSpace(exec.ActorLabel) == "" ||
+		strings.TrimSpace(exec.NodeID) == "" ||
+		exec.Command == "" ||
+		strings.TrimSpace(exec.CommandSHA256) == "" ||
+		!exec.OriginKind.IsValid() ||
+		!exec.ToolName.IsValid() ||
+		(exec.RiskLevel != RiskLevelL1 && exec.RiskLevel != RiskLevelL2 && exec.RiskLevel != RiskLevelL3) ||
+		!exec.ApprovalMode.IsValid() ||
+		!exec.Status.IsValid() {
+		return fmt.Errorf("create external execution: %w", ErrInvalidInput)
+	}
+
+	_, err := r.store.db.ExecContext(
+		ctx,
+		`INSERT INTO external_executions (
+			id, origin_kind, service_token_id, actor_label, tool_name, idempotency_key,
+			node_id, command, command_sha256, reason, risk_level, guard_rule, guard_reason,
+			approval_mode, status, approval_expires_at, approved_by, approved_at, reject_reason,
+			exit_code, output_text, output_truncated, duration_ms, started_at, finished_at, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		exec.ID,
+		string(exec.OriginKind),
+		exec.ServiceTokenID,
+		exec.ActorLabel,
+		string(exec.ToolName),
+		exec.IdempotencyKey,
+		exec.NodeID,
+		exec.Command,
+		exec.CommandSHA256,
+		exec.Reason,
+		string(exec.RiskLevel),
+		exec.GuardRule,
+		exec.GuardReason,
+		string(exec.ApprovalMode),
+		string(exec.Status),
+		nullableTimeToSQL(exec.ApprovalExpiresAt),
+		exec.ApprovedBy,
+		nullableTimeToSQL(exec.ApprovedAt),
+		exec.RejectReason,
+		nullableIntToSQL(exec.ExitCode),
+		exec.OutputText,
+		boolToSQL(exec.OutputTruncated),
+		exec.DurationMS,
+		nullableTimeToSQL(exec.StartedAt),
+		nullableTimeToSQL(exec.FinishedAt),
+		timeOrNowMillis(exec.CreatedAt),
+	)
+	if err != nil {
+		return mapSQLiteErr("create external execution", err)
+	}
+	return nil
+}
+
+func (r *sqliteExternalExecutionRepo) GetByID(ctx context.Context, id string) (*ExternalExecution, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("get external execution by id: %w", ErrInvalidInput)
+	}
+	row := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT `+externalExecutionSelectColumns+` FROM external_executions WHERE id = ?`,
+		id,
+	)
+	exec, err := scanExternalExecution(row)
+	if err != nil {
+		return nil, mapSQLiteErr("get external execution by id", err)
+	}
+	return exec, nil
+}
+
+func (r *sqliteExternalExecutionRepo) GetByIdempotencyKey(ctx context.Context, serviceTokenID, idempotencyKey string) (*ExternalExecution, error) {
+	serviceTokenID = strings.TrimSpace(serviceTokenID)
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	if serviceTokenID == "" || idempotencyKey == "" {
+		return nil, fmt.Errorf("get external execution by idempotency key: %w", ErrInvalidInput)
+	}
+	row := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT `+externalExecutionSelectColumns+`
+		 FROM external_executions
+		 WHERE service_token_id = ? AND idempotency_key = ?`,
+		serviceTokenID,
+		idempotencyKey,
+	)
+	exec, err := scanExternalExecution(row)
+	if err != nil {
+		return nil, mapSQLiteErr("get external execution by idempotency key", err)
+	}
+	return exec, nil
+}
+
+func (r *sqliteExternalExecutionRepo) List(ctx context.Context, filter ExternalExecutionFilter) ([]*ExternalExecution, int, error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	if v := strings.TrimSpace(filter.ServiceTokenID); v != "" {
+		clauses = append(clauses, "service_token_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.NodeID); v != "" {
+		clauses = append(clauses, "node_id = ?")
+		args = append(args, v)
+	}
+	if filter.Status != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, string(filter.Status))
+	}
+	if len(filter.Statuses) > 0 {
+		placeholders := make([]string, len(filter.Statuses))
+		for i, st := range filter.Statuses {
+			placeholders[i] = "?"
+			args = append(args, string(st))
+		}
+		clauses = append(clauses, "status IN ("+strings.Join(placeholders, ",")+")")
+	}
+	if filter.RiskLevel != "" {
+		clauses = append(clauses, "risk_level = ?")
+		args = append(args, string(filter.RiskLevel))
+	}
+	if filter.ApprovalMode != "" {
+		clauses = append(clauses, "approval_mode = ?")
+		args = append(args, string(filter.ApprovalMode))
+	}
+	if filter.OriginKind != "" {
+		clauses = append(clauses, "origin_kind = ?")
+		args = append(args, string(filter.OriginKind))
+	}
+	if filter.ToolName != "" {
+		clauses = append(clauses, "tool_name = ?")
+		args = append(args, string(filter.ToolName))
+	}
+	if q := strings.TrimSpace(filter.CommandQuery); q != "" {
+		clauses = append(clauses, `command LIKE ? ESCAPE '\'`)
+		args = append(args, EscapeLikePattern(q))
+	}
+	if filter.From != nil {
+		clauses = append(clauses, "created_at >= ?")
+		args = append(args, filter.From.UTC().UnixMilli())
+	}
+	if filter.To != nil {
+		clauses = append(clauses, "created_at <= ?")
+		args = append(args, filter.To.UTC().UnixMilli())
+	}
+
+	whereSQL := ""
+	if len(clauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(clauses, " AND ")
+	}
+
+	var total int
+	if err := r.store.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM external_executions`+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count external executions: %w", err)
+	}
+	if total == 0 {
+		return []*ExternalExecution{}, 0, nil
+	}
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	querySQL := `SELECT ` + externalExecutionSelectColumns + ` FROM external_executions` + whereSQL + ` ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any(nil), args...), limit, offset)
+
+	rows, err := r.store.db.QueryContext(ctx, querySQL, queryArgs...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list external executions: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]*ExternalExecution, 0, minInt(limit, total))
+	for rows.Next() {
+		exec, scanErr := scanExternalExecution(rows)
+		if scanErr != nil {
+			return nil, 0, fmt.Errorf("scan external execution: %w", scanErr)
+		}
+		result = append(result, exec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate external executions: %w", err)
+	}
+	return result, total, nil
+}
+
+func (r *sqliteExternalExecutionRepo) CountPendingApprovals(ctx context.Context, now time.Time) (int, error) {
+	nowMS := timeOrNowMillis(now)
+	var count int
+	err := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(1)
+		 FROM external_executions
+		 WHERE status = 'pending_approval'
+		   AND (approval_expires_at IS NULL OR approval_expires_at > ?)`,
+		nowMS,
+	).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count pending external approvals: %w", err)
+	}
+	return count, nil
+}
+
+func (r *sqliteExternalExecutionRepo) TransitionPendingToRunning(
+	ctx context.Context,
+	id, approvedBy string,
+	now time.Time,
+	verifyFn func(exec *ExternalExecution, token *ServiceToken) error,
+) (*ExternalExecution, error) {
+	id = strings.TrimSpace(id)
+	approvedBy = strings.TrimSpace(approvedBy)
+	if id == "" || approvedBy == "" {
+		return nil, fmt.Errorf("transition external execution to running: %w", ErrInvalidInput)
+	}
+
+	nowUTC := now.UTC()
+	if nowUTC.IsZero() {
+		nowUTC = time.Now().UTC()
+	}
+	nowMS := nowUTC.UnixMilli()
+
+	var updated *ExternalExecution
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		row := tx.QueryRowContext(
+			ctx,
+			`SELECT `+externalExecutionSelectColumns+` FROM external_executions WHERE id = ?`,
+			id,
+		)
+		exec, err := scanExternalExecution(row)
+		if err != nil {
+			return mapSQLiteErr("load external execution for approval", err)
+		}
+		if exec.Status != ExternalExecStatusPendingApproval {
+			return fmt.Errorf("approve external execution %q (status=%s): %w", id, exec.Status, ErrApprovalNotPending)
+		}
+		if exec.ApprovalExpiresAt != nil && !exec.ApprovalExpiresAt.After(nowUTC) {
+			return fmt.Errorf("approve external execution %q: %w", id, ErrApprovalExpired)
+		}
+
+		tokRow := tx.QueryRowContext(
+			ctx,
+			`SELECT `+serviceTokenSelectColumns+` FROM service_tokens WHERE id = ?`,
+			exec.ServiceTokenID,
+		)
+		token, err := scanServiceToken(tokRow)
+		if err != nil {
+			return mapSQLiteErr("load service token for approval", err)
+		}
+		if token.RevokedAt != nil {
+			return fmt.Errorf("approve external execution %q (token=%s): %w", id, token.ID, ErrServiceTokenRevoked)
+		}
+		if !token.ExpiresAt.After(nowUTC) {
+			return fmt.Errorf("approve external execution %q (token=%s): %w", id, token.ID, ErrServiceTokenExpired)
+		}
+		if !token.HasNodeInScope(exec.NodeID) {
+			return fmt.Errorf("approve external execution %q (node=%s): %w", id, exec.NodeID, ErrScopeForbidden)
+		}
+
+		if verifyFn != nil {
+			if err := verifyFn(exec, token); err != nil {
+				return err
+			}
+		}
+
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE external_executions
+			 SET status = 'running',
+			     approved_by = ?,
+			     approved_at = ?,
+			     started_at = ?
+			 WHERE id = ?
+			   AND status = 'pending_approval'
+			   AND (approval_expires_at IS NULL OR approval_expires_at > ?)`,
+			approvedBy,
+			nowMS,
+			nowMS,
+			id,
+			nowMS,
+		)
+		if err != nil {
+			return mapSQLiteErr("transition external execution to running", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("transition external execution to running rows affected: %w", err)
+		}
+		if affected == 0 {
+			return fmt.Errorf("approve external execution %q: %w", id, ErrApprovalNotPending)
+		}
+
+		ts := time.UnixMilli(nowMS).UTC()
+		exec.Status = ExternalExecStatusRunning
+		exec.ApprovedBy = approvedBy
+		exec.ApprovedAt = &ts
+		exec.StartedAt = &ts
+		updated = exec
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func (r *sqliteExternalExecutionRepo) TransitionPendingToRejected(ctx context.Context, id, reason string, now time.Time) (*ExternalExecution, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("reject external execution: %w", ErrInvalidInput)
+	}
+	nowUTC := now.UTC()
+	if nowUTC.IsZero() {
+		nowUTC = time.Now().UTC()
+	}
+	nowMS := nowUTC.UnixMilli()
+
+	var updated *ExternalExecution
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE external_executions
+			 SET status = 'rejected',
+			     reject_reason = ?,
+			     finished_at = ?
+			 WHERE id = ?
+			   AND status = 'pending_approval'
+			   AND (approval_expires_at IS NULL OR approval_expires_at > ?)`,
+			strings.TrimSpace(reason),
+			nowMS,
+			id,
+			nowMS,
+		)
+		if err != nil {
+			return mapSQLiteErr("reject external execution", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("reject external execution rows affected: %w", err)
+		}
+		if affected == 0 {
+			var (
+				curStatus string
+				expAt     sql.NullInt64
+			)
+			scanErr := tx.QueryRowContext(
+				ctx,
+				`SELECT status, approval_expires_at FROM external_executions WHERE id = ?`,
+				id,
+			).Scan(&curStatus, &expAt)
+			if scanErr != nil {
+				return mapSQLiteErr("reject external execution", scanErr)
+			}
+			if ExternalExecutionStatus(curStatus) == ExternalExecStatusPendingApproval && expAt.Valid && expAt.Int64 <= nowMS {
+				return fmt.Errorf("reject external execution %q: %w", id, ErrApprovalExpired)
+			}
+			return fmt.Errorf("reject external execution %q (status=%s): %w", id, curStatus, ErrApprovalNotPending)
+		}
+
+		row := tx.QueryRowContext(
+			ctx,
+			`SELECT `+externalExecutionSelectColumns+` FROM external_executions WHERE id = ?`,
+			id,
+		)
+		exec, scanErr := scanExternalExecution(row)
+		if scanErr != nil {
+			return mapSQLiteErr("reload rejected external execution", scanErr)
+		}
+		updated = exec
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func (r *sqliteExternalExecutionRepo) TransitionToCanceled(ctx context.Context, id, reason string, now time.Time) (*ExternalExecution, ExternalExecutionStatus, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, "", fmt.Errorf("cancel external execution: %w", ErrInvalidInput)
+	}
+	nowMS := timeOrNowMillis(now)
+
+	var (
+		updated    *ExternalExecution
+		prevStatus ExternalExecutionStatus
+	)
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		row := tx.QueryRowContext(
+			ctx,
+			`SELECT `+externalExecutionSelectColumns+` FROM external_executions WHERE id = ?`,
+			id,
+		)
+		exec, err := scanExternalExecution(row)
+		if err != nil {
+			return mapSQLiteErr("load external execution for cancel", err)
+		}
+		prevStatus = exec.Status
+		if exec.Status != ExternalExecStatusPendingApproval && exec.Status != ExternalExecStatusRunning {
+			return fmt.Errorf("cancel external execution %q (status=%s): %w", id, exec.Status, ErrConflict)
+		}
+
+		trimmedReason := strings.TrimSpace(reason)
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE external_executions
+			 SET status = 'canceled',
+			     reject_reason = ?,
+			     finished_at = ?
+			 WHERE id = ? AND status IN ('pending_approval', 'running')`,
+			trimmedReason,
+			nowMS,
+			id,
+		)
+		if err != nil {
+			return mapSQLiteErr("cancel external execution", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("cancel external execution rows affected: %w", err)
+		}
+		if affected == 0 {
+			return fmt.Errorf("cancel external execution %q: %w", id, ErrConflict)
+		}
+
+		ts := time.UnixMilli(nowMS).UTC()
+		exec.Status = ExternalExecStatusCanceled
+		exec.RejectReason = trimmedReason
+		exec.FinishedAt = &ts
+		updated = exec
+		return nil
+	})
+	if err != nil {
+		return nil, prevStatus, err
+	}
+	return updated, prevStatus, nil
+}
+
+func (r *sqliteExternalExecutionRepo) MarkRunningResult(ctx context.Context, id string, result ExternalExecutionResult) (*ExternalExecution, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("mark external execution result: %w", ErrInvalidInput)
+	}
+	switch result.Status {
+	case ExternalExecStatusCompleted, ExternalExecStatusFailed, ExternalExecStatusCanceled:
+	default:
+		return nil, fmt.Errorf("mark external execution result: invalid terminal status %q: %w", result.Status, ErrInvalidInput)
+	}
+
+	finishedMS := timeOrNowMillis(result.FinishedAt)
+	trimmedReason := strings.TrimSpace(result.RejectReason)
+
+	var updated *ExternalExecution
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE external_executions
+			 SET status = ?,
+			     exit_code = ?,
+			     output_text = ?,
+			     output_truncated = ?,
+			     duration_ms = ?,
+			     reject_reason = CASE WHEN ? != '' THEN ? ELSE reject_reason END,
+			     finished_at = ?
+			 WHERE id = ? AND status = 'running'`,
+			string(result.Status),
+			nullableIntToSQL(result.ExitCode),
+			result.OutputText,
+			boolToSQL(result.OutputTruncated),
+			result.DurationMS,
+			trimmedReason,
+			trimmedReason,
+			finishedMS,
+			id,
+		)
+		if err != nil {
+			return mapSQLiteErr("mark external execution result", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("mark external execution result rows affected: %w", err)
+		}
+		if affected == 0 {
+			var curStatus string
+			scanErr := tx.QueryRowContext(
+				ctx,
+				`SELECT status FROM external_executions WHERE id = ?`,
+				id,
+			).Scan(&curStatus)
+			if scanErr != nil {
+				if errors.Is(scanErr, sql.ErrNoRows) {
+					return mapSQLiteErr("mark external execution result", scanErr)
+				}
+				return fmt.Errorf("check external execution status: %w", scanErr)
+			}
+			return fmt.Errorf("mark external execution %q result (status=%s): %w", id, curStatus, ErrConflict)
+		}
+
+		row := tx.QueryRowContext(
+			ctx,
+			`SELECT `+externalExecutionSelectColumns+` FROM external_executions WHERE id = ?`,
+			id,
+		)
+		exec, scanErr := scanExternalExecution(row)
+		if scanErr != nil {
+			return mapSQLiteErr("reload external execution result", scanErr)
+		}
+		updated = exec
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func (r *sqliteExternalExecutionRepo) ExpirePendingBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	cutoffMS := timeOrNowMillis(cutoff)
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE external_executions
+		 SET status = 'expired',
+		     reject_reason = CASE WHEN reject_reason = '' THEN 'approval_expired' ELSE reject_reason END,
+		     finished_at = ?
+		 WHERE status = 'pending_approval'
+		   AND approval_expires_at IS NOT NULL
+		   AND approval_expires_at <= ?`,
+		cutoffMS,
+		cutoffMS,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("expire pending external executions: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("expire pending external executions rows affected: %w", err)
 	}
 	return affected, nil
 }

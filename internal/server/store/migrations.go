@@ -471,6 +471,74 @@ var schemaMigrations = []migration{
 			return nil
 		},
 	},
+	{
+		version: 13,
+		name:    "013_service_tokens_and_external_executions",
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS service_tokens (
+				id                 TEXT PRIMARY KEY,
+				name               TEXT NOT NULL,
+				actor_label        TEXT NOT NULL,
+				token_hash         TEXT NOT NULL UNIQUE,
+				token_prefix       TEXT NOT NULL,
+				node_scope_json    TEXT NOT NULL,
+				max_risk_level     TEXT NOT NULL CHECK (max_risk_level IN ('L1', 'L2')),
+				l2_approval_policy TEXT NOT NULL DEFAULT 'apis_oob'
+				                   CHECK (l2_approval_policy IN ('apis_oob', 'client_delegated')),
+				capabilities_json  TEXT NOT NULL,
+				allowed_cidrs      TEXT NOT NULL DEFAULT '',
+				expires_at         INTEGER NOT NULL,
+				revoked_at         INTEGER,
+				last_used_at       INTEGER,
+				last_used_ip       TEXT NOT NULL DEFAULT '',
+				created_by         TEXT NOT NULL,
+				created_at         INTEGER NOT NULL,
+				CHECK (max_risk_level = 'L2' OR l2_approval_policy = 'apis_oob')
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_service_tokens_expires ON service_tokens(expires_at);`,
+			`CREATE INDEX IF NOT EXISTS idx_service_tokens_revoked ON service_tokens(revoked_at);`,
+			`CREATE TABLE IF NOT EXISTS external_executions (
+				id                  TEXT PRIMARY KEY,
+				origin_kind         TEXT NOT NULL CHECK (origin_kind IN ('external_mcp', 'external_rest')),
+				service_token_id    TEXT NOT NULL REFERENCES service_tokens(id),
+				actor_label         TEXT NOT NULL,
+				tool_name           TEXT NOT NULL CHECK (tool_name IN ('apis_exec_readonly', 'apis_exec_mutate', 'rest')),
+				idempotency_key     TEXT NOT NULL DEFAULT '',
+				node_id             TEXT NOT NULL,
+				command             TEXT NOT NULL,
+				command_sha256      TEXT NOT NULL,
+				reason              TEXT NOT NULL DEFAULT '',
+				risk_level          TEXT NOT NULL CHECK (risk_level IN ('L1', 'L2', 'L3')),
+				guard_rule          TEXT NOT NULL DEFAULT '',
+				guard_reason        TEXT NOT NULL DEFAULT '',
+				approval_mode       TEXT NOT NULL CHECK (approval_mode IN ('none_l1', 'apis_oob', 'client_delegated', 'blocked')),
+				status              TEXT NOT NULL CHECK (status IN (
+				                        'blocked', 'pending_approval', 'running',
+				                        'completed', 'failed', 'rejected', 'expired', 'canceled'
+				                    )),
+				approval_expires_at INTEGER,
+				approved_by         TEXT NOT NULL DEFAULT '',
+				approved_at         INTEGER,
+				reject_reason       TEXT NOT NULL DEFAULT '',
+				exit_code           INTEGER,
+				output_text         TEXT NOT NULL DEFAULT '',
+				output_truncated    INTEGER NOT NULL DEFAULT 0 CHECK (output_truncated IN (0, 1)),
+				duration_ms         INTEGER NOT NULL DEFAULT 0,
+				started_at          INTEGER,
+				finished_at         INTEGER,
+				created_at          INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_ext_exec_status_expires
+				ON external_executions(status, approval_expires_at);`,
+			`CREATE INDEX IF NOT EXISTS idx_ext_exec_token_created
+				ON external_executions(service_token_id, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_ext_exec_node_created
+				ON external_executions(node_id, created_at DESC);`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_ext_exec_idempotency
+				ON external_executions(service_token_id, idempotency_key)
+				WHERE idempotency_key != '';`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.
