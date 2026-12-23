@@ -18,6 +18,7 @@ type Store interface {
 	RevokedTokens() RevokedTokenRepository
 	ServiceTokens() ServiceTokenRepository
 	ExternalExecutions() ExternalExecutionRepository
+	Skills() SkillRepository
 	Close() error
 }
 
@@ -174,4 +175,17 @@ type ExternalExecutionRepository interface {
 	TransitionToCanceled(ctx context.Context, id, reason string, now time.Time) (*ExternalExecution, ExternalExecutionStatus, error)
 	MarkRunningResult(ctx context.Context, id string, result ExternalExecutionResult) (*ExternalExecution, error)
 	ExpirePendingBefore(ctx context.Context, cutoff time.Time) (int64, error)
+}
+
+// SkillRepository manages declarative Ops Skills with transactional enablement
+// budget enforcement and built-in delete protection.
+type SkillRepository interface {
+	Create(ctx context.Context, skill *Skill) error
+	GetByID(ctx context.Context, id string) (*Skill, error)
+	GetBySlug(ctx context.Context, slug string) (*Skill, error)
+	List(ctx context.Context, filter SkillFilter) ([]*Skill, error)
+	Update(ctx context.Context, skill *Skill) error
+	SetEnabled(ctx context.Context, id string, enabled bool, updatedAt time.Time) error
+	CountEnabled(ctx context.Context) (int, error)
+	Delete(ctx context.Context, id string) error
 }

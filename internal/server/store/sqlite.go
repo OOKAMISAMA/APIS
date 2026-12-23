@@ -25,6 +25,7 @@ type SQLiteStore struct {
 	revokedTokens      *sqliteRevokedTokenRepo
 	serviceTokens      *sqliteServiceTokenRepo
 	externalExecutions *sqliteExternalExecutionRepo
+	skills             *sqliteSkillRepo
 }
 
 var _ Store = (*SQLiteStore)(nil)
@@ -77,6 +78,7 @@ func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 	s.revokedTokens = &sqliteRevokedTokenRepo{store: s}
 	s.serviceTokens = &sqliteServiceTokenRepo{store: s}
 	s.externalExecutions = &sqliteExternalExecutionRepo{store: s}
+	s.skills = &sqliteSkillRepo{store: s}
 
 	if err := s.Migrate(ctx); err != nil {
 		_ = db.Close()
@@ -144,6 +146,9 @@ func (s *SQLiteStore) ServiceTokens() ServiceTokenRepository { return s.serviceT
 
 // ExternalExecutions returns the ExternalExecutionRepository.
 func (s *SQLiteStore) ExternalExecutions() ExternalExecutionRepository { return s.externalExecutions }
+
+// Skills returns the SkillRepository.
+func (s *SQLiteStore) Skills() SkillRepository { return s.skills }
 
 // WithTx executes fn inside an explicit database transaction, rolling back on
 // any error or panic before Commit succeeds.

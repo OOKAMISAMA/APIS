@@ -3,9 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/OOKAMISAMA/APIS/internal/server/skills"
 )
 
 type migration struct {
@@ -571,6 +574,64 @@ var schemaMigrations = []migration{
 				GROUP BY session_id, node_id;`,
 		},
 	},
+	{
+		version: 15,
+		name:    "015_ops_skills",
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS ops_skills (
+				id             TEXT PRIMARY KEY,
+				slug           TEXT NOT NULL UNIQUE,
+				name           TEXT NOT NULL,
+				description    TEXT NOT NULL,
+				tags_json      TEXT NOT NULL DEFAULT '[]',
+				body_markdown  TEXT NOT NULL,
+				source         TEXT NOT NULL CHECK (source IN ('builtin', 'custom', 'imported')),
+				enabled        INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+				content_sha256 TEXT NOT NULL,
+				created_at     INTEGER NOT NULL,
+				updated_at     INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_ops_skills_enabled_slug ON ops_skills(enabled, slug);`,
+		},
+		afterFn: seedBuiltinSkillsTx,
+	},
+}
+
+func seedBuiltinSkillsTx(ctx context.Context, tx *sql.Tx) error {
+	builtins := skills.Builtins()
+	if len(builtins) == 0 {
+		return nil
+	}
+	nowMS := time.Now().UTC().UnixMilli()
+	placeholders := make([]string, 0, len(builtins))
+	args := make([]any, 0, len(builtins)*10)
+	for _, b := range builtins {
+		tagsRaw, err := json.Marshal(b.Tags)
+		if err != nil {
+			return fmt.Errorf("marshal builtin skill %q tags: %w", b.Slug, err)
+		}
+		placeholders = append(placeholders, "(?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)")
+		args = append(args,
+			b.ID,
+			b.Slug,
+			b.Name,
+			b.Description,
+			string(tagsRaw),
+			b.BodyMarkdown,
+			string(skills.SourceBuiltin),
+			b.ContentSHA256,
+			nowMS,
+			nowMS,
+		)
+	}
+	query := `INSERT OR IGNORE INTO ops_skills (
+		id, slug, name, description, tags_json, body_markdown,
+		source, enabled, content_sha256, created_at, updated_at
+	) VALUES ` + strings.Join(placeholders, ", ")
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("seed builtin skills: %w", err)
+	}
+	return nil
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/skills"
 )
 
 // ProviderType identifies the configured LLM provider preset/mode.
@@ -1107,4 +1108,57 @@ type ExternalExecutionResult struct {
 	DurationMS      int64
 	RejectReason    string
 	FinishedAt      time.Time
+}
+
+// SkillSource aliases skills.Source so store and domain share the exact same type.
+type SkillSource = skills.Source
+
+// SkillIDPrefix is the resource ID prefix for custom/imported Ops Skills.
+const SkillIDPrefix = "skill_"
+
+// Skill maps to the `ops_skills` table (declarative troubleshooting SOP library).
+type Skill struct {
+	ID            string
+	Slug          string
+	Name          string
+	Description   string
+	Tags          []string
+	BodyMarkdown  string
+	Source        SkillSource
+	Enabled       bool
+	ContentSHA256 string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+// ToDomain converts a persisted store.Skill record into a skills.Skill domain value.
+func (s *Skill) ToDomain() skills.Skill {
+	if s == nil {
+		return skills.Skill{Tags: []string{}}
+	}
+	tags := make([]string, len(s.Tags))
+	copy(tags, s.Tags)
+	return skills.Skill{
+		ID:            s.ID,
+		Slug:          s.Slug,
+		Name:          s.Name,
+		Description:   s.Description,
+		Tags:          tags,
+		BodyMarkdown:  s.BodyMarkdown,
+		Source:        s.Source,
+		Enabled:       s.Enabled,
+		ContentSHA256: s.ContentSHA256,
+		CreatedAt:     s.CreatedAt,
+		UpdatedAt:     s.UpdatedAt,
+	}
+}
+
+// SkillFilter specifies optional filtering criteria for SkillRepository.List.
+// Results are always returned in deterministic `slug ASC` order.
+type SkillFilter struct {
+	EnabledOnly bool
+	Enabled     *bool
+	Source      SkillSource
+	Tag         string
+	Query       string
 }
