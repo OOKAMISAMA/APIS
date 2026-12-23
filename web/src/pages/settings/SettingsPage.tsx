@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
+  Cable,
   Cpu,
   FileText,
   Globe,
@@ -20,10 +21,18 @@ import { AgentIngressSection } from "./AgentIngressSection";
 import { GlobalContextSection } from "./GlobalContextSection";
 import { LLMSettingsSection } from "./LLMSettingsSection";
 import { SecurityPolicySection } from "./SecurityPolicySection";
+import { ServiceTokensSection } from "./ServiceTokensSection";
 import { SystemVersionSection } from "./SystemVersionSection";
 import { normalizeRuleMetas } from "./settingsApi";
 
-type SettingsTabKey = "llm" | "security" | "context" | "agent" | "account" | "system";
+type SettingsTabKey =
+  | "llm"
+  | "security"
+  | "context"
+  | "agent"
+  | "tokens"
+  | "account"
+  | "system";
 
 interface SettingsNavItem {
   key: SettingsTabKey;
@@ -58,6 +67,12 @@ const SETTINGS_TABS: SettingsNavItem[] = [
     icon: Globe,
   },
   {
+    key: "tokens",
+    label: "MCP / 服务令牌",
+    description: "外部 Agent 零信任令牌与 MCP 接入",
+    icon: Cable,
+  },
+  {
     key: "account",
     label: "账号与安全",
     description: "管理员密码轮换与会话管理",
@@ -77,6 +92,7 @@ function parseTabParam(raw: string | null): SettingsTabKey {
     raw === "security" ||
     raw === "context" ||
     raw === "agent" ||
+    raw === "tokens" ||
     raw === "account" ||
     raw === "system"
   ) {
@@ -327,6 +343,8 @@ export function SettingsPage() {
                 }
               />
             ))}
+
+          {activeTab === "tokens" && <ServiceTokensSection />}
 
           {activeTab === "account" && <AccountSecuritySection />}
 

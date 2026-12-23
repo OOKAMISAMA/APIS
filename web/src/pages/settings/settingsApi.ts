@@ -4,10 +4,14 @@ import {
   type CodexOAuthExchangeResponse,
   type CodexOAuthRevokeResponse,
   type CodexOAuthStartResponse,
+  type CreateServiceTokenRequest,
+  type CreateServiceTokenResponse,
   type FetchModelsRequest,
   type FetchModelsResponse,
   type LLMConnectionTestResult,
   type ProviderCatalogDTO,
+  type RevokeServiceTokenResponse,
+  type ServiceTokenListResponse,
   type TestLLMConfigPayload,
 } from "@/lib/api";
 import type { RiskLevel } from "@/lib/semantics";
@@ -19,8 +23,11 @@ export type {
   CodexOAuthRevokeResponse,
   CodexOAuthStartResponse,
   CreateLLMProviderRequest,
+  CreateServiceTokenRequest,
+  CreateServiceTokenResponse,
   FetchModelsRequest,
   FetchModelsResponse,
+  L2ApprovalPolicy,
   LLMProviderDTO,
   ModelSource,
   OAuthStatus,
@@ -31,6 +38,12 @@ export type {
   ProviderType,
   ReasoningSummaryLevel,
   RecommendedModelDTO,
+  RevokeServiceTokenResponse,
+  ServiceTokenCapability,
+  ServiceTokenDTO,
+  ServiceTokenListResponse,
+  ServiceTokenMaxRiskLevel,
+  ServiceTokenStatus,
   TestLLMConfigPayload,
   ThinkingLevel,
   UpdateLLMProviderRequest,
@@ -291,4 +304,22 @@ export function isValidHttpUrl(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function listServiceTokens(
+  signal?: AbortSignal
+): Promise<ServiceTokenListResponse> {
+  return api.settings.listServiceTokens(signal);
+}
+
+export function createServiceToken(
+  payload: CreateServiceTokenRequest
+): Promise<CreateServiceTokenResponse> {
+  return api.settings.createServiceToken(payload);
+}
+
+export function revokeServiceToken(
+  id: string
+): Promise<RevokeServiceTokenResponse> {
+  return api.settings.revokeServiceToken(id);
 }

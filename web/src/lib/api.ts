@@ -786,6 +786,147 @@ export type TriggerType =
   | "auto_mode"
   | "rejected";
 
+export type AuditOriginFilter = "all" | "web" | "external";
+
+export type ExternalOriginKind = "external_mcp" | "external_rest";
+
+export type ExternalToolName =
+  | "apis_exec_readonly"
+  | "apis_exec_mutate"
+  | "rest";
+
+export type ExternalApprovalMode =
+  | "none_l1"
+  | "apis_oob"
+  | "client_delegated"
+  | "blocked";
+
+export type ExternalExecutionStatus =
+  | "blocked"
+  | "pending_approval"
+  | "running"
+  | "completed"
+  | "failed"
+  | "rejected"
+  | "expired"
+  | "canceled";
+
+export type ServiceTokenMaxRiskLevel = "L1" | "L2";
+
+export type L2ApprovalPolicy = "apis_oob" | "client_delegated";
+
+export type ServiceTokenCapability =
+  | "nodes:read"
+  | "exec:propose"
+  | "audit:read"
+  | "history:search";
+
+export type ServiceTokenStatus = "active" | "expired" | "revoked";
+
+export interface ServiceTokenDTO {
+  id: string;
+  name: string;
+  actor_label: string;
+  token_prefix: string;
+  node_scope_ids: string[];
+  max_risk_level: ServiceTokenMaxRiskLevel;
+  l2_approval_policy: L2ApprovalPolicy;
+  capabilities: ServiceTokenCapability[];
+  allowed_cidrs: string[];
+  expires_at: string;
+  revoked_at?: string | null;
+  last_used_at?: string | null;
+  last_used_ip?: string;
+  created_by: string;
+  created_at: string;
+  status: ServiceTokenStatus;
+}
+
+export interface ServiceTokenListResponse {
+  tokens: ServiceTokenDTO[];
+}
+
+export interface CreateServiceTokenRequest {
+  name: string;
+  actor_label: string;
+  node_scope_ids: string[];
+  max_risk_level?: ServiceTokenMaxRiskLevel;
+  l2_approval_policy?: L2ApprovalPolicy;
+  capabilities?: ServiceTokenCapability[];
+  allowed_cidrs?: string[];
+  expires_in_days?: number;
+}
+
+export interface CreateServiceTokenResponse {
+  token: ServiceTokenDTO;
+  raw_token: string;
+  mcp_endpoint: string;
+}
+
+export interface RevokeServiceTokenResponse {
+  ok: boolean;
+  id: string;
+  revoked: boolean;
+  canceled_pending_approvals: number;
+}
+
+export interface ExternalApprovalDTO {
+  id: string;
+  origin_kind: ExternalOriginKind;
+  service_token_id: string;
+  actor_label: string;
+  tool_name: ExternalToolName;
+  node_id: string;
+  node_name?: string;
+  command: string;
+  reason?: string;
+  risk_level: RiskLevel;
+  guard_rule?: string;
+  guard_reason?: string;
+  approval_mode: ExternalApprovalMode;
+  status: ExternalExecutionStatus;
+  approval_url?: string;
+  approval_expires_at?: string | null;
+  approved_by?: string;
+  approved_at?: string | null;
+  reject_reason?: string;
+  exit_code?: number | null;
+  output_text: string;
+  truncated: boolean;
+  duration_ms: number;
+  started_at?: string | null;
+  finished_at?: string | null;
+  created_at: string;
+}
+
+export interface ExternalApprovalListQuery {
+  status?: ExternalExecutionStatus | "all";
+  limit?: number;
+  offset?: number;
+}
+
+export interface ExternalApprovalListResponse {
+  items: ExternalApprovalDTO[];
+  total: number;
+  pending_count: number;
+  limit: number;
+  offset: number;
+  server_time: string;
+}
+
+export interface ApproveExternalApprovalRequest {
+  comment?: string;
+}
+
+export interface RejectExternalApprovalRequest {
+  reason?: string;
+}
+
+export interface ExternalApprovalDecisionResponse {
+  ok: boolean;
+  execution: ExternalApprovalDTO;
+}
+
 export interface CommandExecutionDTO {
   id: string;
   session_id: string;
@@ -804,6 +945,10 @@ export interface CommandExecutionDTO {
   elapsed_ms?: number | null;
   started_at?: string | null;
   created_at: string;
+  origin_kind?: ExternalOriginKind | "web_session" | string;
+  actor_label?: string;
+  tool_name?: ExternalToolName | string;
+  approval_mode?: ExternalApprovalMode | string;
 }
 
 export interface PendingApprovalDTO {
@@ -847,6 +992,7 @@ export interface ListApprovalsResponse {
 }
 
 export interface AuditQuery {
+  origin?: AuditOriginFilter;
   session_id?: string;
   node_id?: string;
   risk_level?: RiskLevel | "";
@@ -1460,6 +1606,36 @@ export const api = {
       }),
   },
 
+  externalApprovals: {
+    list: (query?: ExternalApprovalListQuery, signal?: AbortSignal) =>
+      request<ExternalApprovalListResponse>("/api/v1/external-approvals", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    approve: (id: string, payload?: ApproveExternalApprovalRequest) => {
+      const comment = payload?.comment?.trim();
+      return request<ExternalApprovalDecisionResponse>(
+        `/api/v1/external-approvals/${encodeURIComponent(id)}/approve`,
+        {
+          method: "POST",
+          body: comment ? { comment } : {},
+        }
+      );
+    },
+
+    reject: (id: string, payload?: RejectExternalApprovalRequest) => {
+      const reason = payload?.reason?.trim();
+      return request<ExternalApprovalDecisionResponse>(
+        `/api/v1/external-approvals/${encodeURIComponent(id)}/reject`,
+        {
+          method: "POST",
+          body: reason ? { reason } : {},
+        }
+      );
+    },
+  },
+
   audit: {
     list: (query?: AuditQuery, signal?: AbortSignal) =>
       request<ListAuditResponse>("/api/v1/audit", {
@@ -1636,6 +1812,26 @@ export const api = {
         method: "POST",
         body: payload,
       }),
+
+    listServiceTokens: (signal?: AbortSignal) =>
+      request<ServiceTokenListResponse>("/api/v1/settings/service-tokens", {
+        signal,
+      }),
+
+    createServiceToken: (payload: CreateServiceTokenRequest) =>
+      request<CreateServiceTokenResponse>("/api/v1/settings/service-tokens", {
+        method: "POST",
+        body: payload,
+      }),
+
+    revokeServiceToken: (id: string) =>
+      request<RevokeServiceTokenResponse>(
+        `/api/v1/settings/service-tokens/${encodeURIComponent(id)}/revoke`,
+        {
+          method: "POST",
+          body: {},
+        }
+      ),
   },
 };
 

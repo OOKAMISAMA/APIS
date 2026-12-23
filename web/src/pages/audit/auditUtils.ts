@@ -201,6 +201,27 @@ export function getExecutionOutcomeMeta(
 ): ExecutionOutcomeMeta {
   const status = (item.status || "").toLowerCase();
 
+  if (status === "blocked") {
+    return {
+      label: "策略阻断",
+      tone: "rose",
+      style: SEMANTIC_STYLES.rose,
+    };
+  }
+  if (status === "pending_approval") {
+    return {
+      label: "待审批",
+      tone: "amber",
+      style: SEMANTIC_STYLES.amber,
+    };
+  }
+  if (status === "expired") {
+    return {
+      label: "已过期",
+      tone: "slate",
+      style: SEMANTIC_STYLES.slate,
+    };
+  }
   if (status === "rejected" || item.trigger_type === "rejected") {
     return {
       label: "已拒绝",
@@ -294,6 +315,9 @@ export function matchesExitStatusFilter(
   if (filter === "success") {
     if (
       status === "rejected" ||
+      status === "blocked" ||
+      status === "pending_approval" ||
+      status === "expired" ||
       item.trigger_type === "rejected" ||
       status === "running" ||
       status === "error" ||
@@ -310,13 +334,19 @@ export function matchesExitStatusFilter(
     return status === "completed" || status === "success";
   }
   if (filter === "failed") {
-    if (status === "rejected" || item.trigger_type === "rejected") {
+    if (
+      status === "rejected" ||
+      status === "pending_approval" ||
+      status === "expired" ||
+      (item.trigger_type === "rejected" && status !== "blocked")
+    ) {
       return false;
     }
     if (status === "running" || status === "pending") {
       return false;
     }
     if (
+      status === "blocked" ||
       status === "error" ||
       status === "failed" ||
       status === "timeout" ||

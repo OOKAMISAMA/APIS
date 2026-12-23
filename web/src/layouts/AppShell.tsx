@@ -27,6 +27,7 @@ import {
 
 interface BadgeSummary {
   pendingApprovalsCount: number;
+  externalPendingApprovalsCount: number;
   offlineNodesCount: number;
   relayLostNodesCount: number;
   hasLLMProvider: boolean;
@@ -103,6 +104,31 @@ function NavBadge({
             className="h-2.5 w-2.5 rounded-full bg-amber-500 ring-2 ring-card"
           />
         )}
+      </span>
+    );
+  }
+
+  if (moduleKey === "audit") {
+    if (badges.externalPendingApprovalsCount <= 0) return null;
+    const countText =
+      badges.externalPendingApprovalsCount > 99
+        ? "99+"
+        : String(badges.externalPendingApprovalsCount);
+    const title = `存在 ${badges.externalPendingApprovalsCount} 条外部待审批命令`;
+
+    return (
+      <span
+        title={title}
+        aria-label={title}
+        data-testid="badge-audit-external-approvals"
+        className={cn(
+          "inline-flex items-center justify-center rounded-full bg-amber-500 font-mono font-semibold text-slate-950 shadow-sm",
+          compact
+            ? "absolute -right-1 -top-1 min-w-[18px] px-1 text-[10px] leading-4"
+            : "ml-auto min-w-[22px] px-1.5 py-0.5 text-[11px] leading-none"
+        )}
+      >
+        {countText}
       </span>
     );
   }
@@ -260,12 +286,16 @@ export function AppShell() {
   const sseStatus = useSSEStore((s) => s.status);
   const sseConnect = useSSEStore((s) => s.connect);
   const pendingApprovalsCount = useSSEStore((s) => s.pendingApprovalsCount);
+  const externalPendingApprovalsCount = useSSEStore(
+    (s) => s.externalPendingApprovalsCount
+  );
   const offlineNodesCount = useSSEStore((s) => s.offlineNodesCount);
   const relayLostNodesCount = useSSEStore((s) => s.relayLostNodesCount);
   const hasLLMProvider = useSSEStore((s) => s.hasLLMProvider);
 
   const badges: BadgeSummary = {
     pendingApprovalsCount,
+    externalPendingApprovalsCount,
     offlineNodesCount,
     relayLostNodesCount,
     hasLLMProvider,
@@ -298,6 +328,7 @@ export function AppShell() {
     : "查看系统与版本";
   const hasAnyAlert =
     pendingApprovalsCount > 0 ||
+    externalPendingApprovalsCount > 0 ||
     offlineNodesCount > 0 ||
     relayLostNodesCount > 0 ||
     !hasLLMProvider;
@@ -513,7 +544,9 @@ export function AppShell() {
                     "absolute right-2 top-2 h-2 w-2 rounded-full ring-2 ring-card",
                     offlineNodesCount > 0
                       ? "bg-rose-500"
-                      : pendingApprovalsCount > 0 || relayLostNodesCount > 0
+                      : pendingApprovalsCount > 0 ||
+                          externalPendingApprovalsCount > 0 ||
+                          relayLostNodesCount > 0
                         ? "bg-amber-500"
                         : "bg-blue-500"
                   )}

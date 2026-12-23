@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Cable,
   Check,
   ChevronDown,
   ChevronUp,
@@ -42,6 +43,10 @@ import {
   isCommandModified,
   parseAnsiSegments,
 } from "./auditUtils";
+import {
+  getAuditOriginBadgeMeta,
+  isExternalExecutionRecord,
+} from "./externalApprovalHelpers";
 
 interface ExecutionSnapshotDrawerProps {
   executionId: string | null;
@@ -199,6 +204,8 @@ export function ExecutionSnapshotDrawer({
   );
   const riskMeta = getRiskMeta(record?.risk_level ?? "L2");
   const triggerMeta = getTriggerMeta(record?.trigger_type);
+  const isExternal = isExternalExecutionRecord(record);
+  const originBadge = getAuditOriginBadgeMeta(record);
   const outcomeMeta = record
     ? getExecutionOutcomeMeta(record)
     : { label: "--", tone: "slate" as const, style: SEMANTIC_STYLES.slate };
@@ -347,15 +354,27 @@ export function ExecutionSnapshotDrawer({
                     {riskMeta.shortLabel}
                   </span>
 
-                  {/* Trigger Type */}
-                  <span
-                    className={cn(
-                      "inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium",
-                      triggerMeta.style.badge
-                    )}
-                  >
-                    {triggerMeta.badgeLabel}
-                  </span>
+                  {/* Trigger Type or External Origin / Approval Mode */}
+                  {originBadge ? (
+                    <span
+                      data-testid="audit-drawer-origin-badge"
+                      className={cn(
+                        "inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium",
+                        originBadge.style.badge
+                      )}
+                    >
+                      {originBadge.label}
+                    </span>
+                  ) : (
+                    <span
+                      className={cn(
+                        "inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium",
+                        triggerMeta.style.badge
+                      )}
+                    >
+                      {triggerMeta.badgeLabel}
+                    </span>
+                  )}
 
                   {/* Exit Code / Outcome */}
                   <span
@@ -388,9 +407,43 @@ export function ExecutionSnapshotDrawer({
                   </div>
                 </div>
 
+                {isExternal && (
+                  <div
+                    data-testid="audit-drawer-external-meta"
+                    className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 text-xs"
+                  >
+                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                      <Cable className="h-3.5 w-3.5 shrink-0 text-primary" />
+                      <span>外部来源：</span>
+                    </span>
+                    {record.actor_label && (
+                      <span className="inline-flex items-center rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground">
+                        {record.actor_label}
+                      </span>
+                    )}
+                    {record.tool_name && (
+                      <span className="inline-flex items-center rounded border border-border bg-muted/60 px-2 py-0.5 font-mono text-[11px] text-foreground">
+                        {record.tool_name}
+                      </span>
+                    )}
+                    {originBadge && (
+                      <span
+                        className={cn(
+                          "inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium",
+                          originBadge.style.badge
+                        )}
+                      >
+                        {originBadge.label}
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {record.reject_reason && (
                   <div className="mt-3 min-w-0 rounded-md border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs">
-                    <div className="font-medium text-rose-700 dark:text-rose-400">拒绝理由</div>
+                    <div className="font-medium text-rose-700 dark:text-rose-400">
+                      {record.status === "blocked" ? "风控阻断说明" : "拒绝理由"}
+                    </div>
                     <p className="mt-1 whitespace-pre-wrap break-words text-rose-800 [overflow-wrap:anywhere] dark:text-rose-200/90">
                       {record.reject_reason}
                     </p>
@@ -661,7 +714,29 @@ export function ExecutionSnapshotDrawer({
 
         {/* Footer */}
         <div className="flex flex-col gap-2 border-t border-border bg-card/95 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5">
-          {record?.session_id ? (
+          {isExternal ? (
+            <div
+              data-testid="audit-drawer-external-footer"
+              className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
+            >
+              <Cable className="h-3.5 w-3.5 shrink-0 text-primary" />
+              <span className="font-mono text-foreground">
+                {record?.actor_label || "external-agent"}
+              </span>
+              {record?.tool_name && (
+                <>
+                  <span>·</span>
+                  <span className="font-mono">{record.tool_name}</span>
+                </>
+              )}
+              {originBadge && (
+                <>
+                  <span>·</span>
+                  <span>{originBadge.label}</span>
+                </>
+              )}
+            </div>
+          ) : record?.session_id ? (
             <Button
               type="button"
               onClick={handleJumpToSession}

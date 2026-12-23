@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
+  Cable,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -14,6 +15,7 @@ import {
   Search,
   Server,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
   Timer,
   XCircle,
@@ -22,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import {
   api,
   APIError,
+  type AuditOriginFilter,
   type AuditQuery,
   type CommandExecutionDTO,
   type NodeDTO,
@@ -33,7 +36,9 @@ import {
   type RiskLevel,
 } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
+import { useSSEStore } from "@/stores/sseStore";
 import { ExecutionSnapshotDrawer } from "./ExecutionSnapshotDrawer";
+import { ExternalApprovalsTab } from "./ExternalApprovalsTab";
 import { UpgradeAuditTab } from "./UpgradeAuditTab";
 import {
   buildAuditListCommandPreview,
@@ -51,31 +56,56 @@ import {
   type ExitStatusFilter,
   type TimeRangePreset,
 } from "./auditUtils";
+import {
+  AUDIT_ORIGIN_OPTIONS,
+  getAuditOriginBadgeMeta,
+  parseAuditSearchParams,
+  type AuditTabKey,
+} from "./externalApprovalHelpers";
 
 const PAGE_SIZE = 20;
 const CLIENT_FILTER_FETCH_LIMIT = 200;
 
-type AuditTabKey = "commands" | "upgrades";
-
 export function AuditPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab: AuditTabKey =
-    searchParams.get("tab") === "upgrades" ? "upgrades" : "commands";
+  const { tab: activeTab, approvalId: targetApprovalId } = useMemo(
+    () => parseAuditSearchParams(searchParams),
+    [searchParams]
+  );
 
-  const handleSelectTab = (tab: AuditTabKey) => {
+  const externalPendingApprovalsCount = useSSEStore(
+    (s) => s.externalPendingApprovalsCount
+  );
+
+  const handleSelectTab = useCallback(
+    (tab: AuditTabKey) => {
+      const next = new URLSearchParams(searchParams);
+      if (tab === "upgrades") {
+        next.set("tab", "upgrades");
+        next.delete("approval");
+      } else if (tab === "external-approvals") {
+        next.set("tab", "external-approvals");
+      } else {
+        next.delete("tab");
+        next.delete("approval");
+      }
+      setSearchParams(next, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const handleClearApprovalParam = useCallback(() => {
+    if (!searchParams.has("approval")) return;
     const next = new URLSearchParams(searchParams);
-    if (tab === "upgrades") {
-      next.set("tab", "upgrades");
-    } else {
-      next.delete("tab");
-    }
+    next.delete("approval");
     setSearchParams(next, { replace: true });
-  };
+  }, [searchParams, setSearchParams]);
 
   // Filter state
   const [timePreset, setTimePreset] = useState<TimeRangePreset>("all");
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
+  const [origin, setOrigin] = useState<AuditOriginFilter>("all");
   const [nodeId, setNodeId] = useState("");
   const [triggerType, setTriggerType] = useState<TriggerType | "">("");
   const [exitStatus, setExitStatus] = useState<ExitStatusFilter>("");
@@ -92,10 +122,27 @@ export function AuditPage() {
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
-  // Snapshot drawer state
+  // Snapshot drawer state (shared across commands & external-approvals tabs)
   const [selectedItem, setSelectedItem] = useState<CommandExecutionDTO | null>(
     null
   );
+  const [drawerFromDeepLink, setDrawerFromDeepLink] = useState(false);
+
+  const handleOpenSnapshot = useCallback(
+    (item: CommandExecutionDTO, options?: { fromDeepLink?: boolean }) => {
+      setSelectedItem(item);
+      setDrawerFromDeepLink(Boolean(options?.fromDeepLink));
+    },
+    []
+  );
+
+  const handleCloseSnapshot = useCallback(() => {
+    setSelectedItem(null);
+    if (drawerFromDeepLink) {
+      setDrawerFromDeepLink(false);
+      handleClearApprovalParam();
+    }
+  }, [drawerFromDeepLink, handleClearApprovalParam]);
 
   // Debounce keyword search
   useEffect(() => {
@@ -130,6 +177,7 @@ export function AuditPage() {
 
   const hasActiveFilters = Boolean(
     timePreset !== "all" ||
+      origin !== "all" ||
       nodeId ||
       triggerType ||
       exitStatus ||
@@ -150,8 +198,10 @@ export function AuditPage() {
     const bounds = resolveTimeRangeBounds(timePreset, customFrom, customTo);
 
     const query: AuditQuery = {
+      origin: origin !== "all" ? origin : undefined,
       node_id: nodeId || undefined,
-      trigger_type: triggerType || undefined,
+      trigger_type:
+        origin === "external" ? undefined : triggerType || undefined,
       risk_level: riskLevel || undefined,
       q: debouncedQuery || undefined,
       from: bounds.from,
@@ -211,6 +261,7 @@ export function AuditPage() {
     timePreset,
     customFrom,
     customTo,
+    origin,
     nodeId,
     triggerType,
     exitStatus,
@@ -226,6 +277,7 @@ export function AuditPage() {
     setTimePreset("all");
     setCustomFrom("");
     setCustomTo("");
+    setOrigin("all");
     setNodeId("");
     setTriggerType("");
     setExitStatus("");
@@ -258,7 +310,9 @@ export function AuditPage() {
           <p className="mt-1 text-sm text-muted-foreground">
             {activeTab === "upgrades"
               ? "全量追踪 Agent 远程升级任务、阶段时间轴、离线验签摘要与回滚诊断"
-              : "全量追踪节点命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果"}
+              : activeTab === "external-approvals"
+                ? "处理外部 MCP / REST Agent 发起的 L2 变更待审批单据，支持实时推送与一键批准/拒绝"
+                : "全量追踪 Web 与外部 Agent 命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果"}
           </p>
         </div>
 
@@ -296,11 +350,11 @@ export function AuditPage() {
         </div>
       </header>
 
-      {/* Segmented Tab Switcher (Command Execution Audit | Agent Upgrade Audit) */}
+      {/* Segmented Tab Switcher (Commands | External Approvals | Agent Upgrades) */}
       <div
         role="tablist"
         aria-label="审计日志分类切换"
-        className="inline-flex w-full rounded-xl border border-border bg-muted/40 p-1 sm:w-auto sm:self-start"
+        className="flex w-full overflow-x-auto rounded-xl border border-border bg-muted/40 p-1 sm:inline-flex sm:w-auto sm:self-start"
       >
         <button
           type="button"
@@ -309,15 +363,46 @@ export function AuditPage() {
           data-testid="audit-tab-commands"
           onClick={() => handleSelectTab("commands")}
           className={cn(
-            "inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg px-4 text-xs font-medium transition-colors sm:flex-none md:min-h-[36px]",
+            "inline-flex min-h-[44px] shrink-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:flex-none sm:px-4 md:min-h-[36px]",
             activeTab === "commands"
               ? "bg-card text-foreground shadow-sm"
               : "text-muted-foreground hover:text-foreground"
           )}
         >
           <Terminal className="h-3.5 w-3.5 shrink-0" />
-          <span>命令执行审计</span>
+          <span>命令审计</span>
         </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "external-approvals"}
+          data-testid="audit-tab-external-approvals"
+          onClick={() => handleSelectTab("external-approvals")}
+          className={cn(
+            "inline-flex min-h-[44px] shrink-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:flex-none sm:px-4 md:min-h-[36px]",
+            activeTab === "external-approvals"
+              ? "bg-card text-foreground shadow-sm"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+          <span>外部待审批</span>
+          <span
+            data-testid="audit-tab-external-approvals-count"
+            className={cn(
+              "inline-flex min-w-[20px] items-center justify-center rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none",
+              externalPendingApprovalsCount > 0
+                ? "bg-amber-500 text-slate-950"
+                : "bg-muted text-muted-foreground"
+            )}
+          >
+            {externalPendingApprovalsCount > 99
+              ? "99+"
+              : externalPendingApprovalsCount}
+          </span>
+        </button>
+
         <button
           type="button"
           role="tab"
@@ -325,7 +410,7 @@ export function AuditPage() {
           data-testid="audit-tab-upgrades"
           onClick={() => handleSelectTab("upgrades")}
           className={cn(
-            "inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg px-4 text-xs font-medium transition-colors sm:flex-none md:min-h-[36px]",
+            "inline-flex min-h-[44px] shrink-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:flex-none sm:px-4 md:min-h-[36px]",
             activeTab === "upgrades"
               ? "bg-card text-foreground shadow-sm"
               : "text-muted-foreground hover:text-foreground"
@@ -341,6 +426,14 @@ export function AuditPage() {
           nodes={nodes}
           nodesMap={nodesMap}
           refreshToken={refreshTick}
+        />
+      ) : activeTab === "external-approvals" ? (
+        <ExternalApprovalsTab
+          nodesMap={nodesMap}
+          refreshToken={refreshTick}
+          targetApprovalId={targetApprovalId}
+          onClearTargetApproval={handleClearApprovalParam}
+          onOpenSnapshot={handleOpenSnapshot}
         />
       ) : (
         <>
@@ -433,8 +526,35 @@ export function AuditPage() {
           </div>
         )}
 
-        {/* Row 2: Target Node, Trigger Type, Exit Status, Risk Level */}
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+        {/* Row 2: Origin, Target Node, Trigger Type, Exit Status, Risk Level */}
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+          <label className="flex flex-col gap-1">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+              <Cable className="h-3 w-3" />
+              执行来源
+            </span>
+            <select
+              value={origin}
+              onChange={(e) => {
+                const nextOrigin = e.target.value as AuditOriginFilter;
+                setOrigin(nextOrigin);
+                if (nextOrigin === "external") {
+                  setTriggerType("");
+                }
+                setPage(0);
+              }}
+              aria-label="筛选执行来源"
+              data-testid="audit-filter-origin"
+              className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+            >
+              {AUDIT_ORIGIN_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
           <label className="flex flex-col gap-1">
             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
               <Server className="h-3 w-3" />
@@ -466,17 +586,25 @@ export function AuditPage() {
             </span>
             <select
               value={triggerType}
+              disabled={origin === "external"}
+              title={
+                origin === "external"
+                  ? "触发方式筛选仅适用于 Web 会话记录"
+                  : undefined
+              }
               onChange={(e) => {
                 setTriggerType(e.target.value as TriggerType | "");
                 setPage(0);
               }}
               aria-label="筛选触发方式"
               data-testid="audit-filter-trigger"
-              className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+              className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50 md:h-9"
             >
               {TRIGGER_TYPE_OPTIONS.map((opt) => (
                 <option key={opt.value || "all"} value={opt.value}>
-                  {opt.label}
+                  {origin === "external" && opt.value === ""
+                    ? "仅适用于 Web 会话"
+                    : opt.label}
                 </option>
               ))}
             </select>
@@ -589,15 +717,15 @@ export function AuditPage() {
           <>
             {/* Desktop Table (>= 768px) */}
             <div className="hidden overflow-x-auto md:block">
-              <table className="w-full min-w-[880px] table-fixed border-collapse text-left text-xs">
+              <table className="w-full min-w-[920px] table-fixed border-collapse text-left text-xs">
                 <colgroup>
                   <col className="w-[116px]" />
-                  <col className="w-[148px]" />
+                  <col className="w-[144px]" />
                   <col />
                   <col className="w-[56px]" />
-                  <col className="w-[112px]" />
+                  <col className="w-[168px]" />
                   <col className="w-[70px]" />
-                  <col className="w-[126px]" />
+                  <col className="w-[122px]" />
                 </colgroup>
                 <thead>
                   <tr className="border-b border-border bg-muted/35 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
@@ -605,7 +733,9 @@ export function AuditPage() {
                     <th className="whitespace-nowrap px-3 py-3">目标节点</th>
                     <th className="px-3 py-3">命令摘要</th>
                     <th className="whitespace-nowrap px-3 py-3">风险</th>
-                    <th className="whitespace-nowrap px-3 py-3">触发方式</th>
+                    <th className="whitespace-nowrap px-3 py-3">
+                      来源 / 放行模式
+                    </th>
                     <th className="whitespace-nowrap px-3 py-3 text-right">
                       耗时
                     </th>
@@ -625,6 +755,7 @@ export function AuditPage() {
                     );
                     const riskMeta = getRiskMeta(item.risk_level);
                     const triggerMeta = getTriggerMeta(item.trigger_type);
+                    const originBadge = getAuditOriginBadgeMeta(item);
                     const outcomeMeta = getExecutionOutcomeMeta(item);
                     const cmdSummary =
                       item.final_command || item.original_command || "";
@@ -635,11 +766,11 @@ export function AuditPage() {
                       <tr
                         key={item.id}
                         tabIndex={0}
-                        onClick={() => setSelectedItem(item)}
+                        onClick={() => handleOpenSnapshot(item)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
-                            setSelectedItem(item);
+                            handleOpenSnapshot(item);
                           }
                         }}
                         data-testid={`audit-row-${item.id}`}
@@ -717,15 +848,39 @@ export function AuditPage() {
                           </span>
                         </td>
 
-                        <td className="whitespace-nowrap px-3 py-3">
-                          <span
-                            className={cn(
-                              "inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium",
-                              triggerMeta.style.badge
-                            )}
-                          >
-                            {triggerMeta.badgeLabel}
-                          </span>
+                        <td className="px-3 py-3">
+                          {originBadge ? (
+                            <div className="flex min-w-0 flex-col items-start gap-0.5">
+                              <span
+                                data-testid={`audit-origin-badge-${item.id}`}
+                                className={cn(
+                                  "inline-flex max-w-full items-center rounded-md px-2 py-0.5 text-[11px] font-medium",
+                                  originBadge.style.badge
+                                )}
+                              >
+                                <span className="truncate">
+                                  {originBadge.label}
+                                </span>
+                              </span>
+                              {originBadge.actorLabel && (
+                                <span
+                                  title={`${originBadge.actorLabel}${originBadge.toolName ? ` (${originBadge.toolName})` : ""}`}
+                                  className="max-w-full truncate font-mono text-[10px] text-muted-foreground"
+                                >
+                                  {originBadge.actorLabel}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span
+                              className={cn(
+                                "inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium",
+                                triggerMeta.style.badge
+                              )}
+                            >
+                              {triggerMeta.badgeLabel}
+                            </span>
+                          )}
                         </td>
 
                         <td className="whitespace-nowrap px-3 py-3 text-right font-mono text-muted-foreground">
@@ -764,6 +919,7 @@ export function AuditPage() {
                 );
                 const riskMeta = getRiskMeta(item.risk_level);
                 const triggerMeta = getTriggerMeta(item.trigger_type);
+                const originBadge = getAuditOriginBadgeMeta(item);
                 const outcomeMeta = getExecutionOutcomeMeta(item);
                 const cmdSummary =
                   item.final_command || item.original_command || "";
@@ -807,7 +963,7 @@ export function AuditPage() {
                     {/* Controlled wrapped command preview on mobile; tap to open full snapshot drawer */}
                     <button
                       type="button"
-                      onClick={() => setSelectedItem(item)}
+                      onClick={() => handleOpenSnapshot(item)}
                       data-testid={`audit-card-cmd-${item.id}`}
                       aria-label="点击查看完整命令与执行快照"
                       className="block w-full min-w-0 max-w-full overflow-hidden rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-left font-mono text-xs text-slate-100 transition-colors hover:border-slate-700"
@@ -832,14 +988,30 @@ export function AuditPage() {
                       >
                         {riskMeta.shortLabel}
                       </span>
-                      <span
-                        className={cn(
-                          "inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium",
-                          triggerMeta.style.badge
-                        )}
-                      >
-                        {triggerMeta.badgeLabel}
-                      </span>
+                      {originBadge ? (
+                        <span
+                          className={cn(
+                            "inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium",
+                            originBadge.style.badge
+                          )}
+                        >
+                          {originBadge.label}
+                        </span>
+                      ) : (
+                        <span
+                          className={cn(
+                            "inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium",
+                            triggerMeta.style.badge
+                          )}
+                        >
+                          {triggerMeta.badgeLabel}
+                        </span>
+                      )}
+                      {originBadge?.actorLabel && (
+                        <span className="inline-flex items-center rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                          {originBadge.actorLabel}
+                        </span>
+                      )}
                       {modified && (
                         <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
                           <GitCompareArrows className="h-3 w-3" />
@@ -860,7 +1032,7 @@ export function AuditPage() {
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={() => setSelectedItem(item)}
+                        onClick={() => handleOpenSnapshot(item)}
                         className="min-h-[44px] px-3.5 text-xs"
                       >
                         查看快照
@@ -923,16 +1095,16 @@ export function AuditPage() {
           </div>
         </div>
       </section>
+        </>
+      )}
 
-      {/* Execution Snapshot Slide-Over Drawer */}
+      {/* Execution Snapshot Slide-Over Drawer (shared by Commands & External Approvals tabs) */}
       <ExecutionSnapshotDrawer
         executionId={selectedItem?.id ?? null}
         initialItem={selectedItem}
         nodesMap={nodesMap}
-        onClose={() => setSelectedItem(null)}
+        onClose={handleCloseSnapshot}
       />
-        </>
-      )}
     </div>
   );
 }

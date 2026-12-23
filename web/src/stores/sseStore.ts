@@ -13,10 +13,18 @@ import {
   type APISSEEventEnvelope,
   type SSEAIEventPayload,
   type SSEConnectedPayload,
+  type SSEExternalApprovalChangedPayload,
   type SSENodeHeartbeatPayload,
   type SSENodeStatusPayload,
   type SSENodeUpgradeUpdatedPayload,
 } from "@/lib/sse";
+import {
+  applyConnectedExternalApprovals,
+  applyExternalApprovalChangedEvent,
+  applyExternalApprovalHttpSync,
+  clampPendingCount,
+  resetExternalApprovalStateOnDisconnect,
+} from "@/stores/sseExternalApproval";
 import {
   mergeNodeUpgradeEvent,
   mergeNodeVersionMeta,
@@ -54,12 +62,17 @@ export interface SSEEventRecord {
 }
 
 export type AIEventListener = (event: SSEAIEventPayload) => void;
+export type ExternalApprovalEventListener = (
+  event: SSEExternalApprovalChangedPayload
+) => void;
 
 const MAX_RECENT_EVENTS = 100;
 
 let sseClientSingleton: APISSEClient | null = null;
 let eventSequence = 0;
+let inFlightExternalApprovalSync: Promise<void> | null = null;
 const aiEventListeners = new Set<AIEventListener>();
+const externalApprovalListeners = new Set<ExternalApprovalEventListener>();
 
 function nextEventId(): string {
   eventSequence += 1;
@@ -106,6 +119,16 @@ function summarizeEvent(envelope: APISSEEventEnvelope): {
       return {
         nodeId,
         summary: `节点 ${nodeId ?? "unknown"} 升级状态 -> ${status}${targetVer ? ` (${targetVer})` : ""}`,
+      };
+    }
+    case "external_approval.changed": {
+      const pending =
+        typeof raw.pending_count === "number" ? raw.pending_count : 0;
+      const execId =
+        typeof raw.exec_id === "string" && raw.exec_id ? ` (${raw.exec_id})` : "";
+      return {
+        taskId: typeof raw.exec_id === "string" ? raw.exec_id : undefined,
+        summary: `外部待审批队列更新 -> 待审批 ${pending} 条${execId}`,
       };
     }
     case "approval_required":
@@ -199,9 +222,16 @@ export interface SSEState {
 
   // Global navigation badge state
   pendingApprovalsCount: number;
+  externalPendingApprovalsCount: number;
   offlineNodesCount: number;
   relayLostNodesCount: number;
   hasLLMProvider: boolean;
+
+  // External approval sync state
+  externalApprovalEventSeq: number;
+  externalApprovalSyncEpoch: number;
+  lastExternalApprovalExecId: string | null;
+  externalApprovalLastServerTimeMs: number;
 
   // Real-time node map (keyed by node_id)
   nodesById: Record<string, RealtimeNodeState>;
@@ -218,11 +248,20 @@ export interface SSEState {
   switchSession: (sessionId: string | null) => void;
   disconnect: () => void;
   hydrateSummary: () => Promise<void>;
+  syncExternalPendingApprovals: () => Promise<void>;
   handleEvent: (envelope: APISSEEventEnvelope) => void;
   seedNodeUpgrade: (upgrade: AgentUpgradeDTO) => void;
   subscribeAIEvent: (listener: AIEventListener) => () => void;
+  subscribeExternalApprovalEvent: (
+    listener: ExternalApprovalEventListener
+  ) => () => void;
+  setExternalPendingApprovalsCount: (
+    count: number,
+    serverTime?: string
+  ) => void;
   setNavigationBadges: (patch: {
     pendingApprovalsCount?: number;
+    externalPendingApprovalsCount?: number;
     offlineNodesCount?: number;
     relayLostNodesCount?: number;
     hasLLMProvider?: boolean;
@@ -239,9 +278,15 @@ export const useSSEStore = create<SSEState>((set, get) => ({
   badgesHydrated: false,
 
   pendingApprovalsCount: 0,
+  externalPendingApprovalsCount: 0,
   offlineNodesCount: 0,
   relayLostNodesCount: 0,
   hasLLMProvider: true,
+
+  externalApprovalEventSeq: 0,
+  externalApprovalSyncEpoch: 0,
+  lastExternalApprovalExecId: null,
+  externalApprovalLastServerTimeMs: 0,
 
   nodesById: {},
   upgradesByNodeId: {},
@@ -267,7 +312,8 @@ export const useSSEStore = create<SSEState>((set, get) => ({
     if (sseClientSingleton) {
       sseClientSingleton.close();
     }
-    set({
+    inFlightExternalApprovalSync = null;
+    set((state) => ({
       status: "disconnected",
       retryCount: 0,
       activeSessionId: null,
@@ -278,12 +324,47 @@ export const useSSEStore = create<SSEState>((set, get) => ({
       offlineNodesCount: 0,
       relayLostNodesCount: 0,
       hasLLMProvider: true,
+      ...resetExternalApprovalStateOnDisconnect(state),
       nodesById: {},
       upgradesByNodeId: {},
       upgradeEventSeq: 0,
       pendingApprovalsById: {},
       recentEvents: [],
-    });
+    }));
+  },
+
+  syncExternalPendingApprovals: async () => {
+    if (inFlightExternalApprovalSync) {
+      return inFlightExternalApprovalSync;
+    }
+    const { externalApprovalSyncEpoch, externalApprovalEventSeq } = get();
+    const requestPromise = api.externalApprovals
+      .list({ status: "pending_approval", limit: 1 })
+      .then((res) => {
+        if (!res) return;
+        set((state) =>
+          applyExternalApprovalHttpSync(
+            state,
+            externalApprovalSyncEpoch,
+            externalApprovalEventSeq,
+            {
+              pending_count: res.pending_count,
+              server_time: res.server_time,
+            }
+          )
+        );
+      })
+      .catch(() => {
+        // Non-blocking calibration; next SSE event or manual refresh will retry.
+      })
+      .finally(() => {
+        if (inFlightExternalApprovalSync === requestPromise) {
+          inFlightExternalApprovalSync = null;
+        }
+      });
+
+    inFlightExternalApprovalSync = requestPromise;
+    return requestPromise;
   },
 
   hydrateSummary: async () => {
@@ -291,6 +372,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
       api.nodes.list(),
       api.approvals.list(),
       api.settings.get(),
+      get().syncExternalPendingApprovals(),
     ]);
 
     set((state) => {
@@ -385,6 +467,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
           typeof payload.pending_approvals_count === "number"
             ? payload.pending_approvals_count
             : state.pendingApprovalsCount,
+        ...applyConnectedExternalApprovals(state, payload),
         offlineNodesCount:
           typeof payload.offline_nodes_count === "number"
             ? payload.offline_nodes_count
@@ -411,12 +494,41 @@ export const useSSEStore = create<SSEState>((set, get) => ({
     if (envelope.type === "resync_required") {
       set((state) => ({
         resyncSeq: state.resyncSeq + 1,
+        externalApprovalEventSeq: state.externalApprovalEventSeq + 1,
         recentEvents: [record, ...state.recentEvents].slice(
           0,
           MAX_RECENT_EVENTS
         ),
       }));
       void get().hydrateSummary();
+      return;
+    }
+
+    if (envelope.type === "external_approval.changed") {
+      const payload = (envelope.payload ??
+        {}) as Partial<SSEExternalApprovalChangedPayload>;
+      set((state) => ({
+        ...applyExternalApprovalChangedEvent(state, payload),
+        recentEvents: [record, ...state.recentEvents].slice(
+          0,
+          MAX_RECENT_EVENTS
+        ),
+      }));
+      const normalizedPayload: SSEExternalApprovalChangedPayload = {
+        pending_count: clampPendingCount(
+          payload.pending_count,
+          get().externalPendingApprovalsCount
+        ),
+        exec_id: payload.exec_id,
+        server_time: payload.server_time,
+      };
+      for (const listener of externalApprovalListeners) {
+        try {
+          listener(normalizedPayload);
+        } catch {
+          // Isolate subscriber exceptions so SSE stream stays healthy.
+        }
+      }
       return;
     }
 
@@ -661,10 +773,35 @@ export const useSSEStore = create<SSEState>((set, get) => ({
     };
   },
 
+  subscribeExternalApprovalEvent: (listener) => {
+    externalApprovalListeners.add(listener);
+    return () => {
+      externalApprovalListeners.delete(listener);
+    };
+  },
+
+  setExternalPendingApprovalsCount: (count, serverTime) => {
+    set((state) => {
+      const parsedMs = serverTime ? Date.parse(serverTime) : 0;
+      return {
+        externalPendingApprovalsCount: clampPendingCount(count),
+        externalApprovalLastServerTimeMs:
+          Number.isFinite(parsedMs) &&
+          parsedMs > state.externalApprovalLastServerTimeMs
+            ? parsedMs
+            : state.externalApprovalLastServerTimeMs,
+      };
+    });
+  },
+
   setNavigationBadges: (patch) => {
     set((state) => ({
       pendingApprovalsCount:
         patch.pendingApprovalsCount ?? state.pendingApprovalsCount,
+      externalPendingApprovalsCount:
+        patch.externalPendingApprovalsCount !== undefined
+          ? clampPendingCount(patch.externalPendingApprovalsCount)
+          : state.externalPendingApprovalsCount,
       offlineNodesCount: patch.offlineNodesCount ?? state.offlineNodesCount,
       relayLostNodesCount:
         patch.relayLostNodesCount ?? state.relayLostNodesCount,

@@ -45,6 +45,7 @@ export const ALL_SSE_EVENT_TYPES = [
   "node_status",
   "node_heartbeat",
   "node_upgrade_updated",
+  "external_approval.changed",
   ...AI_SSE_EVENT_TYPES,
 ] as const;
 
@@ -57,9 +58,16 @@ export interface SSEResyncRequiredPayload {
 
 export interface SSEConnectedPayload {
   pending_approvals_count: number;
+  external_pending_approvals_count?: number;
   offline_nodes_count: number;
   relay_lost_nodes_count: number;
   has_llm_provider: boolean;
+  server_time?: string;
+}
+
+export interface SSEExternalApprovalChangedPayload {
+  pending_count: number;
+  exec_id?: string;
   server_time?: string;
 }
 

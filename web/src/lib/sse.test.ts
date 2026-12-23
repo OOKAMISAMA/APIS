@@ -161,6 +161,40 @@ describe("APISSEClient BUG-02 switchSession & resync_required", () => {
     client.close();
   });
 
+  it("registers and dispatches external_approval.changed SSE event", () => {
+    installMockEventSource();
+    assert.ok(
+      (ALL_SSE_EVENT_TYPES as readonly string[]).includes(
+        "external_approval.changed"
+      ),
+      "external_approval.changed must be registered in ALL_SSE_EVENT_TYPES"
+    );
+
+    const events: APISSEEventEnvelope[] = [];
+    const client = new APISSEClient({
+      endpoint: "/api/v1/events",
+      onEvent: (ev) => events.push(ev),
+    });
+    client.connect(null);
+    MockEventSource.instances[0].emitEvent(
+      "external_approval.changed",
+      {
+        pending_count: 3,
+        exec_id: "ext_abc123",
+        server_time: "2026-12-23T12:00:00Z",
+      },
+      "42"
+    );
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "external_approval.changed");
+    assert.deepEqual(events[0].payload, {
+      pending_count: 3,
+      exec_id: "ext_abc123",
+      server_time: "2026-12-23T12:00:00Z",
+    });
+    client.close();
+  });
+
   it("advances lastEventId strictly monotonically and ignores older/smaller numeric IDs (R-10)", async () => {
     installMockEventSource();
     const client = new APISSEClient({
