@@ -89,6 +89,33 @@ func environContainsTaskScope(envBytes []byte, token string) bool {
 	return false
 }
 
+// environHasAnyTaskScope reports whether a NUL-delimited /proc/<pid>/environ
+// buffer carries any `_APIS_EXEC_SCOPE=` marker (used to distinguish orphans
+// belonging to another concurrent task).
+func environHasAnyTaskScope(envBytes []byte) bool {
+	if len(envBytes) == 0 {
+		return false
+	}
+	prefix := []byte(taskScopeEnvKey + "=")
+	for _, entry := range bytes.Split(envBytes, []byte{0}) {
+		if bytes.HasPrefix(entry, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// adoptedOrphanFilter controls subreaper-adopted orphan discovery (PPID == myPID)
+// during normal-exit cleanup or timeout/cancel teardown on Linux (B-4 / R-11).
+type adoptedOrphanFilter struct {
+	enabled               bool
+	minStartTime          uint64
+	otherActiveTracked    map[int]struct{}
+	otherActivePGIDs      map[int]struct{}
+	hasOtherActiveTask    bool
+	otherTaskMinStartTime uint64
+}
+
 func generateTaskScopeToken() string {
 	var b [12]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -115,6 +142,18 @@ func discoverTaskDescendants(
 	taskToken string,
 	otherManagedPIDs map[int]struct{},
 	tracked map[int]uint64,
+) ([]linuxProcStat, bool) {
+	return discoverTaskDescendantsEx(procRoot, myPID, leaderPID, taskToken, otherManagedPIDs, tracked, adoptedOrphanFilter{})
+}
+
+func discoverTaskDescendantsEx(
+	procRoot string,
+	myPID int,
+	leaderPID int,
+	taskToken string,
+	otherManagedPIDs map[int]struct{},
+	tracked map[int]uint64,
+	adopted adoptedOrphanFilter,
 ) ([]linuxProcStat, bool) {
 	if leaderPID <= 0 {
 		return nil, true
@@ -147,11 +186,38 @@ func discoverTaskDescendants(
 		children[st.PPID] = append(children[st.PPID], pid)
 	}
 
+	// Build protected subtree from otherManagedPIDs (other active executor task
+	// leaders AND StartProtectedSubprocess calls such as updater preflight) so
+	// neither those processes nor any of their children can ever be signaled.
+	protectedSubtree := make(map[int]struct{}, len(otherManagedPIDs))
+	if len(otherManagedPIDs) > 0 {
+		pQueue := make([]int, 0, len(otherManagedPIDs))
+		for pid := range otherManagedPIDs {
+			if pid > 1 && pid != leaderPID {
+				protectedSubtree[pid] = struct{}{}
+				pQueue = append(pQueue, pid)
+			}
+		}
+		for len(pQueue) > 0 {
+			cur := pQueue[0]
+			pQueue = pQueue[1:]
+			for _, cpid := range children[cur] {
+				if cpid <= 1 || cpid == leaderPID {
+					continue
+				}
+				if _, seen := protectedSubtree[cpid]; !seen {
+					protectedSubtree[cpid] = struct{}{}
+					pQueue = append(pQueue, cpid)
+				}
+			}
+		}
+	}
+
 	isProtected := func(pid int) bool {
 		if pid <= 1 || pid == myPID {
 			return true
 		}
-		if _, other := otherManagedPIDs[pid]; other {
+		if _, other := protectedSubtree[pid]; other {
 			return true
 		}
 		return false
@@ -177,7 +243,9 @@ func discoverTaskDescendants(
 	enqueue(leaderPID)
 
 	// Seed 2: any live process in original PGID or SID, or matching a previously
-	// tracked (pid, startTime) pair, or a reparented orphan carrying taskToken.
+	// tracked (pid, startTime) pair, or a reparented orphan carrying taskToken,
+	// or (when subreaper cleanup is enabled) an env-wiped reparented orphan under
+	// myPID with StartTime >= leaderStartTime outside all protected/sibling sets.
 	for pid, st := range procs {
 		if pid == leaderPID || isProtected(pid) || !isLiveProcState(st.State) {
 			continue
@@ -192,11 +260,44 @@ func discoverTaskDescendants(
 				continue
 			}
 		}
-		if taskToken != "" && (st.PPID == myPID || st.PPID == 1) {
-			envPath := procRoot + "/" + strconv.Itoa(pid) + "/environ"
-			if envBytes, err := os.ReadFile(envPath); err == nil && environContainsTaskScope(envBytes, taskToken) {
-				enqueue(pid)
+		var envBytes []byte
+		envRead := false
+		readEnv := func() []byte {
+			if !envRead {
+				envRead = true
+				envPath := procRoot + "/" + strconv.Itoa(pid) + "/environ"
+				if b, rerr := os.ReadFile(envPath); rerr == nil {
+					envBytes = b
+				}
 			}
+			return envBytes
+		}
+		if taskToken != "" && (st.PPID == myPID || st.PPID == 1) {
+			if environContainsTaskScope(readEnv(), taskToken) {
+				enqueue(pid)
+				continue
+			}
+		}
+		if adopted.enabled && st.PPID == myPID && adopted.minStartTime > 0 && st.StartTime >= adopted.minStartTime {
+			if _, inOther := adopted.otherActiveTracked[pid]; inOther {
+				continue
+			}
+			if _, inOtherPG := adopted.otherActivePGIDs[st.PGRP]; inOtherPG {
+				continue
+			}
+			if _, inOtherSID := adopted.otherActivePGIDs[st.SID]; inOtherSID {
+				continue
+			}
+			// Never claim an orphan explicitly tagged by a different task.
+			if env := readEnv(); environHasAnyTaskScope(env) && !environContainsTaskScope(env, taskToken) {
+				continue
+			}
+			// When another concurrent executor task was already running at or before
+			// st.StartTime, skip ambiguous env-wiped orphans to avoid cross-task mis-kills.
+			if adopted.hasOtherActiveTask && (adopted.otherTaskMinStartTime == 0 || st.StartTime >= adopted.otherTaskMinStartTime) {
+				continue
+			}
+			enqueue(pid)
 		}
 	}
 

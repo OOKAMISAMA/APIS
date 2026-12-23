@@ -241,6 +241,8 @@ export interface WorkbenchMessageItem extends MessageDTO {
   reasoningContent?: string;
   isError?: boolean;
   errorMessage?: string;
+  /** True for client-side optimistic user messages awaiting server persistence confirmation (R-10). */
+  isOptimistic?: boolean;
 }
 
 export function normalizeWorkbenchMessage(

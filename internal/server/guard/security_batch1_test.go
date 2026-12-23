@@ -85,12 +85,11 @@ func TestBatch1_SEC01_02_03_AutoModeSecurityBoundary(t *testing.T) {
 		})
 	}
 
-	// 3. Regular static L2 commands remain auto-approvable (no over-blocking).
+	// 3. Positively allowlisted safe static L2 operational commands remain auto-approvable.
 	regularL2 := []string{
 		`systemctl restart nginx`,
-		`rm -rf /tmp/build-cache`,
-		`awk '{print $1}' /etc/hosts`,
-		`echo x > /tmp/out-$ID.log`,
+		`nginx -t`,
+		`docker restart api`,
 	}
 	for _, cmd := range regularL2 {
 		res := eng.Evaluate(cmd)

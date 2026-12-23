@@ -893,6 +893,7 @@ func geminiParseSSEStream(
 	var (
 		blocks          []ContentBlock
 		openBlockIdx    = -1
+		openBlockBuf    strings.Builder
 		hasToolCall     bool
 		toolCallSeq     int
 		responseID      string
@@ -910,11 +911,15 @@ func geminiParseSSEStream(
 		}
 		switch blocks[openBlockIdx].Type {
 		case BlockTypeText:
+			blocks[openBlockIdx].Text = openBlockBuf.String()
+			openBlockBuf.Reset()
 			geminiEmitEvent(onEvent, StreamEvent{
 				Type:       StreamEventTextEnd,
 				BlockIndex: openBlockIdx,
 			})
 		case BlockTypeThinking:
+			blocks[openBlockIdx].Thinking = openBlockBuf.String()
+			openBlockBuf.Reset()
 			geminiEmitEvent(onEvent, StreamEvent{
 				Type:       StreamEventThinkingEnd,
 				BlockIndex: openBlockIdx,
@@ -1001,7 +1006,7 @@ func geminiParseSSEStream(
 							})
 						}
 						if thinkText != "" {
-							blocks[openBlockIdx].Thinking += thinkText
+							openBlockBuf.WriteString(thinkText)
 							geminiEmitEvent(onEvent, StreamEvent{
 								Type:       StreamEventThinkingDelta,
 								BlockIndex: openBlockIdx,
@@ -1072,7 +1077,7 @@ func geminiParseSSEStream(
 									BlockIndex: openBlockIdx,
 								})
 							}
-							blocks[openBlockIdx].Text += text
+							openBlockBuf.WriteString(text)
 							if sig != "" {
 								blocks[openBlockIdx].TextSignature = sig
 							}

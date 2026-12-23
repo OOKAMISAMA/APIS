@@ -1879,17 +1879,28 @@ func TestOrchestrator_ReserveSessionRun_ConcurrentDoubleSubmitNoDanglingMessage(
 	// Launch 8 concurrent double-submit contenders: reserve -> prepare -> run.
 	const contenders = 8
 	var (
-		wonCount  atomic.Int32
-		busyCount atomic.Int32
-		wg        sync.WaitGroup
-		startCh   = make(chan struct{})
+		wonCount    atomic.Int32
+		busyCount   atomic.Int32
+		wg          sync.WaitGroup
+		reserveWG   sync.WaitGroup
+		startCh     = make(chan struct{})
+		releaseOnce sync.Once
 	)
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseLLM)
+		})
+	}
+	defer release()
+
+	reserveWG.Add(contenders)
 	for i := 0; i < contenders; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			<-startCh
 			res, rerr := orch.ReserveSessionRun(sessionID)
+			reserveWG.Done()
 			if errors.Is(rerr, ErrSessionBusy) {
 				busyCount.Add(1)
 				return
@@ -1914,10 +1925,28 @@ func TestOrchestrator_ReserveSessionRun_ConcurrentDoubleSubmitNoDanglingMessage(
 	close(startCh)
 	select {
 	case <-llmEntered:
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
+		release()
 		t.Fatalf("timed out waiting for winning contender to enter LLM")
 	}
-	close(releaseLLM)
+
+	// Keep the winning contender blocked inside the mock LLM until EVERY
+	// contender has completed its ReserveSessionRun attempt so a delayed
+	// goroutine under parallel CPU load cannot legitimately acquire the slot
+	// after the first run has already finished and released it.
+	allReserved := make(chan struct{})
+	go func() {
+		reserveWG.Wait()
+		close(allReserved)
+	}()
+	select {
+	case <-allReserved:
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatalf("timed out waiting for all contenders to complete ReserveSessionRun")
+	}
+
+	release()
 	wg.Wait()
 
 	if wonCount.Load() != 1 || busyCount.Load() != contenders-1 {

@@ -456,8 +456,26 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.store.Nodes().Delete(r.Context(), id); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+	// R-09: Enumerate all affected sessions in a single atomic snapshot (ordered by
+	// immutable session_id, independent of mutable updated_at) and acquire per-session
+	// write barriers inside the exclusive global scope-membership lock so neither
+	// concurrent session-node additions nor concurrent message updates can slip past
+	// the barrier before node deletion cascades.
+	listAffectedFn := func(ctx context.Context) ([]string, error) {
+		return s.store.Sessions().ListIDsByNode(ctx, id)
+	}
+
+	deleteFn := func(ctx context.Context) error {
+		return s.store.Nodes().Delete(ctx, id)
+	}
+	var delErr error
+	if s.orchestrator != nil {
+		delErr = s.orchestrator.MutateGlobalNodeDeleteScope(r.Context(), id, listAffectedFn, deleteFn)
+	} else {
+		delErr = deleteFn(r.Context())
+	}
+	if delErr != nil {
+		if errors.Is(delErr, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "node not found")
 			return
 		}

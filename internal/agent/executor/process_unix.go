@@ -11,18 +11,22 @@ import (
 )
 
 type platformProcessState struct {
-	pgid         int
-	managedPID   int
-	reaperToken  uint64
-	taskToken    string
-	cgroupDir    string
-	leaderExited atomic.Bool
-	lastLivePID  atomic.Int32
-	trackedMu    sync.Mutex
-	tracked      map[int]uint64
-	reapOnce     sync.Once
-	reapErr      error
-	reaped       atomic.Bool
+	pgid            int
+	managedPID      int
+	reaperToken     uint64
+	taskToken       string
+	leaderStartTime uint64
+	cgroupDir       string
+	leaderExited    atomic.Bool
+	lastLivePID     atomic.Int32
+	trackedMu       sync.Mutex
+	tracked         map[int]uint64
+	samplerStopCh   chan struct{}
+	samplerDoneCh   chan struct{}
+	samplerOnce     sync.Once
+	reapOnce        sync.Once
+	reapErr         error
+	reaped          atomic.Bool
 }
 
 func (s *platformProcessState) setReaperRegistration(pid int, token uint64) {
@@ -31,13 +35,6 @@ func (s *platformProcessState) setReaperRegistration(pid int, token uint64) {
 	}
 	s.managedPID = pid
 	s.reaperToken = token
-}
-
-func (s *platformProcessState) setTaskScopeToken(token string) {
-	if s == nil {
-		return
-	}
-	s.taskToken = token
 }
 
 func defaultShell() (string, []string) {

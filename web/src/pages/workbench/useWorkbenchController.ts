@@ -8,7 +8,6 @@ import {
   type LLMProviderDTO,
   type ListSessionsQuery,
   type MessageAttachment,
-  type MessageDTO,
   type NodeDTO,
   type SessionDTO,
   type SessionSearchHitDTO,
@@ -50,6 +49,7 @@ import {
 import {
   assembleWorkbenchTimeline,
   clearStreamingReasoningExpanded,
+  mergeLoadedMessages,
   promoteStreamingReasoningExpanded,
   toggleReasoningExpanded,
   type ReasoningExpandedMap,
@@ -461,6 +461,11 @@ export function useWorkbenchController() {
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   const loadSeqRef = useRef(0);
   const sseTaskMutationTimeRef = useRef<Map<string, number>>(new Map());
+  const sseMessageArrivalTimeRef = useRef<Map<string, number>>(new Map());
+  const sseTerminalRunStateRef = useRef<{
+    sessionId: string;
+    at: number;
+  } | null>(null);
   const sseRunStateUpdatedAtRef = useRef<{
     sessionId: string;
     at: number;
@@ -468,6 +473,8 @@ export function useWorkbenchController() {
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
+    sseMessageArrivalTimeRef.current.clear();
+    sseTerminalRunStateRef.current = null;
   }, [activeSessionId]);
 
   const activeSession = useMemo(
@@ -798,7 +805,13 @@ export function useWorkbenchController() {
         setSessionBindings(
           (detail.nodes ?? detail.session.nodes ?? []) as BackendSessionNodeBinding[]
         );
-        setMessages((detail.messages ?? []).map(normalizeWorkbenchMessage));
+        const loadedMessages = (detail.messages ?? []).map(normalizeWorkbenchMessage);
+        setMessages((prev) =>
+          mergeLoadedMessages(prev, loadedMessages, sessionId, {
+            requestStartedAtMs,
+            sseArrivalTimeByMessageId: sseMessageArrivalTimeRef.current,
+          })
+        );
 
         const parsedServerTime = detail.server_time
           ? Date.parse(detail.server_time)
@@ -1222,6 +1235,7 @@ export function useWorkbenchController() {
       void loadSessionDetail(activeSessionId, {
         silent: true,
         preserveStreamingDraft: true,
+        preserveStoppedRunState: true,
       });
       return;
     }
@@ -1229,6 +1243,7 @@ export function useWorkbenchController() {
       void loadSessionDetail(activeSessionId, {
         silent: true,
         preserveStreamingDraft: true,
+        preserveStoppedRunState: true,
       });
     }
   }, [
@@ -1261,6 +1276,7 @@ export function useWorkbenchController() {
 
       switch (evt.type) {
         case "run_started": {
+          sseTerminalRunStateRef.current = null;
           sseRunStateUpdatedAtRef.current = {
             sessionId: activeSessionId,
             at: Date.now(),
@@ -1278,6 +1294,14 @@ export function useWorkbenchController() {
           break;
         }
         case "assistant_delta": {
+          // R-10: Do not let a stale/delayed delta flip an already-terminated run
+          // back to isRunning=true before a new run_started arrives.
+          if (
+            sseTerminalRunStateRef.current !== null &&
+            sseTerminalRunStateRef.current.sessionId === activeSessionId
+          ) {
+            break;
+          }
           sseRunStateUpdatedAtRef.current = {
             sessionId: activeSessionId,
             at: Date.now(),
@@ -1300,6 +1324,7 @@ export function useWorkbenchController() {
           const hasReasoning = Boolean(resolvedReasoning.trim());
           if (hasContent || hasReasoning) {
             const msgId = evt.message_id || `msg-ai-${Date.now()}`;
+            sseMessageArrivalTimeRef.current.set(msgId, Date.now());
             setReasoningExpandedById((prev) =>
               promoteStreamingReasoningExpanded(prev, msgId)
             );
@@ -1520,9 +1545,14 @@ export function useWorkbenchController() {
         }
         case "run_completed":
         case "run_aborted": {
+          const termAt = Date.now();
+          sseTerminalRunStateRef.current = {
+            sessionId: activeSessionId,
+            at: termAt,
+          };
           sseRunStateUpdatedAtRef.current = {
             sessionId: activeSessionId,
-            at: Date.now(),
+            at: termAt,
           };
           setIsRunning(false);
           setReasoningExpandedById((prev) =>
@@ -1536,9 +1566,14 @@ export function useWorkbenchController() {
           break;
         }
         case "run_error": {
+          const termAt = Date.now();
+          sseTerminalRunStateRef.current = {
+            sessionId: activeSessionId,
+            at: termAt,
+          };
           sseRunStateUpdatedAtRef.current = {
             sessionId: activeSessionId,
-            at: Date.now(),
+            at: termAt,
           };
           const partialDraft = flushPendingDelta();
           setIsRunning(false);
@@ -1548,6 +1583,7 @@ export function useWorkbenchController() {
             (partialDraft.content.trim() || partialDraft.reasoning.trim())
           ) {
             const errMsgId = `msg-ai-err-${Date.now()}`;
+            sseMessageArrivalTimeRef.current.set(errMsgId, termAt);
             setReasoningExpandedById((prev) =>
               promoteStreamingReasoningExpanded(prev, errMsgId)
             );
@@ -2961,13 +2997,14 @@ export function useWorkbenchController() {
       }
 
       const optimisticId = `msg-user-${Date.now()}`;
-      const optimisticMsg: MessageDTO = {
+      const optimisticMsg: WorkbenchMessageItem = {
         id: optimisticId,
         session_id: targetSessionId,
         role: "user",
         content: trimmed,
         attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
         created_at: new Date().toISOString(),
+        isOptimistic: true,
       };
       setMessages((prev) => [...prev, optimisticMsg]);
       setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
@@ -3066,20 +3103,27 @@ export function useWorkbenchController() {
           ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
         });
         if (res?.message_id) {
-          setMessages((prev) =>
-            prev.map((m) =>
+          const confirmedId = res.message_id;
+          sseMessageArrivalTimeRef.current.set(confirmedId, Date.now());
+          setMessages((prev) => {
+            const alreadyLoaded = prev.some((m) => m.id === confirmedId);
+            if (alreadyLoaded) {
+              return prev.filter((m) => m.id !== optimisticId);
+            }
+            return prev.map((m) =>
               m.id === optimisticId
                 ? {
                     ...m,
-                    id: res.message_id!,
+                    id: confirmedId,
+                    isOptimistic: undefined,
                     attachments:
                       res.attachments && res.attachments.length > 0
                         ? res.attachments
                         : m.attachments,
                   }
                 : m
-            )
-          );
+            );
+          });
         }
       } catch (err) {
         sseRunStateUpdatedAtRef.current = {

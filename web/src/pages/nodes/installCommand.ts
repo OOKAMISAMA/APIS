@@ -1306,8 +1306,10 @@ export const BUILTIN_RELEASE_SIGNING_PUBLIC_KEY =
 /**
  * Builds the hardened offline/manual binary download + Ed25519 signature +
  * SHA-256 checksum install command synced with the configured Agent ingress URL.
- * Every step is chained with `set -euo pipefail` and `&&` so any download,
- * signature, or checksum failure blocks `sudo install` (SEC-15).
+ * Uses POSIX sh / dash compatible `set -eu`, an isolated `mktemp -d` directory
+ * with `trap` cleanup (never writing fixed filenames into cwd), intermediate
+ * files (no pipe swallowing non-zero exit codes), and `&&` chaining so any
+ * download, signature, or checksum failure blocks `sudo install` (SEC-15, R-13).
  */
 export function buildOfflineBinaryInstallCommand(options: {
   serverUrl?: string;
@@ -1320,21 +1322,30 @@ export function buildOfflineBinaryInstallCommand(options: {
     : null;
   const pubkey = (options.signingPubkey ?? BUILTIN_RELEASE_SIGNING_PUBLIC_KEY).trim();
 
-  const steps: string[] = ["set -euo pipefail"];
+  const steps: string[] = [
+    "set -eu",
+    'TMPDIR="$(mktemp -d)"',
+    'trap \'rm -rf "$TMPDIR"\' EXIT',
+  ];
   if (normalized) {
     steps.push(
-      `curl --proto '=https' --proto-redir '=https' -fsSLO ${posixShellQuote(`${normalized}/downloads/${binaryFilename}`)}`,
-      `curl --proto '=https' --proto-redir '=https' -fsSLO ${posixShellQuote(`${normalized}/downloads/SHA256SUMS`)}`,
-      `curl --proto '=https' --proto-redir '=https' -fsSLO ${posixShellQuote(`${normalized}/downloads/SHA256SUMS.sig`)}`
+      `curl --proto '=https' --proto-redir '=https' -fsSL ${posixShellQuote(`${normalized}/downloads/${binaryFilename}`)} -o "$TMPDIR/${binaryFilename}"`,
+      `curl --proto '=https' --proto-redir '=https' -fsSL ${posixShellQuote(`${normalized}/downloads/SHA256SUMS`)} -o "$TMPDIR/SHA256SUMS"`,
+      `curl --proto '=https' --proto-redir '=https' -fsSL ${posixShellQuote(`${normalized}/downloads/SHA256SUMS.sig`)} -o "$TMPDIR/SHA256SUMS.sig"`
+    );
+  } else {
+    steps.push(
+      `cp ./${binaryFilename} ./SHA256SUMS ./SHA256SUMS.sig "$TMPDIR/"`
     );
   }
   steps.push(
-    `printf '-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEA%s\\n-----END PUBLIC KEY-----\\n' ${posixShellQuote(pubkey)} > ./release-signing.pub.pem`,
-    `tr -d '\\r\\n' < ./SHA256SUMS.sig | openssl base64 -d -A > ./SHA256SUMS.sig.bin`,
-    `openssl pkeyutl -verify -rawin -pubin -inkey ./release-signing.pub.pem -sigfile ./SHA256SUMS.sig.bin -in ./SHA256SUMS`,
-    `grep -E ${posixShellQuote(`[[:space:]](\\./|\\*)?${binaryFilename}$`)} ./SHA256SUMS | sha256sum -c -`,
-    "rm -f ./release-signing.pub.pem ./SHA256SUMS.sig.bin",
-    `sudo install -m 0755 ./${binaryFilename} /usr/local/bin/apis-agent`,
+    `printf '%s\\n' '-----BEGIN PUBLIC KEY-----' ${posixShellQuote(`MCowBQYDK2VwAyEA${pubkey}`)} '-----END PUBLIC KEY-----' > "$TMPDIR/release-signing.pub.pem"`,
+    `tr -d '\\r\\n' < "$TMPDIR/SHA256SUMS.sig" > "$TMPDIR/SHA256SUMS.sig.b64"`,
+    `openssl base64 -d -A -in "$TMPDIR/SHA256SUMS.sig.b64" -out "$TMPDIR/SHA256SUMS.sig.bin"`,
+    `openssl pkeyutl -verify -rawin -pubin -inkey "$TMPDIR/release-signing.pub.pem" -sigfile "$TMPDIR/SHA256SUMS.sig.bin" -in "$TMPDIR/SHA256SUMS"`,
+    `grep -E ${posixShellQuote(`[[:space:]](\\./|\\*)?${binaryFilename}$`)} "$TMPDIR/SHA256SUMS" > "$TMPDIR/SHA256SUMS.target"`,
+    `(cd "$TMPDIR" && sha256sum -c "$TMPDIR/SHA256SUMS.target")`,
+    `sudo install -m 0755 "$TMPDIR/${binaryFilename}" /usr/local/bin/apis-agent`,
     "sudo mkdir -p /etc/apis-agent",
     "sudo chmod 700 /etc/apis-agent"
   );

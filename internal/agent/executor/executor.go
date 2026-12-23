@@ -671,6 +671,9 @@ func (e *Executor) Execute(ctx context.Context, req protocol.ExecReqPayload, rep
 		// inherited the pipe FDs).
 		select {
 		case <-pipesDone:
+			// Clean up any escaped background descendants (e.g. `setsid ... &`)
+			// before unpinning/reaping the direct child leader (R-11).
+			proc.CleanupDescendants()
 			waitErr = proc.Reap()
 			task.markProcDone()
 			code, exited := proc.ExtractExitCode(waitErr)

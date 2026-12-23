@@ -234,3 +234,56 @@ export function assembleWorkbenchTimeline<TCard extends TimelineToolCardLike>(
 
   return items;
 }
+
+export interface MergeableWorkbenchMessage {
+  id: string;
+  session_id?: string;
+  seq?: number;
+  created_at: string;
+  isOptimistic?: boolean;
+}
+
+function isOptimisticMessage(msg: MergeableWorkbenchMessage): boolean {
+  return msg.isOptimistic === true || msg.id.startsWith("msg-user-");
+}
+
+/**
+ * Merges a freshly loaded session detail message list with in-memory messages
+ * so concurrent SSE messages that arrived during the in-flight GET request AND
+ * unconfirmed optimistic user messages are preserved rather than clobbered (R-10).
+ * Ordering respects backend `seq` when present and falls back to `created_at` + stable order.
+ */
+export function mergeLoadedMessages<T extends MergeableWorkbenchMessage>(
+  prev: T[],
+  loaded: T[],
+  sessionId: string,
+  options: {
+    requestStartedAtMs: number;
+    sseArrivalTimeByMessageId: Map<string, number>;
+  }
+): T[] {
+  const byId = new Map<string, T>();
+  const ordered: T[] = [];
+
+  for (const msg of loaded) {
+    byId.set(msg.id, msg);
+    ordered.push(msg);
+  }
+
+  for (const msg of prev) {
+    if (msg.session_id && msg.session_id !== sessionId) continue;
+    if (byId.has(msg.id)) continue;
+    if (isOptimisticMessage(msg)) {
+      byId.set(msg.id, msg);
+      ordered.push(msg);
+      continue;
+    }
+    const arrivedAt = options.sseArrivalTimeByMessageId.get(msg.id);
+    if (arrivedAt !== undefined && arrivedAt >= options.requestStartedAtMs) {
+      byId.set(msg.id, msg);
+      ordered.push(msg);
+    }
+  }
+
+  return ordered;
+}

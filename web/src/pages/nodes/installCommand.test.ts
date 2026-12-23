@@ -315,27 +315,34 @@ describe("install-agent.sh command builder, default omission & dependencies", ()
       serverUrl: "https://agent.example.com/",
       arch: "arm64",
     });
-    assert.ok(offlineCmd.includes("set -euo pipefail"));
+    // R-13: POSIX sh/dash compatible (set -eu, NO bash-only pipefail), isolated mktemp dir, no cwd fixed files, no exit-code-swallowing pipes.
+    assert.ok(offlineCmd.includes("set -eu"));
+    assert.equal(offlineCmd.includes("pipefail"), false);
+    assert.ok(offlineCmd.includes('TMPDIR="$(mktemp -d)"'));
+    assert.ok(offlineCmd.includes('trap \'rm -rf "$TMPDIR"\' EXIT'));
+    assert.equal(offlineCmd.includes("./release-signing.pub.pem"), false);
+    assert.equal(offlineCmd.includes("./SHA256SUMS.sig.bin"), false);
+    assert.equal(offlineCmd.includes(" | "), false);
     assert.ok(
       offlineCmd.includes(
-        "curl --proto '=https' --proto-redir '=https' -fsSLO 'https://agent.example.com/downloads/apis-agent-linux-arm64'"
+        `curl --proto '=https' --proto-redir '=https' -fsSL 'https://agent.example.com/downloads/apis-agent-linux-arm64' -o "$TMPDIR/apis-agent-linux-arm64"`
       )
     );
     assert.ok(
       offlineCmd.includes(
-        "curl --proto '=https' --proto-redir '=https' -fsSLO 'https://agent.example.com/downloads/SHA256SUMS'"
+        `curl --proto '=https' --proto-redir '=https' -fsSL 'https://agent.example.com/downloads/SHA256SUMS' -o "$TMPDIR/SHA256SUMS"`
       )
     );
     assert.ok(
       offlineCmd.includes(
-        "curl --proto '=https' --proto-redir '=https' -fsSLO 'https://agent.example.com/downloads/SHA256SUMS.sig'"
+        `curl --proto '=https' --proto-redir '=https' -fsSL 'https://agent.example.com/downloads/SHA256SUMS.sig' -o "$TMPDIR/SHA256SUMS.sig"`
       )
     );
-    assert.ok(offlineCmd.includes("openssl pkeyutl -verify -rawin -pubin"));
-    assert.ok(offlineCmd.includes("sha256sum -c -"));
+    assert.ok(offlineCmd.includes('openssl pkeyutl -verify -rawin -pubin -inkey "$TMPDIR/release-signing.pub.pem" -sigfile "$TMPDIR/SHA256SUMS.sig.bin" -in "$TMPDIR/SHA256SUMS"'));
+    assert.ok(offlineCmd.includes('(cd "$TMPDIR" && sha256sum -c "$TMPDIR/SHA256SUMS.target")'));
     assert.equal(offlineCmd.includes("--ignore-missing"), false);
     // Every step must be chained with `&&` so any failure blocks `sudo install`.
-    assert.ok(offlineCmd.includes("&& \\\n  sudo install -m 0755 ./apis-agent-linux-arm64 /usr/local/bin/apis-agent"));
+    assert.ok(offlineCmd.includes('&& \\\n  sudo install -m 0755 "$TMPDIR/apis-agent-linux-arm64" /usr/local/bin/apis-agent'));
   });
 });
 
@@ -700,5 +707,22 @@ describe("Online install Relay mode validation, warnings & command generation", 
       assert.equal(upg.command.includes("--enable-relay"), false);
       assert.equal(upg.command.includes("--relay-listen"), false);
     }
+  });
+
+  it("offline binary install command uses printf '%s\\n' so Bash/sh never treats -----BEGIN as an option (R-13)", () => {
+    const cmd = buildOfflineBinaryInstallCommand({
+      serverUrl: "https://agent.example.com",
+      arch: "amd64",
+      signingPubkey: "XPimvt3OFw+nzH3I9LqCNDnh2K1EDgZtJrTig3MK340=",
+    });
+
+    // MUST NOT invoke `printf '-----BEGIN...` (triggers `printf: --: invalid option` in Bash/sh).
+    assert.equal(cmd.includes("printf '-----BEGIN"), false);
+    assert.ok(
+      cmd.includes(
+        "printf '%s\\n' '-----BEGIN PUBLIC KEY-----' 'MCowBQYDK2VwAyEAXPimvt3OFw+nzH3I9LqCNDnh2K1EDgZtJrTig3MK340=' '-----END PUBLIC KEY-----'"
+      ),
+      `unexpected printf PEM snippet in offline command:\n${cmd}`
+    );
   });
 });

@@ -10,6 +10,8 @@ dist/*
 downloads/
 docs/
 tests/
+PromptReference/
+pi/
 *.exe
 *.test
 *.out

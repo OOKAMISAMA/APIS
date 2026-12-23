@@ -147,3 +147,96 @@ func TestBatch3_SEC14_ProxyPathEnforcesBalancedCloudAndStrictDNSFailClosed(t *te
 		}
 	})
 }
+
+func TestBatch4_R05_ProxyDNSFailureNeverBypassesLayer1HardBlocks(t *testing.T) {
+	var proxyHits atomic.Int32
+	mockProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(mockProxy.Close)
+
+	proxyURL, err := url.Parse(mockProxy.URL)
+	if err != nil {
+		t.Fatalf("parse proxy url: %v", err)
+	}
+	alwaysProxy := func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+
+	cases := []struct {
+		name         string
+		policy       Policy
+		providerType store.ProviderType
+		allowlist    []string
+		targetURL    string
+	}{
+		{
+			name:         "allowlisted_wildcard_cannot_bypass_gcp_imds_on_dns_fail",
+			policy:       PolicyStrict,
+			providerType: store.ProviderTypeOpenAI,
+			allowlist:    []string{"*.google.internal", "*.internal"},
+			targetURL:    "http://metadata.google.internal/computeMetadata/v1/",
+		},
+		{
+			name:         "allowlisted_wildcard_cannot_bypass_azure_imds_on_dns_fail",
+			policy:       PolicyStrict,
+			providerType: store.ProviderTypeOpenAI,
+			allowlist:    []string{"*.azure.internal", "*.internal"},
+			targetURL:    "http://metadata.azure.internal/metadata/instance",
+		},
+		{
+			name:         "local_capable_cannot_bypass_decimal_imds_ip_on_dns_fail",
+			policy:       PolicyBalanced,
+			providerType: store.ProviderTypeOllamaPro,
+			targetURL:    "http://2852039166/latest/meta-data/",
+		},
+		{
+			name:         "allowlisted_cannot_bypass_hex_imds_ip_on_dns_fail",
+			policy:       PolicyAllowPrivate,
+			providerType: store.ProviderTypeOpenAI,
+			allowlist:    []string{"0xa9fea9fe:80"},
+			targetURL:    "http://0xa9fea9fe/latest/meta-data/",
+		},
+		{
+			name:         "local_capable_cannot_bypass_octal_imds_ip_on_dns_fail",
+			policy:       PolicyBalanced,
+			providerType: store.ProviderTypeOllamaPro,
+			targetURL:    "http://0251.0376.0251.0376/latest/meta-data/",
+		},
+		{
+			name:         "local_capable_cannot_bypass_short_ipv4_imds_on_dns_fail",
+			policy:       PolicyBalanced,
+			providerType: store.ProviderTypeOllamaPro,
+			targetURL:    "http://169.254.43518/latest/meta-data/",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hitsBefore := proxyHits.Load()
+			client, err := NewSafeHTTPClient(ClientOptions{
+				Policy:              tc.policy,
+				ProviderType:        tc.providerType,
+				AllowedPrivateHosts: tc.allowlist,
+				ProxyFunc:           alwaysProxy,
+				Resolver:            &stubResolver{}, // local DNS always fails
+			})
+			if err != nil {
+				t.Fatalf("NewSafeHTTPClient: %v", err)
+			}
+			resp, err := client.Get(tc.targetURL)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if err == nil {
+				t.Fatalf("R-05 FAILURE: %s unexpectedly succeeded over proxy", tc.targetURL)
+			}
+			if !errors.Is(err, ErrBlockedHost) && !errors.Is(err, ErrBlockedIP) {
+				t.Fatalf("R-05 FAILURE: %s got err=%v, want ErrBlockedHost or ErrBlockedIP", tc.targetURL, err)
+			}
+			if proxyHits.Load() != hitsBefore {
+				t.Fatalf("R-05 FAILURE: proxy was contacted for hard-blocked target %s", tc.targetURL)
+			}
+		})
+	}
+}

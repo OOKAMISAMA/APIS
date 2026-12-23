@@ -378,6 +378,11 @@ func TestSecurity_WSSServerAuthFailed_NeverFallsBackToLongPoll(t *testing.T) {
 			ServerTime:  srvTime,
 			ServerProof: protocol.ComputeServerProof(rogueKey, hello.NodeID, hello.ClientNonce, srvNonce, srvTime),
 		}))
+		// Wait briefly for the client to read the forged challenge and close the
+		// connection rather than immediately resetting the socket on Windows loopback.
+		waitCtx, waitCancel := context.WithTimeout(r.Context(), 2*time.Second)
+		_, _, _ = conn.Read(waitCtx)
+		waitCancel()
 	})
 	mux.HandleFunc("/api/v1/agent/report", func(w http.ResponseWriter, r *http.Request) {
 		lpHits.Add(1)
@@ -411,9 +416,11 @@ func TestSecurity_WSSServerAuthFailed_NeverFallsBackToLongPoll(t *testing.T) {
 		doneCh <- c.Run(ctx)
 	}()
 
-	deadline := time.Now().Add(3 * time.Second)
+	// Poll until at least 5 WSS auth-failure attempts complete (with a generous
+	// total timeout to absorb parallel CPU load without fixed-sleep flakiness).
+	deadline := time.Now().Add(15 * time.Second)
 	for wsAttempts.Load() < 5 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	cancel()
 	<-doneCh

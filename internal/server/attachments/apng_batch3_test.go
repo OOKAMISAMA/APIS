@@ -64,3 +64,26 @@ func TestBatch3_P2_ValidateImageRejectsAPNGAndAllowsStaticPNG(t *testing.T) {
 		t.Fatalf("P2 FAILURE: APNG with acTL chunk should be rejected with ErrUnsupportedMediaType, got %v", err)
 	}
 }
+
+func TestBatch4_R18_ValidateImageRejectsTrailingDataAfterPNGIEND(t *testing.T) {
+	staticPNG := makeMinimalStaticPNG(t)
+
+	// Concatenate a valid static PNG with an APNG / arbitrary trailing bytes after IEND.
+	var actlPayload [8]byte
+	binary.BigEndian.PutUint32(actlPayload[0:4], 2)
+	actlChunk := makePNGChunk("acTL", actlPayload[:])
+
+	concatenated := make([]byte, 0, len(staticPNG)+len(actlChunk))
+	concatenated = append(concatenated, staticPNG...)
+	concatenated = append(concatenated, actlChunk...)
+
+	if _, err := ValidateImageBytes(concatenated, DefaultMaxBytes); !errors.Is(err, ErrUnsupportedMediaType) {
+		t.Fatalf("R-18 FAILURE: PNG with trailing data after IEND should be rejected with ErrUnsupportedMediaType, got %v", err)
+	}
+
+	// Also reject arbitrary trailing garbage bytes after IEND.
+	withGarbage := append(append([]byte(nil), staticPNG...), []byte("trailing-junk")...)
+	if _, err := ValidateImageBytes(withGarbage, DefaultMaxBytes); !errors.Is(err, ErrUnsupportedMediaType) {
+		t.Fatalf("R-18 FAILURE: PNG with trailing garbage after IEND should be rejected, got %v", err)
+	}
+}

@@ -252,7 +252,15 @@ func (h *Hub) DispatchUpgrade(ctx context.Context, nodeID string, req protocol.U
 		if v2 {
 			sig, serr = protocol.SignUpgradeReq(h.signingPrivKey, nodeID, r)
 		} else {
-			h.cfg.Logger.Warn("dispatching legacy apis-upgrade-v1 signature for pre-v2 agent; upgrade agent to enable BusyPolicy/DrainTimeoutSec signing",
+			if h.cfg.DisableLegacyUpgradeSigV1 {
+				h.cfg.Logger.Warn("blocked legacy apis-upgrade-v1 signature fallback because strict v2 mode is enabled (APIS_ALLOW_LEGACY_UPGRADE_SIG_V1=false)",
+					"audit_event", "upgrade_req_legacy_v1_sig_rejected",
+					"node_id", nodeID,
+					"upgrade_id", r.UpgradeID,
+				)
+				return nil, fmt.Errorf("dispatch upgrade to %q: %w", nodeID, ErrLegacyUpgradeSigDisabled)
+			}
+			h.cfg.Logger.Warn("dispatching legacy apis-upgrade-v1 signature for pre-v2 agent; set APIS_ALLOW_LEGACY_UPGRADE_SIG_V1=false after upgrading all legacy agents to disable v1 fallback",
 				"audit_event", "upgrade_req_legacy_v1_sig_fallback",
 				"node_id", nodeID,
 				"upgrade_id", r.UpgradeID,

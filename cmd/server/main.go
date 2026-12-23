@@ -184,9 +184,15 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	broker := api.NewSSEBroker()
 	defer broker.Close()
 
+	allowLegacyUpgradeSigV1 := parseBoolEnv("APIS_ALLOW_LEGACY_UPGRADE_SIG_V1", true)
+	logger.Info("agent upgrade signature policy ready",
+		"allow_legacy_v1_fallback", allowLegacyUpgradeSigV1,
+	)
+
 	h, err := hub.New(st, hub.Config{
-		SigningPrivateKey: signingPrivKey,
-		Logger:            logger.With("component", "hub"),
+		DisableLegacyUpgradeSigV1: !allowLegacyUpgradeSigV1,
+		SigningPrivateKey:         signingPrivKey,
+		Logger:                    logger.With("component", "hub"),
 		OnNodeStatus: func(ev hub.NodeStatusEvent) {
 			logger.Info("node status changed",
 				"node_id", ev.NodeID,

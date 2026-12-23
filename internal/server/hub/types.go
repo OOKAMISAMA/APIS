@@ -47,8 +47,9 @@ var (
 	ErrInvalidRequest         = errors.New("hub: invalid request")
 	ErrHubClosed              = errors.New("hub: hub closed")
 	ErrSendQueueFull          = errors.New("hub: node outbound queue is full")
-	ErrUpgradeNotFound        = errors.New("hub: upgrade task not found")
-	ErrUpgradeNotDownloadable = errors.New("hub: upgrade task is not downloadable")
+	ErrUpgradeNotFound          = errors.New("hub: upgrade task not found")
+	ErrUpgradeNotDownloadable   = errors.New("hub: upgrade task is not downloadable")
+	ErrLegacyUpgradeSigDisabled = errors.New("hub: legacy upgrade signature v1 fallback is disabled; upgrade agent manually to a v2-capable release")
 )
 
 // UpgradeDownloadAuthorization describes the verified binary artifact a node is
@@ -100,8 +101,9 @@ type Config struct {
 	ExecDisconnectGrace time.Duration
 	WriteTimeout        time.Duration
 	SendQueueSize       int
-	MaxPollQueueSize    int
-	SigningPrivateKey   ed25519.PrivateKey
+	MaxPollQueueSize          int
+	DisableLegacyUpgradeSigV1 bool
+	SigningPrivateKey         ed25519.PrivateKey
 	Logger              *slog.Logger
 	Now                 func() time.Time
 	OnNodeStatus        func(NodeStatusEvent)
@@ -122,10 +124,13 @@ func (c Config) withDefaults() Config {
 		c.NonceReplayWindow = minWindow
 	}
 	if c.MaxReplayEntries <= 0 {
-		c.MaxReplayEntries = 100000
+		c.MaxReplayEntries = defaultMaxReplayEntries
 	}
 	if c.MaxReplayEntriesPerNode <= 0 {
 		c.MaxReplayEntriesPerNode = defaultMaxReplayEntriesPerNode
+		if scaled := int(c.NonceReplayWindow.Seconds()) * 32; scaled > c.MaxReplayEntriesPerNode {
+			c.MaxReplayEntriesPerNode = scaled
+		}
 	}
 	if c.MaxReplayEntriesPerNode > c.MaxReplayEntries {
 		c.MaxReplayEntriesPerNode = c.MaxReplayEntries

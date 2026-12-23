@@ -26,6 +26,7 @@ type managedProcess interface {
 	SignalForce() error
 	GroupAlive() bool
 	ExtractExitCode(waitErr error) (code int, exited bool)
+	CleanupDescendants()
 	Cleanup()
 }
 
@@ -62,8 +63,7 @@ func startOSProcessWithDir(shell string, shellArgs []string, command string, wor
 		return nil, err
 	}
 
-	state := attachProcessGroup(cmd)
-	state.setTaskScopeToken(taskToken)
+	state := attachProcessGroup(cmd, taskToken)
 	state.setReaperRegistration(regPID, regToken)
 	return &osProcess{
 		cmd:      cmd,
@@ -93,6 +93,10 @@ func (p *osProcess) GroupAlive() bool {
 
 func (p *osProcess) ExtractExitCode(waitErr error) (int, bool) {
 	return extractPlatformExitCode(waitErr)
+}
+
+func (p *osProcess) CleanupDescendants() {
+	p.platform.cleanupDescendants()
 }
 
 func (p *osProcess) Cleanup() {

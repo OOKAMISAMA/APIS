@@ -132,10 +132,15 @@ var (
 )
 
 var hardBlockedHostnames = map[string]struct{}{
-	"metadata.google.internal": {},
-	"metadata.goog":            {},
-	"metadata":                 {},
-	"instance-data":            {},
+	"metadata.google.internal":   {},
+	"metadata.goog":              {},
+	"metadata.azure.internal":    {},
+	"metadata.aws.internal":      {},
+	"metadata.tencentyun.com":    {},
+	"metadata.packet.net":        {},
+	"metadata.platformequinix.com": {},
+	"metadata":                   {},
+	"instance-data":              {},
 }
 
 // NormalizeAddr canonicalizes addr by unmapping IPv4-mapped IPv6 addresses
@@ -156,10 +161,48 @@ func IsHardBlockedHostname(host string) bool {
 	if _, blocked := hardBlockedHostnames[h]; blocked {
 		return true
 	}
-	if strings.HasSuffix(h, ".metadata.google.internal") || strings.HasSuffix(h, ".metadata.goog") {
-		return true
+	for _, suffix := range []string{
+		".metadata.google.internal",
+		".metadata.goog",
+		".metadata.azure.internal",
+		".metadata.aws.internal",
+		".metadata.tencentyun.com",
+	} {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
 	}
 	return false
+}
+
+// isNonCanonicalIPLiteral detects non-canonical numeric IP representations
+// (decimal integer like 2852039166, hex like 0xa9fea9fe, octal like 0251.0376.0251.0376,
+// 2/3-part shorthand like 169.254.43518, or trailing-dot numeric IPs like 169.254.169.254.)
+// that raw netip.ParseAddr rejects as non-IP hostnames but upstream HTTP proxies / resolvers
+// may still parse into Layer 1 / private IPs (R-05 / B-3).
+func isNonCanonicalIPLiteral(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	h := normalizeHostname(trimmed)
+	if h == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		// Reject trailing-dot IP literals such as "169.254.169.254." or "127.0.0.1.".
+		return strings.HasSuffix(trimmed, ".")
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		if _, err := strconv.ParseUint(p, 0, 64); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // IsHardBlockedIP reports whether addr falls in the unbypassable Layer 1 denylist.
@@ -338,11 +381,19 @@ func (a *Allowlist) IsEmpty() bool {
 }
 
 // MatchesHostPort reports whether (host, port) matches a hostname or literal-IP allowlist rule.
+// Layer 1 hard-blocked hostnames, non-canonical numeric IP literals, and hard-blocked IPs
+// are NEVER matched by an allowlist.
 func (a *Allowlist) MatchesHostPort(host, port string) bool {
 	if a.IsEmpty() {
 		return false
 	}
+	if IsHardBlockedHostname(host) || isNonCanonicalIPLiteral(host) {
+		return false
+	}
 	if addr, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")); err == nil {
+		if IsHardBlockedIP(addr) {
+			return false
+		}
 		return a.MatchesIPPort(addr, port)
 	}
 	norm := normalizeHostname(host)
@@ -458,15 +509,19 @@ func (v *Validator) ValidateTargetURL(u *url.URL) error {
 	if host == "" {
 		return fmt.Errorf("validate target url: empty host: %w", ErrInvalidTargetURL)
 	}
-	if IsHardBlockedHostname(host) {
+	normalizedHost := normalizeHostname(host)
+	if normalizedHost == "" {
+		return fmt.Errorf("validate target url: empty host: %w", ErrInvalidTargetURL)
+	}
+	if IsHardBlockedHostname(host) || isNonCanonicalIPLiteral(host) {
 		return fmt.Errorf("validate target url: host %q: %w", host, ErrBlockedHost)
 	}
 
 	port := effectivePort(scheme, u.Port())
 
-	// If host is an IP literal, enforce both Layer 1 and Layer 2 immediately.
-	if addr, err := netip.ParseAddr(host); err == nil {
-		if err := v.ValidateResolvedIP(host, port, addr); err != nil {
+	// If host (after trailing-dot normalization) is an IP literal, enforce both Layer 1 and Layer 2 immediately.
+	if addr, err := netip.ParseAddr(normalizedHost); err == nil {
+		if err := v.ValidateResolvedIP(normalizedHost, port, addr); err != nil {
 			return err
 		}
 	}
@@ -562,13 +617,14 @@ func (v *Validator) ValidateProxyURL(proxyURL *url.URL) error {
 		return fmt.Errorf("validate proxy url: unsupported scheme %q: %w", proxyURL.Scheme, ErrBlockedProxy)
 	}
 	host := strings.TrimSpace(proxyURL.Hostname())
-	if host == "" {
+	normalizedHost := normalizeHostname(host)
+	if host == "" || normalizedHost == "" {
 		return fmt.Errorf("validate proxy url: empty host: %w", ErrBlockedProxy)
 	}
-	if IsHardBlockedHostname(host) {
+	if IsHardBlockedHostname(host) || isNonCanonicalIPLiteral(host) {
 		return fmt.Errorf("validate proxy url: host %q: %w", host, ErrBlockedProxy)
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
+	if addr, err := netip.ParseAddr(normalizedHost); err == nil {
 		return v.ValidateProxyIP(addr)
 	}
 	return nil

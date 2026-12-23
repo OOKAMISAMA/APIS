@@ -1132,6 +1132,44 @@ func (r *sqliteSessionRepo) ListNodesBySessionIDs(ctx context.Context, sessionID
 	return out, nil
 }
 
+// ListIDsByNode returns every session ID currently bound to nodeID in a single
+// atomic SQL read snapshot ordered by immutable session_id ASC (no LIMIT/OFFSET,
+// immune to concurrent sessions.updated_at mutations; R-09).
+func (r *sqliteSessionRepo) ListIDsByNode(ctx context.Context, nodeID string) ([]string, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return []string{}, nil
+	}
+	rows, err := r.store.db.QueryContext(
+		ctx,
+		`SELECT DISTINCT sn.session_id
+		FROM session_nodes sn
+		INNER JOIN sessions s ON s.id = sn.session_id
+		WHERE sn.node_id = ?
+		ORDER BY sn.session_id ASC`,
+		nodeID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list session ids by node: %w", err)
+	}
+	defer rows.Close()
+
+	ids := make([]string, 0)
+	for rows.Next() {
+		var sessionID string
+		if scanErr := rows.Scan(&sessionID); scanErr != nil {
+			return nil, fmt.Errorf("scan session id by node: %w", scanErr)
+		}
+		if strings.TrimSpace(sessionID) != "" {
+			ids = append(ids, sessionID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate session ids by node: %w", err)
+	}
+	return ids, nil
+}
+
 func (r *sqliteSessionRepo) ReplaceNodes(ctx context.Context, sessionID string, nodes []*SessionNode) error {
 	if sessionID == "" {
 		return fmt.Errorf("replace session nodes: %w", ErrInvalidInput)
@@ -1557,13 +1595,23 @@ func (r *sqliteLLMProviderRepo) Create(ctx context.Context, provider *LLMProvide
 			}
 		}
 
+		apiKeyBoundOrigin := ""
+		if strings.TrimSpace(normalized.APIKeyEncrypted) != "" {
+			if strings.TrimSpace(normalized.APIKeyBoundOrigin) != "" {
+				apiKeyBoundOrigin = strings.TrimSpace(normalized.APIKeyBoundOrigin)
+			} else {
+				apiKeyBoundOrigin = NormalizeBaseURLOrigin(normalized.BaseURL)
+			}
+		}
+		normalized.APIKeyBoundOrigin = apiKeyBoundOrigin
+
 		_, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO llm_providers (
-				id, name, provider_type, wire_api, auth_type, base_url, api_key_encrypted,
+				id, name, provider_type, wire_api, auth_type, base_url, api_key_encrypted, api_key_bound_origin,
 				oauth_tokens_encrypted, oauth_account_id, oauth_expires_at,
 				model_id, temperature, max_tool_steps, extra_config_json, is_default
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			normalized.ID,
 			normalized.Name,
 			string(normalized.ProviderType),
@@ -1571,6 +1619,7 @@ func (r *sqliteLLMProviderRepo) Create(ctx context.Context, provider *LLMProvide
 			string(normalized.AuthType),
 			normalized.BaseURL,
 			normalized.APIKeyEncrypted,
+			nullableNonEmptyStringToSQL(normalized.APIKeyBoundOrigin),
 			normalized.OAuthTokensEncrypted,
 			normalized.OAuthAccountID,
 			nullableTimeToSQL(normalized.OAuthExpiresAt),
@@ -1592,18 +1641,28 @@ func (r *sqliteLLMProviderRepo) Create(ctx context.Context, provider *LLMProvide
 	provider.ProviderType = normalized.ProviderType
 	provider.WireAPI = normalized.WireAPI
 	provider.AuthType = normalized.AuthType
+	provider.APIKeyBoundOrigin = normalized.APIKeyBoundOrigin
 	provider.ExtraConfigJSON = normalized.ExtraConfigJSON
 	return nil
 }
 
+func nullableNonEmptyStringToSQL(s string) sql.NullString {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: trimmed, Valid: true}
+}
+
 func scanLLMProvider(scanner rowScanner) (*LLMProvider, error) {
 	var (
-		p              LLMProvider
-		providerType   string
-		wireAPI        string
-		authType       string
-		oauthExpiresAt sql.NullInt64
-		isDefault      int
+		p                 LLMProvider
+		providerType      string
+		wireAPI           string
+		authType          string
+		apiKeyBoundOrigin sql.NullString
+		oauthExpiresAt    sql.NullInt64
+		isDefault         int
 	)
 	err := scanner.Scan(
 		&p.ID,
@@ -1613,6 +1672,7 @@ func scanLLMProvider(scanner rowScanner) (*LLMProvider, error) {
 		&authType,
 		&p.BaseURL,
 		&p.APIKeyEncrypted,
+		&apiKeyBoundOrigin,
 		&p.OAuthTokensEncrypted,
 		&p.OAuthAccountID,
 		&oauthExpiresAt,
@@ -1629,13 +1689,16 @@ func scanLLMProvider(scanner rowScanner) (*LLMProvider, error) {
 	p.ProviderType = ProviderType(providerType)
 	p.WireAPI = WireAPI(wireAPI)
 	p.AuthType = AuthType(authType)
+	if apiKeyBoundOrigin.Valid {
+		p.APIKeyBoundOrigin = strings.TrimSpace(apiKeyBoundOrigin.String)
+	}
 	p.OAuthExpiresAt = nullableTimeFromSQL(oauthExpiresAt)
 	p.IsDefault = isDefault != 0
 	return &p, nil
 }
 
 const llmProviderSelectColumns = `
-	id, name, provider_type, wire_api, auth_type, base_url, api_key_encrypted,
+	id, name, provider_type, wire_api, auth_type, base_url, api_key_encrypted, api_key_bound_origin,
 	oauth_tokens_encrypted, oauth_account_id, oauth_expires_at, oauth_version,
 	model_id, temperature, max_tool_steps, extra_config_json, is_default`
 
@@ -1706,11 +1769,21 @@ func (r *sqliteLLMProviderRepo) Update(ctx context.Context, provider *LLMProvide
 			}
 		}
 
+		apiKeyBoundOrigin := ""
+		if strings.TrimSpace(normalized.APIKeyEncrypted) != "" {
+			if strings.TrimSpace(normalized.APIKeyBoundOrigin) != "" {
+				apiKeyBoundOrigin = strings.TrimSpace(normalized.APIKeyBoundOrigin)
+			} else {
+				apiKeyBoundOrigin = NormalizeBaseURLOrigin(normalized.BaseURL)
+			}
+		}
+		normalized.APIKeyBoundOrigin = apiKeyBoundOrigin
+
 		res, err := tx.ExecContext(
 			ctx,
 			`UPDATE llm_providers SET
 				name = ?, provider_type = ?, wire_api = ?, auth_type = ?,
-				base_url = ?, api_key_encrypted = ?,
+				base_url = ?, api_key_encrypted = ?, api_key_bound_origin = ?,
 				oauth_tokens_encrypted = ?, oauth_account_id = ?, oauth_expires_at = ?,
 				oauth_version = oauth_version + 1,
 				model_id = ?, temperature = ?, max_tool_steps = ?, extra_config_json = ?, is_default = ?
@@ -1721,6 +1794,7 @@ func (r *sqliteLLMProviderRepo) Update(ctx context.Context, provider *LLMProvide
 			string(normalized.AuthType),
 			normalized.BaseURL,
 			normalized.APIKeyEncrypted,
+			nullableNonEmptyStringToSQL(normalized.APIKeyBoundOrigin),
 			normalized.OAuthTokensEncrypted,
 			normalized.OAuthAccountID,
 			nullableTimeToSQL(normalized.OAuthExpiresAt),
@@ -1743,6 +1817,7 @@ func (r *sqliteLLMProviderRepo) Update(ctx context.Context, provider *LLMProvide
 	provider.ProviderType = normalized.ProviderType
 	provider.WireAPI = normalized.WireAPI
 	provider.AuthType = normalized.AuthType
+	provider.APIKeyBoundOrigin = normalized.APIKeyBoundOrigin
 	provider.ExtraConfigJSON = normalized.ExtraConfigJSON
 	return nil
 }
@@ -1750,9 +1825,37 @@ func (r *sqliteLLMProviderRepo) Update(ctx context.Context, provider *LLMProvide
 // UpdateConfig updates non-OAuth provider configuration columns only, preserving
 // oauth_tokens_encrypted, oauth_account_id, oauth_expires_at, and oauth_version
 // so concurrent refreshes or revocations are never overwritten by a stale row snapshot.
+//
+// Cross-origin safety (R-04): UpdateConfig refuses with ErrConflict if base_url
+// changes origin while OAuth tokens are active or while oauth_version moved
+// concurrently (preventing "new origin + old token" or stale revert to "old origin + new token").
 func (r *sqliteLLMProviderRepo) UpdateConfig(ctx context.Context, provider *LLMProvider) error {
 	if provider == nil || provider.ID == "" {
 		return fmt.Errorf("update llm provider config: %w", ErrInvalidInput)
+	}
+	return r.UpdateConfigAndOAuth(ctx, ProviderConfigUpdateParams{
+		Provider:      provider,
+		UpdateBaseURL: true,
+		OAuthMutation: ProviderOAuthKeep,
+	})
+}
+
+// UpdateConfigAndOAuth atomically updates provider configuration columns and
+// (optionally) OAuth credentials in a single SQLite transaction with CAS and
+// cross-origin origin-credential binding enforcement (R-04).
+func (r *sqliteLLMProviderRepo) UpdateConfigAndOAuth(ctx context.Context, params ProviderConfigUpdateParams) error {
+	provider := params.Provider
+	if provider == nil || provider.ID == "" {
+		return fmt.Errorf("update llm provider config: %w", ErrInvalidInput)
+	}
+	mutation := params.OAuthMutation
+	if mutation == "" {
+		mutation = ProviderOAuthKeep
+	}
+	switch mutation {
+	case ProviderOAuthKeep, ProviderOAuthClear, ProviderOAuthReplace:
+	default:
+		return fmt.Errorf("update llm provider config: invalid oauth mutation %q: %w", mutation, ErrInvalidInput)
 	}
 
 	normalized := *provider
@@ -1762,32 +1865,122 @@ func (r *sqliteLLMProviderRepo) UpdateConfig(ctx context.Context, provider *LLMP
 	}
 
 	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var (
+			curBaseURL      string
+			curAPIKey       string
+			curOAuthTokens  string
+			curOAuthVersion int64
+		)
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT base_url, api_key_encrypted, oauth_tokens_encrypted, oauth_version FROM llm_providers WHERE id = ?`,
+			normalized.ID,
+		).Scan(&curBaseURL, &curAPIKey, &curOAuthTokens, &curOAuthVersion); err != nil {
+			return mapSQLiteErr("load llm provider before config update", err)
+		}
+
+		if params.ExpectedBaseURL != "" && strings.TrimSpace(curBaseURL) != strings.TrimSpace(params.ExpectedBaseURL) {
+			return fmt.Errorf("update llm provider config: base_url changed concurrently: %w", ErrConflict)
+		}
+		if params.ExpectedOAuthVersion != nil && curOAuthVersion != *params.ExpectedOAuthVersion {
+			return fmt.Errorf("update llm provider config: oauth_version changed concurrently: %w", ErrConflict)
+		}
+		if params.ExpectedAPIKeyEncrypted != nil && curAPIKey != *params.ExpectedAPIKeyEncrypted {
+			return fmt.Errorf("update llm provider config: api_key changed concurrently: %w", ErrConflict)
+		}
+
+		effectiveBaseURL := curBaseURL
+		if params.UpdateBaseURL {
+			effectiveBaseURL = normalized.BaseURL
+		}
+
+		// In-transaction cross-origin invariants (R-04 / B-2):
+		// Changing base_url across origins is NEVER allowed while preserving active OAuth tokens,
+		// preserving an old API key, or reverting against a newer oauth_version snapshot.
+		if params.UpdateBaseURL && strings.TrimSpace(curBaseURL) != "" && !IsSameOriginBaseURL(curBaseURL, effectiveBaseURL) {
+			if mutation == ProviderOAuthKeep && strings.TrimSpace(curOAuthTokens) != "" {
+				return fmt.Errorf("update llm provider config: cross-origin base_url change requires atomic oauth clear or replace: %w", ErrConflict)
+			}
+			if mutation == ProviderOAuthKeep && curOAuthVersion != provider.OAuthVersion {
+				return fmt.Errorf("update llm provider config: stale snapshot cannot alter base_url origin: %w", ErrConflict)
+			}
+			if !params.UpdateAPIKey && strings.TrimSpace(curAPIKey) != "" {
+				return fmt.Errorf("update llm provider config: cross-origin base_url change requires atomic api_key clear or replace: %w", ErrConflict)
+			}
+		}
+
 		if normalized.IsDefault {
 			if _, err := tx.ExecContext(ctx, `UPDATE llm_providers SET is_default = 0 WHERE is_default = 1 AND id != ?`, normalized.ID); err != nil {
 				return fmt.Errorf("clear previous default llm provider: %w", err)
 			}
 		}
 
-		res, err := tx.ExecContext(
-			ctx,
-			`UPDATE llm_providers SET
-				name = ?, provider_type = ?, wire_api = ?, auth_type = ?,
-				base_url = ?, api_key_encrypted = ?,
-				model_id = ?, temperature = ?, max_tool_steps = ?, extra_config_json = ?, is_default = ?
-			WHERE id = ?`,
+		// Build column-level UPDATE so metadata-only edits NEVER touch base_url,
+		// api_key_encrypted, api_key_bound_origin, or OAuth credential columns.
+		setClauses := []string{
+			"name = ?",
+			"provider_type = ?",
+			"wire_api = ?",
+			"auth_type = ?",
+			"model_id = ?",
+			"temperature = ?",
+			"max_tool_steps = ?",
+			"extra_config_json = ?",
+			"is_default = ?",
+		}
+		args := []any{
 			normalized.Name,
 			string(normalized.ProviderType),
 			string(normalized.WireAPI),
 			string(normalized.AuthType),
-			normalized.BaseURL,
-			normalized.APIKeyEncrypted,
 			normalized.ModelID,
 			normalized.Temperature,
 			normalized.MaxToolSteps,
 			normalized.ExtraConfigJSON,
 			boolToSQL(normalized.IsDefault),
-			normalized.ID,
-		)
+		}
+
+		if params.UpdateBaseURL {
+			setClauses = append(setClauses, "base_url = ?")
+			args = append(args, effectiveBaseURL)
+		}
+		if params.UpdateAPIKey {
+			boundOrigin := ""
+			if strings.TrimSpace(normalized.APIKeyEncrypted) != "" {
+				boundOrigin = NormalizeBaseURLOrigin(effectiveBaseURL)
+			}
+			normalized.APIKeyBoundOrigin = boundOrigin
+			setClauses = append(setClauses, "api_key_encrypted = ?", "api_key_bound_origin = ?")
+			args = append(args, normalized.APIKeyEncrypted, nullableNonEmptyStringToSQL(boundOrigin))
+		}
+
+		switch mutation {
+		case ProviderOAuthKeep:
+			// Preserve all OAuth columns untouched.
+		case ProviderOAuthClear:
+			setClauses = append(setClauses,
+				"oauth_tokens_encrypted = ''",
+				"oauth_account_id = ''",
+				"oauth_expires_at = NULL",
+				"oauth_version = oauth_version + 1",
+			)
+		case ProviderOAuthReplace:
+			setClauses = append(setClauses,
+				"oauth_tokens_encrypted = ?",
+				"oauth_account_id = ?",
+				"oauth_expires_at = ?",
+				"oauth_version = oauth_version + 1",
+			)
+			args = append(args,
+				params.OAuthTokensEncrypted,
+				params.OAuthAccountID,
+				nullableTimeToSQL(params.OAuthExpiresAt),
+			)
+		}
+
+		args = append(args, normalized.ID)
+		query := "UPDATE llm_providers SET " + strings.Join(setClauses, ", ") + " WHERE id = ?"
+		res, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
 			return mapSQLiteErr("update llm provider config", err)
 		}
@@ -1800,6 +1993,9 @@ func (r *sqliteLLMProviderRepo) UpdateConfig(ctx context.Context, provider *LLMP
 	provider.ProviderType = normalized.ProviderType
 	provider.WireAPI = normalized.WireAPI
 	provider.AuthType = normalized.AuthType
+	if params.UpdateAPIKey {
+		provider.APIKeyBoundOrigin = normalized.APIKeyBoundOrigin
+	}
 	provider.ExtraConfigJSON = normalized.ExtraConfigJSON
 	return nil
 }
@@ -1944,6 +2140,33 @@ func (r *sqliteSettingRepo) Set(ctx context.Context, setting *Setting) error {
 		return mapSQLiteErr("set setting", err)
 	}
 	return nil
+}
+
+// SetBatch atomically upserts multiple settings inside a single SQLite transaction (R-15).
+func (r *sqliteSettingRepo) SetBatch(ctx context.Context, settings []*Setting) error {
+	if len(settings) == 0 {
+		return nil
+	}
+	for _, s := range settings {
+		if s == nil || s.Key == "" {
+			return fmt.Errorf("set settings batch: %w", ErrInvalidInput)
+		}
+	}
+	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for _, s := range settings {
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
+				ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+				s.Key,
+				s.ValueJSON,
+				timeOrNowMillis(s.UpdatedAt),
+			); err != nil {
+				return mapSQLiteErr("set settings batch", err)
+			}
+		}
+		return nil
+	})
 }
 
 func (r *sqliteSettingRepo) List(ctx context.Context) ([]*Setting, error) {

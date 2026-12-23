@@ -131,13 +131,14 @@ make build-agent VERSION=1.5.0 AGENT_OUT_DIR=./data/downloads
 
 > [!IMPORTANT]
 > **反代请求头可信边界（Fail-Closed）**：`APIS_TRUST_PROXY_HEADERS` 默认为 `false`，且当 `APIS_TRUSTED_PROXY_CIDRS` 为空时默认**不信任任何私有网段**（避免局域网客户端伪造 `X-Forwarded-For` 绕过登录限速）。部署在反代后时，请在 `.env` 中显式配置最小可信代理地址：
-> - 宿主机同机 Caddy / Nginx（转发至 `127.0.0.1:8080`）：
+> - 宿主机同机 Caddy / Nginx（直连宿主机进程，转发至 `127.0.0.1:8080`）：
 >   ```dotenv
 >   APIS_COOKIE_SECURE=true
 >   APIS_TRUST_PROXY_HEADERS=true
 >   APIS_TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128
 >   ```
-> - Docker 同网络反代容器（如 `172.18.0.2`）：
+> - Docker 容器化部署（宿主机反代经端口映射进入容器，或同网络 Docker 反代容器如 `172.18.0.2`）：
+>   **注意**：在 Docker 桥接网络场景下，APIS 容器内看到的实际 TCP peer IP 通常是 **Docker bridge 网关或反代容器所在网段**（如 `172.17.0.1/32`、`172.18.0.2/32` 或对应 Compose bridge CIDR），而非 `127.0.0.1`。请通过 `docker network inspect` 或服务端日志确认实际 peer IP 后填入最小精确 CIDR：
 >   ```dotenv
 >   APIS_COOKIE_SECURE=true
 >   APIS_TRUST_PROXY_HEADERS=true
@@ -310,8 +311,9 @@ curl -fsSL "https://apis.yourdomain.com/install.sh" | sudo sh -s -- \
 
 ### 5.3 远程升级前置条件、手动原地升级与 `.bak` 应急恢复
 
-1. **远程自更新前置条件**：
+1. **远程自更新前置条件与签名版本过渡策略**：
    - 被管端需由 **systemd 托管且配置 `Restart=always`**（标准 `install-agent.sh` 默认已配置 `Restart=always` + `RestartSec=5`），并且运行用户对二进制所在目录（`/usr/local/bin`）与状态目录（默认 `/etc/apis-agent/`）具备写权限。
+   - **升级指令签名 v2 严格模式（`APIS_ALLOW_LEGACY_UPGRADE_SIG_V1`）**：新版本 Agent 默认协商 `apis-upgrade-v2` 签名（覆盖 `busy_policy` 与 `drain_timeout_sec`）。为支持旧版 Agent 平滑滚动升级，服务端默认 `APIS_ALLOW_LEGACY_UPGRADE_SIG_V1=true` 并在触发 v1 回退时记录 `upgrade_req_legacy_v1_sig_fallback` 告警日志；当全部节点升级完毕后，请在 `.env` 中设置 `APIS_ALLOW_LEGACY_UPGRADE_SIG_V1=false` 彻底关闭 v1 兼容回退（仅允许 v2 签名，旧节点需改用 `--upgrade-only` 手动原地升级）。
    - **非 root `--user` 加固节点**：`install-agent.sh --user` 启用了 `NoNewPrivileges=true` 与 `ProtectSystem=full`（`/usr` 只读），Agent 会自动探测并上报 `binary_dir_not_writable` 禁用远程自更新；请保持该沙箱不放宽，使用 `--upgrade-only` 原地升级（保留既有 `config.yaml`、非 root 属主与 systemd unit）：
      ```bash
      curl -fsSL "https://apis.yourdomain.com/install.sh" | sudo sh -s -- \
@@ -372,6 +374,7 @@ OpenAI Codex 公共 OAuth 客户端仅允许回调至 `http://localhost:1455/aut
   - `APIS_LLM_SSRF_POLICY=balanced`（**默认**）：云元数据服务（`169.254.0.0/16`、`100.100.100.200`、`metadata.google.internal`、IPv4-mapped IPv6 等）永久拦截；放行 `ollama_pro` 与 `openai` 访问本机环回与 RFC1918 内网；`claude`/`gemini`/`deepseek`/`opencode_go`/`codex` 默认要求公网 HTTPS。
   - `APIS_LLM_SSRF_POLICY=strict`（**公网高安全推荐**）：所有供应商默认禁止访问环回、RFC1918、CGNAT 与 ULA，仅放行在 `APIS_LLM_ALLOWED_PRIVATE_HOSTS` 中显式列出的内网 CIDR / IP / `host:port`（例如 `APIS_LLM_ALLOWED_PRIVATE_HOSTS=192.168.1.50:11434,host.docker.internal:11434`）。
   - `APIS_LLM_SSRF_POLICY=allow_private`（**隔离内网环境**）：放行所有供应商访问内网与环回地址，但云元数据（IMDS）与链路本地禁区依然永久不可绕过。
+  - **系统代理（`HTTP_PROXY` / `HTTPS_PROXY`）信任边界说明**：当启用系统代理访问上游 LLM 或 OAuth 服务时，代理服务器位于受信任的出口边界内；APIS 会在本地强制拦截云元数据（IMDS）/链路本地及非规范数字 IP 编码，但对于放行白名单或允许私有网络的域名，防止代理侧发生 DNS 重绑定需由代理服务器自身的出口访问控制策略协同保障。
 
 ---
 

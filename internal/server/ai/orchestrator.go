@@ -232,12 +232,21 @@ type Orchestrator struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu             sync.Mutex
-	closed         bool
-	activeRuns     map[string]*activeSessionRun
-	pending        map[string]*pendingEntry
-	autoTimers     map[string]*autoTimerEntry
-	autoModeLocks  map[string]*sync.Mutex
+	mu                sync.Mutex
+	closed            bool
+	activeRuns        map[string]*activeSessionRun
+	pending           map[string]*pendingEntry
+	autoTimers        map[string]*autoTimerEntry
+	autoModeLocks     map[string]*sync.Mutex
+	// Global scope lock hierarchy (strictly deadlock-free):
+	//   1. scopeMembershipMu (RLock for single/multi-session scope mutations;
+	//      exclusive Lock for global node deletion that enumerates all affected sessions)
+	//   2. scopeLocks[sessionID] (acquired in ascending sessionID order; RLock for
+	//      live scope checks + dispatch, Lock for scope mutations)
+	//   3. o.mu (short leaf lock for map lookup / pending approval revocation)
+	//   4. SQLite transactions (innermost; never acquire Go scope locks inside a DB tx)
+	scopeMembershipMu sync.RWMutex
+	scopeLocks        map[string]*sync.RWMutex
 	stepStates     map[string]*sessionStepState
 	titleInFlight  map[string]struct{}
 	titleAttempted map[string]struct{}
@@ -366,6 +375,7 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		pending:                  make(map[string]*pendingEntry),
 		autoTimers:               make(map[string]*autoTimerEntry),
 		autoModeLocks:            make(map[string]*sync.Mutex),
+		scopeLocks:               make(map[string]*sync.RWMutex),
 		stepStates:               make(map[string]*sessionStepState),
 		titleInFlight:            make(map[string]struct{}),
 		titleAttempted:           make(map[string]struct{}),
@@ -1190,6 +1200,204 @@ func (o *Orchestrator) ListPendingApprovals(sessionID string) []PendingApproval 
 	return out
 }
 
+func (o *Orchestrator) getSessionScopeLock(sessionID string) *sync.RWMutex {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.scopeLocks == nil {
+		o.scopeLocks = make(map[string]*sync.RWMutex)
+	}
+	lk, ok := o.scopeLocks[sessionID]
+	if !ok {
+		lk = &sync.RWMutex{}
+		o.scopeLocks[sessionID] = lk
+	}
+	return lk
+}
+
+// MutateSessionScope executes mutateFn (e.g. AddNode, RemoveNode, or ReplaceNodes)
+// under the per-session write barrier and revokes pending approvals for
+// removedNodeIDs before releasing the lock. Concurrent command dispatches
+// acquire the read lock across their live scope/ScopeGeneration check and
+// hub.DispatchCommand, eliminating the TOCTOU window (R-09).
+func (o *Orchestrator) MutateSessionScope(
+	ctx context.Context,
+	sessionID string,
+	removedNodeIDs []string,
+	mutateFn func(ctx context.Context) error,
+) error {
+	return o.MutateSessionScopeDynamic(ctx, sessionID, func(ctx context.Context) ([]string, error) {
+		if mutateFn != nil {
+			if err := mutateFn(ctx); err != nil {
+				return nil, err
+			}
+		}
+		return removedNodeIDs, nil
+	})
+}
+
+// MutateSessionScopeDynamic acquires the shared global scope-membership lock
+// (scopeMembershipMu.RLock) followed by the per-session write barrier BEFORE
+// reading current session bindings and computing removedNodeIDs inside mutateFn,
+// ensuring neither stale snapshots, concurrent node deletions, nor concurrent
+// command dispatches can race with scope mutations (R-09).
+func (o *Orchestrator) MutateSessionScopeDynamic(
+	ctx context.Context,
+	sessionID string,
+	mutateFn func(ctx context.Context) (removedNodeIDs []string, err error),
+) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if o == nil || sessionID == "" {
+		if mutateFn != nil {
+			_, err := mutateFn(ctx)
+			return err
+		}
+		return nil
+	}
+	o.scopeMembershipMu.RLock()
+	defer o.scopeMembershipMu.RUnlock()
+
+	scopeMu := o.getSessionScopeLock(sessionID)
+	scopeMu.Lock()
+	defer scopeMu.Unlock()
+
+	var removedNodeIDs []string
+	if mutateFn != nil {
+		var err error
+		removedNodeIDs, err = mutateFn(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if len(removedNodeIDs) > 0 {
+		o.RevokePendingApprovalsForNodes(ctx, sessionID, removedNodeIDs)
+	}
+	return nil
+}
+
+// MutateMultiSessionScope acquires scopeMembershipMu.RLock and per-session write
+// barriers for all affected sessionIDs in canonical ascending order (deadlock-free),
+// executes mutateFn, and revokes any pending approvals targeting removedNodeIDs
+// across all locked sessions before releasing the barriers (R-09).
+func (o *Orchestrator) MutateMultiSessionScope(
+	ctx context.Context,
+	sessionIDs []string,
+	removedNodeIDs []string,
+	mutateFn func(ctx context.Context) error,
+) error {
+	if o == nil {
+		if mutateFn != nil {
+			return mutateFn(ctx)
+		}
+		return nil
+	}
+
+	o.scopeMembershipMu.RLock()
+	defer o.scopeMembershipMu.RUnlock()
+
+	sortedIDs := canonicalizeSessionIDs(sessionIDs)
+
+	locks := make([]*sync.RWMutex, 0, len(sortedIDs))
+	for _, sid := range sortedIDs {
+		lk := o.getSessionScopeLock(sid)
+		lk.Lock()
+		locks = append(locks, lk)
+	}
+	defer func() {
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].Unlock()
+		}
+	}()
+
+	if mutateFn != nil {
+		if err := mutateFn(ctx); err != nil {
+			return err
+		}
+	}
+	if len(removedNodeIDs) > 0 {
+		for _, sid := range sortedIDs {
+			o.RevokePendingApprovalsForNodes(ctx, sid, removedNodeIDs)
+		}
+	}
+	return nil
+}
+
+// MutateGlobalNodeDeleteScope acquires the exclusive global scope-membership
+// lock (scopeMembershipMu.Lock) BEFORE calling listAffectedFn to enumerate every
+// session bound to nodeID, blocking any concurrent session-node binding changes
+// during enumeration. It then acquires all affected per-session scope write locks
+// in canonical ascending order, executes mutateFn (deleting the node), and revokes
+// pending approvals targeting nodeID across all affected sessions before releasing
+// the locks in reverse order (R-09).
+func (o *Orchestrator) MutateGlobalNodeDeleteScope(
+	ctx context.Context,
+	nodeID string,
+	listAffectedFn func(ctx context.Context) ([]string, error),
+	mutateFn func(ctx context.Context) error,
+) error {
+	if o == nil {
+		if mutateFn != nil {
+			return mutateFn(ctx)
+		}
+		return nil
+	}
+
+	o.scopeMembershipMu.Lock()
+	defer o.scopeMembershipMu.Unlock()
+
+	var affectedIDs []string
+	if listAffectedFn != nil {
+		var err error
+		affectedIDs, err = listAffectedFn(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	sortedIDs := canonicalizeSessionIDs(affectedIDs)
+
+	locks := make([]*sync.RWMutex, 0, len(sortedIDs))
+	for _, sid := range sortedIDs {
+		lk := o.getSessionScopeLock(sid)
+		lk.Lock()
+		locks = append(locks, lk)
+	}
+	defer func() {
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].Unlock()
+		}
+	}()
+
+	if mutateFn != nil {
+		if err := mutateFn(ctx); err != nil {
+			return err
+		}
+	}
+	if cleanNodeID := strings.TrimSpace(nodeID); cleanNodeID != "" {
+		removed := []string{cleanNodeID}
+		for _, sid := range sortedIDs {
+			o.RevokePendingApprovalsForNodes(ctx, sid, removed)
+		}
+	}
+	return nil
+}
+
+func canonicalizeSessionIDs(sessionIDs []string) []string {
+	seen := make(map[string]struct{}, len(sessionIDs))
+	sortedIDs := make([]string, 0, len(sessionIDs))
+	for _, raw := range sessionIDs {
+		sid := strings.TrimSpace(raw)
+		if sid == "" {
+			continue
+		}
+		if _, ok := seen[sid]; ok {
+			continue
+		}
+		seen[sid] = struct{}{}
+		sortedIDs = append(sortedIDs, sid)
+	}
+	slices.Sort(sortedIDs)
+	return sortedIDs
+}
+
 // RevokePendingApprovalsForNodes invalidates all pending command approvals in
 // sessionID whose target node is in removedNodeIDs, immediately unblocking waiters
 // so they emit rejection/revocation events and never dispatch to removed nodes.
@@ -1272,16 +1480,29 @@ func (o *Orchestrator) SubmitApproval(ctx context.Context, decision ApprovalDeci
 	info := entry.info
 	o.mu.Unlock()
 
-	// Live scope verification (BUG-04): ensure the target node is still bound to the session.
+	// Live scope verification under per-session read lock (BUG-04, R-09):
+	// ensure the target node is still bound to the session and ScopeGeneration
+	// has not invalidated this pending approval.
 	checkCtx := ctx
 	if checkCtx == nil {
 		checkCtx = o.baseCtx
 	}
+	scopeMu := o.getSessionScopeLock(info.SessionID)
+	scopeMu.RLock()
 	inScope, scopeErr := o.isNodeInSessionScope(checkCtx, info.SessionID, info.NodeID)
+	scopeGenMismatch := false
+	if scopeErr == nil && inScope {
+		if curSess, sErr := o.store.Sessions().GetByID(checkCtx, info.SessionID); sErr != nil {
+			scopeErr = sErr
+		} else if curSess == nil || curSess.ScopeGeneration != info.ScopeGeneration {
+			scopeGenMismatch = true
+		}
+	}
+	scopeMu.RUnlock()
 	if scopeErr != nil {
 		return fmt.Errorf("submit approval %q verify scope: %w", decision.TaskID, scopeErr)
 	}
-	if !inScope {
+	if !inScope || scopeGenMismatch {
 		o.mu.Lock()
 		cur, stillExists := o.pending[decision.TaskID]
 		if stillExists && cur == entry {
@@ -1289,7 +1510,7 @@ func (o *Orchestrator) SubmitApproval(ctx context.Context, decision ApprovalDeci
 			o.mu.Unlock()
 			entry.decisionCh <- approvalOutcome{
 				scopeRevoked: true,
-				revokeReason: "节点已移出当前会话作用域，待审批命令已自动作废",
+				revokeReason: "节点已移出当前会话作用域或会话作用域已变更，待审批命令已自动作废",
 			}
 		} else {
 			o.mu.Unlock()
@@ -1846,6 +2067,7 @@ func (o *Orchestrator) executeSingleToolCall(
 	finalRisk := guardRes.Level
 	var trigger store.TriggerType
 
+	expectedScopeGen := int64(-1)
 	if !guardRes.RequiresApproval(autoActive) {
 		if guardRes.Level == guard.RiskLevelL1 {
 			trigger = store.TriggerL1Auto
@@ -1858,6 +2080,7 @@ func (o *Orchestrator) executeSingleToolCall(
 		if curSess, sessErr := o.store.Sessions().GetByID(runCtx, sessionID); sessErr == nil && curSess != nil {
 			scopeGen = curSess.ScopeGeneration
 		}
+		expectedScopeGen = scopeGen
 		pendingInfo := PendingApproval{
 			TaskID:          taskID,
 			SessionID:       sessionID,
@@ -1982,11 +2205,37 @@ func (o *Orchestrator) executeSingleToolCall(
 		}
 	}
 
-	// Live scope recheck right before DispatchCommand (BUG-04): guarantees a node
-	// removed concurrently during approval or tool queuing NEVER receives a command.
+	req := protocol.ExecReqPayload{
+		TaskID:         taskID,
+		Command:        finalCmd,
+		TimeoutSec:     args.TimeoutSec,
+		MaxOutputBytes: protocol.DefaultMaxOutputBytes,
+	}
+	req.TimeoutSec = req.EffectiveTimeoutSec()
+	req.MaxOutputBytes = req.EffectiveMaxOutputBytes()
+
+	// Atomically hold per-session scope RLock across live scope check,
+	// ScopeGeneration validation, execution persistence, and hub.DispatchCommand
+	// so concurrent node removal (MutateSessionScope write lock) can NEVER
+	// race between check and dispatch (R-09).
+	scopeMu := o.getSessionScopeLock(sessionID)
+	scopeMu.RLock()
+
 	stillInScope, scopeErr := o.isNodeInSessionScope(runCtx, sessionID, args.NodeID)
-	if scopeErr != nil || !stillInScope {
+	scopeGenMismatch := false
+	if scopeErr == nil && stillInScope && expectedScopeGen >= 0 {
+		if curSess, sErr := o.store.Sessions().GetByID(runCtx, sessionID); sErr != nil {
+			scopeErr = sErr
+		} else if curSess == nil || curSess.ScopeGeneration != expectedScopeGen {
+			scopeGenMismatch = true
+		}
+	}
+	if scopeErr != nil || !stillInScope || scopeGenMismatch {
+		scopeMu.RUnlock()
 		revokeReason := "节点已移出当前会话作用域，拒绝下发命令"
+		if scopeGenMismatch {
+			revokeReason = "会话节点作用域已在审批后发生变更，拒绝下发旧审批命令"
+		}
 		if trigger == store.TriggerApproved || trigger == store.TriggerModified {
 			execRec := &store.CommandExecution{
 				ID:              taskID,
@@ -2019,15 +2268,6 @@ func (o *Orchestrator) executeSingleToolCall(
 		return fmt.Sprintf("错误: 节点 %q 已从当前会话作用域移出，拒绝下发命令。", args.NodeID), true
 	}
 
-	req := protocol.ExecReqPayload{
-		TaskID:         taskID,
-		Command:        finalCmd,
-		TimeoutSec:     args.TimeoutSec,
-		MaxOutputBytes: protocol.DefaultMaxOutputBytes,
-	}
-	req.TimeoutSec = req.EffectiveTimeoutSec()
-	req.MaxOutputBytes = req.EffectiveMaxOutputBytes()
-
 	startedAt := o.now()
 	startedAtVal := startedAt
 	execRec := &store.CommandExecution{
@@ -2044,21 +2284,9 @@ func (o *Orchestrator) executeSingleToolCall(
 		CreatedAt:       createdAt,
 	}
 	if err := o.store.CommandExecutions().Create(runCtx, execRec); err != nil {
+		scopeMu.RUnlock()
 		return fmt.Sprintf("错误: 持久化命令审计记录失败: %v", err), true
 	}
-
-	o.emit(sink, Event{
-		Type:      EventCommandStart,
-		SessionID: sessionID,
-		MessageID: assistantMsgID,
-		TaskID:    taskID,
-		NodeID:    args.NodeID,
-		Timestamp: startedAt,
-		Command:   finalCmd,
-		RiskLevel: finalRisk,
-		Trigger:   trigger,
-		Status:    "running",
-	})
 
 	acc := NewOutputAccumulator(req.MaxOutputBytes)
 	run.addTask(taskID, args.NodeID)
@@ -2076,6 +2304,20 @@ func (o *Orchestrator) executeSingleToolCall(
 				Chunk:     payload.Chunk,
 			})
 		},
+	})
+	scopeMu.RUnlock()
+
+	o.emit(sink, Event{
+		Type:      EventCommandStart,
+		SessionID: sessionID,
+		MessageID: assistantMsgID,
+		TaskID:    taskID,
+		NodeID:    args.NodeID,
+		Timestamp: startedAt,
+		Command:   finalCmd,
+		RiskLevel: finalRisk,
+		Trigger:   trigger,
+		Status:    "running",
 	})
 	if err != nil {
 		run.removeTask(taskID)

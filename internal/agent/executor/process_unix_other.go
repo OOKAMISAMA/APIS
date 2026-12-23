@@ -10,12 +10,12 @@ import (
 
 func preparePlatformCmd(*exec.Cmd) string { return "" }
 
-func attachProcessGroup(cmd *exec.Cmd) *platformProcessState {
+func attachProcessGroup(cmd *exec.Cmd, taskToken string) *platformProcessState {
 	pgid := 0
 	if cmd.Process != nil {
 		pgid = cmd.Process.Pid
 	}
-	return &platformProcessState{pgid: pgid}
+	return &platformProcessState{pgid: pgid, taskToken: taskToken}
 }
 
 func (s *platformProcessState) signalGraceful(_ *exec.Cmd) error {
@@ -39,6 +39,8 @@ func (s *platformProcessState) signalForce(_ *exec.Cmd) error {
 	}
 	return err
 }
+
+func (s *platformProcessState) cleanupDescendants() {}
 
 func (s *platformProcessState) cleanup() {}
 

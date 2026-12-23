@@ -726,6 +726,9 @@ func oaiRespConsumeSSEStream(
 		incompleteReason string
 		usage            *TokenUsage
 		respBlocks       []ContentBlock
+		thinkBufs        = make(map[int]*strings.Builder)
+		textBufs         = make(map[int]*strings.Builder)
+		argBufs          = make(map[int]*strings.Builder)
 
 		itemsByOutputIndex = make(map[int]*oaiRespActiveItem)
 		itemsByID          = make(map[string]*oaiRespActiveItem)
@@ -812,6 +815,73 @@ func oaiRespConsumeSSEStream(
 			BlockIndex: idx,
 		})
 		return idx
+	}
+
+	writeThinkBuf := func(idx int, s string) {
+		b := thinkBufs[idx]
+		if b == nil {
+			b = &strings.Builder{}
+			if respBlocks[idx].Thinking != "" {
+				b.WriteString(respBlocks[idx].Thinking)
+			}
+			thinkBufs[idx] = b
+		}
+		b.WriteString(s)
+	}
+	flushThinkBuf := func(idx int) string {
+		if b, ok := thinkBufs[idx]; ok {
+			// Retain builder in map so repeated done/delta events stay O(1) without
+			// re-copying the full accumulated string into a fresh Builder (R-12).
+			respBlocks[idx].Thinking = b.String()
+		}
+		return respBlocks[idx].Thinking
+	}
+	writeTextBuf := func(idx int, s string) {
+		b := textBufs[idx]
+		if b == nil {
+			b = &strings.Builder{}
+			if respBlocks[idx].Text != "" {
+				b.WriteString(respBlocks[idx].Text)
+			}
+			textBufs[idx] = b
+		}
+		b.WriteString(s)
+	}
+	flushTextBuf := func(idx int) string {
+		if b, ok := textBufs[idx]; ok {
+			// Retain builder in map to prevent quadratic reallocation on repeated output_item.done (R-12).
+			respBlocks[idx].Text = b.String()
+		}
+		return respBlocks[idx].Text
+	}
+	writeArgBuf := func(idx int, s string) {
+		b := argBufs[idx]
+		if b == nil {
+			b = &strings.Builder{}
+			if respBlocks[idx].Arguments != "" {
+				b.WriteString(respBlocks[idx].Arguments)
+			}
+			argBufs[idx] = b
+		}
+		b.WriteString(s)
+	}
+	flushArgBuf := func(idx int) string {
+		if b, ok := argBufs[idx]; ok {
+			// Retain builder in map to prevent quadratic reallocation on repeated output_item.done (R-12).
+			respBlocks[idx].Arguments = b.String()
+		}
+		return respBlocks[idx].Arguments
+	}
+	flushAllBufs := func() {
+		for idx := range thinkBufs {
+			flushThinkBuf(idx)
+		}
+		for idx := range textBufs {
+			flushTextBuf(idx)
+		}
+		for idx := range argBufs {
+			flushArgBuf(idx)
+		}
 	}
 
 	for {
@@ -915,7 +985,7 @@ func oaiRespConsumeSSEStream(
 				registerItem(active)
 			}
 			idx := ensureThinkingBlock(active)
-			respBlocks[idx].Thinking += payload.Delta
+			writeThinkBuf(idx, payload.Delta)
 			emit(StreamEvent{
 				Type:       StreamEventThinkingDelta,
 				BlockIndex: idx,
@@ -925,9 +995,19 @@ func oaiRespConsumeSSEStream(
 		case "response.reasoning_summary_part.done":
 			active := lookupItem("reasoning", strings.TrimSpace(payload.ItemID), payload.OutputIndex)
 			if active != nil && active.blockIndex >= 0 {
-				cur := respBlocks[active.blockIndex].Thinking
-				if cur != "" && !strings.HasSuffix(cur, "\n\n") {
-					respBlocks[active.blockIndex].Thinking += "\n\n"
+				b := thinkBufs[active.blockIndex]
+				var hasContent, hasDoubleNL bool
+				if b != nil {
+					s := b.String()
+					hasContent = s != ""
+					hasDoubleNL = strings.HasSuffix(s, "\n\n")
+				} else {
+					cur := respBlocks[active.blockIndex].Thinking
+					hasContent = cur != ""
+					hasDoubleNL = strings.HasSuffix(cur, "\n\n")
+				}
+				if hasContent && !hasDoubleNL {
+					writeThinkBuf(active.blockIndex, "\n\n")
 					emit(StreamEvent{
 						Type:       StreamEventThinkingDelta,
 						BlockIndex: active.blockIndex,
@@ -951,7 +1031,7 @@ func oaiRespConsumeSSEStream(
 				registerItem(active)
 			}
 			idx := ensureTextBlock(active)
-			respBlocks[idx].Text += payload.Delta
+			writeTextBuf(idx, payload.Delta)
 			emit(StreamEvent{
 				Type:       StreamEventTextDelta,
 				BlockIndex: idx,
@@ -967,7 +1047,7 @@ func oaiRespConsumeSSEStream(
 				continue
 			}
 			blk := &respBlocks[active.blockIndex]
-			blk.Arguments += payload.Delta
+			writeArgBuf(active.blockIndex, payload.Delta)
 			emit(StreamEvent{
 				Type:       StreamEventToolCallDelta,
 				BlockIndex: active.blockIndex,
@@ -981,6 +1061,7 @@ func oaiRespConsumeSSEStream(
 			if active == nil || active.blockIndex < 0 {
 				continue
 			}
+			flushArgBuf(active.blockIndex)
 			if payload.Arguments != "" {
 				blk := &respBlocks[active.blockIndex]
 				if blk.Arguments != payload.Arguments {
@@ -1050,6 +1131,7 @@ func oaiRespConsumeSSEStream(
 						}
 					}
 				} else {
+					flushThinkBuf(active.blockIndex)
 					if respBlocks[active.blockIndex].Thinking == "" && summaryText != "" {
 						respBlocks[active.blockIndex].Thinking = summaryText
 					}
@@ -1087,6 +1169,9 @@ func oaiRespConsumeSSEStream(
 							TextDelta:  fullText,
 						})
 					}
+				}
+				if active.blockIndex >= 0 {
+					flushTextBuf(active.blockIndex)
 				}
 				if active.blockIndex >= 0 && strings.TrimSpace(item.ID) != "" {
 					if sigBytes, err := json.Marshal(oaiRespTextSignature{
@@ -1147,6 +1232,7 @@ func oaiRespConsumeSSEStream(
 						ToolName:   active.name,
 					})
 				}
+				flushArgBuf(active.blockIndex)
 				blk := &respBlocks[active.blockIndex]
 				if fullID != "" {
 					blk.ToolCallID = fullID
@@ -1155,7 +1241,12 @@ func oaiRespConsumeSSEStream(
 					blk.ToolName = active.name
 				}
 				if item.Arguments != "" {
-					blk.Arguments = item.Arguments
+					if b, ok := argBufs[active.blockIndex]; !ok || b.String() != item.Arguments {
+						nb := &strings.Builder{}
+						nb.WriteString(item.Arguments)
+						argBufs[active.blockIndex] = nb
+						blk.Arguments = nb.String()
+					}
 				}
 				if strings.TrimSpace(blk.Arguments) == "" {
 					blk.Arguments = "{}"
@@ -1348,6 +1439,8 @@ func oaiRespConsumeSSEStream(
 			return nil, incErr
 		}
 	}
+
+	flushAllBufs()
 
 	hasToolCalls := false
 	for _, b := range respBlocks {

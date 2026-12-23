@@ -185,6 +185,16 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
     setAllowUnsignedManualUpgrade(false);
   }, [initialTab, node?.id]);
 
+  // R-13: Automatically clear unsigned opt-in whenever hosted release metadata
+  // transitions from unsigned to signed (or unready) so hidden state never emits
+  // `--skip-sig-verify`.
+  const isSignedOrNotReady = !systemVersion?.agent_releases.ready || Boolean(systemVersion.agent_releases.signed);
+  useEffect(() => {
+    if (isSignedOrNotReady) {
+      setAllowUnsignedManualUpgrade(false);
+    }
+  }, [isSignedOrNotReady]);
+
   // ESC to close
   useEffect(() => {
     if (!node) return undefined;
@@ -1014,8 +1024,8 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({
                             ? detectedArch
                             : "auto",
                         allowHttp: manualServerUrl.startsWith("http://"),
-                        // SEC-15: Never auto-inject --skip-sig-verify from !signed; require explicit user opt-in.
-                        skipSigVerify: allowUnsignedManualUpgrade,
+                        // SEC-15 / R-13: Only emit --skip-sig-verify when BOTH release is unsigned AND user explicitly opted in.
+                        skipSigVerify: isUnsignedHostedRelease && allowUnsignedManualUpgrade,
                       })
                     : null;
 

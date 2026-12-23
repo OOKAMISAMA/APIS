@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1097,6 +1098,8 @@ func (f *fakeManagedProcess) GroupAlive() bool {
 	return f.groupAliveAtomic.Load()
 }
 
+func (f *fakeManagedProcess) CleanupDescendants() {}
+
 func (f *fakeManagedProcess) ExtractExitCode(waitErr error) (int, bool) {
 	if waitErr == nil {
 		return 0, true
@@ -1709,9 +1712,14 @@ func TestEmitDoneRetrySucceedsAfterTransientDisconnect(t *testing.T) {
 }
 
 func TestEmitDoneRetryExhaustedRemovesFromRunningTasks(t *testing.T) {
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&lockedLogWriter{mu: &logMu, buf: &logBuf}, nil))
+
 	exec := newHelperExecutor(Config{
 		EmitDoneTimeout:       180 * time.Millisecond,
 		EmitDoneRetryInterval: 25 * time.Millisecond,
+		Logger:                logger,
 	})
 
 	var (
@@ -1762,12 +1770,32 @@ func TestEmitDoneRetryExhaustedRemovesFromRunningTasks(t *testing.T) {
 	if cancelDuring.Load() {
 		t.Fatal("Cancel(task_id) returned true after process reap")
 	}
-	if retryElapsed < 120*time.Millisecond || retryElapsed > 1500*time.Millisecond {
-		t.Fatalf("retryElapsed = %v, expected close to EmitDoneTimeout (180ms)", retryElapsed)
+	// emitDone intentionally exits early when remaining < next exponential backoff
+	// delay, so under -race/parallel scheduling total elapsed time can legitimately
+	// be below EmitDoneTimeout; assert exhaustion via log + attempts + upper bound.
+	if retryElapsed > 2*time.Second {
+		t.Fatalf("retryElapsed = %v, exceeded anti-hang upper bound (2s)", retryElapsed)
+	}
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logs, "exhausted EXEC_DONE retry window") || !strings.Contains(logs, client.ErrNotConnected.Error()) {
+		t.Fatalf("expected exhaustion warning with %q in logs, got: %s", client.ErrNotConnected.Error(), logs)
 	}
 	if running := exec.RunningTasks(context.Background()); len(running) != 0 {
 		t.Fatalf("RunningTasks after retry window exhausted = %v, want empty", running)
 	}
+}
+
+type lockedLogWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }
 
 func TestEmitDoneRetryAbortedPromptlyOnShutdown(t *testing.T) {

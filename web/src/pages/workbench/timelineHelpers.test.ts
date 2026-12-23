@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   assembleWorkbenchTimeline,
   clearStreamingReasoningExpanded,
+  mergeLoadedMessages,
   promoteStreamingReasoningExpanded,
   resolveMessageReasoningContent,
   shouldRenderHistoryMessage,
@@ -211,6 +212,79 @@ describe("workbench timelineHelpers", () => {
         reasoning_content: "snake",
       }),
       "camel"
+    );
+  });
+
+  it("merges reloaded session messages without clobbering concurrent SSE messages (R-10)", () => {
+    const requestStartedAtMs = 1000;
+    const prev = [
+      { id: "m-1", session_id: "sess_1", created_at: "2026-12-22T10:00:00Z", content: "old" },
+      // Arrived via SSE BEFORE reload started and missing from server snapshot -> should be dropped.
+      { id: "m-stale", session_id: "sess_1", created_at: "2026-12-22T10:00:01Z", content: "stale" },
+      // Arrived via SSE AFTER reload started -> MUST be preserved!
+      { id: "m-live-sse", session_id: "sess_1", created_at: "2026-12-22T10:00:05Z", content: "live" },
+      // Different session -> MUST NOT bleed into sess_1.
+      { id: "m-other", session_id: "sess_2", created_at: "2026-12-22T10:00:06Z", content: "other" },
+    ];
+    const loaded = [
+      { id: "m-1", session_id: "sess_1", created_at: "2026-12-22T10:00:00Z", content: "updated-from-server" },
+      { id: "m-2", session_id: "sess_1", created_at: "2026-12-22T10:00:02Z", content: "server-2" },
+    ];
+    const sseArrivalTimeByMessageId = new Map<string, number>([
+      ["m-stale", 500],
+      ["m-live-sse", 1200],
+      ["m-other", 1300],
+    ]);
+
+    const merged = mergeLoadedMessages(prev, loaded, "sess_1", {
+      requestStartedAtMs,
+      sseArrivalTimeByMessageId,
+    });
+    assert.deepEqual(
+      merged.map((m) => m.id),
+      ["m-1", "m-2", "m-live-sse"]
+    );
+    assert.equal(merged[0].content, "updated-from-server");
+  });
+
+  it("preserves unconfirmed optimistic user messages across reload rehydration (R-10)", () => {
+    const optimisticExplicit = {
+      id: "opt-1",
+      session_id: "sess_1",
+      role: "user",
+      content: "checking disk space",
+      created_at: "2026-12-22T10:01:00Z",
+      isOptimistic: true,
+    };
+    const optimisticLegacyId = {
+      id: "msg-user-1734861660000",
+      session_id: "sess_1",
+      role: "user",
+      content: "second pending prompt",
+      created_at: "2026-12-22T10:01:05Z",
+    };
+    const optimisticOtherSession = {
+      id: "msg-user-1734861660999",
+      session_id: "sess_2",
+      role: "user",
+      content: "other session prompt",
+      created_at: "2026-12-22T10:01:06Z",
+      isOptimistic: true,
+    };
+
+    const merged = mergeLoadedMessages(
+      [optimisticExplicit, optimisticLegacyId, optimisticOtherSession],
+      [],
+      "sess_1",
+      {
+        requestStartedAtMs: Date.now(),
+        sseArrivalTimeByMessageId: new Map(),
+      }
+    );
+
+    assert.deepEqual(
+      merged.map((m) => m.id),
+      ["opt-1", "msg-user-1734861660000"]
     );
   });
 });

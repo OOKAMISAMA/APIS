@@ -207,6 +207,8 @@ func (d *OpenAIChatDriver) StreamChat(
 		blocks           []ContentBlock
 		thinkingBlockIdx = -1
 		textBlockIdx     = -1
+		thinkingBuf      strings.Builder
+		textBuf          strings.Builder
 		toolCallMap      = make(map[int]*oaiChatToolCallState)
 		toolCallOrder    []int
 
@@ -220,6 +222,8 @@ func (d *OpenAIChatDriver) StreamChat(
 
 	closeThinking := func() {
 		if thinkingBlockIdx >= 0 {
+			blocks[thinkingBlockIdx].Thinking = thinkingBuf.String()
+			thinkingBuf.Reset()
 			emit(StreamEvent{
 				Type:       StreamEventThinkingEnd,
 				BlockIndex: thinkingBlockIdx,
@@ -230,6 +234,8 @@ func (d *OpenAIChatDriver) StreamChat(
 
 	closeText := func() {
 		if textBlockIdx >= 0 {
+			blocks[textBlockIdx].Text = textBuf.String()
+			textBuf.Reset()
 			emit(StreamEvent{
 				Type:       StreamEventTextEnd,
 				BlockIndex: textBlockIdx,
@@ -328,7 +334,7 @@ func (d *OpenAIChatDriver) StreamChat(
 					BlockIndex: thinkingBlockIdx,
 				})
 			}
-			blocks[thinkingBlockIdx].Thinking += thinkDelta
+			thinkingBuf.WriteString(thinkDelta)
 			emit(StreamEvent{
 				Type:       StreamEventThinkingDelta,
 				BlockIndex: thinkingBlockIdx,
@@ -349,7 +355,7 @@ func (d *OpenAIChatDriver) StreamChat(
 					BlockIndex: textBlockIdx,
 				})
 			}
-			blocks[textBlockIdx].Text += delta.Content
+			textBuf.WriteString(delta.Content)
 			emit(StreamEvent{
 				Type:       StreamEventTextDelta,
 				BlockIndex: textBlockIdx,

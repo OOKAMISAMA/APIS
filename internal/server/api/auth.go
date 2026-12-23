@@ -532,6 +532,43 @@ func (a *authManager) loadTokenEpoch(ctx context.Context) (int64, error) {
 	return epoch, nil
 }
 
+func (a *authManager) savePasswordHashAndBumpEpoch(ctx context.Context, hash string) (int64, error) {
+	a.mu.RLock()
+	nextEpoch := a.tokenEpoch + 1
+	a.mu.RUnlock()
+
+	hashRaw, err := json.Marshal(hash)
+	if err != nil {
+		return 0, fmt.Errorf("marshal password hash: %w", err)
+	}
+	epochRaw, err := json.Marshal(nextEpoch)
+	if err != nil {
+		return 0, fmt.Errorf("marshal token epoch: %w", err)
+	}
+	now := a.nowFn()
+	if err := a.store.Settings().SetBatch(ctx, []*store.Setting{
+		{
+			Key:       store.SettingKeyAdminPasswordHash,
+			ValueJSON: string(hashRaw),
+			UpdatedAt: now,
+		},
+		{
+			Key:       settingKeyAdminTokenEpoch,
+			ValueJSON: string(epochRaw),
+			UpdatedAt: now,
+		},
+	}); err != nil {
+		return 0, fmt.Errorf("persist password hash and token epoch: %w", err)
+	}
+
+	a.mu.Lock()
+	if nextEpoch > a.tokenEpoch {
+		a.tokenEpoch = nextEpoch
+	}
+	a.mu.Unlock()
+	return nextEpoch, nil
+}
+
 func (a *authManager) bumpTokenEpoch(ctx context.Context) (int64, error) {
 	a.mu.Lock()
 	a.tokenEpoch++
@@ -694,6 +731,14 @@ func (a *authManager) revokeJTI(ctx context.Context, jti string, expUnix int64) 
 	now := a.nowFn().UTC()
 	exp := time.Unix(expUnix, 0).UTC()
 
+	// Persist revocation to SQLite FIRST before updating in-memory map so a DB
+	// failure never leaves memory and disk diverged (R-15).
+	if exp.After(now) && a.store != nil && a.store.RevokedTokens() != nil {
+		if err := a.store.RevokedTokens().Revoke(ctx, jti, exp, now); err != nil {
+			return fmt.Errorf("persist revoked jti: %w", err)
+		}
+	}
+
 	a.mu.Lock()
 	for id, expAt := range a.revokedJTI {
 		if !expAt.After(now) {
@@ -704,12 +749,6 @@ func (a *authManager) revokeJTI(ctx context.Context, jti string, expUnix int64) 
 		a.revokedJTI[jti] = exp
 	}
 	a.mu.Unlock()
-
-	if exp.After(now) && a.store != nil && a.store.RevokedTokens() != nil {
-		if err := a.store.RevokedTokens().Revoke(ctx, jti, exp, now); err != nil {
-			return fmt.Errorf("persist revoked jti: %w", err)
-		}
-	}
 	return nil
 }
 
@@ -899,10 +938,15 @@ func (a *authManager) verifyCookieMutationCSRF(r *http.Request) error {
 	return nil
 }
 
-// verifySameOriginMutation protects high-impact JSON mutating endpoints against
-// cross-site request forgery (CSRF) while staying compatible with reverse
-// proxies (Nginx, Caddy, Cloudflare Tunnel) behind trusted proxy CIDRs.
-func (a *authManager) verifySameOriginMutation(r *http.Request) error {
+// verifyPublicJSONSetupCSRF protects uninitialized public JSON write endpoints
+// (POST /api/v1/auth/setup) against cross-site takeover (R-06):
+//   - Requires explicit Content-Type: application/json (rejects text/plain and
+//     form-urlencoded simple requests with 415).
+//   - Rejects any browser Sec-Fetch-Site other than same-origin/none (403).
+//   - Whenever Origin (or Referer) is present, requires it to match allowed
+//     same-origin candidates (403); direct headless CLI requests with no browser
+//     origin headers and explicit application/json remain allowed.
+func (a *authManager) verifyPublicJSONSetupCSRF(r *http.Request) error {
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if ct == "" {
 		return errInvalidContentType
@@ -912,14 +956,67 @@ func (a *authManager) verifySameOriginMutation(r *http.Request) error {
 		return errInvalidContentType
 	}
 
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return fmt.Errorf("%w: disallowed Sec-Fetch-Site %q", errCrossOriginRequest, sfs)
+	}
+
+	reqOrigin := strings.TrimSpace(r.Header.Get("Origin"))
+	if reqOrigin == "" {
+		reqOrigin = extractOriginFromReferer(r.Header.Get("Referer"))
+	}
+	if reqOrigin != "" {
+		for _, candidate := range a.allowedMutationOrigins(r) {
+			if isSameOriginBaseURL(reqOrigin, candidate) {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: origin %q does not match allowed origins", errCrossOriginRequest, reqOrigin)
+	}
+	return nil
+}
+
+// isDisallowedSimpleMIMEForJSON reports whether ct is a CORS-safelisted simple
+// MIME type (text/plain, application/x-www-form-urlencoded, or multipart/form-data
+// on a non-attachment route) that must never be accepted by JSON endpoints (R-06).
+func isDisallowedSimpleMIMEForJSON(r *http.Request) bool {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "text/plain", "application/x-www-form-urlencoded":
+		return true
+	case "multipart/form-data":
+		return !isMultipartAttachmentUploadRoute(r)
+	default:
+		return false
+	}
+}
+
+// verifySameOriginMutation protects JSON mutating endpoints against cross-site
+// request forgery (CSRF) using the exact same policy as AuthMiddleware (R-17):
+//   - Pure Authorization: Bearer calls are exempt from Cookie-CSRF origin checks
+//     (only rejecting explicit simple non-JSON MIME types such as text/plain).
+//   - Cookie-authenticated mutations require same-origin Origin/Referer/Sec-Fetch-Site
+//     and either application/json or a genuinely empty body (ContentLength == 0
+//     and no Transfer-Encoding) so bodyless DELETE/cancel/rescan/logout never 415.
+func (a *authManager) verifySameOriginMutation(r *http.Request) error {
 	// Explicit Authorization: Bearer calls (CLI / automation) do not rely on
 	// ambient browser cookies and are exempt from Cookie-CSRF origin checks.
 	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); len(authHdr) > 7 &&
 		strings.EqualFold(authHdr[:7], "Bearer ") && strings.TrimSpace(authHdr[7:]) != "" {
+		if isDisallowedSimpleMIMEForJSON(r) {
+			return errInvalidContentType
+		}
 		return nil
 	}
 
-	return a.verifyOriginAndFetchSite(r)
+	return a.verifyCookieMutationCSRF(r)
 }
 
 func (a *authManager) allowedMutationOrigins(r *http.Request) []string {
@@ -1252,6 +1349,15 @@ func isPublicAPIPath(path string) bool {
 
 func (a *authManager) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reject CORS-safelisted simple MIME types (text/plain, form-urlencoded)
+		// on all JSON API mutating routes globally (R-06 defense-in-depth).
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") &&
+			!strings.HasPrefix(r.URL.Path, "/api/v1/agent/") &&
+			!isSafeHTTPMethod(r.Method) &&
+			isDisallowedSimpleMIMEForJSON(r) {
+			a.writeMutationCSRFError(w, r, errInvalidContentType)
+			return
+		}
 		if isPublicAPIPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
@@ -1305,6 +1411,11 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
+
+	if err := s.auth.verifyPublicJSONSetupCSRF(r); err != nil {
+		s.auth.writeMutationCSRFError(w, r, err)
+		return
+	}
 
 	var req authSetupRequest
 	if err := decodeJSONBody(r.Body, &req); err != nil {
@@ -1360,8 +1471,33 @@ const (
 	loginOutcomeSuccess
 )
 
+const authBodyReadTimeout = 5 * time.Second
+
+func decodeAuthJSONBodyWithDeadline(w http.ResponseWriter, r *http.Request, dst any) error {
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(authBodyReadTimeout)); err == nil {
+		defer func() {
+			_ = rc.SetReadDeadline(time.Time{})
+		}()
+	}
+	return decodeJSONBody(r.Body, dst)
+}
+
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
+
+	// R-14: Read and validate the bounded JSON body with a short read deadline
+	// BEFORE reserving an in-flight rate-limiter slot so slow-body connections
+	// cannot occupy inFlight slots and lock out legitimate administrators.
+	var req authLoginRequest
+	if err := decodeAuthJSONBodyWithDeadline(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Password == "" {
+		writeAPIError(w, http.StatusBadRequest, "password is required")
+		return
+	}
 
 	ip := s.auth.clientIP(r)
 	now := s.now()
@@ -1385,12 +1521,6 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 			s.auth.limiter.releaseNeutral(ip, s.now())
 		}
 	}()
-
-	var req authLoginRequest
-	if err := decodeJSONBody(r.Body, &req); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
 
 	// Atomically snapshot (storedHash, tokenEpoch) under passwordMu.RLock so a
 	// concurrent password change cannot allow an old password to mint a token
@@ -1447,6 +1577,8 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	// Always clear the browser auth cookie even if DB revocation fails (R-15).
+	s.auth.clearAuthCookie(w)
 	if claims, ok := claimsFromContext(r.Context()); ok {
 		if err := s.auth.revokeJTI(r.Context(), claims.JTI, claims.Exp); err != nil {
 			slog.Error("failed to persist revoked jwt on logout", "err", err)
@@ -1454,7 +1586,6 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.auth.clearAuthCookie(w)
 	writeAPIJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1475,7 +1606,7 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 	defer r.Body.Close()
 
 	var req authChangePasswordRequest
-	if err := decodeJSONBody(r.Body, &req); err != nil {
+	if err := decodeAuthJSONBodyWithDeadline(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -1483,6 +1614,29 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadRequest, "new password must be at least 8 characters")
 		return
 	}
+
+	// R-14: Reuse login rate limiter on password change to throttle brute-force
+	// guesses against current_password and Argon2id CPU/memory exhaustion.
+	ip := s.auth.clientIP(r)
+	if allowed, retryAfter := s.auth.limiter.reserve(ip, s.now()); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeAPIJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               "too many authentication attempts, please try again later",
+			"retry_after_seconds": retryAfter,
+		})
+		return
+	}
+	outcome := loginOutcomeNeutral
+	defer func() {
+		switch outcome {
+		case loginOutcomeFailure:
+			s.auth.limiter.commitFailure(ip, s.now())
+		case loginOutcomeSuccess:
+			s.auth.limiter.releaseSuccess(ip)
+		default:
+			s.auth.limiter.releaseNeutral(ip, s.now())
+		}
+	}()
 
 	s.auth.passwordMu.Lock()
 	defer s.auth.passwordMu.Unlock()
@@ -1506,6 +1660,7 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 	ok, err := s.auth.verifyPassword(req.CurrentPassword, storedHash)
 	releaseVerify()
 	if err != nil || !ok {
+		outcome = loginOutcomeFailure
 		writeAPIError(w, http.StatusBadRequest, "current password is incorrect")
 		return
 	}
@@ -1522,12 +1677,9 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusInternalServerError, "failed to hash new password")
 		return
 	}
-	if err := s.auth.savePasswordHash(r.Context(), newHash); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to update password")
-		return
-	}
-	if _, err := s.auth.bumpTokenEpoch(r.Context()); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to rotate session tokens")
+	// R-15: Persist new password_hash and bumped token_epoch atomically in one SQLite transaction.
+	if _, err := s.auth.savePasswordHashAndBumpEpoch(r.Context(), newHash); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to update password and rotate session tokens")
 		return
 	}
 
@@ -1536,6 +1688,7 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusInternalServerError, "failed to issue new token")
 		return
 	}
+	outcome = loginOutcomeSuccess
 	s.auth.setAuthCookie(w, token, exp)
 	writeAPIJSON(w, http.StatusOK, AuthTokenResponse{
 		Token:     token,

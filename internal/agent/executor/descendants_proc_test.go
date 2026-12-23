@@ -90,3 +90,56 @@ func TestBatch3_BUG06_DiscoverTaskDescendantsCatchesSetsidAndDoubleFork(t *testi
 		}
 	}
 }
+
+func TestBatch5_B4_DiscoverAdoptedOrphanExcludesProtectedAndSiblingTasks(t *testing.T) {
+	procDir := t.TempDir()
+	writeProc := func(pid int, statLine string, envLine string) {
+		t.Helper()
+		dir := filepath.Join(procDir, fmt.Sprintf("%d", pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(statLine), 0o600); err != nil {
+			t.Fatalf("write stat: %v", err)
+		}
+		if envLine != "" {
+			if err := os.WriteFile(filepath.Join(dir, "environ"), []byte(envLine), 0o600); err != nil {
+				t.Fatalf("write environ: %v", err)
+			}
+		}
+	}
+
+	const (
+		agentPID     = 100
+		leaderPID    = 200
+		protectedPID = 400
+		taskToken    = "aaaa1111bbbb2222cccc3333"
+		otherToken   = "999988887777666655554444"
+	)
+
+	writeProc(agentPID, makeProcStatLine(agentPID, "apis-agent", 'S', 1, 100, 100, 10), "")
+	writeProc(leaderPID, makeProcStatLine(leaderPID, "sh", 'Z', agentPID, leaderPID, leaderPID, 1000), "")
+	// Env-wiped setsid orphan reparented to agentPID after leader started -> MUST be discovered!
+	writeProc(210, makeProcStatLine(210, "sleep", 'S', agentPID, 210, 210, 1015), "")
+	// Pre-existing unrelated direct child started BEFORE leaderStartTime -> MUST NOT be discovered!
+	writeProc(211, makeProcStatLine(211, "preexist", 'S', agentPID, 211, 211, 900), "")
+	// Protected external subprocess (e.g. updater) and its child -> MUST NOT be discovered!
+	writeProc(protectedPID, makeProcStatLine(protectedPID, "updater", 'S', agentPID, protectedPID, protectedPID, 1020), "")
+	writeProc(401, makeProcStatLine(401, "updater-child", 'S', protectedPID, protectedPID, protectedPID, 1025), "")
+	// Orphan tagged with ANOTHER task's scope token -> MUST NOT be discovered!
+	writeProc(310, makeProcStatLine(310, "sleep", 'S', agentPID, 310, 310, 1030), taskScopeEnvKey+"="+otherToken+"\x00")
+
+	otherManaged := map[int]struct{}{protectedPID: {}}
+	filter := adoptedOrphanFilter{
+		enabled:      true,
+		minStartTime: 1000,
+	}
+
+	found, ok := discoverTaskDescendantsEx(procDir, agentPID, leaderPID, taskToken, otherManaged, nil, filter)
+	if !ok {
+		t.Fatal("discoverTaskDescendantsEx returned ok=false")
+	}
+	if len(found) != 1 || found[0].PID != 210 {
+		t.Fatalf("B-4 FAILURE: discovered = %+v, want only PID 210", found)
+	}
+}

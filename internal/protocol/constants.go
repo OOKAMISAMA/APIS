@@ -22,8 +22,8 @@ const (
 	// Mutual challenge-response & HTTP HMAC authentication limits (P1-1).
 	AuthNonceBytes      = 32  // 256-bit random nonce
 	AuthNonceHexLen     = 64  // lowercase hex representation of AuthNonceBytes
-	AuthClockSkewSec    = 300 // ±5 minutes maximum allowed clock skew
-	AuthReplayWindowSec = 600 // 10 minutes (= 2 * AuthClockSkewSec) Nonce anti-replay window
+	AuthClockSkewSec    = 90  // ±90 seconds maximum allowed clock skew
+	AuthReplayWindowSec = 180 // 3 minutes (= 2 * AuthClockSkewSec) Nonce anti-replay window
 	AuthProtocolV2      = 2   // Bidirectional challenge-response protocol version
 
 	// Command-level Ed25519 signature & anti-replay limits (P1-2).

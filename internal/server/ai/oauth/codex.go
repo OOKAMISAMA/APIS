@@ -78,6 +78,7 @@ var (
 	ErrTokenRefresh         = errors.New("oauth: token refresh failed")
 	ErrInvalidJWT           = errors.New("oauth: invalid access token jwt payload")
 	ErrCredentialCrypto     = errors.New("oauth: failed to encrypt or decrypt oauth credentials")
+	ErrOAuthOriginMismatch  = errors.New("oauth: provider base_url origin does not match bound oauth credentials")
 )
 
 // TokenPair is a validated in-memory access token and ChatGPT account ID ready for API calls.
@@ -85,6 +86,7 @@ type TokenPair struct {
 	AccessToken string
 	AccountID   string
 	ExpiresAt   time.Time
+	BoundOrigin string
 }
 
 // PKCEFlowStartResult is the safe payload returned to the UI when starting a PKCE login.
@@ -124,6 +126,7 @@ type storedOAuthTokens struct {
 	RefreshToken string `json:"refresh_token"`
 	AccountID    string `json:"account_id"`
 	ExpiresAt    int64  `json:"expires_at"`
+	BoundOrigin  string `json:"bound_origin,omitempty"`
 }
 
 type pkceFlowEntry struct {
@@ -540,6 +543,26 @@ func (m *CodexOAuthManager) ExchangeCode(ctx context.Context, flowID, code, stat
 			return nil, fmt.Errorf("授权会话已被撤销，请重新发起 OAuth 登录: %w", ErrFlowNotFound)
 		}
 
+		// Stamp the provider's current normalized origin into the encrypted token
+		// payload for defense-in-depth origin binding (R-04).
+		boundOrigin := ""
+		if curProv, loadErr := m.repo.GetByID(ctx, flow.providerID); loadErr == nil && curProv != nil {
+			boundOrigin = store.NormalizeBaseURLOrigin(curProv.BaseURL)
+		}
+		if boundOrigin != "" {
+			reEnc, encErr := m.encryptStoredTokens(storedOAuthTokens{
+				AccessToken:  tokResp.AccessToken,
+				RefreshToken: tokResp.RefreshToken,
+				AccountID:    accountID,
+				ExpiresAt:    expiresAt.Unix(),
+				BoundOrigin:  boundOrigin,
+			})
+			if encErr != nil {
+				return nil, encErr
+			}
+			encrypted = reEnc
+		}
+
 		if err := m.repo.UpdateOAuthTokens(ctx, flow.providerID, encrypted, accountID, &expiresAt); err != nil {
 			return nil, fmt.Errorf("persist oauth tokens: %w", err)
 		}
@@ -661,6 +684,7 @@ func (m *CodexOAuthManager) GetValidToken(callerCtx context.Context, providerID 
 			AccessToken: stored.AccessToken,
 			AccountID:   stored.AccountID,
 			ExpiresAt:   expiresAt,
+			BoundOrigin: stored.BoundOrigin,
 		}, nil
 	}
 
@@ -798,6 +822,57 @@ func (m *CodexOAuthManager) ApplyOAuthCredentials(
 		return fmt.Errorf("apply oauth credentials: %w", err)
 	}
 	return nil
+}
+
+// RebindPendingCredentialsForOrigin re-encrypts a pending OAuth credential set
+// with bound_origin stamped to the normalized origin of baseURL so downstream
+// token consumers can enforce defense-in-depth origin matching (R-04).
+func (m *CodexOAuthManager) RebindPendingCredentialsForOrigin(creds *PendingOAuthCredentials, baseURL string) (string, error) {
+	if creds == nil {
+		return "", fmt.Errorf("rebind pending oauth credentials: nil credentials: %w", ErrPendingNotFound)
+	}
+	boundOrigin := store.NormalizeBaseURLOrigin(baseURL)
+	if boundOrigin == "" {
+		return creds.TokensEncrypted, nil
+	}
+	return m.encryptStoredTokens(storedOAuthTokens{
+		AccessToken:  creds.AccessToken,
+		RefreshToken: creds.RefreshToken,
+		AccountID:    creds.AccountID,
+		ExpiresAt:    creds.ExpiresAt.UTC().Unix(),
+		BoundOrigin:  boundOrigin,
+	})
+}
+
+// RunExclusive executes fn under providerID's exclusive OAuth coordination lock
+// (canceling and awaiting any in-flight refresh goroutine first). When
+// revokeFlows is true, active PKCE flows bound to providerID are purged and
+// revokeGen is incremented so concurrent callbacks cannot resurrect old state.
+func (m *CodexOAuthManager) RunExclusive(ctx context.Context, providerID string, revokeFlows bool, fn func() error) error {
+	if ctx == nil {
+		return fmt.Errorf("run exclusive oauth op: nil context: %w", ErrInvalidConfig)
+	}
+	cleanID := strings.TrimSpace(providerID)
+	if cleanID == "" {
+		return fmt.Errorf("run exclusive oauth op: empty provider_id: %w", ErrInvalidConfig)
+	}
+	if revokeFlows {
+		m.deleteFlowsForProvider(cleanID)
+	}
+	coord := m.getCoordinator(cleanID)
+	release, err := m.acquireProviderExclusive(ctx, coord)
+	if err != nil {
+		return fmt.Errorf("run exclusive oauth op: %w", err)
+	}
+	defer release()
+
+	if revokeFlows {
+		coord.mu.Lock()
+		coord.revokeGen++
+		coord.mu.Unlock()
+		m.deleteFlowsForProvider(cleanID)
+	}
+	return fn()
 }
 
 // CleanupProvider cancels any in-flight refresh, purges PKCE flows bound to providerID,
@@ -1027,6 +1102,7 @@ func (m *CodexOAuthManager) executeRefreshWithDoubleCheck(
 				AccessToken: stored.AccessToken,
 				AccountID:   stored.AccountID,
 				ExpiresAt:   currentExpiresAt,
+				BoundOrigin: stored.BoundOrigin,
 			}, nil
 		}
 	case refreshModeForceOnAuthFail:
@@ -1037,6 +1113,7 @@ func (m *CodexOAuthManager) executeRefreshWithDoubleCheck(
 				AccessToken: stored.AccessToken,
 				AccountID:   stored.AccountID,
 				ExpiresAt:   currentExpiresAt,
+				BoundOrigin: stored.BoundOrigin,
 			}, nil
 		}
 	case refreshModeManual:
@@ -1082,6 +1159,7 @@ func (m *CodexOAuthManager) executeRefreshWithDoubleCheck(
 		RefreshToken: newRefreshToken,
 		AccountID:    accountID,
 		ExpiresAt:    newExpiresAt.Unix(),
+		BoundOrigin:  stored.BoundOrigin,
 	})
 	if err != nil {
 		return TokenPair{}, err
@@ -1106,6 +1184,7 @@ func (m *CodexOAuthManager) executeRefreshWithDoubleCheck(
 		AccessToken: tokResp.AccessToken,
 		AccountID:   accountID,
 		ExpiresAt:   newExpiresAt,
+		BoundOrigin: stored.BoundOrigin,
 	}, nil
 }
 
@@ -1126,6 +1205,15 @@ func (m *CodexOAuthManager) loadStoredTokensWithMeta(ctx context.Context, provid
 	stored, err := m.decryptStoredTokens(provider.OAuthTokensEncrypted)
 	if err != nil {
 		return storedOAuthTokens{}, 0, "", err
+	}
+	// Defense-in-depth (R-04): verify the encrypted credential's bound_origin
+	// matches the provider's current BaseURL origin before ever releasing or
+	// refreshing the token.
+	if stored.BoundOrigin != "" {
+		curOrigin := store.NormalizeBaseURLOrigin(provider.BaseURL)
+		if curOrigin == "" || curOrigin != stored.BoundOrigin {
+			return storedOAuthTokens{}, 0, "", fmt.Errorf("oauth token bound_origin mismatch: %w", ErrOAuthOriginMismatch)
+		}
 	}
 	if stored.AccountID == "" {
 		stored.AccountID = strings.TrimSpace(provider.OAuthAccountID)

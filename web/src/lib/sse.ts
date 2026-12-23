@@ -353,7 +353,21 @@ export class APISSEClient {
           typeof messageEvent.lastEventId === "string" &&
           messageEvent.lastEventId.trim() !== ""
         ) {
-          this.lastEventId = messageEvent.lastEventId.trim();
+          const incoming = messageEvent.lastEventId.trim();
+          // R-10: Advance lastEventId monotonically for numeric SSE event IDs
+          // so out-of-order/control frames can never rewind the cursor.
+          if (/^\d+$/.test(incoming)) {
+            const incomingNum = BigInt(incoming);
+            const currentNum =
+              this.lastEventId && /^\d+$/.test(this.lastEventId)
+                ? BigInt(this.lastEventId)
+                : 0n;
+            if (incomingNum > currentNum) {
+              this.lastEventId = incoming;
+            }
+          } else if (!this.lastEventId) {
+            this.lastEventId = incoming;
+          }
         }
         let payload: unknown = {};
         if (typeof messageEvent.data === "string" && messageEvent.data.trim()) {

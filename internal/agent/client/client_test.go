@@ -441,7 +441,10 @@ func TestWSSConnectAuthHeartbeatAndExec(t *testing.T) {
 		AgentVersion:              "1.0.0",
 		OSInfo:                    "linux",
 		Arch:                      "amd64",
-		HeartbeatIntervalOverride: 40 * time.Millisecond,
+		// Keep heartbeat interval & missed-ack tolerance wide enough to absorb
+		// parallel package CPU scheduling jitter without spurious reconnects.
+		HeartbeatIntervalOverride: 250 * time.Millisecond,
+		MaxMissedHeartbeatAcks:    6,
 		MetricsProvider: func(ctx context.Context) Metrics {
 			return Metrics{CPUPct: 42.5, MemPct: 55.0, DiskPct: 20.0, Load1m: 0.75, UptimeSec: 120}
 		},
@@ -545,7 +548,7 @@ func TestWSSConnectAuthHeartbeatAndExec(t *testing.T) {
 	}
 
 	// Wait for at least 2 heartbeats.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for heartbeatReceived.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(15 * time.Millisecond)
 	}

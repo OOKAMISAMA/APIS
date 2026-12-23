@@ -47,6 +47,8 @@ func (p *fakeManagedProc) SignalForce() error {
 	return nil
 }
 
+func (p *fakeManagedProc) CleanupDescendants() {}
+
 func (p *fakeManagedProc) Cleanup() {}
 
 func (p *fakeManagedProc) GroupAlive() bool { return false }

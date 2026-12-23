@@ -722,9 +722,11 @@ func (s *Server) handleFetchLLMProviderModels(w http.ResponseWriter, r *http.Req
 
 		// Anti-exfiltration rule: only borrow the saved encrypted API key when the
 		// requested base_url shares the exact same origin (scheme + normalized host + port)
-		// as the persisted provider's base_url.
+		// as BOTH the persisted provider's base_url AND its api_key_bound_origin.
 		if req.APIKey == "" && strings.TrimSpace(saved.APIKeyEncrypted) != "" && req.AuthType != store.AuthTypeNone {
-			if !isSameOriginBaseURL(req.BaseURL, saved.BaseURL) {
+			reqOrigin := store.NormalizeBaseURLOrigin(req.BaseURL)
+			boundOrigin := strings.TrimSpace(saved.APIKeyBoundOrigin)
+			if !isSameOriginBaseURL(req.BaseURL, saved.BaseURL) || reqOrigin == "" || boundOrigin == "" || boundOrigin != reqOrigin {
 				writeAPIError(w, http.StatusBadRequest, msgCrossOriginKeyRefused)
 				return
 			}
@@ -1244,7 +1246,12 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request)
 				s.writeCodexOAuthError(w, peekErr)
 				return
 			}
-			oauthEncrypted = creds.TokensEncrypted
+			reboundEnc, bindErr := s.oauthMgr.RebindPendingCredentialsForOrigin(creds, baseURL)
+			if bindErr != nil {
+				writeAPIError(w, http.StatusInternalServerError, "failed to bind oauth credentials to provider origin")
+				return
+			}
+			oauthEncrypted = reboundEnc
 			oauthAccountID = creds.AccountID
 			exp := creds.ExpiresAt.UTC()
 			oauthExpiresAt = &exp
@@ -1266,6 +1273,10 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	apiKeyBoundOrigin := ""
+	if strings.TrimSpace(encryptedKey) != "" {
+		apiKeyBoundOrigin = store.NormalizeBaseURLOrigin(baseURL)
+	}
 	provider := &store.LLMProvider{
 		ID:                   id,
 		Name:                 name,
@@ -1274,6 +1285,7 @@ func (s *Server) handleCreateLLMProvider(w http.ResponseWriter, r *http.Request)
 		AuthType:             authType,
 		BaseURL:              baseURL,
 		APIKeyEncrypted:      encryptedKey,
+		APIKeyBoundOrigin:    apiKeyBoundOrigin,
 		OAuthTokensEncrypted: oauthEncrypted,
 		OAuthAccountID:       oauthAccountID,
 		OAuthExpiresAt:       oauthExpiresAt,
@@ -1324,8 +1336,12 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 	prevProviderType := existing.ProviderType
 	prevAuthType := existing.AuthType
 	prevBaseURL := strings.TrimSpace(existing.BaseURL)
+	prevAPIKeyEncrypted := existing.APIKeyEncrypted
+	prevOAuthVersion := existing.OAuthVersion
 	hadAPIKey := strings.TrimSpace(existing.APIKeyEncrypted) != ""
 	hadOAuthTokens := strings.TrimSpace(existing.OAuthTokensEncrypted) != ""
+	updateBaseURL := false
+	updateAPIKey := false
 
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)
@@ -1341,7 +1357,10 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 			writeAPIError(w, http.StatusBadRequest, "base_url cannot be empty")
 			return
 		}
-		existing.BaseURL = baseURL
+		if baseURL != prevBaseURL {
+			updateBaseURL = true
+			existing.BaseURL = baseURL
+		}
 	}
 	if req.ModelID != nil {
 		modelID := strings.TrimSpace(*req.ModelID)
@@ -1453,9 +1472,11 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 	baseURLChangedOrigin := prevBaseURL != "" && !isSameOriginBaseURL(existing.BaseURL, prevBaseURL)
 	if baseURLChangedOrigin {
 		existing.APIKeyEncrypted = ""
+		existing.APIKeyBoundOrigin = ""
 		existing.OAuthTokensEncrypted = ""
 		existing.OAuthAccountID = ""
 		existing.OAuthExpiresAt = nil
+		updateAPIKey = true
 
 		switch existing.AuthType {
 		case store.AuthTypeAPIKey:
@@ -1477,6 +1498,8 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 	if existing.AuthType != prevAuthType {
 		if prevAuthType == store.AuthTypeAPIKey {
 			existing.APIKeyEncrypted = ""
+			existing.APIKeyBoundOrigin = ""
+			updateAPIKey = true
 		}
 		if prevAuthType == store.AuthTypeOAuthCodex {
 			existing.OAuthTokensEncrypted = ""
@@ -1487,8 +1510,8 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 
 	// Track whether this edit intentionally mutates OAuth credentials.
 	// Editing normal provider metadata (name, model, temperature, etc.) MUST use
-	// column-level UpdateConfig so stale snapshots never overwrite concurrent
-	// OAuth token refreshes or revocations (SEC-07).
+	// column-level updates so stale snapshots never overwrite concurrent
+	// API key updates, base_url origin changes, or OAuth token refreshes/revocations (R-04 / B-2).
 	clearOAuth := false
 	var pendingOAuthCreds *oauth.PendingOAuthCredentials
 	var pendingToConsume string
@@ -1508,6 +1531,8 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 
 		if req.ClearAPIKey {
 			existing.APIKeyEncrypted = ""
+			existing.APIKeyBoundOrigin = ""
+			updateAPIKey = true
 		} else if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" {
 			encryptedKey, encErr := s.encryptAPIKey(*req.APIKey)
 			if encErr != nil {
@@ -1519,16 +1544,26 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			existing.APIKeyEncrypted = encryptedKey
+			existing.APIKeyBoundOrigin = store.NormalizeBaseURLOrigin(existing.BaseURL)
+			updateAPIKey = true
 		}
 
 	case store.AuthTypeNone:
-		existing.APIKeyEncrypted = ""
+		if hadAPIKey || existing.AuthType != prevAuthType {
+			existing.APIKeyEncrypted = ""
+			existing.APIKeyBoundOrigin = ""
+			updateAPIKey = true
+		}
 		if prevAuthType == store.AuthTypeOAuthCodex || hadOAuthTokens {
 			clearOAuth = true
 		}
 
 	case store.AuthTypeOAuthCodex:
-		existing.APIKeyEncrypted = ""
+		if hadAPIKey || existing.AuthType != prevAuthType {
+			existing.APIKeyEncrypted = ""
+			existing.APIKeyBoundOrigin = ""
+			updateAPIKey = true
+		}
 		if req.PendingOAuthID != nil && strings.TrimSpace(*req.PendingOAuthID) != "" {
 			pendingID := strings.TrimSpace(*req.PendingOAuthID)
 			if s.oauthMgr == nil {
@@ -1547,39 +1582,67 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	if err := s.store.LLMProviders().UpdateConfig(r.Context(), existing); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+	// Persist provider config, base_url (only when explicitly changed), api_key (only
+	// when explicitly set/cleared or origin-changed), and any OAuth clear/replace inside
+	// ONE atomic SQLite transaction with CAS guards (R-04 / B-2).
+	updateParams := store.ProviderConfigUpdateParams{
+		Provider:      existing,
+		UpdateBaseURL: updateBaseURL,
+		UpdateAPIKey:  updateAPIKey,
+		OAuthMutation: store.ProviderOAuthKeep,
+	}
+	if updateBaseURL || updateAPIKey {
+		updateParams.ExpectedBaseURL = prevBaseURL
+		ver := prevOAuthVersion
+		updateParams.ExpectedOAuthVersion = &ver
+		prevKey := prevAPIKeyEncrypted
+		updateParams.ExpectedAPIKeyEncrypted = &prevKey
+	}
+
+	if pendingOAuthCreds != nil {
+		reboundEnc := pendingOAuthCreds.TokensEncrypted
+		if s.oauthMgr != nil {
+			var bindErr error
+			reboundEnc, bindErr = s.oauthMgr.RebindPendingCredentialsForOrigin(pendingOAuthCreds, existing.BaseURL)
+			if bindErr != nil {
+				writeAPIError(w, http.StatusInternalServerError, "failed to bind oauth credentials to provider origin")
+				return
+			}
+		}
+		exp := pendingOAuthCreds.ExpiresAt.UTC()
+		updateParams.OAuthMutation = store.ProviderOAuthReplace
+		updateParams.OAuthTokensEncrypted = reboundEnc
+		updateParams.OAuthAccountID = pendingOAuthCreds.AccountID
+		updateParams.OAuthExpiresAt = &exp
+	} else if clearOAuth {
+		updateParams.OAuthMutation = store.ProviderOAuthClear
+	}
+
+	commitUpdate := func() error {
+		return s.store.LLMProviders().UpdateConfigAndOAuth(r.Context(), updateParams)
+	}
+
+	var updateErr error
+	if s.oauthMgr != nil && (updateParams.OAuthMutation != store.ProviderOAuthKeep || updateBaseURL) {
+		updateErr = s.oauthMgr.RunExclusive(r.Context(), existing.ID, updateParams.OAuthMutation == store.ProviderOAuthClear, commitUpdate)
+	} else {
+		updateErr = commitUpdate()
+	}
+	if updateErr != nil {
+		if errors.Is(updateErr, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "llm provider not found")
+			return
+		}
+		if errors.Is(updateErr, store.ErrConflict) {
+			writeAPIError(w, http.StatusConflict, "provider configuration or oauth state changed concurrently; please refresh and retry")
 			return
 		}
 		writeAPIError(w, http.StatusInternalServerError, "failed to update llm provider")
 		return
 	}
 
-	if pendingOAuthCreds != nil {
-		exp := pendingOAuthCreds.ExpiresAt.UTC()
-		if s.oauthMgr != nil {
-			if err := s.oauthMgr.ApplyOAuthCredentials(r.Context(), existing.ID, pendingOAuthCreds.TokensEncrypted, pendingOAuthCreds.AccountID, &exp); err != nil {
-				writeAPIError(w, http.StatusInternalServerError, "failed to persist oauth credentials")
-				return
-			}
-		} else if err := s.store.LLMProviders().UpdateOAuthTokens(r.Context(), existing.ID, pendingOAuthCreds.TokensEncrypted, pendingOAuthCreds.AccountID, &exp); err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "failed to persist oauth credentials")
-			return
-		}
-		if pendingToConsume != "" && s.oauthMgr != nil {
-			_, _ = s.oauthMgr.ConsumePendingOAuth(pendingToConsume)
-		}
-	} else if clearOAuth {
-		if s.oauthMgr != nil {
-			if err := s.oauthMgr.RevokeProvider(r.Context(), existing.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
-				writeAPIError(w, http.StatusInternalServerError, "failed to clear oauth credentials")
-				return
-			}
-		} else if err := s.store.LLMProviders().UpdateOAuthTokens(r.Context(), existing.ID, "", "", nil); err != nil && !errors.Is(err, store.ErrNotFound) {
-			writeAPIError(w, http.StatusInternalServerError, "failed to clear oauth credentials")
-			return
-		}
+	if pendingToConsume != "" && s.oauthMgr != nil {
+		_, _ = s.oauthMgr.ConsumePendingOAuth(pendingToConsume)
 	}
 
 	if fresh, loadErr := s.store.LLMProviders().GetByID(r.Context(), existing.ID); loadErr == nil && fresh != nil {
@@ -1661,6 +1724,14 @@ func (s *Server) handleTestSavedLLMProvider(w http.ResponseWriter, r *http.Reque
 
 	// Preserve legacy test hook override when explicitly injected in tests.
 	if s.cfg.LLMTestFunc != nil {
+		if strings.TrimSpace(provider.APIKeyEncrypted) != "" {
+			curOrigin := store.NormalizeBaseURLOrigin(provider.BaseURL)
+			boundOrigin := strings.TrimSpace(provider.APIKeyBoundOrigin)
+			if curOrigin == "" || boundOrigin == "" || boundOrigin != curOrigin {
+				writeAPIError(w, http.StatusBadRequest, msgCrossOriginKeyRefused)
+				return
+			}
+		}
 		apiKey, decErr := s.decryptAPIKey(provider.APIKeyEncrypted)
 		if decErr != nil {
 			writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
@@ -1797,10 +1868,13 @@ func (s *Server) handleTestRawLLMProvider(w http.ResponseWriter, r *http.Request
 		sameOrigin := isSameOriginBaseURL(baseURL, saved.BaseURL)
 
 		// Anti-exfiltration rule: only reuse stored credentials when the draft base_url
-		// has the exact same origin (scheme + normalized host + port) as the saved provider.
+		// has the exact same origin (scheme + normalized host + port) as BOTH the saved
+		// provider's base_url AND its api_key_bound_origin.
 		if apiKey == "" && strings.TrimSpace(saved.APIKeyEncrypted) != "" &&
 			authType != store.AuthTypeNone && authType != store.AuthTypeOAuthCodex {
-			if !sameOrigin {
+			draftOrigin := store.NormalizeBaseURLOrigin(baseURL)
+			boundOrigin := strings.TrimSpace(saved.APIKeyBoundOrigin)
+			if !sameOrigin || draftOrigin == "" || boundOrigin == "" || boundOrigin != draftOrigin {
 				writeAPIError(w, http.StatusBadRequest, msgCrossOriginKeyRefused)
 				return
 			}
@@ -1960,32 +2034,7 @@ func (s *Server) handleTestRawLLMProvider(w http.ResponseWriter, r *http.Request
 // isSameOriginBaseURL reports whether two HTTP(S) base URLs have the exact same
 // scheme, normalized lowercase host (without trailing dot), and effective port.
 func isSameOriginBaseURL(rawA, rawB string) bool {
-	uA, errA := url.Parse(strings.TrimSpace(rawA))
-	uB, errB := url.Parse(strings.TrimSpace(rawB))
-	if errA != nil || errB != nil || uA == nil || uB == nil {
-		return false
-	}
-	schemeA := strings.ToLower(strings.TrimSpace(uA.Scheme))
-	schemeB := strings.ToLower(strings.TrimSpace(uB.Scheme))
-	if (schemeA != "http" && schemeA != "https") || schemeA != schemeB {
-		return false
-	}
-	hostA := strings.ToLower(strings.TrimRight(strings.TrimSpace(uA.Hostname()), "."))
-	hostB := strings.ToLower(strings.TrimRight(strings.TrimSpace(uB.Hostname()), "."))
-	if hostA == "" || hostA != hostB {
-		return false
-	}
-	return effectiveOriginPort(schemeA, uA.Port()) == effectiveOriginPort(schemeB, uB.Port())
-}
-
-func effectiveOriginPort(scheme, rawPort string) string {
-	if rawPort != "" {
-		return rawPort
-	}
-	if scheme == "https" {
-		return "443"
-	}
-	return "80"
+	return store.IsSameOriginBaseURL(rawA, rawB)
 }
 
 func isNetguardError(err error) bool {

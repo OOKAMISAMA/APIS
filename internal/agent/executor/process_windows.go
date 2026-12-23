@@ -78,7 +78,7 @@ type platformProcessState struct {
 
 func (s *platformProcessState) setReaperRegistration(int, uint64) {}
 
-func (s *platformProcessState) setTaskScopeToken(string) {}
+func (s *platformProcessState) cleanupDescendants() {}
 
 func preparePlatformCmd(*exec.Cmd) string { return "" }
 
@@ -95,7 +95,7 @@ func configureProcessGroup(cmd *exec.Cmd) {
 // attachProcessGroup assigns the child process to a dedicated Windows Job
 // Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so child and
 // grandchild processes are terminated atomically as a process tree on Windows.
-func attachProcessGroup(cmd *exec.Cmd) *platformProcessState {
+func attachProcessGroup(cmd *exec.Cmd, _ string) *platformProcessState {
 	state := &platformProcessState{}
 	if cmd.Process == nil {
 		return state

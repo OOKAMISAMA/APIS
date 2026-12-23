@@ -103,33 +103,47 @@ func (e *Engine) Evaluate(command string) Result {
 
 	if len(ins.Stmts) == 0 {
 		return Result{
-			Level:  RiskLevelL2,
-			RuleID: RuleL2EmptyCommand,
-			Reason: "命令为空或仅包含注释，无可执行语句，降级为 L2 审批",
+			Level:              RiskLevelL2,
+			RuleID:             RuleL2EmptyCommand,
+			Reason:             "命令为空或仅包含注释，无可执行语句，降级为 L2 审批",
+			AutoApproveBlocked: true,
 		}
 	}
 
 	// Step 4 & 5: Strict L1 allowlist gate; any failure falls back to L2.
 	policy := e.currentPolicy()
 	res := evaluateL1(ins.Stmts, policy)
-	if ins.AutoApproveBlocked {
-		// Fail closed: any command carrying a no-auto-approve hazard (dynamic
-		// command/target, opaque/encoded pipe to shell, inline interpreter) can
-		// never be L1 and can never be auto-approved during auto_mode_until.
-		if res.Level == RiskLevelL1 {
+	if res.Level == RiskLevelL1 {
+		if ins.AutoApproveBlocked {
+			// Fail closed: any command carrying a no-auto-approve hazard can
+			// never be L1 and can never be auto-approved during auto_mode_until.
 			res = Result{
-				Level:          RiskLevelL2,
-				RuleID:         RuleID(ins.AutoApproveMatch.RuleID),
-				Reason:         ins.AutoApproveMatch.Reason,
-				MatchedCommand: ins.AutoApproveMatch.MatchedCommand,
+				Level:              RiskLevelL2,
+				RuleID:             RuleID(ins.AutoApproveMatch.RuleID),
+				Reason:             ins.AutoApproveMatch.Reason,
+				MatchedCommand:     ins.AutoApproveMatch.MatchedCommand,
+				AutoApproveBlocked: true,
 			}
-		} else if ins.AutoApproveMatch.Reason != "" {
+		}
+		return res
+	}
+
+	// Step 6: Strict Positive Allowlist auto-mode policy for L2 commands.
+	// Every L2 command defaults to AutoApproveBlocked=true unless it carries
+	// no L3/L1 hazard AND matches the explicitly validated operational L2
+	// positive allowlist (canAutoApproveL2).
+	if ins.AutoApproveBlocked {
+		if ins.AutoApproveMatch.Reason != "" {
 			res.RuleID = RuleID(ins.AutoApproveMatch.RuleID)
 			res.Reason = ins.AutoApproveMatch.Reason
 			if ins.AutoApproveMatch.MatchedCommand != "" {
 				res.MatchedCommand = ins.AutoApproveMatch.MatchedCommand
 			}
 		}
+		res.AutoApproveBlocked = true
+		return res
+	}
+	if !res.AutoApproveBlocked && !canAutoApproveL2(ins.Stmts) {
 		res.AutoApproveBlocked = true
 	}
 	return res

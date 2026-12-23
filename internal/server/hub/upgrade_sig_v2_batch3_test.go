@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -113,5 +115,79 @@ func TestBatch3_SEC16_DispatchUpgradeNegotiatesV2AndLogsV1Fallback(t *testing.T)
 	}
 	if !strings.Contains(logBuf.String(), "upgrade_req_legacy_v1_sig_fallback") {
 		t.Fatalf("expected warning audit log for v1 fallback, got logs:\n%s", logBuf.String())
+	}
+}
+
+func TestBatch4_R16_StrictModeDisablesLegacyV1Fallback(t *testing.T) {
+	st := openTestStore(t)
+	seedNode(t, st, "node-v2-strict", "sec-v2-strict-1234", protocol.ConnectModeDirect, "", "")
+	seedNode(t, st, "node-v1-strict", "sec-v1-strict-1234", protocol.ConnectModeDirect, "", "")
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	h, ts := startTestHubServer(t, st, hub.Config{
+		AuthTimeout:               2 * time.Second,
+		DisableLegacyUpgradeSigV1: true,
+		Logger:                    logger,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	wsV2, _ := dialAndAuthWS(t, ctx, wsURL(ts), "node-v2-strict", "sec-v2-strict-1234", protocol.AgentMeta{
+		AgentVersion: "1.6.1",
+		OS:           "linux",
+		Arch:         "amd64",
+		ConnectMode:  protocol.ConnectModeDirect,
+		Capabilities: []string{protocol.CapSelfUpdateV1, protocol.CapUpgradeSigV2},
+	})
+	defer wsV2.CloseNow()
+
+	wsV1, _ := dialAndAuthWS(t, ctx, wsURL(ts), "node-v1-strict", "sec-v1-strict-1234", protocol.AgentMeta{
+		AgentVersion: "1.6.0",
+		OS:           "linux",
+		Arch:         "amd64",
+		ConnectMode:  protocol.ConnectModeDirect,
+		Capabilities: []string{protocol.CapSelfUpdateV1},
+	})
+	defer wsV1.CloseNow()
+
+	req := protocol.UpgradeReqPayload{
+		UpgradeID:       "upg_r16_strict",
+		TargetVersion:   "1.7.0",
+		TargetOS:        "linux",
+		TargetArch:      "amd64",
+		SHA256:          strings.Repeat("b", 64),
+		FileSize:        4096,
+		BusyPolicy:      protocol.UpgradeBusyPolicyDrain,
+		DrainTimeoutSec: 180,
+	}
+
+	// Legacy v1 agent MUST be rejected when strict v2 mode is enabled.
+	err := h.DispatchUpgrade(ctx, "node-v1-strict", req)
+	if !errors.Is(err, hub.ErrLegacyUpgradeSigDisabled) {
+		t.Fatalf("R-16 FAILURE: expected ErrLegacyUpgradeSigDisabled for legacy agent in strict mode, got %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "upgrade_req_legacy_v1_sig_rejected") {
+		t.Fatalf("R-16 FAILURE: expected audit rejection log, got:\n%s", logBuf.String())
+	}
+
+	// v2-capable agent MUST still succeed cleanly.
+	req.UpgradeID = "upg_r16_v2_ok"
+	if err := h.DispatchUpgrade(ctx, "node-v2-strict", req); err != nil {
+		t.Fatalf("R-16 FAILURE: v2 agent dispatch failed in strict mode: %v", err)
+	}
+}
+
+func TestBatch5_R16_DockerComposePassesThroughLegacyUpgradeSigFlag(t *testing.T) {
+	t.Parallel()
+	composePath := filepath.Join("..", "..", "..", "docker-compose.yml")
+	raw, err := os.ReadFile(composePath)
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	want := "APIS_ALLOW_LEGACY_UPGRADE_SIG_V1: ${APIS_ALLOW_LEGACY_UPGRADE_SIG_V1:-true}"
+	if !strings.Contains(string(raw), want) {
+		t.Fatalf("R-16 FAILURE: docker-compose.yml does not pass through %q", want)
 	}
 }

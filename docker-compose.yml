@@ -35,6 +35,8 @@ services:
       APIS_GITHUB_REPO: ${APIS_GITHUB_REPO:-OOKAMISAMA/APIS}
       APIS_GITHUB_TOKEN: ${APIS_GITHUB_TOKEN:-}
       APIS_RELEASE_SIGNING_PUBLIC_KEY: ${APIS_RELEASE_SIGNING_PUBLIC_KEY:-}
+      # Set false once all Agents have upgraded to v2 upgrade signatures (disables legacy v1 fallback).
+      APIS_ALLOW_LEGACY_UPGRADE_SIG_V1: ${APIS_ALLOW_LEGACY_UPGRADE_SIG_V1:-true}
       # Optional default Agent ingress URL / TCP addr when panel and agent domains differ.
       APIS_DEFAULT_SERVER_URL: ${APIS_DEFAULT_SERVER_URL:-}
       APIS_DEFAULT_SERVER_ADDR: ${APIS_DEFAULT_SERVER_ADDR:-}

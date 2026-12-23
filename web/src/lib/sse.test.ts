@@ -160,4 +160,35 @@ describe("APISSEClient BUG-02 switchSession & resync_required", () => {
     assert.equal(events[0].type, "resync_required");
     client.close();
   });
+
+  it("advances lastEventId strictly monotonically and ignores older/smaller numeric IDs (R-10)", async () => {
+    installMockEventSource();
+    const client = new APISSEClient({
+      endpoint: "/api/v1/events",
+      backoffScheduleMs: [20],
+      jitterRatio: 0,
+    });
+
+    client.connect("sess_R10");
+    assert.equal(MockEventSource.instances.length, 1);
+    const first = MockEventSource.instances[0];
+    first.emitOpen();
+
+    // Advance cursor to 12.
+    first.emitEvent("assistant_delta", { session_id: "sess_R10" }, "12");
+    // Out-of-order / older ID 5 and control frame ID 0 MUST NOT rewind cursor!
+    first.emitEvent("connected", { pending_approvals_count: 0 }, "0");
+    first.emitEvent("assistant_delta", { session_id: "sess_R10" }, "5");
+
+    // Force reconnect and verify last_event_id=12 is sent (computeReconnectDelay clamps min delay to 250ms).
+    first.emitError();
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(MockEventSource.instances.length, 2);
+    assert.equal(
+      MockEventSource.instances[1].url,
+      "/api/v1/events?session_id=sess_R10&last_event_id=12"
+    );
+
+    client.close();
+  });
 });

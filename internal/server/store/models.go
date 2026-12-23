@@ -423,6 +423,7 @@ type LLMProvider struct {
 	AuthType             AuthType
 	BaseURL              string
 	APIKeyEncrypted      string
+	APIKeyBoundOrigin    string
 	OAuthTokensEncrypted string
 	OAuthAccountID       string
 	OAuthExpiresAt       *time.Time

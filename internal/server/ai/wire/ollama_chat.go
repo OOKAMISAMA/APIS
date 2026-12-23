@@ -230,10 +230,14 @@ func (d *OllamaChatDriver) StreamChat(
 		rawDoneReason   string
 		respModel       = model
 		usage           *TokenUsage
+		thinkingBuf     strings.Builder
+		textBuf         strings.Builder
 	)
 
 	closeThinking := func() {
 		if openThinkingIdx >= 0 {
+			blocks[openThinkingIdx].Thinking = thinkingBuf.String()
+			thinkingBuf.Reset()
 			ollamaEmit(onEvent, StreamEvent{
 				Type:       StreamEventThinkingEnd,
 				BlockIndex: openThinkingIdx,
@@ -244,6 +248,8 @@ func (d *OllamaChatDriver) StreamChat(
 
 	closeText := func() {
 		if openTextIdx >= 0 {
+			blocks[openTextIdx].Text = textBuf.String()
+			textBuf.Reset()
 			ollamaEmit(onEvent, StreamEvent{
 				Type:       StreamEventTextEnd,
 				BlockIndex: openTextIdx,
@@ -319,7 +325,7 @@ func (d *OllamaChatDriver) StreamChat(
 							BlockIndex: openThinkingIdx,
 						})
 					}
-					blocks[openThinkingIdx].Thinking += chunk.Message.Thinking
+					thinkingBuf.WriteString(chunk.Message.Thinking)
 					ollamaEmit(onEvent, StreamEvent{
 						Type:       StreamEventThinkingDelta,
 						BlockIndex: openThinkingIdx,
@@ -337,7 +343,7 @@ func (d *OllamaChatDriver) StreamChat(
 							BlockIndex: openTextIdx,
 						})
 					}
-					blocks[openTextIdx].Text += chunk.Message.Content
+					textBuf.WriteString(chunk.Message.Content)
 					ollamaEmit(onEvent, StreamEvent{
 						Type:       StreamEventTextDelta,
 						BlockIndex: openTextIdx,

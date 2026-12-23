@@ -4,9 +4,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
 )
 
-const defaultMaxReplayEntriesPerNode = 4096
+const (
+	defaultMaxReplayEntries        = 500000
+	defaultMaxReplayEntriesPerNode = 20000
+	replayMinSweepInterval         = 5 * time.Second
+)
 
 // nonceReplayCache provides a concurrency-safe, bounded-memory Nonce anti-replay
 // window for signed LongPoll HTTP requests with per-node fair-share isolation
@@ -19,6 +25,7 @@ type nonceReplayCache struct {
 	window       time.Duration
 	maxEntries   int
 	maxPerNode   int
+	lastSweep    time.Time
 }
 
 func newNonceReplayCache(window time.Duration, maxEntries int) *nonceReplayCache {
@@ -27,13 +34,18 @@ func newNonceReplayCache(window time.Duration, maxEntries int) *nonceReplayCache
 
 func newNonceReplayCacheWithPerNode(window time.Duration, maxEntries, maxPerNode int) *nonceReplayCache {
 	if window <= 0 {
-		window = 10 * time.Minute
+		window = time.Duration(protocol.AuthReplayWindowSec) * time.Second
 	}
 	if maxEntries <= 0 {
-		maxEntries = 100000
+		maxEntries = defaultMaxReplayEntries
 	}
 	if maxPerNode <= 0 {
 		maxPerNode = defaultMaxReplayEntriesPerNode
+		// Scale per-node budget proportionally if a caller configures a larger
+		// replay window so sustained 20+ req/s LongPoll streaming never self-401s.
+		if scaled := int(window.Seconds()) * 32; scaled > maxPerNode {
+			maxPerNode = scaled
+		}
 	}
 	if maxPerNode > maxEntries {
 		maxPerNode = maxEntries
@@ -77,8 +89,15 @@ func (c *nonceReplayCache) CheckAndRecord(nodeID, nonce string, now time.Time) b
 		}
 	}
 
+	if c.totalEntries >= c.maxEntries/2 && (c.lastSweep.IsZero() || now.Sub(c.lastSweep) >= replayMinSweepInterval) {
+		c.sweepLocked(now)
+		c.lastSweep = now
+		nodeMap = c.byNode[nodeID]
+	}
+
 	if c.totalEntries >= c.maxEntries {
 		c.sweepLocked(now)
+		c.lastSweep = now
 		if c.totalEntries >= c.maxEntries {
 			// Fail closed rather than evicting unexpired nonces or growing unbounded.
 			return false

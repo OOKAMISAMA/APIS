@@ -149,7 +149,8 @@ func TestLinuxWaitExitFallsBackToReapOnWaitidErrors(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("Start failed: %v", err)
 		}
-		state := attachProcessGroup(cmd)
+		state := attachProcessGroup(cmd, "")
+		defer state.cleanup()
 
 		if err := state.waitExit(cmd); err != nil {
 			t.Fatalf("waitExit fallback on %v returned error: %v", waitidErr, err)

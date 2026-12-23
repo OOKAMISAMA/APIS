@@ -108,6 +108,39 @@ require_root() {
   fi
 }
 
+has_extended_acl() {
+  _acl_path="$1"
+  if command -v getfacl >/dev/null 2>&1; then
+    if getfacl --omit-header --absolute-names "$_acl_path" 2>/dev/null | grep -Eq '^(user:[^:]+:|group:[^:]+:|default:|mask:)'; then
+      return 0
+    fi
+    return 1
+  fi
+  _acl_mode="$(ls -ld "$_acl_path" 2>/dev/null | awk '{print $1}')"
+  case "$_acl_mode" in
+    *+) return 0 ;;
+    *)  return 1 ;;
+  esac
+}
+
+clear_extended_acl() {
+  _acl_target="$1"
+  if command -v setfacl >/dev/null 2>&1; then
+    if has_extended_acl "$_acl_target"; then
+      if ! setfacl -b "$_acl_target"; then
+        die "failed to clear extended POSIX ACL on ${_acl_target}"
+      fi
+    else
+      setfacl -b "$_acl_target" 2>/dev/null || true
+    fi
+    return 0
+  fi
+  if has_extended_acl "$_acl_target"; then
+    die "extended POSIX ACL detected on ${_acl_target}, but 'setfacl' is not installed; install the 'acl' package or remove ACLs first"
+  fi
+  log "setfacl not installed; verified no extended POSIX ACL present on ${_acl_target}"
+}
+
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -590,6 +623,23 @@ validate_signing_pubkey_file() {
       die "signing public key file must be owned by root (uid 0): ${file_path}"
     fi
   fi
+
+  # R-18: Reject group- or world-writable signing public key files (mode bits 022).
+  file_mode="$(stat -c '%a' "$file_path" 2>/dev/null || stat -f '%Lp' "$file_path" 2>/dev/null || true)"
+  case "$file_mode" in
+    ""|*[!01234567]*)
+      die "unable to inspect permissions for signing public key file: ${file_path}"
+      ;;
+  esac
+  mode_tail="$file_mode"
+  while [ "${#mode_tail}" -gt 2 ]; do
+    mode_tail="${mode_tail#?}"
+  done
+  case "$mode_tail" in
+    [2367]*|?[2367])
+      die "signing public key file must not be group- or world-writable (mode ${file_mode}): ${file_path}"
+      ;;
+  esac
 }
 
 prepare_signing_pubkey_pem() {
@@ -1170,6 +1220,7 @@ do_install() {
   fi
   chown -h 0:0 "$CONFIG_DIR"
   chmod 0700 "$CONFIG_DIR"
+  clear_extended_acl "$CONFIG_DIR"
 
   if [ -L "$CONFIG_PATH" ]; then
     rm -f "$CONFIG_PATH"
@@ -1217,6 +1268,8 @@ do_install() {
     CFG_TMP=""
     chown -h "0:${RUN_GROUP}" "$CONFIG_DIR"
     chmod 0750 "$CONFIG_DIR"
+    clear_extended_acl "$CONFIG_DIR"
+    clear_extended_acl "$CONFIG_PATH"
     log "Wrote hardened configuration to ${CONFIG_PATH} (owner root:${RUN_GROUP}, dir 0750, file 0640)"
     if [ -n "$CA_FILE" ] && command -v su >/dev/null 2>&1; then
       if ! su -s /bin/sh "$RUN_USER" -c 'test -r "$1"' _ "$CA_FILE" 2>/dev/null; then

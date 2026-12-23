@@ -205,6 +205,9 @@ func (f *ClientFactory) BuildFromProvider(provider *store.LLMProvider) (wire.LLM
 	switch cp.AuthType {
 	case store.AuthTypeAPIKey:
 		if strings.TrimSpace(cp.APIKeyEncrypted) != "" {
+			if err := validateAPIKeyBoundOrigin(&cp, baseURL); err != nil {
+				return nil, fmt.Errorf("build llm client: %w", err)
+			}
 			if f.encryptor == nil {
 				return nil, fmt.Errorf("build llm client: %w", ErrCredentialDecrypt)
 			}
@@ -238,6 +241,25 @@ func (f *ClientFactory) BuildFromProvider(provider *store.LLMProvider) (wire.LLM
 	default:
 		return nil, fmt.Errorf("build llm client: unsupported auth_type %q: %w", cp.AuthType, ErrInvalidProviderSpec)
 	}
+}
+
+// validateAPIKeyBoundOrigin enforces B-2 defense-in-depth: before decrypting or
+// using a persisted API key, its persisted api_key_bound_origin must match the
+// canonical origin of effectiveBaseURL.
+func validateAPIKeyBoundOrigin(provider *store.LLMProvider, effectiveBaseURL string) error {
+	if provider == nil || strings.TrimSpace(provider.APIKeyEncrypted) == "" {
+		return nil
+	}
+	bound := strings.TrimSpace(provider.APIKeyBoundOrigin)
+	if bound == "" {
+		return fmt.Errorf("api key missing bound_origin: %w", ErrCredentialOriginMismatch)
+	}
+	curOrigin := store.NormalizeBaseURLOrigin(effectiveBaseURL)
+	if curOrigin == "" || bound != curOrigin {
+		return fmt.Errorf("api key bound origin %q does not match provider base_url origin %q: %w",
+			bound, curOrigin, ErrCredentialOriginMismatch)
+	}
+	return nil
 }
 
 // BuildFromDraft builds an ephemeral wire.LLMClient for an unsaved configuration
@@ -684,6 +706,17 @@ func (c *codexLLMClient) SupportsVision() bool {
 	return c.baseCfg.SupportsVisionEnabled()
 }
 
+func validateTokenBoundOrigin(tok oauth.TokenPair, baseURL string) error {
+	if tok.BoundOrigin == "" {
+		return nil
+	}
+	curOrigin := store.NormalizeBaseURLOrigin(baseURL)
+	if curOrigin == "" || curOrigin != tok.BoundOrigin {
+		return fmt.Errorf("codex client base_url origin mismatch: %w", oauth.ErrOAuthOriginMismatch)
+	}
+	return nil
+}
+
 func (c *codexLLMClient) StreamChat(
 	ctx context.Context,
 	req wire.ChatRequest,
@@ -692,6 +725,9 @@ func (c *codexLLMClient) StreamChat(
 	tok, err := c.oauthMgr.GetValidToken(ctx, c.providerID)
 	if err != nil {
 		return nil, fmt.Errorf("codex stream chat get token: %w", err)
+	}
+	if err := validateTokenBoundOrigin(tok, c.baseCfg.BaseURL); err != nil {
+		return nil, err
 	}
 
 	cfg := c.baseCfg
@@ -730,6 +766,9 @@ func (c *codexLLMClient) StreamChat(
 		}
 		return nil, fmt.Errorf("codex stream chat refresh after 401: %w", refreshErr)
 	}
+	if err := validateTokenBoundOrigin(refreshed, c.baseCfg.BaseURL); err != nil {
+		return nil, err
+	}
 
 	cfg.APIKey = refreshed.AccessToken
 	cfg.AccountID = refreshed.AccountID
@@ -740,6 +779,9 @@ func (c *codexLLMClient) TestConnection(ctx context.Context) (*wire.ConnectionTe
 	tok, err := c.oauthMgr.GetValidToken(ctx, c.providerID)
 	if err != nil {
 		return nil, fmt.Errorf("codex test connection get token: %w", err)
+	}
+	if err := validateTokenBoundOrigin(tok, c.baseCfg.BaseURL); err != nil {
+		return nil, err
 	}
 
 	cfg := c.baseCfg
@@ -754,6 +796,9 @@ func (c *codexLLMClient) TestConnection(ctx context.Context) (*wire.ConnectionTe
 	refreshed, refreshErr := c.oauthMgr.ForceRefresh(ctx, c.providerID, tok.AccessToken)
 	if refreshErr != nil {
 		return nil, fmt.Errorf("codex test connection refresh after 401: %w", refreshErr)
+	}
+	if err := validateTokenBoundOrigin(refreshed, c.baseCfg.BaseURL); err != nil {
+		return nil, err
 	}
 
 	cfg.APIKey = refreshed.AccessToken

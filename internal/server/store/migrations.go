@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -11,6 +12,7 @@ type migration struct {
 	version int
 	name    string
 	stmts   []string
+	afterFn func(ctx context.Context, tx *sql.Tx) error
 }
 
 var schemaMigrations = []migration{
@@ -417,6 +419,58 @@ var schemaMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_revoked_jtis_expires_at ON revoked_jtis(expires_at);`,
 		},
 	},
+	{
+		version: 12,
+		name:    "012_api_key_bound_origin",
+		stmts: []string{
+			`ALTER TABLE llm_providers ADD COLUMN api_key_bound_origin TEXT;`,
+		},
+		afterFn: func(ctx context.Context, tx *sql.Tx) error {
+			rows, err := tx.QueryContext(
+				ctx,
+				`SELECT id, base_url FROM llm_providers
+				 WHERE TRIM(api_key_encrypted) != ''
+				   AND (api_key_bound_origin IS NULL OR TRIM(api_key_bound_origin) = '')`,
+			)
+			if err != nil {
+				return fmt.Errorf("select legacy api key providers for bound_origin backfill: %w", err)
+			}
+			type rowData struct {
+				id      string
+				baseURL string
+			}
+			var pending []rowData
+			for rows.Next() {
+				var r rowData
+				if scanErr := rows.Scan(&r.id, &r.baseURL); scanErr != nil {
+					_ = rows.Close()
+					return fmt.Errorf("scan legacy provider for bound_origin backfill: %w", scanErr)
+				}
+				pending = append(pending, r)
+			}
+			if rowsErr := rows.Err(); rowsErr != nil {
+				_ = rows.Close()
+				return fmt.Errorf("iterate legacy providers for bound_origin backfill: %w", rowsErr)
+			}
+			_ = rows.Close()
+
+			for _, r := range pending {
+				origin := NormalizeBaseURLOrigin(strings.TrimSpace(r.baseURL))
+				if origin == "" {
+					continue
+				}
+				if _, execErr := tx.ExecContext(
+					ctx,
+					`UPDATE llm_providers SET api_key_bound_origin = ? WHERE id = ?`,
+					origin,
+					r.id,
+				); execErr != nil {
+					return fmt.Errorf("backfill api_key_bound_origin for provider %q: %w", r.id, execErr)
+				}
+			}
+			return nil
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.
@@ -449,6 +503,11 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 			for i, stmt := range m.stmts {
 				if _, execErr := tx.ExecContext(ctx, stmt); execErr != nil {
 					return fmt.Errorf("execute statement %d: %w", i, execErr)
+				}
+			}
+			if m.afterFn != nil {
+				if afterErr := m.afterFn(ctx, tx); afterErr != nil {
+					return fmt.Errorf("post-migration hook: %w", afterErr)
 				}
 			}
 			_, insertErr := tx.ExecContext(

@@ -1664,6 +1664,17 @@ func (f *fakeCodexOAuthService) RevokeProvider(ctx context.Context, providerID s
 	return nil
 }
 
+func (f *fakeCodexOAuthService) RebindPendingCredentialsForOrigin(creds *oauth.PendingOAuthCredentials, _ string) (string, error) {
+	if creds == nil {
+		return "", oauth.ErrPendingNotFound
+	}
+	return creds.TokensEncrypted, nil
+}
+
+func (f *fakeCodexOAuthService) RunExclusive(_ context.Context, _ string, _ bool, fn func() error) error {
+	return fn()
+}
+
 func (f *fakeCodexOAuthService) ApplyOAuthCredentials(ctx context.Context, providerID, tokensEncrypted, accountID string, expiresAt *time.Time) error {
 	return f.repo.UpdateOAuthTokens(ctx, providerID, tokensEncrypted, accountID, expiresAt)
 }

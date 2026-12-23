@@ -11,3 +11,12 @@ func startManagedCmd(cmd *exec.Cmd) (pid int, token uint64, err error) {
 }
 
 func finishManagedPID(int, uint64) {}
+
+// StartProtectedSubprocess starts cmd directly on non-Linux platforms where
+// PR_SET_CHILD_SUBREAPER is not used.
+func StartProtectedSubprocess(cmd *exec.Cmd) (release func(), err error) {
+	if err := cmd.Start(); err != nil {
+		return func() {}, err
+	}
+	return func() {}, nil
+}

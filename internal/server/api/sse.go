@@ -140,22 +140,22 @@ func (b *SSEBroker) SubscriberCount() int {
 }
 
 func (b *SSEBroker) subscribe(sessionID string) (*sseSubscriber, bool) {
-	sub, _, _, err := b.subscribeWithReplay(sessionID, 0)
+	sub, _, _, _, err := b.subscribeWithReplay(sessionID, 0)
 	return sub, err == nil
 }
 
-func (b *SSEBroker) subscribeWithReplay(sessionID string, lastEventID uint64) (*sseSubscriber, []sseMessage, bool, error) {
+func (b *SSEBroker) subscribeWithReplay(sessionID string, lastEventID uint64) (*sseSubscriber, uint64, []sseMessage, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
-		return nil, nil, false, errSSEBrokerClosed
+		return nil, 0, nil, false, errSSEBrokerClosed
 	}
 	maxSubs := b.maxSubs
 	if maxSubs <= 0 {
 		maxSubs = defaultSSEMaxConnections
 	}
 	if len(b.subs) >= maxSubs {
-		return nil, nil, false, errSSETooManyConnections
+		return nil, 0, nil, false, errSSETooManyConnections
 	}
 	cleanSession := strings.TrimSpace(sessionID)
 	sub := &sseSubscriber{
@@ -166,12 +166,17 @@ func (b *SSEBroker) subscribeWithReplay(sessionID string, lastEventID uint64) (*
 	}
 	b.subs[sub.id] = sub
 
+	// Allocate connectedID under b.mu so its sequence is strictly ordered with
+	// Publish() and replay messages (R-10). When replaying historical events,
+	// connected uses id=0 so Last-Event-ID advances monotonically through replayMsgs.
 	if lastEventID == 0 {
-		return sub, nil, false, nil
+		connectedID := b.nextMsgID.Add(1)
+		return sub, connectedID, nil, false, nil
 	}
 
 	if b.historyEvicted && (len(b.history) == 0 || lastEventID < b.history[0].id) {
-		return sub, nil, true, nil
+		connectedID := b.nextMsgID.Add(1)
+		return sub, connectedID, nil, true, nil
 	}
 	var replay []sseMessage
 	for _, msg := range b.history {
@@ -183,7 +188,11 @@ func (b *SSEBroker) subscribeWithReplay(sessionID string, lastEventID uint64) (*
 		}
 		replay = append(replay, msg)
 	}
-	return sub, replay, false, nil
+	var connectedID uint64
+	if len(replay) == 0 {
+		connectedID = b.nextMsgID.Add(1)
+	}
+	return sub, connectedID, replay, false, nil
 }
 
 func (b *SSEBroker) unsubscribe(sub *sseSubscriber) {
@@ -302,7 +311,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sub, replayMsgs, historyGap, subErr := s.sse.subscribeWithReplay(sessionID, lastEventID)
+	sub, connectedID, replayMsgs, historyGap, subErr := s.sse.subscribeWithReplay(sessionID, lastEventID)
 	if subErr != nil {
 		if errors.Is(subErr, errSSETooManyConnections) {
 			w.Header().Set("Retry-After", "5")
@@ -326,8 +335,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeTimeout = defaultSSEWriteTimeout
 	}
 	rc := http.NewResponseController(w)
+	setWriteDeadlineSafe := func(dl time.Time) error {
+		if derr := rc.SetWriteDeadline(dl); derr != nil && !errors.Is(derr, http.ErrNotSupported) {
+			return derr
+		}
+		return nil
+	}
 	writeAndFlush := func(id uint64, event string, data []byte) error {
-		_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+		if derr := setWriteDeadlineSafe(time.Now().Add(writeTimeout)); derr != nil {
+			return derr
+		}
 		if werr := writeSSEFrame(w, id, event, data); werr != nil {
 			return werr
 		}
@@ -335,7 +352,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return ferr
 		}
 		flusher.Flush()
-		_ = rc.SetWriteDeadline(time.Time{})
+		if derr := setWriteDeadlineSafe(time.Time{}); derr != nil {
+			return derr
+		}
 		return nil
 	}
 
@@ -345,7 +364,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	if err := writeAndFlush(s.sse.nextMsgID.Add(1), sseEventConnected, connectedData); err != nil {
+	if err := writeAndFlush(connectedID, sseEventConnected, connectedData); err != nil {
 		return
 	}
 
@@ -359,17 +378,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else if len(replayMsgs) > 0 {
-		_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+		// Give each replayed frame its own write deadline so large replay batches
+		// never fail spuriously on a shared deadline (R-12).
 		for _, msg := range replayMsgs {
-			if err := writeSSEFrame(w, msg.id, msg.event, msg.data); err != nil {
+			if err := writeAndFlush(msg.id, msg.event, msg.data); err != nil {
 				return
 			}
 		}
-		if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
-			return
-		}
-		flusher.Flush()
-		_ = rc.SetWriteDeadline(time.Time{})
 	}
 
 	pingInterval := s.cfg.SSEPingInterval
@@ -382,6 +397,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	for {
 		if sub.resyncNeeded.Swap(false) {
+			// Drain all stale pre-overflow queued messages BEFORE emitting
+			// resync_required so stale deltas never arrive after resync (R-10).
+			drainSSEQueue(sub.ch)
 			if resyncData, marshalErr := json.Marshal(ResyncRequiredEvent{
 				Reason:     "queue_overflow",
 				ServerTime: s.now(),
@@ -400,6 +418,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-sub.resyncNotify:
 			// Handled at top of loop.
 		case msg := <-sub.ch:
+			if sub.resyncNeeded.Load() {
+				// Queue overflowed while this stale msg was sitting in sub.ch;
+				// drop it and let the top-of-loop handler drain + emit resync_required.
+				continue
+			}
 			if err := writeAndFlush(msg.id, msg.event, msg.data); err != nil {
 				return
 			}
@@ -413,6 +436,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if err := writeAndFlush(0, sseEventPing, pingData); err != nil {
 				return
 			}
+		}
+	}
+}
+
+func drainSSEQueue(ch chan sseMessage) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
 		}
 	}
 }

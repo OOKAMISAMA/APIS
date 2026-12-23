@@ -54,6 +54,7 @@ type SessionRepository interface {
 	RemoveNode(ctx context.Context, sessionID, nodeID string) error
 	ListNodes(ctx context.Context, sessionID string) ([]*SessionNode, error)
 	ListNodesBySessionIDs(ctx context.Context, sessionIDs []string) (map[string][]*SessionNode, error)
+	ListIDsByNode(ctx context.Context, nodeID string) ([]string, error)
 	ReplaceNodes(ctx context.Context, sessionID string, nodes []*SessionNode) error
 }
 
@@ -99,6 +100,7 @@ type LLMProviderRepository interface {
 	List(ctx context.Context) ([]*LLMProvider, error)
 	Update(ctx context.Context, provider *LLMProvider) error
 	UpdateConfig(ctx context.Context, provider *LLMProvider) error
+	UpdateConfigAndOAuth(ctx context.Context, params ProviderConfigUpdateParams) error
 	UpdateOAuthTokens(ctx context.Context, id, tokensEncrypted, accountID string, expiresAt *time.Time) error
 	UpdateOAuthTokensCAS(ctx context.Context, id string, expectedVersion int64, expectedEncrypted, tokensEncrypted, accountID string, expiresAt *time.Time) (int64, error)
 	SetDefault(ctx context.Context, id string) error
@@ -109,6 +111,7 @@ type LLMProviderRepository interface {
 type SettingRepository interface {
 	Get(ctx context.Context, key string) (*Setting, error)
 	Set(ctx context.Context, setting *Setting) error
+	SetBatch(ctx context.Context, settings []*Setting) error
 	List(ctx context.Context) ([]*Setting, error)
 	Delete(ctx context.Context, key string) error
 }

@@ -226,6 +226,9 @@ func (f *ModelFetcher) resolveRequest(ctx context.Context, req FetchModelsReques
 			out.BaseURL = strings.TrimSpace(saved.BaseURL)
 		}
 		if out.APIKey == "" && saved.AuthType == store.AuthTypeAPIKey && strings.TrimSpace(saved.APIKeyEncrypted) != "" {
+			if err := validateAPIKeyBoundOrigin(saved, out.BaseURL); err != nil {
+				return FetchModelsRequest{}, fmt.Errorf("fetch models: %w", err)
+			}
 			if f.encryptor == nil {
 				return FetchModelsRequest{}, fmt.Errorf("fetch models: %w", ErrCredentialDecrypt)
 			}

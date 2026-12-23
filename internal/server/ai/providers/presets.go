@@ -33,10 +33,11 @@ const (
 
 // Sentinel errors for provider spec validation and factory operations.
 var (
-	ErrInvalidProviderSpec = errors.New("providers: invalid provider specification")
-	ErrReservedHeader      = errors.New("providers: custom header uses a reserved security header name")
-	ErrUnsupportedProvider = errors.New("providers: unsupported provider type")
-	ErrCredentialDecrypt   = errors.New("providers: failed to decrypt provider credentials")
+	ErrInvalidProviderSpec      = errors.New("providers: invalid provider specification")
+	ErrReservedHeader           = errors.New("providers: custom header uses a reserved security header name")
+	ErrUnsupportedProvider      = errors.New("providers: unsupported provider type")
+	ErrCredentialDecrypt        = errors.New("providers: failed to decrypt provider credentials")
+	ErrCredentialOriginMismatch = errors.New("providers: api key bound origin does not match provider base_url")
 )
 
 // reservedCustomHeaders lists HTTP header names (lowercase) that custom_headers must

@@ -235,39 +235,56 @@ func TestWSS_AuthTimeout_Invalid_Revoked_Superseded(t *testing.T) {
 		t.Fatalf("mark revoked: %v", err)
 	}
 
-	h, ts := startTestHubServer(t, st, hub.Config{
+	ctx := context.Background()
+
+	// 1. Silent connection must be closed on AuthTimeout without activating any session.
+	// Use a dedicated Hub with short AuthTimeout so parallel CPU scheduling jitter
+	// does not spuriously expire the handshake deadline in cases 2-4 below.
+	hTimeout, tsTimeout := startTestHubServer(t, st, hub.Config{
 		AuthTimeout:       300 * time.Millisecond,
 		HeartbeatInterval: 15 * time.Second,
 		OfflineTimeout:    45 * time.Second,
 		SweepInterval:     50 * time.Millisecond,
 	})
-
-	ctx := context.Background()
-
-	// 1. Silent connection must be closed on AuthTimeout.
-	silentConn, _, err := websocket.Dial(ctx, wsURL(ts), nil)
+	silentConn, _, err := websocket.Dial(ctx, wsURL(tsTimeout), nil)
 	if err != nil {
 		t.Fatalf("dial silent: %v", err)
 	}
-	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	_, _, readErr := silentConn.Read(readCtx)
 	cancel()
-	if readErr == nil {
-		t.Fatalf("expected silent connection to be closed on AuthTimeout")
+	if readErr == nil || errors.Is(readErr, context.DeadlineExceeded) {
+		t.Fatalf("expected silent connection to be closed by server on AuthTimeout, got err=%v", readErr)
+	}
+	if st1, ok := hTimeout.GetNodeState("node-1"); ok && st1.Status == store.NodeStatusOnline {
+		t.Fatalf("silent unauthenticated connection must never activate node-1, got %+v", st1)
 	}
 
-	// 2. Wrong secret receives AUTH_ACK with ERR_AUTH_FAILED.
+	h, ts := startTestHubServer(t, st, hub.Config{
+		AuthTimeout:       5 * time.Second,
+		HeartbeatInterval: 15 * time.Second,
+		OfflineTimeout:    45 * time.Second,
+		SweepInterval:     50 * time.Millisecond,
+	})
+
+	// 2. Wrong secret receives AUTH_ACK with ERR_AUTH_FAILED and never activates session.
 	badConn, badAck := dialAndAuthWS(t, ctx, wsURL(ts), "node-1", "wrong-secret", protocol.AgentMeta{})
 	_ = badConn.CloseNow()
 	if badAck.OK || badAck.ErrorCode != protocol.ErrCodeAuthFailed {
 		t.Fatalf("expected ERR_AUTH_FAILED, got %+v", badAck)
 	}
+	if stBad, ok := h.GetNodeState("node-1"); ok && stBad.Status == store.NodeStatusOnline {
+		t.Fatalf("wrong-secret auth must never activate node-1, got %+v", stBad)
+	}
 
-	// 3. Revoked node receives AUTH_ACK with ERR_REVOKED.
+	// 3. Revoked node receives AUTH_ACK with ERR_REVOKED and never activates session.
 	revConn, revAck := dialAndAuthWS(t, ctx, wsURL(ts), "node-revoked", "secret-rev", protocol.AgentMeta{})
 	_ = revConn.CloseNow()
 	if revAck.OK || !revAck.IsRevoked() {
 		t.Fatalf("expected ERR_REVOKED, got %+v", revAck)
+	}
+	if stRev, ok := h.GetNodeState("node-revoked"); ok && stRev.Status == store.NodeStatusOnline {
+		t.Fatalf("revoked node auth must never activate node-revoked, got %+v", stRev)
 	}
 
 	// 4. Valid auth succeeds, then superseded by a second connection without marking offline.
@@ -288,12 +305,13 @@ func TestWSS_AuthTimeout_Invalid_Revoked_Superseded(t *testing.T) {
 		t.Fatalf("unexpected ack2: %+v", ack2)
 	}
 
-	// conn1 should be closed by the server.
-	rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+	// conn1 should be closed by the server (peer close / EOF / WSAECONNRESET are all expected;
+	// only client-side DeadlineExceeded indicates the server failed to close conn1).
+	rCtx, rCancel := context.WithTimeout(ctx, 3*time.Second)
 	_, _, err = conn1.Read(rCtx)
 	rCancel()
-	if err == nil {
-		t.Fatalf("expected superseded conn1 to be closed")
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected superseded conn1 to be closed by server, got err=%v", err)
 	}
 
 	// Give conn1 defer cleanup time to run; node-1 MUST remain online!

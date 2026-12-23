@@ -201,6 +201,17 @@ func checkPNGAnimated(data []byte) (bool, error) {
 		case "acTL", "fcTL", "fdAT":
 			return true, nil
 		case "IEND":
+			if chunkLen != 0 {
+				return false, errors.New("invalid non-empty PNG IEND chunk")
+			}
+			end := uint64(offset) + 12 + uint64(chunkLen)
+			if end > uint64(len(data)) {
+				return false, errors.New("truncated PNG IEND chunk")
+			}
+			// R-18: Reject any trailing bytes after IEND (prevents validStaticPNG || APNG smuggling).
+			if end != uint64(len(data)) {
+				return false, errors.New("trailing data after PNG IEND chunk")
+			}
 			return false, nil
 		}
 		// Each chunk is 4(len) + 4(type) + chunkLen + 4(crc).
@@ -210,7 +221,7 @@ func checkPNGAnimated(data []byte) (bool, error) {
 		}
 		offset = int(next)
 	}
-	return false, nil
+	return false, errors.New("missing PNG IEND chunk")
 }
 
 // checkWebPAnimated inspects a RIFF/WEBP container to reject animated multi-frame WebP files.

@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/OOKAMISAMA/APIS/internal/agent/executor"
 	"github.com/OOKAMISAMA/APIS/internal/buildinfo"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 )
@@ -437,9 +438,11 @@ func runSanitizedSubprocess(parentCtx context.Context, timeout time.Duration, bi
 	cmd.Stdout = outBuf
 	cmd.Stderr = errBuf
 
-	if err := cmd.Start(); err != nil {
+	releaseSubprocess, err := executor.StartProtectedSubprocess(cmd)
+	if err != nil {
 		return nil, nil, err
 	}
+	defer releaseSubprocess()
 
 	waitCh := make(chan error, 1)
 	go func() {

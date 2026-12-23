@@ -92,6 +92,18 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   } | null>(null);
   const agentUrlTouchedRef = useRef(false);
   const offlineEndpointTouchedRef = useRef(false);
+  // Generation counter + mount ref to prevent late async responses from mutating
+  // state after the modal closes, reopens, or unmounts (R-13).
+  const modalGenRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      modalGenRef.current += 1;
+    };
+  }, []);
 
   // --- Tab 1: Online One-Click Install ---
   const [onlineArch, setOnlineArch] = useState<InstallArchOption>("auto");
@@ -170,6 +182,16 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   // Reset transient state when modal closes; load server default Agent ingress URL when opening
   useEffect(() => {
     if (!open) {
+      // Invalidate any in-flight token/offline/default-URL requests immediately (R-13).
+      modalGenRef.current += 1;
+      setIssuingToken(false);
+      setOfflineSubmitting(false);
+      setSavingDefaultUrl(false);
+      setSavedDefaultAgentUrl("");
+      setEnvDefaultAgentUrl("");
+      setAgentServerUrl(defaults.httpOrigin);
+      setServerUrl(defaults.serverUrl);
+      setServerAddr(defaults.serverAddr);
       setOnlineError(null);
       setOfflineError(null);
       setTokenInfo(null);
@@ -180,15 +202,37 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
       setOfflineResult(null);
       setCopiedBlock(null);
       setSaveDefaultFeedback(null);
-      // Reset relay toggle & sub-parameters to OFF on close to prevent accidental enablement on reopen.
+      // Reset relay toggle, advanced options, and all transient checkboxes/inputs on close (R-13).
+      setActiveTab("online");
+      setOnlineArch("auto");
+      setOnlineNodeName("");
+      setOnlineTagsInput("");
+      setShowAdvancedOptions(false);
+      setDownloadBaseInput("");
+      setCaFileInput("");
+      setRunUserInput("");
+      setSigningPubkeyInput("");
+      setAllowHttp(false);
+      setSkipSigVerify(false);
+      setSkipSystemd(false);
+      setShowUninstallSnippet(false);
       setOnlineRelayEnabled(false);
       setOnlineRelayListenAddr("");
       setOnlineRelayMaxConns("32");
+      setOfflineName("");
+      setOfflineArch("amd64");
+      setOfflineTagsInput("");
+      setConnectMode("direct");
+      setProxyUrl("");
+      setViaRelayNodeId("");
+      setShowAdvancedServer(false);
       setRelayEnabled(false);
       setRelayListenAddr("");
       setRelayMaxConns("32");
       agentUrlTouchedRef.current = false;
       offlineEndpointTouchedRef.current = false;
+      baselineNodeMapRef.current = new Map();
+      appliedPresetTagsRef.current = new Set();
       return undefined;
     }
 
@@ -232,7 +276,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
       controller.abort();
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, onClose, defaults.httpOrigin]);
+  }, [open, onClose, defaults.httpOrigin, defaults.serverUrl, defaults.serverAddr]);
 
   // Keep Tab 2 offline server endpoints synced with Agent ingress URL unless manually overridden
   useEffect(() => {
@@ -274,6 +318,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
 
   // Helper to finalize when a newly connected node is spotted
   const handleNodeConnected = (node: ExtendedNodeDTO) => {
+    const reqGen = modalGenRef.current;
     const presetTags = parseTagsInput(onlineTagsInput);
     if (
       presetTags.length > 0 &&
@@ -286,10 +331,12 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
       void api.nodes
         .update(node.id, { tags: mergedTags })
         .then((updated) => {
+          if (!mountedRef.current || modalGenRef.current !== reqGen) return;
           setDetectedNode(updated as ExtendedNodeDTO);
           onNodesChanged();
         })
         .catch(() => {
+          if (!mountedRef.current || modalGenRef.current !== reqGen) return;
           setDetectedNode(node);
           onNodesChanged();
         });
@@ -504,10 +551,12 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
       return;
     }
 
+    const reqGen = modalGenRef.current;
     setSavingDefaultUrl(true);
     try {
       const target = serverUrlCheck.value.normalized;
       const res = await api.settings.updateAgentServerUrl(target);
+      if (!mountedRef.current || modalGenRef.current !== reqGen) return;
       const persisted = res.agent_server_url ?? target;
       setSavedDefaultAgentUrl(persisted);
       setAgentServerUrl(persisted);
@@ -516,6 +565,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
         text: `已将 ${persisted} 设为默认接入地址`,
       });
     } catch (err) {
+      if (!mountedRef.current || modalGenRef.current !== reqGen) return;
       setSaveDefaultFeedback({
         type: "error",
         text:
@@ -524,7 +574,9 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
             : "保存默认 Agent 接入地址失败",
       });
     } finally {
-      setSavingDefaultUrl(false);
+      if (mountedRef.current && modalGenRef.current === reqGen) {
+        setSavingDefaultUrl(false);
+      }
     }
   };
 
@@ -534,6 +586,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
       return;
     }
 
+    const reqGen = modalGenRef.current;
     setIssuingToken(true);
     setOnlineError(null);
     setDetectedNode(null);
@@ -553,14 +606,18 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
 
     try {
       const resp = await nodesApi.issueRegisterToken();
+      if (!mountedRef.current || modalGenRef.current !== reqGen) return;
       setTokenInfo(resp);
       setRemainingSec(resp.ttl_seconds || 900);
     } catch (err) {
+      if (!mountedRef.current || modalGenRef.current !== reqGen) return;
       setOnlineError(
         err instanceof APIError ? err.message : "生成注册 Token 失败，请重试"
       );
     } finally {
-      setIssuingToken(false);
+      if (mountedRef.current && modalGenRef.current === reqGen) {
+        setIssuingToken(false);
+      }
     }
   };
 
@@ -641,6 +698,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
       }
     }
 
+    const reqGen = modalGenRef.current;
     setOfflineSubmitting(true);
     try {
       const payloadTags = parseTagsInput(offlineTagsInput);
@@ -663,14 +721,18 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
         tags: payloadTags.length > 0 ? payloadTags : undefined,
       });
 
+      if (!mountedRef.current || modalGenRef.current !== reqGen) return;
       setOfflineResult(result);
       onNodesChanged();
     } catch (err) {
+      if (!mountedRef.current || modalGenRef.current !== reqGen) return;
       setOfflineError(
         err instanceof APIError ? err.message : "生成离线节点配置失败，请重试"
       );
     } finally {
-      setOfflineSubmitting(false);
+      if (mountedRef.current && modalGenRef.current === reqGen) {
+        setOfflineSubmitting(false);
+      }
     }
   };
 

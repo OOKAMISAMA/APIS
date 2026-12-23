@@ -336,3 +336,56 @@ func isExitCode(err error, want int) bool {
 	code, ok := extractPlatformExitCode(err)
 	return ok && code == want
 }
+
+func TestBatch4_R11_SubreaperDoesNotStealUnregisteredDirectChild(t *testing.T) {
+	procDir := t.TempDir()
+	writeStat := func(pid, line string) {
+		t.Helper()
+		dir := filepath.Join(procDir, pid)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(line), 0o600); err != nil {
+			t.Fatalf("write stat %s: %v", pid, err)
+		}
+	}
+
+	// Simulate non-PID-1 agent (PID 500) running with PR_SET_CHILD_SUBREAPER enabled.
+	const agentPID = 500
+	// Unregistered external exec.Command child (e.g. updater preflight check) in zombie state:
+	// MUST NEVER be reaped by ReapOnce!
+	writeStat("601", "601 (apis-agent-new) Z 500 601 500 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 11111")
+	// Tracked executor orphan descendant (registered in reapableOrphans with matching StartTime=22222):
+	// MUST be reaped.
+	writeStat("602", "602 (sleep) Z 500 602 602 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 22222")
+	// Executor orphan sharing a known task PGID (700): MUST be reaped.
+	writeStat("603", "603 (sub) Z 500 700 700 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 33333")
+	// PID-reuse safety: PID 604 registered with StartTime=44444, but current proc has StartTime=99999:
+	// MUST NOT be reaped.
+	writeStat("604", "604 (other) Z 500 604 604 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 99999")
+
+	var (
+		mu         sync.Mutex
+		reapedPIDs []int
+	)
+	r := newOrphanReaper(procDir, func() int { return agentPID }, func(pid int, _ *syscall.WaitStatus, _ int, _ *syscall.Rusage) (int, error) {
+		mu.Lock()
+		reapedPIDs = append(reapedPIDs, pid)
+		mu.Unlock()
+		return pid, nil
+	})
+	r.subreaper.Store(true)
+	r.RegisterReapableOrphan(602, 22222)
+	r.RegisterTaskPGID(700)
+	r.RegisterReapableOrphan(604, 44444)
+
+	got := r.ReapOnce()
+	if got != 2 {
+		t.Fatalf("ReapOnce() = %d, want 2 (reaped=%v)", got, reapedPIDs)
+	}
+	sort.Ints(reapedPIDs)
+	want := []int{602, 603}
+	if !reflect.DeepEqual(reapedPIDs, want) {
+		t.Fatalf("R-11 FAILURE: reapedPIDs = %v, want %v (must never steal unregistered 601 or mismatched starttime 604)", reapedPIDs, want)
+	}
+}

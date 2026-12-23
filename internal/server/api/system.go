@@ -79,9 +79,6 @@ func (s *Server) handleGetSystemVersion(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleRescanAgentReleases(w http.ResponseWriter, r *http.Request) {
-	if !s.requireSameOriginMutation(w, r) {
-		return
-	}
 	snap := s.enrichReleaseSnapshot(s.releases.Rescan())
 	writeAPIJSON(w, http.StatusOK, snap)
 }
@@ -94,9 +91,6 @@ type SyncAgentReleasesRequest struct {
 func (s *Server) handleSyncAgentReleases(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
-	if !s.requireSameOriginMutation(w, r) {
-		return
-	}
 	if s.releaseSyncer == nil || !s.releaseSyncer.Enabled() {
 		writeAPIJSON(w, http.StatusForbidden, map[string]string{
 			"error": "已通过环境变量 APIS_DISABLE_ONLINE_RELEASE_SYNC 关闭在线同步",

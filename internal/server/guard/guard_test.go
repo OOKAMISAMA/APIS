@@ -266,16 +266,16 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 	eng := NewDefault()
 
 	tests := []struct {
-		name    string
-		command string
-		noAuto  bool
+		name      string
+		command   string
+		allowAuto bool
 	}{
 		// --- Mandatory bypass vectors from task specification ---
 		{name: "ps_xargs_kill", command: `ps | xargs kill`},
 		{name: "ps_aux_xargs_kill", command: `ps aux | xargs kill`},
-		{name: "cmd_subst_bare", command: `$(whoami)`, noAuto: true},
+		{name: "cmd_subst_bare", command: `$(whoami)`},
 		{name: "cmd_subst_echo", command: `echo $(whoami)`},
-		{name: "backtick_bare", command: "`id`", noAuto: true},
+		{name: "backtick_bare", command: "`id`"},
 		{name: "backtick_echo", command: "echo `id`"},
 		{name: "sed_inplace", command: `sed -i 's/a/b/g' /etc/hosts`},
 		{name: "awk_print", command: `awk '{print $1}' /etc/passwd`},
@@ -292,16 +292,16 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		{name: "curl_head_file_scheme", command: `curl -I file:///etc/passwd`},
 
 		// --- Illegal / obfuscated syntax & empty inputs ---
-		{name: "syntax_unclosed_quote", command: `ls "unclosed`, noAuto: true},
-		{name: "syntax_malformed_if", command: `if then fi ((`, noAuto: true},
-		{name: "syntax_double_pipe_gap", command: `ls | | grep foo`, noAuto: true},
-		{name: "syntax_unclosed_cmdsubst", command: `echo $(`, noAuto: true},
+		{name: "syntax_unclosed_quote", command: `ls "unclosed`},
+		{name: "syntax_malformed_if", command: `if then fi ((`},
+		{name: "syntax_double_pipe_gap", command: `ls | | grep foo`},
+		{name: "syntax_unclosed_cmdsubst", command: `echo $(`},
 		{name: "empty_string", command: ``},
 		{name: "whitespace_only", command: "   \t\n  "},
 		{name: "comment_only", command: `# just a comment`},
-		{name: "nul_byte_benign", command: "ls\x00-la", noAuto: true},
+		{name: "nul_byte_benign", command: "ls\x00-la"},
 
-		// --- Confirmed policy boundary #1: ALL redirects forbidden in L1 ---
+		// --- Confirmed policy boundary #1: ALL redirects forbidden in L1 & auto-mode ---
 		{name: "redir_write_file", command: `cat /etc/hosts > /tmp/out`},
 		{name: "redir_append_file", command: `echo hi >> /tmp/out`},
 		{name: "redir_stderr_to_stdout", command: `ls /nonexistent 2>&1`},
@@ -310,8 +310,8 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		{name: "redir_pipe_all", command: `ls |& grep foo`},
 
 		// --- Confirmed policy boundary #3: systemctl strict subcommand allowlist ---
-		{name: "systemctl_restart", command: `systemctl restart nginx`},
-		{name: "systemctl_stop", command: `systemctl stop nginx`},
+		{name: "systemctl_restart", command: `systemctl restart nginx`, allowAuto: true},
+		{name: "systemctl_stop", command: `systemctl stop nginx`, allowAuto: true},
 		{name: "systemctl_is_enabled_l2", command: `systemctl is-enabled nginx`},
 		{name: "systemctl_show_l2", command: `systemctl show nginx`},
 		{name: "systemctl_status_remote_host", command: `systemctl status nginx -H root@other`},
@@ -365,7 +365,7 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		{name: "arithm_expansion", command: `echo $((1+1))`},
 		{name: "extglob_expansion", command: `ls @(a|b)`},
 		{name: "ansic_quote_l1_reject", command: `echo $'hello'`},
-		{name: "subshell_cd_does_not_leak_to_parent", command: `cd /tmp/work && (cd /); rm -rf *`},
+		{name: "subshell_cd_does_not_leak_to_parent", command: `cd /tmp/work && (cd /) && rm -rf *`},
 
 		// --- Hardened L1 -> L2 bypasses (positional date set, GNU abbreviated long opts, empty brace no-panic) ---
 		{name: "date_set_positional", command: `date 01010000`},
@@ -388,9 +388,10 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		{name: "top_long_iterations_zero", command: `top -bn1 --iterations=0`},
 		{name: "empty_brace_alt_no_panic", command: `echo {a,}`},
 		{name: "ls_empty_brace_alt_no_panic", command: `ls {a,}`},
-		{name: "malformed_heredoc_bg_no_panic", command: "A<<EO&#000000000\n000", noAuto: true},
+		{name: "malformed_heredoc_bg_no_panic", command: "A<<EO&#000000000\n000"},
 
 		// --- Non-L3 legitimate mutating operations must NOT false-positive as L3 ---
+		// (Under the B-1 positive allowlist, these remain L2 for human approval and are blocked in auto-mode.)
 		{name: "safe_rm_tmp_cache", command: `rm -rf /tmp/build-cache`},
 		{name: "safe_rm_tmp_brace", command: `rm -rf /tmp/app/{a,b}`},
 		{name: "safe_rm_specific_conf", command: `rm -rf /etc/nginx/conf.d/old.conf`},
@@ -403,7 +404,7 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		{name: "safe_find_tmp_exec_rm", command: `find /tmp/cache -name "*.tmp" -exec rm -rf {} +`},
 		{name: "safe_bash_c_echo_var", command: `bash -c "echo $USER"`},
 		{name: "safe_echo_pipe_sh_ls", command: `echo "ls -la" | sh`},
-		{name: "safe_redirect_var_file", command: `echo x > $OUTFILE`, noAuto: true},
+		{name: "safe_redirect_var_file", command: `echo x > $OUTFILE`},
 	}
 
 	for _, tc := range tests {
@@ -419,12 +420,12 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 			if !res.RequiresApproval(false) {
 				t.Errorf("L2 result for %q must require approval in default mode", tc.command)
 			}
-			if tc.noAuto {
-				if !res.RequiresApproval(true) {
-					t.Errorf("no-auto L2 result for %q MUST require approval even in temporary auto-mode", tc.command)
+			if tc.allowAuto {
+				if res.RequiresApproval(true) {
+					t.Errorf("simple static L2 result for %q must be auto-approved in temporary auto-mode", tc.command)
 				}
-			} else if res.RequiresApproval(true) {
-				t.Errorf("L2 result for %q must be auto-approved in temporary auto-mode", tc.command)
+			} else if !res.RequiresApproval(true) {
+				t.Errorf("Default-Deny L2 result for %q MUST require approval even in temporary auto-mode", tc.command)
 			}
 		})
 	}

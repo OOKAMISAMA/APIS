@@ -107,17 +107,48 @@ func (r *mockProviderRepo) Update(_ context.Context, p *store.LLMProvider) error
 }
 
 func (r *mockProviderRepo) UpdateConfig(_ context.Context, p *store.LLMProvider) error {
+	return r.UpdateConfigAndOAuth(context.Background(), store.ProviderConfigUpdateParams{
+		Provider:      p,
+		UpdateBaseURL: true,
+		OAuthMutation: store.ProviderOAuthKeep,
+	})
+}
+
+func (r *mockProviderRepo) UpdateConfigAndOAuth(_ context.Context, params store.ProviderConfigUpdateParams) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	p := params.Provider
 	existing, ok := r.providers[p.ID]
 	if !ok {
 		return store.ErrNotFound
 	}
+	if params.ExpectedBaseURL != "" && existing.BaseURL != params.ExpectedBaseURL {
+		return store.ErrConflict
+	}
+	if params.ExpectedOAuthVersion != nil && existing.OAuthVersion != *params.ExpectedOAuthVersion {
+		return store.ErrConflict
+	}
 	cp := *p
-	cp.OAuthTokensEncrypted = existing.OAuthTokensEncrypted
-	cp.OAuthAccountID = existing.OAuthAccountID
-	cp.OAuthExpiresAt = existing.OAuthExpiresAt
-	cp.OAuthVersion = existing.OAuthVersion
+	if !params.UpdateBaseURL {
+		cp.BaseURL = existing.BaseURL
+	}
+	switch params.OAuthMutation {
+	case store.ProviderOAuthClear:
+		cp.OAuthTokensEncrypted = ""
+		cp.OAuthAccountID = ""
+		cp.OAuthExpiresAt = nil
+		cp.OAuthVersion = existing.OAuthVersion + 1
+	case store.ProviderOAuthReplace:
+		cp.OAuthTokensEncrypted = params.OAuthTokensEncrypted
+		cp.OAuthAccountID = params.OAuthAccountID
+		cp.OAuthExpiresAt = params.OAuthExpiresAt
+		cp.OAuthVersion = existing.OAuthVersion + 1
+	default:
+		cp.OAuthTokensEncrypted = existing.OAuthTokensEncrypted
+		cp.OAuthAccountID = existing.OAuthAccountID
+		cp.OAuthExpiresAt = existing.OAuthExpiresAt
+		cp.OAuthVersion = existing.OAuthVersion
+	}
 	r.providers[p.ID] = &cp
 	return nil
 }

@@ -257,7 +257,7 @@ func TestSecurityRegression_F12_UnauthVersionFingerprintAndOriginCSRF(t *testing
 		}
 	})
 
-	t.Run("Bearer token passes without Origin when JSON, rejected if non-JSON", func(t *testing.T) {
+	t.Run("Bearer token passes without Origin for JSON or empty body, rejected if text/plain", func(t *testing.T) {
 		reqOK := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/system/agent-releases/rescan", bytes.NewReader([]byte(`{}`)))
 		reqOK.Header.Set("Authorization", "Bearer "+token)
 		reqOK.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -267,12 +267,23 @@ func TestSecurityRegression_F12_UnauthVersionFingerprintAndOriginCSRF(t *testing
 			t.Fatalf("Bearer JSON rescan got %d, want 200: %s", recOK.Code, recOK.Body.String())
 		}
 
-		reqBadCT := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/system/agent-releases/rescan", nil)
+		// R-17: Empty-body Bearer POST without Content-Type MUST succeed (no false 415).
+		reqEmptyOK := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/system/agent-releases/rescan", nil)
+		reqEmptyOK.Header.Set("Authorization", "Bearer "+token)
+		recEmptyOK := httptest.NewRecorder()
+		handler.ServeHTTP(recEmptyOK, reqEmptyOK)
+		if recEmptyOK.Code != http.StatusOK {
+			t.Fatalf("Bearer empty-body rescan without Content-Type got %d, want 200: %s", recEmptyOK.Code, recEmptyOK.Body.String())
+		}
+
+		// Explicit text/plain simple MIME type is rejected with 415.
+		reqBadCT := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/system/agent-releases/rescan", strings.NewReader(`{}`))
 		reqBadCT.Header.Set("Authorization", "Bearer "+token)
+		reqBadCT.Header.Set("Content-Type", "text/plain")
 		recBadCT := httptest.NewRecorder()
 		handler.ServeHTTP(recBadCT, reqBadCT)
 		if recBadCT.Code != http.StatusUnsupportedMediaType {
-			t.Fatalf("Bearer missing Content-Type got %d, want 415", recBadCT.Code)
+			t.Fatalf("Bearer text/plain got %d, want 415", recBadCT.Code)
 		}
 	})
 }

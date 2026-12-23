@@ -201,9 +201,6 @@ func writeUpgradeDomainError(w http.ResponseWriter, err error) {
 func (s *Server) handleStartNodeUpgrade(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
-	if !s.requireSameOriginMutation(w, r) {
-		return
-	}
 	if s.upgrades == nil {
 		writeAPIJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "agent upgrade service is not enabled",
@@ -341,9 +338,6 @@ func (s *Server) handleGetUpgrade(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCancelUpgrade(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
-	if !s.requireSameOriginMutation(w, r) {
-		return
-	}
 	if s.upgrades == nil {
 		writeAPIJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "agent upgrade service is not enabled",
@@ -368,9 +362,6 @@ func (s *Server) handleCancelUpgrade(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStartBatchUpgrade(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
-	if !s.requireSameOriginMutation(w, r) {
-		return
-	}
 	if s.upgrades == nil {
 		writeAPIJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "agent upgrade service is not enabled",
@@ -454,9 +445,6 @@ func (s *Server) handleGetUpgradeBatch(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCancelUpgradeBatch(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
-	if !s.requireSameOriginMutation(w, r) {
-		return
-	}
 	if s.upgrades == nil {
 		writeAPIJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "agent upgrade service is not enabled",
@@ -481,9 +469,6 @@ func (s *Server) handleCancelUpgradeBatch(w http.ResponseWriter, r *http.Request
 func (s *Server) handleResumeUpgradeBatch(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
-	if !s.requireSameOriginMutation(w, r) {
-		return
-	}
 	if s.upgrades == nil {
 		writeAPIJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "agent upgrade service is not enabled",

@@ -14,7 +14,7 @@ func TestBatch1_SEC01_ExecutorBlocksRelativeProtectedTargetsBeforeSpawn(t *testi
 	t.Parallel()
 
 	var spawned atomic.Int32
-	exec := New(Config{})
+	exec := New(Config{WorkDir: "/"})
 	exec.startFn = func(shell string, shellArgs []string, command string, env []string, stdout, stderr io.Writer) (managedProcess, error) {
 		spawned.Add(1)
 		t.Errorf("SECURITY FAILURE: subprocess spawned for blocked command %q", command)

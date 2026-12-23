@@ -11,15 +11,34 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
-// Linux waitid(2) ABI constants (identical on linux/amd64 and linux/arm64,
-// pure stdlib syscall without CGO).
+// Linux process-tree containment and cleanup boundary (B-4 / R-11):
+//   - When the host grants cgroup v2 subtree delegation (e.g. systemd Delegate=yes),
+//     each command runs inside a dedicated cgroup v2 leaf and teardown issues
+//     kernel-enforced `cgroup.kill`, isolating even env-wiped sub-millisecond
+//     setsid orphans under concurrent task execution.
+//   - Without cgroup v2 delegation (non-privileged `--user` or standard containers),
+//     containment relies on POSIX PGID (`Setpgid`), `waitid(WEXITED|WNOWAIT)` leader
+//     pinning, `PR_SET_CHILD_SUBREAPER`, adaptive `/proc` tree sampling, inherited
+//     `_APIS_EXEC_SCOPE` markers, and subreaper adopted-orphan StartTime attribution
+//     (strictly excluding StartProtectedSubprocess trees and sibling concurrent tasks).
+//     Physical boundary: without cgroup v2 delegation, an env-wiped (`env -i`) process
+//     that calls `setsid` inside a sub-100ms window while a sibling task is concurrently
+//     running cannot be attributed with 100% certainty to a single task until sibling
+//     tasks drain; configure systemd cgroup v2 delegation for kernel-level isolation.
+
+// Linux waitid(2) and pidfd ABI constants (identical on linux/amd64 and
+// linux/arm64, pure stdlib syscall without CGO).
 const (
-	linuxWaitidPPID    = 1               // P_PID
-	linuxWaitidWEXITED = syscall.WEXITED // 0x00000004
-	linuxWaitidWNOWAIT = syscall.WNOWAIT // 0x01000000
+	linuxWaitidPPID       = 1               // P_PID
+	linuxWaitidWEXITED    = syscall.WEXITED // 0x00000004
+	linuxWaitidWNOWAIT    = syscall.WNOWAIT // 0x01000000
+	linuxSysPidfdSendSig  = 424             // __NR_pidfd_send_signal (amd64 & arm64)
+	linuxSysPidfdOpen     = 434             // __NR_pidfd_open (amd64 & arm64)
+	descendantSampleEvery = 150 * time.Millisecond
 )
 
 var (
@@ -43,19 +62,86 @@ func preparePlatformCmd(cmd *exec.Cmd) string {
 	return token
 }
 
-func attachProcessGroup(cmd *exec.Cmd) *platformProcessState {
+func attachProcessGroup(cmd *exec.Cmd, taskToken string) *platformProcessState {
 	pgid := 0
 	if cmd.Process != nil {
 		pgid = cmd.Process.Pid
 	}
+	var leaderStartTime uint64
+	if pgid > 0 {
+		leaderStartTime, _ = readProcStartTimeAllowZombie(pgid)
+	}
 	s := &platformProcessState{
-		pgid:    pgid,
-		tracked: make(map[int]uint64),
+		pgid:            pgid,
+		taskToken:       taskToken,
+		leaderStartTime: leaderStartTime,
+		tracked:         make(map[int]uint64),
+		samplerStopCh:   make(chan struct{}),
+		samplerDoneCh:   make(chan struct{}),
 	}
 	if pgid > 0 {
+		defaultOrphanReaper.RegisterTaskPGID(pgid)
+		defaultOrphanReaper.RegisterActiveTask(pgid, s)
 		s.cgroupDir = tryAttachTaskCgroupV2(pgid)
+		// Early/periodic descendant tracking while the leader is still alive
+		// reduces escape window even if a grandchild clears _APIS_EXEC_SCOPE
+		// via `env -i` before reparenting (B-4 / R-11). All immutable fields
+		// (pgid, taskToken, leaderStartTime) are populated BEFORE launching
+		// the goroutine to establish happens-before and eliminate DATA RACE.
+		go s.sampleDescendantsLoop()
+	} else {
+		close(s.samplerDoneCh)
 	}
 	return s
+}
+
+func (s *platformProcessState) stopSampler() {
+	if s == nil || s.samplerStopCh == nil {
+		return
+	}
+	s.samplerOnce.Do(func() {
+		close(s.samplerStopCh)
+	})
+	if s.samplerDoneCh != nil {
+		<-s.samplerDoneCh
+	}
+}
+
+func (s *platformProcessState) sampleDescendantsLoop() {
+	defer close(s.samplerDoneCh)
+
+	// Immediate early snapshot right after spawn.
+	_, _ = s.discoverEscapedDescendants(false)
+
+	// Short adaptive burst (20ms, 40ms, 80ms) catches fast sub-100ms forks
+	// before switching to steady 150ms polling.
+	for _, burstDelay := range []time.Duration{20 * time.Millisecond, 40 * time.Millisecond, 80 * time.Millisecond} {
+		t := time.NewTimer(burstDelay)
+		select {
+		case <-s.samplerStopCh:
+			t.Stop()
+			return
+		case <-t.C:
+			if s.leaderExited.Load() || s.reaped.Load() {
+				return
+			}
+			_, _ = s.discoverEscapedDescendants(false)
+		}
+	}
+
+	ticker := time.NewTicker(descendantSampleEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.samplerStopCh:
+			return
+		case <-ticker.C:
+			if s.leaderExited.Load() || s.reaped.Load() {
+				return
+			}
+			_, _ = s.discoverEscapedDescendants(false)
+		}
+	}
 }
 
 // tryAttachTaskCgroupV2 optionally creates a per-task cgroup v2 leaf under the
@@ -145,17 +231,97 @@ func (s *platformProcessState) recordTracked(descs []linuxProcStat) {
 		if _, exists := s.tracked[st.PID]; !exists {
 			s.tracked[st.PID] = st.StartTime
 		}
+		defaultOrphanReaper.RegisterReapableOrphan(st.PID, st.StartTime)
 	}
 	s.trackedMu.Unlock()
 }
 
-func (s *platformProcessState) discoverEscapedDescendants() ([]linuxProcStat, bool) {
+// readProcStartTime reads the current starttime of a live process from
+// /proc/<pid>/stat so we can re-verify process identity immediately before
+// signaling (R-11 / B-4).
+func readProcStartTime(pid int) (uint64, bool) {
+	if pid <= 1 {
+		return 0, false
+	}
+	data, err := os.ReadFile(linuxProcRoot + "/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, false
+	}
+	st, ok := parseLinuxProcStat(data)
+	if !ok || !isLiveProcState(st.State) || st.StartTime == 0 {
+		return 0, false
+	}
+	return st.StartTime, true
+}
+
+// readProcStartTimeAllowZombie reads /proc/<pid>/stat StartTime for a pinned
+// task leader even if it already transitioned to zombie ('Z') before sampling.
+func readProcStartTimeAllowZombie(pid int) (uint64, bool) {
+	if pid <= 1 {
+		return 0, false
+	}
+	data, err := os.ReadFile(linuxProcRoot + "/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, false
+	}
+	st, ok := parseLinuxProcStat(data)
+	if !ok || st.StartTime == 0 {
+		return 0, false
+	}
+	return st.StartTime, true
+}
+
+// safeSignalPID verifies pid's StartTime immediately before sending sig,
+// preferring race-free Linux pidfd_open + pidfd_send_signal (Linux 5.3+) and
+// falling back to /proc/<pid>/stat starttime verification + syscall.Kill on
+// older kernels (ENOSYS). Refuses expectedStartTime == 0 to fail closed against
+// PID-reuse mis-kills between scan and signal (B-4 / R-11).
+func safeSignalPID(pid int, expectedStartTime uint64, sig syscall.Signal) error {
+	if pid <= 1 || pid == os.Getpid() || expectedStartTime == 0 {
+		return syscall.ESRCH
+	}
+	otherManaged := defaultOrphanReaper.SnapshotManagedPIDs(0)
+	if _, other := otherManaged[pid]; other {
+		return syscall.ESRCH
+	}
+
+	fd, _, errno := syscall.Syscall(linuxSysPidfdOpen, uintptr(pid), 0, 0)
+	if errno == 0 {
+		defer syscall.Close(int(fd))
+		curStart, ok := readProcStartTime(pid)
+		if !ok || curStart != expectedStartTime {
+			return syscall.ESRCH
+		}
+		_, _, sigErrno := syscall.Syscall6(linuxSysPidfdSendSig, fd, uintptr(sig), 0, 0, 0, 0)
+		if sigErrno == 0 {
+			return nil
+		}
+		if sigErrno != syscall.ENOSYS {
+			return sigErrno
+		}
+	} else if errno != syscall.ENOSYS {
+		return errno
+	}
+
+	// Kernel < 5.3 fallback: re-verify /proc/<pid>/stat StartTime right before Kill.
+	curStart, ok := readProcStartTime(pid)
+	if !ok || curStart != expectedStartTime {
+		return syscall.ESRCH
+	}
+	return syscall.Kill(pid, sig)
+}
+
+func (s *platformProcessState) discoverEscapedDescendants(includeAdopted bool) ([]linuxProcStat, bool) {
 	if s == nil || s.pgid <= 0 {
 		return nil, true
 	}
 	otherManaged := defaultOrphanReaper.SnapshotManagedPIDs(s.pgid)
 	tracked := s.snapshotTracked()
-	descs, ok := discoverTaskDescendants(linuxProcRoot, os.Getpid(), s.pgid, s.taskToken, otherManaged, tracked)
+	var adopted adoptedOrphanFilter
+	if includeAdopted {
+		adopted = defaultOrphanReaper.SnapshotOtherActiveTaskFilter(s.pgid, s.leaderStartTime)
+	}
+	descs, ok := discoverTaskDescendantsEx(linuxProcRoot, os.Getpid(), s.pgid, s.taskToken, otherManaged, tracked, adopted)
 	if ok && len(descs) > 0 {
 		s.recordTracked(descs)
 	}
@@ -168,7 +334,7 @@ func (s *platformProcessState) signalGraceful(_ *exec.Cmd) error {
 	}
 	// Discover descendants before signaling so any fast setsid grandchild is
 	// captured in tracked (pid, startTime) even if its parent exits immediately.
-	descs, _ := s.discoverEscapedDescendants()
+	descs, _ := s.discoverEscapedDescendants(true)
 
 	err := syscall.Kill(-s.pgid, syscall.SIGTERM)
 	if errors.Is(err, syscall.ESRCH) {
@@ -184,14 +350,18 @@ func (s *platformProcessState) signalGraceful(_ *exec.Cmd) error {
 			continue
 		}
 		signaled[st.PID] = struct{}{}
-		_ = syscall.Kill(st.PID, syscall.SIGTERM)
+		_ = safeSignalPID(st.PID, st.StartTime, syscall.SIGTERM)
 	}
 	for _, pid := range s.readCgroupProcs() {
 		if _, done := signaled[pid]; done {
 			continue
 		}
 		signaled[pid] = struct{}{}
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+		startTime, ok := readProcStartTime(pid)
+		if !ok || startTime == 0 {
+			continue
+		}
+		_ = safeSignalPID(pid, startTime, syscall.SIGTERM)
 	}
 	return err
 }
@@ -200,6 +370,7 @@ func (s *platformProcessState) signalForce(_ *exec.Cmd) error {
 	if s == nil || s.pgid <= 0 {
 		return nil
 	}
+	s.stopSampler()
 
 	// Optional cgroup v2 atomic kill when delegated.
 	if s.cgroupDir != "" {
@@ -215,7 +386,7 @@ func (s *platformProcessState) signalForce(_ *exec.Cmd) error {
 	// (or newly forked child of one) is terminated cleanly without PID-reuse risk.
 	const maxKillPasses = 4
 	for pass := 0; pass < maxKillPasses; pass++ {
-		descs, ok := s.discoverEscapedDescendants()
+		descs, ok := s.discoverEscapedDescendants(true)
 		cgPIDs := s.readCgroupProcs()
 		if (!ok || len(descs) == 0) && len(cgPIDs) == 0 {
 			break
@@ -227,7 +398,7 @@ func (s *platformProcessState) signalForce(_ *exec.Cmd) error {
 				continue
 			}
 			seen[st.PID] = struct{}{}
-			if kerr := syscall.Kill(st.PID, syscall.SIGKILL); kerr == nil {
+			if kerr := safeSignalPID(st.PID, st.StartTime, syscall.SIGKILL); kerr == nil {
 				killedAny = true
 			}
 		}
@@ -236,7 +407,11 @@ func (s *platformProcessState) signalForce(_ *exec.Cmd) error {
 				continue
 			}
 			seen[pid] = struct{}{}
-			if kerr := syscall.Kill(pid, syscall.SIGKILL); kerr == nil {
+			startTime, ok := readProcStartTime(pid)
+			if !ok || startTime == 0 {
+				continue
+			}
+			if kerr := safeSignalPID(pid, startTime, syscall.SIGKILL); kerr == nil {
 				killedAny = true
 			}
 		}
@@ -247,8 +422,44 @@ func (s *platformProcessState) signalForce(_ *exec.Cmd) error {
 	return err
 }
 
+// cleanupDescendants terminates any escaped background descendants (including
+// env-wiped `setsid` orphans reparented to the agent via PR_SET_CHILD_SUBREAPER)
+// still alive when the direct child exits normally, strictly before the leader
+// PID/PGID is unpinned by Reap() (B-4 / R-11).
+func (s *platformProcessState) cleanupDescendants() {
+	if s == nil || s.pgid <= 0 {
+		return
+	}
+	// Perform an immediate synchronous scan before stopping the sampler while
+	// the leader is still pinned as a zombie.
+	_, _ = s.discoverEscapedDescendants(true)
+	s.stopSampler()
+	descs, _ := s.discoverEscapedDescendants(true)
+	cgPIDs := s.readCgroupProcs()
+	if len(descs) == 0 && len(cgPIDs) == 0 && !s.groupAlive() {
+		return
+	}
+	_ = s.signalGraceful(nil)
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		rem, _ := s.discoverEscapedDescendants(true)
+		if len(rem) == 0 && len(s.readCgroupProcs()) == 0 && !s.groupAlive() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	_ = s.signalForce(nil)
+}
+
 func (s *platformProcessState) cleanup() {
-	if s == nil || s.cgroupDir == "" {
+	if s == nil {
+		return
+	}
+	s.stopSampler()
+	if s.pgid > 0 {
+		defaultOrphanReaper.UnregisterActiveTask(s.pgid, s)
+	}
+	if s.cgroupDir == "" {
 		return
 	}
 	_ = os.Remove(s.cgroupDir)
@@ -300,6 +511,9 @@ func (s *platformProcessState) waitExit(cmd *exec.Cmd) error {
 	err := waitIDNoReapFn(s.pgid)
 	if err == nil {
 		s.leaderExited.Store(true)
+		// Synchronously snapshot descendants immediately while the leader is still
+		// pinned in zombie state, before pipes drain or Reap() runs (B-4).
+		_, _ = s.discoverEscapedDescendants(false)
 		return nil
 	}
 	// Fall back to blocking cmd.Wait() on any waitid(2) failure (e.g.
@@ -334,8 +548,8 @@ func (s *platformProcessState) groupAlive() bool {
 		}
 	}
 	// Even when the original PGID is empty, check whether any escaped setsid
-	// descendant tracked for this task is still alive (BUG-06).
-	if descs, ok := s.discoverEscapedDescendants(); ok && len(descs) > 0 {
+	// descendant tracked for this task is still alive (BUG-06 / B-4).
+	if descs, ok := s.discoverEscapedDescendants(s.leaderExited.Load()); ok && len(descs) > 0 {
 		return true
 	}
 	return false

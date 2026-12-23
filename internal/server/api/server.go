@@ -35,6 +35,8 @@ type CodexOAuthService interface {
 	ManualRefresh(ctx context.Context, providerID string) (*oauth.ExchangeResult, error)
 	RevokeProvider(ctx context.Context, providerID string) error
 	ApplyOAuthCredentials(ctx context.Context, providerID, tokensEncrypted, accountID string, expiresAt *time.Time) error
+	RebindPendingCredentialsForOrigin(creds *oauth.PendingOAuthCredentials, baseURL string) (string, error)
+	RunExclusive(ctx context.Context, providerID string, revokeFlows bool, fn func() error) error
 	CleanupProvider(providerID string)
 }
 

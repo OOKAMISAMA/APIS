@@ -705,7 +705,8 @@ func consumeWrapperOptions(args []ResolvedWord, start int, shortValFlags map[byt
 func isKnownWrapperCommand(base string) bool {
 	switch base {
 	case "sudo", "env", "timeout", "nice", "ionice", "stdbuf", "chroot",
-		"command", "builtin", "exec", "nohup", "setsid", "busybox", "doas", "pkexec":
+		"command", "builtin", "exec", "nohup", "setsid", "busybox", "doas", "pkexec",
+		"flock", "taskset", "chrt", "su-exec", "gosu":
 		return true
 	default:
 		return false
@@ -1328,6 +1329,182 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 			}
 			cur = cur[idx:]
 
+		case "flock":
+			// flock [options] <file|dir> <command> [args...]
+			// flock [options] <file|dir> -c <command>
+			idx := 1
+			var inlineCmd *ResolvedWord
+			for idx < len(cur) {
+				tok := cur[idx].Literal
+				if tok == "--" {
+					idx++
+					break
+				}
+				if len(tok) < 2 || tok[0] != '-' {
+					break
+				}
+				if tok == "-c" || IsLongOptPrefixMin(tok, "--command", 4) {
+					if idx+1 < len(cur) {
+						w := cur[idx+1]
+						inlineCmd = &w
+						idx += 2
+						continue
+					}
+					idx++
+					continue
+				}
+				if eq := strings.IndexByte(cur[idx].StaticPrefix, '='); eq > 0 && IsLongOptPrefixMin(cur[idx].StaticPrefix[:eq], "--command", 4) {
+					w := cur[idx]
+					w.Literal = strings.TrimPrefix(w.Literal, cur[idx].StaticPrefix[:eq+1])
+					w.ScriptText = strings.TrimPrefix(w.ScriptText, cur[idx].StaticPrefix[:eq+1])
+					inlineCmd = &w
+					idx++
+					continue
+				}
+				if strings.HasPrefix(tok, "--") {
+					if !strings.ContainsRune(tok, '=') {
+						flockLongVal := map[string]bool{
+							"--wait": true, "--timeout": true, "--conflict-exit-code": true,
+						}
+						if MatchesLongValFlag(tok, flockLongVal) {
+							idx += 2
+							continue
+						}
+					}
+					idx++
+					continue
+				}
+				consumedNext := false
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					if ch == 'c' {
+						if j+1 < len(cur[idx].ScriptText) {
+							w := cur[idx]
+							w.Literal = w.Literal[j+1:]
+							w.ScriptText = w.ScriptText[j+1:]
+							inlineCmd = &w
+						} else if idx+1 < len(cur) {
+							w := cur[idx+1]
+							inlineCmd = &w
+							consumedNext = true
+						}
+						break
+					}
+					if ch == 'w' || ch == 'E' {
+						if j == len(tok)-1 {
+							consumedNext = true
+						}
+						break
+					}
+				}
+				if consumedNext {
+					idx += 2
+				} else {
+					idx++
+				}
+			}
+			if inlineCmd != nil {
+				cur = []ResolvedWord{
+					{Literal: "sh", StaticPrefix: "sh", ScriptText: "sh", Raw: "sh", PlainLiteral: true},
+					{Literal: "-c", StaticPrefix: "-c", ScriptText: "-c", Raw: "-c", PlainLiteral: true},
+					*inlineCmd,
+				}
+				continue
+			}
+			// Skip mandatory <file|directory> positional argument.
+			idx++
+			if idx >= len(cur) {
+				return cur, cwdOut, false, false
+			}
+			// Handle `flock <file> -c <cmd>` / `flock <file> --command <cmd>` / `flock <file> -- <cmd>`.
+			if cur[idx].Literal == "--" {
+				idx++
+				if idx >= len(cur) {
+					return cur, cwdOut, false, false
+				}
+				cur = cur[idx:]
+				continue
+			}
+			if cur[idx].Literal == "-c" || IsLongOptPrefixMin(cur[idx].Literal, "--command", 4) {
+				if idx+1 < len(cur) {
+					cur = []ResolvedWord{
+						{Literal: "sh", StaticPrefix: "sh", ScriptText: "sh", Raw: "sh", PlainLiteral: true},
+						{Literal: "-c", StaticPrefix: "-c", ScriptText: "-c", Raw: "-c", PlainLiteral: true},
+						cur[idx+1],
+					}
+					continue
+				}
+				return cur, cwdOut, false, false
+			}
+			if eq := strings.IndexByte(cur[idx].StaticPrefix, '='); eq > 0 && IsLongOptPrefixMin(cur[idx].StaticPrefix[:eq], "--command", 4) {
+				w := cur[idx]
+				w.Literal = strings.TrimPrefix(w.Literal, cur[idx].StaticPrefix[:eq+1])
+				w.ScriptText = strings.TrimPrefix(w.ScriptText, cur[idx].StaticPrefix[:eq+1])
+				cur = []ResolvedWord{
+					{Literal: "sh", StaticPrefix: "sh", ScriptText: "sh", Raw: "sh", PlainLiteral: true},
+					{Literal: "-c", StaticPrefix: "-c", ScriptText: "-c", Raw: "-c", PlainLiteral: true},
+					w,
+				}
+				continue
+			}
+			cur = cur[idx:]
+
+		case "taskset":
+			// taskset [options] mask command [arg...]
+			// Note: -c/--cpu-list is a boolean modifier for the positional mask, not a value-taking flag.
+			idx := 1
+			isPidMode := false
+			for idx < len(cur) {
+				tok := cur[idx].Literal
+				if tok == "--" {
+					idx++
+					break
+				}
+				if len(tok) < 2 || tok[0] != '-' {
+					break
+				}
+				if tok == "-p" || tok == "--pid" {
+					isPidMode = true
+				} else if !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 'p') {
+					isPidMode = true
+				}
+				idx++
+			}
+			if isPidMode {
+				return cur, cwdOut, false, false
+			}
+			// Skip mandatory mask positional argument.
+			idx++
+			if idx >= len(cur) {
+				return cur, cwdOut, false, false
+			}
+			cur = cur[idx:]
+
+		case "chrt":
+			// chrt [options] priority command [arg...]
+			idx := consumeWrapperOptions(cur, 1,
+				map[byte]bool{'T': true, 'D': true, 'P': true},
+				map[string]bool{"--sched-runtime": true, "--sched-deadline": true, "--sched-period": true},
+			)
+			// Skip mandatory priority positional argument.
+			idx++
+			if idx >= len(cur) {
+				return cur, cwdOut, false, false
+			}
+			cur = cur[idx:]
+
+		case "su-exec", "gosu":
+			// su-exec user[:group] command [args...]
+			idx := 1
+			if idx < len(cur) && cur[idx].Literal == "--" {
+				idx++
+			}
+			idx++ // skip user[:group]
+			if idx >= len(cur) {
+				return cur, cwdOut, false, false
+			}
+			cur = cur[idx:]
+
 		default:
 			return cur, cwdOut, false, false
 		}
@@ -1338,35 +1515,70 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 	return cur, cwdOut, false, false
 }
 
-// normalizeMagicProcPath resolves Linux procfs magic symlink aliases such as
-// /proc/self/root/etc -> /etc and detects /proc/*/cwd aliases whose base
-// directory is unknown at static analysis time.
-func normalizeMagicProcPath(cleaned string) (normalized string, unknownBase bool) {
-	cur := cleaned
-	for iter := 0; iter < 8; iter++ {
-		if !strings.HasPrefix(cur, "/proc/") {
-			return cur, false
+// normalizeMagicProcPath resolves Linux procfs magic symlink aliases BEFORE
+// collapsing `..` segments across symlink boundaries. It covers:
+//   - /proc/<pid>/root and /proc/<pid>/task/<tid>/root  (alias to /)
+//   - /proc/<pid>/cwd  and /proc/<pid>/task/<tid>/cwd   (unknown base dir)
+//   - /proc/<pid>/fd/<n> and /proc/<pid>/task/<tid>/fd/<n> (unknown fd target)
+//   - /dev/fd/<n>                                       (alias to /proc/self/fd/<n>)
+//
+// Walking segments left-to-right before path.Clean prevents `root/..` in
+// `/proc/self/root/../etc` from collapsing into `/proc/self/etc` instead of
+// resolving `/proc/self/root` to `/` and then `../etc` to `/etc`.
+func normalizeMagicProcPath(rawAbs string) (normalized string, unknownBase bool) {
+	if !strings.HasPrefix(rawAbs, "/") {
+		return path.Clean(rawAbs), false
+	}
+	parts := strings.Split(rawAbs, "/")
+	stack := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
 		}
-		rest := strings.TrimPrefix(cur, "/proc/")
-		slash := strings.IndexByte(rest, '/')
-		if slash <= 0 {
-			return cur, false
+		if seg == ".." {
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			continue
 		}
-		afterPid := rest[slash+1:]
+		stack = append(stack, seg)
+		// Immediately resolve Linux procfs / devfs magic symlink prefixes as soon
+		// as they are formed on the stack, before any subsequent `..` is processed.
 		switch {
-		case afterPid == "root":
-			cur = "/"
-		case strings.HasPrefix(afterPid, "root/"):
-			cur = path.Clean("/" + strings.TrimPrefix(afterPid, "root/"))
-		case afterPid == "cwd":
-			return "/", true
-		case strings.HasPrefix(afterPid, "cwd/"):
-			return path.Clean("/" + strings.TrimPrefix(afterPid, "cwd/")), true
-		default:
-			return cur, false
+		case len(stack) == 3 && stack[0] == "proc" && stack[2] == "root":
+			// /proc/<pid|self|thread-self>/root -> /
+			stack = stack[:0]
+			unknownBase = false
+		case len(stack) == 5 && stack[0] == "proc" && stack[2] == "task" && stack[4] == "root":
+			// /proc/<pid>/task/<tid>/root -> /
+			stack = stack[:0]
+			unknownBase = false
+		case len(stack) == 3 && stack[0] == "proc" && stack[2] == "cwd":
+			// /proc/<pid>/cwd -> unknown base directory (may be /)
+			stack = stack[:0]
+			unknownBase = true
+		case len(stack) == 5 && stack[0] == "proc" && stack[2] == "task" && stack[4] == "cwd":
+			// /proc/<pid>/task/<tid>/cwd -> unknown base directory (may be /)
+			stack = stack[:0]
+			unknownBase = true
+		case len(stack) == 4 && stack[0] == "proc" && stack[2] == "fd":
+			// /proc/<pid>/fd/<n> -> unknown fd target (may be / or block device)
+			stack = stack[:0]
+			unknownBase = true
+		case len(stack) == 6 && stack[0] == "proc" && stack[2] == "task" && stack[4] == "fd":
+			// /proc/<pid>/task/<tid>/fd/<n> -> unknown fd target
+			stack = stack[:0]
+			unknownBase = true
+		case len(stack) == 3 && stack[0] == "dev" && stack[1] == "fd":
+			// /dev/fd/<n> -> alias to /proc/self/fd/<n>
+			stack = stack[:0]
+			unknownBase = true
 		}
 	}
-	return cur, true
+	if len(stack) == 0 {
+		return "/", unknownBase
+	}
+	return "/" + strings.Join(stack, "/"), unknownBase
 }
 
 // resolveCDTarget updates a tracked POSIX working directory after `cd <target>`.
@@ -1374,16 +1586,16 @@ func resolveCDTarget(cwd, target string) string {
 	if target == "" || target == "-" || target == "~" || strings.HasPrefix(target, "~/") {
 		return ""
 	}
-	var cleaned string
+	var raw string
 	if path.IsAbs(target) {
-		cleaned = path.Clean(target)
+		raw = target
 	} else {
 		if cwd == "" {
 			return ""
 		}
-		cleaned = path.Clean(path.Join(cwd, target))
+		raw = strings.TrimRight(cwd, "/") + "/" + target
 	}
-	norm, unknownBase := normalizeMagicProcPath(cleaned)
+	norm, unknownBase := normalizeMagicProcPath(raw)
 	if unknownBase {
 		return ""
 	}

@@ -246,20 +246,34 @@ func (rt *SafeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	//     cloud (non-local-capable) providers under PolicyBalanced unless host:port is
 	//     explicitly allowlisted.
 	host := strings.TrimSpace(req.URL.Hostname())
-	if _, parseErr := netip.ParseAddr(host); parseErr != nil {
-		port := effectivePort(strings.ToLower(req.URL.Scheme), req.URL.Port())
+	normalizedHost := normalizeHostname(host)
+	port := effectivePort(strings.ToLower(req.URL.Scheme), req.URL.Port())
+	if IsHardBlockedHostname(host) || isNonCanonicalIPLiteral(host) {
+		return nil, fmt.Errorf("validate proxied target %q: %w", host, ErrBlockedHost)
+	}
+	if addr, parseErr := netip.ParseAddr(normalizedHost); parseErr == nil {
+		if err := rt.validator.ValidateResolvedIP(normalizedHost, port, addr); err != nil {
+			return nil, fmt.Errorf("validate proxied target %q (%s): %w", host, addr.String(), err)
+		}
+	} else {
 		addrs, lookupErr := rt.resolver.LookupNetIP(req.Context(), "ip", host)
 		if lookupErr == nil && len(addrs) > 0 {
 			for _, addr := range addrs {
 				addr = addr.Unmap().WithZone("")
-				if err := rt.validator.ValidateResolvedIP(host, port, addr); err != nil {
+				if err := rt.validator.ValidateResolvedIP(normalizedHost, port, addr); err != nil {
 					return nil, fmt.Errorf("validate proxied target %q (%s): %w", host, addr.String(), err)
 				}
 			}
 		} else {
+			// R-05 / B-3: Local DNS failure on the proxy path must NEVER bypass Layer 1 hard blocks
+			// (cloud metadata hostnames or non-canonical/trailing-dot numeric IP literals), regardless
+			// of allowlist entries or local-capable provider mode.
+			if IsHardBlockedHostname(host) || isNonCanonicalIPLiteral(host) {
+				return nil, fmt.Errorf("validate proxied target %q: %w", host, ErrBlockedHost)
+			}
 			mustFailClosed := rt.validator.Policy() == PolicyStrict ||
 				(rt.validator.Policy() == PolicyBalanced && !rt.validator.IsLocalCapableProvider())
-			if mustFailClosed && !rt.validator.AllowsHostPortByAllowlist(host, port) {
+			if mustFailClosed && !rt.validator.AllowsHostPortByAllowlist(normalizedHost, port) {
 				return nil, fmt.Errorf("validate proxied target %q: local dns lookup failed (%v): %w", host, lookupErr, ErrPrivateNetworkNotAllowed)
 			}
 		}
@@ -277,7 +291,7 @@ func (rt *SafeRoundTripper) SafeDialContext(ctx context.Context, network, addres
 	if err != nil {
 		return nil, fmt.Errorf("safe dial split host/port %q: %w", address, err)
 	}
-	if IsHardBlockedHostname(host) {
+	if IsHardBlockedHostname(host) || isNonCanonicalIPLiteral(host) {
 		return nil, fmt.Errorf("safe dial host %q: %w", host, ErrBlockedHost)
 	}
 

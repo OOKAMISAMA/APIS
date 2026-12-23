@@ -731,8 +731,26 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		_ = s.orchestrator.AbortSession(r.Context(), id)
 	}
 
-	if err := s.store.Sessions().Delete(r.Context(), id); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+	deleteFn := func(ctx context.Context) ([]string, error) {
+		var boundIDs []string
+		if existing, listErr := s.store.Sessions().ListNodes(ctx, id); listErr == nil {
+			for _, b := range existing {
+				boundIDs = append(boundIDs, b.NodeID)
+			}
+		}
+		if err := s.store.Sessions().Delete(ctx, id); err != nil {
+			return nil, err
+		}
+		return boundIDs, nil
+	}
+	var delErr error
+	if s.orchestrator != nil {
+		delErr = s.orchestrator.MutateSessionScopeDynamic(r.Context(), id, deleteFn)
+	} else {
+		_, delErr = deleteFn(r.Context())
+	}
+	if delErr != nil {
+		if errors.Is(delErr, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "session not found")
 			return
 		}
@@ -786,17 +804,6 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	existing, err := s.store.Sessions().ListNodes(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to load current session nodes")
-		return
-	}
-
-	existingMap := make(map[string]*store.SessionNode, len(existing))
-	for _, b := range existing {
-		existingMap[b.NodeID] = b
-	}
-
 	newSet := make(map[string]struct{}, len(nodeIDs))
 	nodeNames := make(map[string]string, len(nodeIDs))
 	nodeObjs := make(map[string]*store.Node, len(nodeIDs))
@@ -815,15 +822,7 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 		nodeObjs[nid] = node
 	}
 
-	usedColors := make(map[string]bool)
-	for _, nid := range nodeIDs {
-		if prev, ok := existingMap[nid]; ok && prev.ColorToken != "" {
-			usedColors[prev.ColorToken] = true
-		}
-	}
-
 	now := s.now()
-	nextBindings := make([]*store.SessionNode, 0, len(nodeIDs))
 	var (
 		addedNames   []string
 		removedNames []string
@@ -831,47 +830,82 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 		removedPairs [][2]string
 		removedIDs   []string
 	)
-	for _, nid := range nodeIDs {
-		if prev, ok := existingMap[nid]; ok {
-			color := prev.ColorToken
-			if color == "" {
-				color = pickNextColorToken(usedColors)
-			}
-			nextBindings = append(nextBindings, &store.SessionNode{
-				SessionID:  id,
-				NodeID:     nid,
-				ColorToken: color,
-				AddedAt:    prev.AddedAt,
-			})
-		} else {
-			nextBindings = append(nextBindings, &store.SessionNode{
-				SessionID:  id,
-				NodeID:     nid,
-				ColorToken: pickNextColorToken(usedColors),
-				AddedAt:    now,
-			})
-			addedNames = append(addedNames, nodeNames[nid])
-			addedInfos = append(addedInfos, ai.NodeContextFromStore(nodeObjs[nid]))
-		}
-	}
-	for _, prev := range existing {
-		if _, kept := newSet[prev.NodeID]; !kept {
-			name := prev.NodeID
-			if node, err := s.store.Nodes().GetByID(r.Context(), prev.NodeID); err == nil && node != nil {
-				name = node.Name
-			}
-			removedNames = append(removedNames, name)
-			removedPairs = append(removedPairs, [2]string{prev.NodeID, name})
-			removedIDs = append(removedIDs, prev.NodeID)
-		}
-	}
 
-	if err := s.store.Sessions().ReplaceNodes(r.Context(), id, nextBindings); err != nil {
+	// R-09: Read existing session bindings, compute removedIDs, and replace nodes
+	// atomically inside the per-session scope write barrier so stale snapshots
+	// cannot race with concurrent node mutations or command dispatches.
+	replaceFn := func(ctx context.Context) ([]string, error) {
+		existing, err := s.store.Sessions().ListNodes(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("load current session nodes: %w", err)
+		}
+		existingMap := make(map[string]*store.SessionNode, len(existing))
+		for _, b := range existing {
+			existingMap[b.NodeID] = b
+		}
+		usedColors := make(map[string]bool)
+		for _, nid := range nodeIDs {
+			if prev, ok := existingMap[nid]; ok && prev.ColorToken != "" {
+				usedColors[prev.ColorToken] = true
+			}
+		}
+
+		nextBindings := make([]*store.SessionNode, 0, len(nodeIDs))
+		addedNames = nil
+		removedNames = nil
+		addedInfos = nil
+		removedPairs = nil
+		removedIDs = nil
+
+		for _, nid := range nodeIDs {
+			if prev, ok := existingMap[nid]; ok {
+				color := prev.ColorToken
+				if color == "" {
+					color = pickNextColorToken(usedColors)
+				}
+				nextBindings = append(nextBindings, &store.SessionNode{
+					SessionID:  id,
+					NodeID:     nid,
+					ColorToken: color,
+					AddedAt:    prev.AddedAt,
+				})
+			} else {
+				nextBindings = append(nextBindings, &store.SessionNode{
+					SessionID:  id,
+					NodeID:     nid,
+					ColorToken: pickNextColorToken(usedColors),
+					AddedAt:    now,
+				})
+				addedNames = append(addedNames, nodeNames[nid])
+				addedInfos = append(addedInfos, ai.NodeContextFromStore(nodeObjs[nid]))
+			}
+		}
+		for _, prev := range existing {
+			if _, kept := newSet[prev.NodeID]; !kept {
+				name := prev.NodeID
+				if node, err := s.store.Nodes().GetByID(ctx, prev.NodeID); err == nil && node != nil {
+					name = node.Name
+				}
+				removedNames = append(removedNames, name)
+				removedPairs = append(removedPairs, [2]string{prev.NodeID, name})
+				removedIDs = append(removedIDs, prev.NodeID)
+			}
+		}
+
+		if err := s.store.Sessions().ReplaceNodes(ctx, id, nextBindings); err != nil {
+			return nil, err
+		}
+		return removedIDs, nil
+	}
+	var replaceErr error
+	if s.orchestrator != nil {
+		replaceErr = s.orchestrator.MutateSessionScopeDynamic(r.Context(), id, replaceFn)
+	} else {
+		_, replaceErr = replaceFn(r.Context())
+	}
+	if replaceErr != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to update session nodes")
 		return
-	}
-	if len(removedIDs) > 0 && s.orchestrator != nil {
-		s.orchestrator.RevokePendingApprovalsForNodes(r.Context(), id, removedIDs)
 	}
 
 	var dividerParts []string
@@ -942,28 +976,9 @@ func (s *Server) handleAddSessionNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	existing, err := s.store.Sessions().ListNodes(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to load session nodes")
-		return
-	}
-
-	existingSet := make(map[string]struct{}, len(existing))
-	usedColors := make(map[string]bool, len(existing))
-	for _, b := range existing {
-		existingSet[b.NodeID] = struct{}{}
-		if b.ColorToken != "" {
-			usedColors[b.ColorToken] = true
-		}
-	}
-
-	var newIDs []string
-	nodeNames := make(map[string]string)
-	nodeObjs := make(map[string]*store.Node)
+	nodeNames := make(map[string]string, len(toAdd))
+	nodeObjs := make(map[string]*store.Node, len(toAdd))
 	for _, nid := range toAdd {
-		if _, already := existingSet[nid]; already {
-			continue
-		}
 		node, err := s.store.Nodes().GetByID(r.Context(), nid)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -973,32 +988,71 @@ func (s *Server) handleAddSessionNodes(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusInternalServerError, "failed to validate node")
 			return
 		}
-		newIDs = append(newIDs, nid)
 		nodeNames[nid] = node.Name
 		nodeObjs[nid] = node
 	}
 
-	if len(existing)+len(newIDs) > MaxSessionNodes {
-		writeAPIError(w, http.StatusBadRequest, "a session can bind at most 10 nodes")
-		return
-	}
-
+	errMaxSessionNodes := errors.New("max session nodes exceeded")
 	now := s.now()
 	var addedNames []string
 	var addedInfos []ai.NodeContextInfo
-	for _, nid := range newIDs {
-		sn := &store.SessionNode{
-			SessionID:  id,
-			NodeID:     nid,
-			ColorToken: pickNextColorToken(usedColors),
-			AddedAt:    now,
+
+	addFn := func(ctx context.Context) error {
+		existing, err := s.store.Sessions().ListNodes(ctx, id)
+		if err != nil {
+			return fmt.Errorf("load session nodes: %w", err)
 		}
-		if err := s.store.Sessions().AddNode(r.Context(), sn); err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "failed to add node to session")
+		existingSet := make(map[string]struct{}, len(existing))
+		usedColors := make(map[string]bool, len(existing))
+		for _, b := range existing {
+			existingSet[b.NodeID] = struct{}{}
+			if b.ColorToken != "" {
+				usedColors[b.ColorToken] = true
+			}
+		}
+
+		var newIDs []string
+		for _, nid := range toAdd {
+			if _, already := existingSet[nid]; already {
+				continue
+			}
+			newIDs = append(newIDs, nid)
+		}
+		if len(existing)+len(newIDs) > MaxSessionNodes {
+			return errMaxSessionNodes
+		}
+
+		addedNames = nil
+		addedInfos = nil
+		for _, nid := range newIDs {
+			sn := &store.SessionNode{
+				SessionID:  id,
+				NodeID:     nid,
+				ColorToken: pickNextColorToken(usedColors),
+				AddedAt:    now,
+			}
+			if err := s.store.Sessions().AddNode(ctx, sn); err != nil {
+				return fmt.Errorf("add node to session: %w", err)
+			}
+			addedNames = append(addedNames, nodeNames[nid])
+			addedInfos = append(addedInfos, ai.NodeContextFromStore(nodeObjs[nid]))
+		}
+		return nil
+	}
+
+	var addErr error
+	if s.orchestrator != nil {
+		addErr = s.orchestrator.MutateSessionScope(r.Context(), id, nil, addFn)
+	} else {
+		addErr = addFn(r.Context())
+	}
+	if addErr != nil {
+		if errors.Is(addErr, errMaxSessionNodes) {
+			writeAPIError(w, http.StatusBadRequest, "a session can bind at most 10 nodes")
 			return
 		}
-		addedNames = append(addedNames, nodeNames[nid])
-		addedInfos = append(addedInfos, ai.NodeContextFromStore(nodeObjs[nid]))
+		writeAPIError(w, http.StatusInternalServerError, "failed to add node to session")
+		return
 	}
 
 	if len(addedNames) > 0 {
@@ -1050,16 +1104,22 @@ func (s *Server) handleRemoveSessionNode(w http.ResponseWriter, r *http.Request)
 		nodeName = node.Name
 	}
 
-	if err := s.store.Sessions().RemoveNode(r.Context(), id, nodeID); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+	removeFn := func(ctx context.Context) error {
+		return s.store.Sessions().RemoveNode(ctx, id, nodeID)
+	}
+	var removeErr error
+	if s.orchestrator != nil {
+		removeErr = s.orchestrator.MutateSessionScope(r.Context(), id, []string{nodeID}, removeFn)
+	} else {
+		removeErr = removeFn(r.Context())
+	}
+	if removeErr != nil {
+		if errors.Is(removeErr, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "node is not bound to session")
 			return
 		}
 		writeAPIError(w, http.StatusInternalServerError, "failed to remove node from session")
 		return
-	}
-	if s.orchestrator != nil {
-		s.orchestrator.RevokePendingApprovalsForNodes(r.Context(), id, []string{nodeID})
 	}
 
 	now := s.now()
