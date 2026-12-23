@@ -1,0 +1,185 @@
+package ai
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
+)
+
+// ToolCallContext carries the scoped runtime context for a single tool invocation
+// executed within an Orchestrator ReAct turn.
+type ToolCallContext struct {
+	SessionID      string
+	AssistantMsgID string
+	ToolCallID     string
+	ToolName       string
+	RawArguments   string
+	ScopedNodes    map[string]*store.Node
+	EventSink      func(Event)
+
+	// run holds the orchestrator-internal session run handle (used by native tools
+	// such as execute_command for approval-scoped cache warming and task tracking).
+	run *activeSessionRun
+}
+
+// ToolExecutionOutcome holds the textual tool result returned to the LLM and
+// whether the tool call ended in an error state.
+type ToolExecutionOutcome struct {
+	Text    string
+	IsError bool
+}
+
+// Tool defines a pluggable LLM tool registered with ToolRegistry.
+type Tool interface {
+	Name() string
+	Definition() wire.ToolDefinition
+	Execute(ctx context.Context, call ToolCallContext) (ToolExecutionOutcome, error)
+}
+
+// ToolRegistry maintains registered LLM tools and guarantees deterministic
+// ASCII-sorted tool definitions so KV-cache prompt prefixes remain byte-stable.
+type ToolRegistry struct {
+	mu    sync.RWMutex
+	tools map[string]Tool
+}
+
+// NewToolRegistry constructs an empty ToolRegistry and registers any provided tools.
+func NewToolRegistry(tools ...Tool) (*ToolRegistry, error) {
+	r := &ToolRegistry{
+		tools: make(map[string]Tool, len(tools)),
+	}
+	for _, t := range tools {
+		if err := r.Register(t); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+// Register adds tool to the registry. Nil tools, empty names, or duplicate names
+// are rejected with ErrInvalidConfig.
+func (r *ToolRegistry) Register(tool Tool) error {
+	if r == nil {
+		return fmt.Errorf("register tool: nil registry: %w", ErrInvalidConfig)
+	}
+	if tool == nil {
+		return fmt.Errorf("register tool: nil tool: %w", ErrInvalidConfig)
+	}
+	name := strings.TrimSpace(tool.Name())
+	if name == "" {
+		return fmt.Errorf("register tool: empty tool name: %w", ErrInvalidConfig)
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tools == nil {
+		r.tools = make(map[string]Tool)
+	}
+	if _, exists := r.tools[name]; exists {
+		return fmt.Errorf("register tool %q: duplicate tool name: %w", name, ErrInvalidConfig)
+	}
+	r.tools[name] = tool
+	return nil
+}
+
+// Lookup retrieves a registered tool by exact name.
+func (r *ToolRegistry) Lookup(name string) (Tool, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.mu.RLock()
+	t, ok := r.tools[name]
+	r.mu.RUnlock()
+	return t, ok
+}
+
+// Names returns all registered tool names sorted in strict ASCII lexicographical order.
+func (r *ToolRegistry) Names() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	names := make([]string, 0, len(r.tools))
+	for name := range r.tools {
+		names = append(names, name)
+	}
+	r.mu.RUnlock()
+
+	slices.Sort(names)
+	return names
+}
+
+// Definitions returns all registered wire.ToolDefinition schemas strictly sorted
+// by Name() in ASCII lexicographical order to guarantee byte-identical prompt
+// prefixes across turns and server restarts.
+func (r *ToolRegistry) Definitions() []wire.ToolDefinition {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	if len(r.tools) == 0 {
+		r.mu.RUnlock()
+		return nil
+	}
+	names := make([]string, 0, len(r.tools))
+	for name := range r.tools {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	defs := make([]wire.ToolDefinition, 0, len(names))
+	for _, name := range names {
+		defs = append(defs, r.tools[name].Definition())
+	}
+	r.mu.RUnlock()
+	return defs
+}
+
+// executeCommandTool wraps the Orchestrator's built-in execute_command pipeline
+// behind the Tool interface with 100% behavior equivalence.
+type executeCommandTool struct {
+	orch *Orchestrator
+}
+
+var _ Tool = (*executeCommandTool)(nil)
+
+func newExecuteCommandTool(orch *Orchestrator) Tool {
+	return &executeCommandTool{orch: orch}
+}
+
+func (t *executeCommandTool) Name() string {
+	return ExecuteCommandToolName
+}
+
+func (t *executeCommandTool) Definition() wire.ToolDefinition {
+	return ExecuteCommandToolUnified()
+}
+
+func (t *executeCommandTool) Execute(ctx context.Context, call ToolCallContext) (ToolExecutionOutcome, error) {
+	tc := ToolCall{
+		ID:   call.ToolCallID,
+		Type: "function",
+		Function: FunctionCall{
+			Name:      call.ToolName,
+			Arguments: call.RawArguments,
+		},
+	}
+	text, isErr := t.orch.executeCommandToolCall(
+		ctx,
+		call.run,
+		call.SessionID,
+		call.AssistantMsgID,
+		tc,
+		call.ScopedNodes,
+		call.EventSink,
+	)
+	return ToolExecutionOutcome{
+		Text:    text,
+		IsError: isErr,
+	}, nil
+}

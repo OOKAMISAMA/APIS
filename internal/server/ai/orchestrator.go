@@ -42,6 +42,7 @@ type OrchestratorConfig struct {
 	Attachments                 attachments.AttachmentStore
 	Dispatcher                  CommandDispatcher
 	Guard                       guard.Evaluator
+	Tools                       *ToolRegistry
 	LLMClient                   LLMClient
 	UnifiedLLMClient            wire.LLMClient
 	ClientFactory               LLMClientFactory
@@ -208,6 +209,7 @@ type Orchestrator struct {
 	maxAttachmentsPerMessage int
 	dispatcher               CommandDispatcher
 	guard                    guard.Evaluator
+	tools                    *ToolRegistry
 	defaultClient            LLMClient
 	defaultUnifiedClient     wire.LLMClient
 	clientFactory            LLMClientFactory
@@ -342,7 +344,7 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		warmingMaxPayload = DefaultCacheWarmingMaxPayloadBytes
 	}
 
-	return &Orchestrator{
+	orch := &Orchestrator{
 		store:                    cfg.Store,
 		attachments:              cfg.Attachments,
 		hydrationSem:             make(chan struct{}, hydrationConc),
@@ -379,7 +381,20 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		stepStates:               make(map[string]*sessionStepState),
 		titleInFlight:            make(map[string]struct{}),
 		titleAttempted:           make(map[string]struct{}),
-	}, nil
+	}
+
+	if cfg.Tools != nil {
+		orch.tools = cfg.Tools
+	} else {
+		reg, regErr := NewToolRegistry(newExecuteCommandTool(orch))
+		if regErr != nil {
+			baseCancel()
+			return nil, fmt.Errorf("new orchestrator: init default tool registry: %w", regErr)
+		}
+		orch.tools = reg
+	}
+
+	return orch, nil
 }
 
 // AttachmentStore returns the configured AttachmentStore (may be nil in pure-text unit tests).
@@ -1711,7 +1726,7 @@ func (o *Orchestrator) runLoop(
 			SystemPrompt:   sysPrompt,
 			EphemeralTail:  ephemeralTail,
 			Messages:       msgs,
-			Tools:          []wire.ToolDefinition{ExecuteCommandToolUnified()},
+			Tools:          o.tools.Definitions(),
 			ToolChoice:     "auto",
 			Temperature:    resolved.temperature,
 			MaxTokens:      resolved.maxTokens,
@@ -2022,10 +2037,43 @@ func (o *Orchestrator) executeSingleToolCall(
 	scopedNodes map[string]*store.Node,
 	sink func(Event),
 ) (string, bool) {
-	if tc.Function.Name != ExecuteCommandToolName {
-		return fmt.Sprintf("错误: 不支持的工具 %q，仅允许调用 %s。", tc.Function.Name, ExecuteCommandToolName), true
+	tool, ok := o.tools.Lookup(tc.Function.Name)
+	if !ok {
+		names := o.tools.Names()
+		if len(names) == 0 {
+			return fmt.Sprintf("错误: 不支持的工具 %q，当前未注册任何可用工具。", tc.Function.Name), true
+		}
+		return fmt.Sprintf("错误: 不支持的工具 %q，仅允许调用 %s。", tc.Function.Name, strings.Join(names, ", ")), true
 	}
 
+	outcome, err := tool.Execute(runCtx, ToolCallContext{
+		SessionID:      sessionID,
+		AssistantMsgID: assistantMsgID,
+		ToolCallID:     tc.ID,
+		ToolName:       tc.Function.Name,
+		RawArguments:   tc.Function.Arguments,
+		ScopedNodes:    scopedNodes,
+		EventSink:      sink,
+		run:            run,
+	})
+	if err != nil {
+		if outcome.Text != "" {
+			return outcome.Text, true
+		}
+		return fmt.Sprintf("错误: 工具 %q 执行失败: %v", tc.Function.Name, err), true
+	}
+	return outcome.Text, outcome.IsError
+}
+
+func (o *Orchestrator) executeCommandToolCall(
+	runCtx context.Context,
+	run *activeSessionRun,
+	sessionID string,
+	assistantMsgID string,
+	tc ToolCall,
+	scopedNodes map[string]*store.Node,
+	sink func(Event),
+) (string, bool) {
 	args, err := ParseExecuteCommandArgs(tc.Function.Arguments)
 	if err != nil {
 		return fmt.Sprintf("错误: 工具参数解析失败: %v", err), true
