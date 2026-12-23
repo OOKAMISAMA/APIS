@@ -60,27 +60,6 @@ func newServiceTokenTestHarness(t *testing.T, opts ...func(*ServerConfig)) *serv
 
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux)
-	// Mount dummy External Agent Domain endpoints to test auth middleware and route isolation.
-	echoExt := func(w http.ResponseWriter, r *http.Request) {
-		tok, ok := ServiceTokenFromContext(r.Context())
-		if !ok {
-			writeAPIError(w, http.StatusInternalServerError, "missing service token in context")
-			return
-		}
-		writeAPIJSON(w, http.StatusOK, map[string]any{
-			"token_id":    tok.ID,
-			"actor_label": tok.ActorLabel,
-			"client_ip":   ServiceTokenClientIPFromContext(r.Context()),
-			"path":        r.URL.Path,
-		})
-	}
-	mux.HandleFunc("POST /api/v1/mcp", echoExt)
-	mux.HandleFunc("GET /api/v1/external/nodes", echoExt)
-	mux.HandleFunc("POST /api/v1/external/executions/readonly", echoExt)
-	// Dummy Web Admin external-approvals route to verify hyphenated path stays in Web Admin Domain.
-	mux.HandleFunc("GET /api/v1/external-approvals", func(w http.ResponseWriter, r *http.Request) {
-		writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
 
 	h.server = srv
 	h.handler = srv.AuthMiddleware(mux)

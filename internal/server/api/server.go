@@ -16,8 +16,10 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
+	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/mcp"
 	"github.com/OOKAMISAMA/APIS/internal/server/releases"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 	"github.com/OOKAMISAMA/APIS/internal/server/upgrade"
@@ -48,6 +50,7 @@ type ServerConfig struct {
 	Hub          *hub.Hub
 	Guard        *guard.Engine
 	Orchestrator *ai.Orchestrator
+	ExecBus      *execbus.Bus
 	SSEBroker    *SSEBroker
 
 	// RegistrationService may be injected; if nil, NewServer initializes one using Store, Hub, and RegisterConfig.
@@ -128,8 +131,13 @@ type Server struct {
 	auth             *authManager
 	serviceTokenAuth *serviceTokenAuth
 	sse              *SSEBroker
-	ownsSSE       bool
-	attachments   attachments.AttachmentStore
+	ownsSSE          bool
+	execBus          *execbus.Bus
+	ownsExecBus      bool
+	externalSvc      *mcp.Service
+	mcpHandler       *mcp.Handler
+	approvalChangedFn func(ctx context.Context, execID string)
+	attachments      attachments.AttachmentStore
 	ownedAttDir   string
 	uploadSem      chan struct{}
 	releases       *releases.Catalog
@@ -358,36 +366,103 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		startedAt = nowFn().UTC()
 	}
 
-	s := &Server{
-		cfg:            cfg,
-		store:          cfg.Store,
-		hub:            cfg.Hub,
-		guard:          guardEngine,
-		orchestrator:   cfg.Orchestrator,
-		registration:   regSvc,
-		encryptor:      enc,
-		clientFactory:  clientFactory,
-		modelFetcher:   modelFetcher,
-		oauthMgr:       oauthMgr,
-		ownedPool:        ownedPool,
-		auth:             authMgr,
-		serviceTokenAuth: stAuth,
-		sse:              broker,
-		ownsSSE:        ownsSSE,
-		attachments:    attStore,
-		ownedAttDir:    ownedAttDir,
-		uploadSem:      make(chan struct{}, uploadConc),
-		releases:       releaseCatalog,
-		releaseSyncer:  cfg.ReleaseSyncer,
-		upgrades:       upgradeMgr,
-		ownsUpgrades:   ownsUpgrades,
-		startedAt:      startedAt,
-		nowFn:          nowFn,
-		baseCtx:        baseCtx,
-		baseCancel:     baseCancel,
-		sessionRuns:    make(map[string]struct{}),
-		lastHeartbeats: make(map[string]time.Time),
+	approvalChangedFn := newExternalApprovalChangeHandlerWithClock(cfg.Store, broker, nowFn)
+
+	execBus := cfg.ExecBus
+	ownsExecBus := false
+	if execBus == nil && cfg.Hub != nil && cfg.Store != nil && guardEngine != nil {
+		execBus, err = execbus.New(execbus.Config{
+			Store:             cfg.Store,
+			Dispatcher:        execbus.NewHubDispatcher(cfg.Hub),
+			Guard:             guardEngine,
+			OnApprovalChanged: approvalChangedFn,
+			Now:               nowFn,
+		})
+		if err != nil {
+			if ownsUpgrades && upgradeMgr != nil {
+				_ = upgradeMgr.Close()
+			}
+			if ownedAttDir != "" {
+				_ = os.RemoveAll(ownedAttDir)
+			}
+			cleanupOnErrFull()
+			return nil, fmt.Errorf("new api server init execbus: %w", err)
+		}
+		ownsExecBus = true
+		execBus.StartReaper(baseCtx)
 	}
+
+	s := &Server{
+		cfg:               cfg,
+		store:             cfg.Store,
+		hub:               cfg.Hub,
+		guard:             guardEngine,
+		orchestrator:      cfg.Orchestrator,
+		registration:      regSvc,
+		encryptor:         enc,
+		clientFactory:     clientFactory,
+		modelFetcher:      modelFetcher,
+		oauthMgr:          oauthMgr,
+		ownedPool:         ownedPool,
+		auth:              authMgr,
+		serviceTokenAuth:  stAuth,
+		sse:               broker,
+		ownsSSE:           ownsSSE,
+		execBus:           execBus,
+		ownsExecBus:       ownsExecBus,
+		approvalChangedFn: approvalChangedFn,
+		attachments:       attStore,
+		ownedAttDir:       ownedAttDir,
+		uploadSem:         make(chan struct{}, uploadConc),
+		releases:          releaseCatalog,
+		releaseSyncer:     cfg.ReleaseSyncer,
+		upgrades:          upgradeMgr,
+		ownsUpgrades:      ownsUpgrades,
+		startedAt:         startedAt,
+		nowFn:             nowFn,
+		baseCtx:           baseCtx,
+		baseCancel:        baseCancel,
+		sessionRuns:       make(map[string]struct{}),
+		lastHeartbeats:    make(map[string]time.Time),
+	}
+
+	externalSvc, err := mcp.NewService(mcp.ServiceConfig{
+		Store:           cfg.Store,
+		ExecBus:         execBus,
+		ListNodesByIDs:  s.listExternalNodesByIDs,
+		ApprovalBaseURL: s.deriveExternalBaseURL,
+		SanitizeOutput:  ai.StripANSI,
+		Now:             nowFn,
+	})
+	if err != nil {
+		if ownsExecBus && execBus != nil {
+			_ = execBus.Close()
+		}
+		if ownsUpgrades && upgradeMgr != nil {
+			_ = upgradeMgr.Close()
+		}
+		if ownedAttDir != "" {
+			_ = os.RemoveAll(ownedAttDir)
+		}
+		cleanupOnErrFull()
+		return nil, fmt.Errorf("new api server init external mcp service: %w", err)
+	}
+	mcpHandler, err := mcp.NewHandler(externalSvc, ServiceTokenFromContext)
+	if err != nil {
+		if ownsExecBus && execBus != nil {
+			_ = execBus.Close()
+		}
+		if ownsUpgrades && upgradeMgr != nil {
+			_ = upgradeMgr.Close()
+		}
+		if ownedAttDir != "" {
+			_ = os.RemoveAll(ownedAttDir)
+		}
+		cleanupOnErrFull()
+		return nil, fmt.Errorf("new api server init mcp handler: %w", err)
+	}
+	s.externalSvc = externalSvc
+	s.mcpHandler = mcpHandler
 	if s.cfg.Attachments.VisionSupportChecker == nil {
 		s.cfg.Attachments.VisionSupportChecker = s.defaultSessionVisionSupport
 	}
@@ -396,6 +471,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	hydrateCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 	if err := s.hydrateGuardPolicy(hydrateCtx); err != nil {
+		if ownsExecBus && execBus != nil {
+			_ = execBus.Close()
+		}
+		if ownsUpgrades && upgradeMgr != nil {
+			_ = upgradeMgr.Close()
+		}
 		if ownedAttDir != "" {
 			_ = os.RemoveAll(ownedAttDir)
 		}
@@ -568,10 +649,13 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sessions/{id}/affinity/rotate", s.handleRotateSessionAffinity)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/compact", s.handleCompactSession)
 
-	// 5. Approvals
+	// 5. Approvals (Web Admin Domain)
 	mux.HandleFunc("GET /api/v1/approvals", s.handleListApprovals)
 	mux.HandleFunc("POST /api/v1/approvals/batch", s.handleBatchApproval)
 	mux.HandleFunc("POST /api/v1/approvals/{taskId}", s.handleSubmitApproval)
+	mux.HandleFunc("GET /api/v1/external-approvals", s.handleListExternalApprovals)
+	mux.HandleFunc("POST /api/v1/external-approvals/{id}/approve", s.handleApproveExternalApproval)
+	mux.HandleFunc("POST /api/v1/external-approvals/{id}/reject", s.handleRejectExternalApproval)
 
 	// 6. Audit logs
 	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
@@ -605,6 +689,17 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 
 	// 8. Unified SSE event stream
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
+
+	// 9. External Agent Domain: Streamable HTTP MCP gateway & isomorphic Headless REST API
+	if s.mcpHandler != nil {
+		mux.Handle("/api/v1/mcp", s.mcpHandler)
+	}
+	mux.HandleFunc("GET /api/v1/external/nodes", s.handleExternalListNodes)
+	mux.HandleFunc("POST /api/v1/external/executions/readonly", s.handleExternalExecReadonly)
+	mux.HandleFunc("POST /api/v1/external/executions/mutate", s.handleExternalExecMutate)
+	mux.HandleFunc("GET /api/v1/external/executions/{id}", s.handleExternalGetExecStatus)
+	mux.HandleFunc("POST /api/v1/external/executions/{id}/cancel", s.handleExternalCancelExec)
+	mux.HandleFunc("GET /api/v1/external/search", s.handleExternalSearchHistory)
 }
 
 // AuthMiddleware wraps h with APIS route-domain isolation:
@@ -639,6 +734,9 @@ func (s *Server) Close() error {
 	s.runsMu.Unlock()
 
 	s.baseCancel()
+	if s.ownsExecBus && s.execBus != nil {
+		_ = s.execBus.Close()
+	}
 	if s.serviceTokenAuth != nil {
 		s.serviceTokenAuth.close()
 	}

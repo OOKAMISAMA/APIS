@@ -1,0 +1,1009 @@
+package mcp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
+)
+
+const (
+	defaultSearchHistoryLimit = 10
+	maxSearchHistoryLimit     = 20
+	maxSearchQueryRunes       = 200
+	maxSearchQueryTerms       = 8
+	searchScanPageSize        = 50
+	maxSearchScanPages        = 5
+	defaultCancelReason       = "canceled_by_caller"
+	pendingApprovalNextAction = "Ask an APIS administrator to review and approve this command at approval_url, then poll apis_get_exec_status with exec_id."
+)
+
+// ServiceError represents a structured, sanitized domain/policy error shared
+// between MCP tools/call (isError: true) and Headless REST HTTP responses.
+type ServiceError struct {
+	HTTPStatus  int
+	Code        string
+	Message     string
+	Hint        string
+	ExecID      string
+	Status      store.ExternalExecutionStatus
+	RiskLevel   store.RiskLevel
+	GuardRule   string
+	GuardReason string
+	Err         error
+}
+
+func (e *ServiceError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %s: %v", e.Code, e.Message, e.Err)
+	}
+	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+func (e *ServiceError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// ToToolErrorPayload returns the sanitized structured error payload for MCP tools/call.
+func (e *ServiceError) ToToolErrorPayload() ToolErrorPayload {
+	return ToolErrorPayload{
+		ErrorCode:   e.Code,
+		Message:     e.Message,
+		Hint:        e.Hint,
+		ExecID:      e.ExecID,
+		Status:      string(e.Status),
+		RiskLevel:   string(e.RiskLevel),
+		GuardRule:   e.GuardRule,
+		GuardReason: e.GuardReason,
+	}
+}
+
+// ExternalNodeDTO is the sanitized node view returned by apis_list_nodes and
+// GET /api/v1/external/nodes.
+type ExternalNodeDTO struct {
+	ID              string                     `json:"id"`
+	Name            string                     `json:"name"`
+	Status          store.NodeStatus           `json:"status"`
+	OS              string                     `json:"os,omitempty"`
+	Arch            string                     `json:"arch,omitempty"`
+	Tags            []string                   `json:"tags"`
+	Metrics         *protocol.HeartbeatPayload `json:"metrics,omitempty"`
+	AgentVersion    string                     `json:"agent_version,omitempty"`
+	LastHeartbeatAt *time.Time                 `json:"last_heartbeat_at,omitempty"`
+}
+
+// ListNodesResult is returned by apis_list_nodes and GET /api/v1/external/nodes.
+type ListNodesResult struct {
+	Nodes []ExternalNodeDTO `json:"nodes"`
+}
+
+// ExecReadonlyInput carries parameters for apis_exec_readonly / REST readonly execution.
+type ExecReadonlyInput struct {
+	NodeID     string `json:"node_id"`
+	Command    string `json:"command"`
+	Reason     string `json:"reason"`
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
+	WaitMS     *int   `json:"wait_ms,omitempty"`
+}
+
+// ExecMutateInput carries parameters for apis_exec_mutate / REST mutate execution.
+type ExecMutateInput struct {
+	NodeID         string `json:"node_id"`
+	Command        string `json:"command"`
+	Reason         string `json:"reason"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	TimeoutSec     int    `json:"timeout_sec,omitempty"`
+	WaitMS         *int   `json:"wait_ms,omitempty"`
+}
+
+// ExecResult is returned by apis_exec_readonly and apis_exec_mutate.
+type ExecResult struct {
+	ExecID       string                        `json:"exec_id"`
+	Status       store.ExternalExecutionStatus `json:"status"`
+	NodeID       string                        `json:"node_id"`
+	ToolName     store.ExternalToolName        `json:"tool_name,omitempty"`
+	RiskLevel    store.RiskLevel               `json:"risk_level,omitempty"`
+	ApprovalMode store.ExternalApprovalMode    `json:"approval_mode,omitempty"`
+	GuardRule    string                        `json:"guard_rule,omitempty"`
+	GuardReason  string                        `json:"guard_reason,omitempty"`
+	ApprovalURL  string                        `json:"approval_url,omitempty"`
+	ExpiresAt    *time.Time                    `json:"expires_at,omitempty"`
+	NextAction   string                        `json:"next_action,omitempty"`
+	ExitCode     *int                          `json:"exit_code,omitempty"`
+	Output       string                        `json:"output"`
+	Truncated    bool                          `json:"truncated"`
+	DurationMS   int64                         `json:"duration_ms"`
+	RejectReason string                        `json:"reject_reason,omitempty"`
+	StartedAt    *time.Time                    `json:"started_at,omitempty"`
+	FinishedAt   *time.Time                    `json:"finished_at,omitempty"`
+}
+
+// ExecStatusResult is returned by apis_get_exec_status and GET /api/v1/external/executions/{id}.
+type ExecStatusResult struct {
+	ExecID           string                        `json:"exec_id"`
+	Status           store.ExternalExecutionStatus `json:"status"`
+	NodeID           string                        `json:"node_id"`
+	ToolName         store.ExternalToolName        `json:"tool_name,omitempty"`
+	RiskLevel        store.RiskLevel               `json:"risk_level,omitempty"`
+	ApprovalMode     store.ExternalApprovalMode    `json:"approval_mode,omitempty"`
+	GuardRule        string                        `json:"guard_rule,omitempty"`
+	GuardReason      string                        `json:"guard_reason,omitempty"`
+	ApprovalURL      string                        `json:"approval_url,omitempty"`
+	ExpiresAt        *time.Time                    `json:"expires_at,omitempty"`
+	ApprovedBy       string                        `json:"approved_by,omitempty"`
+	ApprovedAt       *time.Time                    `json:"approved_at,omitempty"`
+	RejectReason     string                        `json:"reject_reason,omitempty"`
+	ExitCode         *int                          `json:"exit_code,omitempty"`
+	Output           string                        `json:"output"`
+	OutputOffset     int                           `json:"output_offset"`
+	NextOffset       int                           `json:"next_offset"`
+	TotalOutputBytes int                           `json:"total_output_bytes"`
+	Truncated        bool                          `json:"truncated"`
+	DurationMS       int64                         `json:"duration_ms"`
+	StartedAt        *time.Time                    `json:"started_at,omitempty"`
+	FinishedAt       *time.Time                    `json:"finished_at,omitempty"`
+	CreatedAt        time.Time                     `json:"created_at"`
+}
+
+// CancelExecResult is returned by apis_cancel_exec and POST /api/v1/external/executions/{id}/cancel.
+type CancelExecResult struct {
+	ExecID       string                        `json:"exec_id"`
+	Status       store.ExternalExecutionStatus `json:"status"`
+	NodeID       string                        `json:"node_id"`
+	RejectReason string                        `json:"reject_reason,omitempty"`
+	FinishedAt   *time.Time                    `json:"finished_at,omitempty"`
+}
+
+// SearchHistoryInput carries parameters for apis_search_history / GET /api/v1/external/search.
+type SearchHistoryInput struct {
+	Query  string `json:"query"`
+	NodeID string `json:"node_id,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
+// SearchHistoryHit describes one strictly scoped search match within a session.
+type SearchHistoryHit struct {
+	MatchType    store.SearchMatchType `json:"match_type"`
+	CommandField string                `json:"command_field,omitempty"`
+	NodeID       string                `json:"node_id,omitempty"`
+	Snippet      string                `json:"snippet"`
+	CreatedAt    time.Time             `json:"created_at"`
+	Score        float64               `json:"score"`
+}
+
+// SearchHistoryGroup aggregates search matches for a single strictly authorized session.
+type SearchHistoryGroup struct {
+	SessionID        string             `json:"session_id"`
+	SessionTitle     string             `json:"session_title"`
+	SessionUpdatedAt time.Time          `json:"session_updated_at"`
+	NodeIDs          []string           `json:"node_ids"`
+	MatchCount       int                `json:"match_count"`
+	Matches          []SearchHistoryHit `json:"matches"`
+}
+
+// SearchHistoryResult is returned by apis_search_history and GET /api/v1/external/search.
+// Counts are always computed exclusively from the strictly subset-filtered items.
+type SearchHistoryResult struct {
+	Query         string               `json:"query"`
+	Items         []SearchHistoryGroup `json:"items"`
+	TotalSessions int                  `json:"total_sessions"`
+	TotalHits     int                  `json:"total_hits"`
+}
+
+// ServiceConfig configures the shared headless external execution service.
+type ServiceConfig struct {
+	Store           store.Store
+	ExecBus         *execbus.Bus
+	ListNodesByIDs  func(ctx context.Context, ids []string) ([]ExternalNodeDTO, error)
+	ApprovalBaseURL func(ctx context.Context) string
+	SanitizeOutput  func(string) string
+	Now             func() time.Time
+}
+
+// Service implements the 6 external agent operations shared by the MCP gateway
+// and the isomorphic Headless REST API.
+type Service struct {
+	store           store.Store
+	execBus         *execbus.Bus
+	listNodesByIDs  func(ctx context.Context, ids []string) ([]ExternalNodeDTO, error)
+	approvalBaseURL func(ctx context.Context) string
+	sanitizeOutput  func(string) string
+	nowFn           func() time.Time
+}
+
+// NewService constructs a Service after validating required dependencies.
+func NewService(cfg ServiceConfig) (*Service, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("new mcp service: nil store")
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return &Service{
+		store:           cfg.Store,
+		execBus:         cfg.ExecBus,
+		listNodesByIDs:  cfg.ListNodesByIDs,
+		approvalBaseURL: cfg.ApprovalBaseURL,
+		sanitizeOutput:  cfg.SanitizeOutput,
+		nowFn:           nowFn,
+	}, nil
+}
+
+// BuildApprovalURL safely constructs the Web approval deep link for execID using
+// only the trusted server base URL resolver (never request Host headers).
+func (s *Service) BuildApprovalURL(ctx context.Context, execID string) string {
+	relPath := "/audit?tab=external-approvals&approval=" + url.QueryEscape(strings.TrimSpace(execID))
+	if s == nil || s.approvalBaseURL == nil {
+		return relPath
+	}
+	base := strings.TrimRight(strings.TrimSpace(s.approvalBaseURL(ctx)), "/")
+	if base == "" {
+		return relPath
+	}
+	return base + relPath
+}
+
+// ListNodes implements apis_list_nodes and GET /api/v1/external/nodes.
+func (s *Service) ListNodes(ctx context.Context, tok *store.ServiceToken, statusFilter string) (*ListNodesResult, error) {
+	if err := requireTokenCapability(tok, store.ServiceTokenCapNodesRead); err != nil {
+		return nil, err
+	}
+
+	filter := strings.ToLower(strings.TrimSpace(statusFilter))
+	if filter == "" {
+		filter = "all"
+	}
+	switch filter {
+	case "all", "online", "offline":
+	default:
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "status_filter must be all, online, or offline",
+			Hint:       "Pass status_filter as 'all', 'online', or 'offline'.",
+		}
+	}
+
+	scopeIDs := tok.NodeScopeIDs()
+	if len(scopeIDs) == 0 {
+		return &ListNodesResult{Nodes: []ExternalNodeDTO{}}, nil
+	}
+
+	var nodes []ExternalNodeDTO
+	if s.listNodesByIDs != nil {
+		var err error
+		nodes, err = s.listNodesByIDs(ctx, scopeIDs)
+		if err != nil {
+			return nil, fmt.Errorf("list scoped nodes: %w", err)
+		}
+	} else {
+		dbNodes, err := s.store.Nodes().ListByIDs(ctx, scopeIDs)
+		if err != nil {
+			return nil, fmt.Errorf("list scoped nodes from store: %w", err)
+		}
+		nodes = make([]ExternalNodeDTO, 0, len(dbNodes))
+		for _, n := range dbNodes {
+			if n == nil {
+				continue
+			}
+			osVal := strings.TrimSpace(n.OSName)
+			if osVal == "" {
+				osVal = strings.TrimSpace(n.OSInfo)
+			}
+			nodes = append(nodes, ExternalNodeDTO{
+				ID:              n.ID,
+				Name:            n.Name,
+				Status:          n.Status,
+				OS:              osVal,
+				Arch:            n.Arch,
+				Tags:            []string{},
+				AgentVersion:    n.AgentVersion,
+				LastHeartbeatAt: n.LastHeartbeatAt,
+			})
+		}
+	}
+
+	// Enforce strict scope intersection even if the injected lister returns extra items.
+	allowed := make(map[string]struct{}, len(scopeIDs))
+	for _, id := range scopeIDs {
+		allowed[id] = struct{}{}
+	}
+
+	filtered := make([]ExternalNodeDTO, 0, len(nodes))
+	for _, n := range nodes {
+		if _, ok := allowed[n.ID]; !ok {
+			continue
+		}
+		if n.Tags == nil {
+			n.Tags = []string{}
+		}
+		if n.Status == "" {
+			n.Status = store.NodeStatusOffline
+		}
+		switch filter {
+		case "online":
+			if n.Status != store.NodeStatusOnline {
+				continue
+			}
+		case "offline":
+			if n.Status == store.NodeStatusOnline {
+				continue
+			}
+		}
+		filtered = append(filtered, n)
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		return filtered[i].ID < filtered[j].ID
+	})
+	return &ListNodesResult{Nodes: filtered}, nil
+}
+
+// ExecReadonly implements apis_exec_readonly and POST /api/v1/external/executions/readonly.
+func (s *Service) ExecReadonly(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	origin store.ExternalOriginKind,
+	in ExecReadonlyInput,
+) (*ExecResult, error) {
+	if err := requireTokenCapability(tok, store.ServiceTokenCapExecPropose); err != nil {
+		return nil, err
+	}
+	if err := validateCommonExecInput(in.NodeID, in.Command, in.Reason, in.TimeoutSec, in.WaitMS); err != nil {
+		return nil, err
+	}
+	if s.execBus == nil {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       CodeServiceUnavailable,
+			Message:    "execution bus is unavailable",
+			Hint:       "Ensure the central APIS server hub is initialized.",
+		}
+	}
+
+	rec, err := s.execBus.ProposeExternal(ctx, execbus.ProposeExternalRequest{
+		Token:      tok,
+		Origin:     origin,
+		Tool:       store.ExternalToolExecReadonly,
+		NodeID:     strings.TrimSpace(in.NodeID),
+		Command:    in.Command,
+		Reason:     strings.TrimSpace(in.Reason),
+		TimeoutSec: in.TimeoutSec,
+		WaitMS:     in.WaitMS,
+	})
+	if err != nil {
+		return nil, s.mapProposeError(rec, err)
+	}
+	return s.toExecResult(ctx, rec), nil
+}
+
+// ExecMutate implements apis_exec_mutate and POST /api/v1/external/executions/mutate.
+// Tokens with max_risk_level != L2 are rejected immediately before entering execbus
+// (0 Hub dispatches) so L1 tokens cannot execute even L1 commands through apis_exec_mutate.
+func (s *Service) ExecMutate(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	origin store.ExternalOriginKind,
+	in ExecMutateInput,
+) (*ExecResult, error) {
+	if err := requireTokenCapability(tok, store.ServiceTokenCapExecPropose); err != nil {
+		return nil, err
+	}
+	if tok.MaxRiskLevel != store.RiskLevelL2 {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       CodeRiskCeilingExceeded,
+			Message:    "service token max_risk_level does not permit apis_exec_mutate",
+			Hint:       "This token is restricted to L1 read-only commands; use apis_exec_readonly instead or request an L2 service token.",
+		}
+	}
+	if err := validateCommonExecInput(in.NodeID, in.Command, in.Reason, in.TimeoutSec, in.WaitMS); err != nil {
+		return nil, err
+	}
+	if s.execBus == nil {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       CodeServiceUnavailable,
+			Message:    "execution bus is unavailable",
+			Hint:       "Ensure the central APIS server hub is initialized.",
+		}
+	}
+
+	rec, err := s.execBus.ProposeExternal(ctx, execbus.ProposeExternalRequest{
+		Token:          tok,
+		Origin:         origin,
+		Tool:           store.ExternalToolExecMutate,
+		NodeID:         strings.TrimSpace(in.NodeID),
+		Command:        in.Command,
+		Reason:         strings.TrimSpace(in.Reason),
+		IdempotencyKey: strings.TrimSpace(in.IdempotencyKey),
+		TimeoutSec:     in.TimeoutSec,
+		WaitMS:         in.WaitMS,
+	})
+	if err != nil {
+		return nil, s.mapProposeError(rec, err)
+	}
+	return s.toExecResult(ctx, rec), nil
+}
+
+// GetExecStatus implements apis_get_exec_status and GET /api/v1/external/executions/{id}.
+func (s *Service) GetExecStatus(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	execID string,
+	outputOffset int,
+) (*ExecStatusResult, error) {
+	if tok == nil || (!tok.HasCapability(store.ServiceTokenCapExecPropose) && !tok.HasCapability(store.ServiceTokenCapAuditRead)) {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       CodeCapabilityForbidden,
+			Message:    "service token lacks required capability (exec:propose or audit:read)",
+			Hint:       "Grant exec:propose or audit:read to this service token.",
+		}
+	}
+	execID = strings.TrimSpace(execID)
+	if execID == "" {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "exec_id is required",
+		}
+	}
+	if outputOffset < 0 {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "output_offset must be greater than or equal to 0",
+		}
+	}
+
+	var (
+		rec *store.ExternalExecution
+		err error
+	)
+	if s.execBus != nil {
+		rec, err = s.execBus.GetStatus(ctx, execID, tok.ID)
+	} else {
+		rec, err = s.store.ExternalExecutions().GetByID(ctx, execID)
+		if err == nil && rec.ServiceTokenID != tok.ID {
+			err = store.ErrNotFound
+		}
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, &ServiceError{
+				HTTPStatus: http.StatusNotFound,
+				Code:       CodeNotFound,
+				Message:    "execution not found",
+				Err:        err,
+			}
+		}
+		if errors.Is(err, execbus.ErrInvalidRequest) {
+			return nil, &ServiceError{
+				HTTPStatus: http.StatusBadRequest,
+				Code:       CodeInvalidRequest,
+				Message:    "invalid exec_id",
+				Err:        err,
+			}
+		}
+		return nil, fmt.Errorf("get external execution status: %w", err)
+	}
+
+	slicedOutput, effectiveOffset, totalBytes := sliceOutputUTF8Safe(rec.OutputText, outputOffset)
+	durationMS := rec.DurationMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+
+	res := &ExecStatusResult{
+		ExecID:           rec.ID,
+		Status:           rec.Status,
+		NodeID:           rec.NodeID,
+		ToolName:         rec.ToolName,
+		RiskLevel:        rec.RiskLevel,
+		ApprovalMode:     rec.ApprovalMode,
+		GuardRule:        rec.GuardRule,
+		GuardReason:      rec.GuardReason,
+		ExpiresAt:        rec.ApprovalExpiresAt,
+		ApprovedBy:       rec.ApprovedBy,
+		ApprovedAt:       rec.ApprovedAt,
+		RejectReason:     rec.RejectReason,
+		ExitCode:         rec.ExitCode,
+		Output:           slicedOutput,
+		OutputOffset:     effectiveOffset,
+		NextOffset:       totalBytes,
+		TotalOutputBytes: totalBytes,
+		Truncated:        rec.OutputTruncated,
+		DurationMS:       durationMS,
+		StartedAt:        rec.StartedAt,
+		FinishedAt:       rec.FinishedAt,
+		CreatedAt:        rec.CreatedAt,
+	}
+	if rec.Status == store.ExternalExecStatusPendingApproval {
+		res.ApprovalURL = s.BuildApprovalURL(ctx, rec.ID)
+	}
+	return res, nil
+}
+
+// CancelExec implements apis_cancel_exec and POST /api/v1/external/executions/{id}/cancel.
+func (s *Service) CancelExec(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	execID string,
+	reason string,
+) (*CancelExecResult, error) {
+	if err := requireTokenCapability(tok, store.ServiceTokenCapExecPropose); err != nil {
+		return nil, err
+	}
+	execID = strings.TrimSpace(execID)
+	if execID == "" {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "exec_id is required",
+		}
+	}
+	if s.execBus == nil {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       CodeServiceUnavailable,
+			Message:    "execution bus is unavailable",
+		}
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = defaultCancelReason
+	}
+
+	canceled, err := s.execBus.CancelExternal(ctx, execID, tok.ID, reason)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return nil, &ServiceError{
+				HTTPStatus: http.StatusNotFound,
+				Code:       CodeNotFound,
+				Message:    "execution not found",
+				Err:        err,
+			}
+		case errors.Is(err, store.ErrConflict):
+			return nil, &ServiceError{
+				HTTPStatus: http.StatusConflict,
+				Code:       CodeConflict,
+				Message:    "execution is already in a terminal state and cannot be canceled",
+				Err:        err,
+			}
+		case errors.Is(err, execbus.ErrInvalidRequest):
+			return nil, &ServiceError{
+				HTTPStatus: http.StatusBadRequest,
+				Code:       CodeInvalidRequest,
+				Message:    "invalid cancel request",
+				Err:        err,
+			}
+		default:
+			return nil, fmt.Errorf("cancel external execution: %w", err)
+		}
+	}
+
+	return &CancelExecResult{
+		ExecID:       canceled.ID,
+		Status:       canceled.Status,
+		NodeID:       canceled.NodeID,
+		RejectReason: canceled.RejectReason,
+		FinishedAt:   canceled.FinishedAt,
+	}, nil
+}
+
+// SearchHistory implements apis_search_history and GET /api/v1/external/search.
+// It strictly retains only sessions whose bound node set is non-empty AND a
+// subset of token.NodeScopeIDs, eliminating mixed-node leakage and any existence
+// oracle from unfiltered global counts.
+func (s *Service) SearchHistory(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	in SearchHistoryInput,
+) (*SearchHistoryResult, error) {
+	if err := requireTokenCapability(tok, store.ServiceTokenCapHistorySearch); err != nil {
+		return nil, err
+	}
+
+	rawQuery := strings.TrimSpace(in.Query)
+	if rawQuery == "" {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "query is required",
+		}
+	}
+	if utf8.RuneCountInString(rawQuery) > maxSearchQueryRunes {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "query exceeds 200 characters",
+		}
+	}
+	terms := store.ParseSearchTerms(rawQuery)
+	if len(terms) == 0 {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "query is required",
+		}
+	}
+	if len(terms) > maxSearchQueryTerms {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "query contains too many terms (max 8)",
+		}
+	}
+
+	limit := in.Limit
+	if limit == 0 {
+		limit = defaultSearchHistoryLimit
+	}
+	if limit < 0 {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "limit must be between 1 and 20",
+		}
+	}
+	if limit > maxSearchHistoryLimit {
+		limit = maxSearchHistoryLimit
+	}
+
+	requestedNodeID := strings.TrimSpace(in.NodeID)
+	if requestedNodeID != "" && !tok.HasNodeInScope(requestedNodeID) {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       CodeScopeForbidden,
+			Message:    "requested node_id is outside service token node scope",
+			Hint:       "Only search history for nodes within this service token's node_scope_ids.",
+		}
+	}
+
+	scopeIDs := tok.NodeScopeIDs()
+	if len(scopeIDs) == 0 {
+		return &SearchHistoryResult{
+			Query:         rawQuery,
+			Items:         []SearchHistoryGroup{},
+			TotalSessions: 0,
+			TotalHits:     0,
+		}, nil
+	}
+
+	allowedSet := make(map[string]struct{}, len(scopeIDs))
+	for _, id := range scopeIDs {
+		allowedSet[id] = struct{}{}
+	}
+
+	// Narrow the SQL candidate query when searching a single node while still
+	// performing strict full-subset verification below.
+	filterNodeID := requestedNodeID
+	if filterNodeID == "" && len(scopeIDs) == 1 {
+		filterNodeID = scopeIDs[0]
+	}
+
+	now := s.nowFn().UTC()
+	filteredGroups := make([]SearchHistoryGroup, 0, limit)
+	totalFilteredHits := 0
+
+	for pageIdx := 0; pageIdx < maxSearchScanPages && len(filteredGroups) < limit; pageIdx++ {
+		page, err := s.store.Sessions().Search(ctx, store.SessionSearchFilter{
+			Query:           rawQuery,
+			Terms:           terms,
+			IncludeCommands: true,
+			IncludeOutput:   false,
+			NodeID:          filterNodeID,
+			Sort:            store.SearchSortRelevance,
+			Limit:           searchScanPageSize,
+			Offset:          pageIdx * searchScanPageSize,
+			HitsPerSession:  10,
+			Now:             now,
+			SanitizeOutput:  s.sanitizeOutput,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("search session history: %w", err)
+		}
+		if len(page.Items) == 0 {
+			break
+		}
+
+		sessionIDs := make([]string, 0, len(page.Items))
+		for _, g := range page.Items {
+			sessionIDs = append(sessionIDs, g.SessionID)
+		}
+
+		bindingsBySession, err := s.store.Sessions().ListNodesBySessionIDs(ctx, sessionIDs)
+		if err != nil {
+			return nil, fmt.Errorf("load session node bindings for scope filter: %w", err)
+		}
+
+		for _, g := range page.Items {
+			if len(filteredGroups) >= limit {
+				break
+			}
+			bindings := bindingsBySession[g.SessionID]
+			if len(bindings) == 0 {
+				// Reject sessions with no bound nodes.
+				continue
+			}
+
+			// Strict subset check: EVERY bound node of the session MUST be in allowedSet.
+			allAllowed := true
+			hasRequestedNode := requestedNodeID == ""
+			boundNodeIDs := make([]string, 0, len(bindings))
+			for _, b := range bindings {
+				if b == nil {
+					continue
+				}
+				nid := strings.TrimSpace(b.NodeID)
+				if nid == "" {
+					allAllowed = false
+					break
+				}
+				if _, ok := allowedSet[nid]; !ok {
+					allAllowed = false
+					break
+				}
+				if nid == requestedNodeID {
+					hasRequestedNode = true
+				}
+				boundNodeIDs = append(boundNodeIDs, nid)
+			}
+			if !allAllowed || !hasRequestedNode || len(boundNodeIDs) == 0 {
+				continue
+			}
+			sort.Strings(boundNodeIDs)
+
+			// Defense-in-depth hit filter: drop any hit referencing a node outside allowedSet
+			// (e.g. a historical execution from a node later unbound from the session).
+			hits := make([]SearchHistoryHit, 0, len(g.Matches))
+			for _, h := range g.Matches {
+				if h.NodeID != "" {
+					if _, ok := allowedSet[h.NodeID]; !ok {
+						continue
+					}
+					if requestedNodeID != "" && h.NodeID != requestedNodeID {
+						continue
+					}
+				}
+				hits = append(hits, SearchHistoryHit{
+					MatchType:    h.MatchType,
+					CommandField: h.CommandField,
+					NodeID:       h.NodeID,
+					Snippet:      h.Snippet,
+					CreatedAt:    h.CreatedAt,
+					Score:        h.Score,
+				})
+			}
+			if len(hits) == 0 {
+				continue
+			}
+
+			totalFilteredHits += len(hits)
+			filteredGroups = append(filteredGroups, SearchHistoryGroup{
+				SessionID:        g.SessionID,
+				SessionTitle:     g.SessionTitle,
+				SessionUpdatedAt: g.SessionUpdatedAt,
+				NodeIDs:          boundNodeIDs,
+				MatchCount:       len(hits),
+				Matches:          hits,
+			})
+		}
+
+		if !page.HasMore {
+			break
+		}
+	}
+
+	return &SearchHistoryResult{
+		Query:         rawQuery,
+		Items:         filteredGroups,
+		TotalSessions: len(filteredGroups),
+		TotalHits:     totalFilteredHits,
+	}, nil
+}
+
+func (s *Service) toExecResult(ctx context.Context, rec *store.ExternalExecution) *ExecResult {
+	durationMS := rec.DurationMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+	res := &ExecResult{
+		ExecID:       rec.ID,
+		Status:       rec.Status,
+		NodeID:       rec.NodeID,
+		ToolName:     rec.ToolName,
+		RiskLevel:    rec.RiskLevel,
+		ApprovalMode: rec.ApprovalMode,
+		GuardRule:    rec.GuardRule,
+		GuardReason:  rec.GuardReason,
+		ExitCode:     rec.ExitCode,
+		Output:       rec.OutputText,
+		Truncated:    rec.OutputTruncated,
+		DurationMS:   durationMS,
+		RejectReason: rec.RejectReason,
+		StartedAt:    rec.StartedAt,
+		FinishedAt:   rec.FinishedAt,
+	}
+	if rec.Status == store.ExternalExecStatusPendingApproval {
+		res.ApprovalURL = s.BuildApprovalURL(ctx, rec.ID)
+		res.ExpiresAt = rec.ApprovalExpiresAt
+		res.NextAction = pendingApprovalNextAction
+	}
+	return res
+}
+
+func (s *Service) mapProposeError(rec *store.ExternalExecution, err error) error {
+	se := &ServiceError{Err: err}
+	if rec != nil {
+		se.ExecID = rec.ID
+		se.Status = rec.Status
+		se.RiskLevel = rec.RiskLevel
+		se.GuardRule = rec.GuardRule
+		se.GuardReason = rec.GuardReason
+	}
+
+	switch {
+	case errors.Is(err, execbus.ErrReadonlyMutationDenied):
+		se.HTTPStatus = http.StatusForbidden
+		se.Code = CodeReadonlyToolMutationDenied
+		se.Message = "apis_exec_readonly only permits L1 read-only commands"
+		se.Hint = "Use apis_exec_mutate if this mutation is intentional and your token allows max_risk_level=L2."
+		return se
+
+	case errors.Is(err, execbus.ErrRiskCeilingExceeded):
+		se.HTTPStatus = http.StatusForbidden
+		se.Code = CodeRiskCeilingExceeded
+		se.Message = "command risk level exceeds service token max_risk_level"
+		se.Hint = "Request a service token with max_risk_level=L2 or run an L1 read-only command."
+		return se
+
+	case errors.Is(err, execbus.ErrRedlineBlocked):
+		se.HTTPStatus = http.StatusForbidden
+		se.Code = CodeRedlineBlocked
+		se.Message = "command matches an absolute L3 destructive red-line policy and is blocked"
+		se.Hint = "Destructive L3 commands cannot be executed through APIS external tools."
+		return se
+
+	case errors.Is(err, store.ErrScopeForbidden):
+		se.HTTPStatus = http.StatusForbidden
+		se.Code = CodeScopeForbidden
+		se.Message = "target node_id is outside service token node scope"
+		se.Hint = "Call apis_list_nodes to inspect the node IDs authorized for this token."
+		return se
+
+	case errors.Is(err, execbus.ErrIdempotencyConflict):
+		se.HTTPStatus = http.StatusConflict
+		se.Code = CodeIdempotencyConflict
+		se.Message = "idempotency_key was already used with a different tool, node_id, or command"
+		se.Hint = "Generate a fresh idempotency_key for distinct commands or nodes."
+		return se
+
+	case errors.Is(err, store.ErrServiceTokenRevoked):
+		se.HTTPStatus = http.StatusUnauthorized
+		se.Code = CodeServiceTokenRevoked
+		se.Message = "service token has been revoked"
+		return se
+
+	case errors.Is(err, store.ErrServiceTokenExpired):
+		se.HTTPStatus = http.StatusUnauthorized
+		se.Code = CodeServiceTokenExpired
+		se.Message = "service token has expired"
+		return se
+
+	case errors.Is(err, execbus.ErrInvalidRequest):
+		se.HTTPStatus = http.StatusBadRequest
+		se.Code = CodeInvalidRequest
+		se.Message = "invalid execution proposal parameters"
+		se.Hint = "Verify node_id, command, reason, timeout_sec (1..120), wait_ms (0..30000), and idempotency_key (16..64 safe ASCII chars)."
+		return se
+
+	case errors.Is(err, execbus.ErrBusClosed):
+		se.HTTPStatus = http.StatusServiceUnavailable
+		se.Code = CodeServiceUnavailable
+		se.Message = "execution service is shutting down"
+		return se
+
+	default:
+		// If execbus persisted a failed dispatch record (e.g. target node offline),
+		// surface a sanitized DISPATCH_FAILED business error with the recorded exec_id.
+		if rec != nil && rec.Status == store.ExternalExecStatusFailed {
+			se.HTTPStatus = http.StatusBadGateway
+			se.Code = CodeDispatchFailed
+			msg := strings.TrimSpace(rec.RejectReason)
+			if msg == "" {
+				msg = "failed to dispatch command to target node"
+			}
+			se.Message = msg
+			se.Hint = "Check target node connectivity with apis_list_nodes and retry."
+			return se
+		}
+		return fmt.Errorf("propose external execution: %w", err)
+	}
+}
+
+func requireTokenCapability(tok *store.ServiceToken, capName string) error {
+	if tok == nil || !tok.HasCapability(capName) {
+		return &ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       CodeCapabilityForbidden,
+			Message:    fmt.Sprintf("service token lacks required capability %q", capName),
+			Hint:       fmt.Sprintf("Create a service token with %q capability to use this operation.", capName),
+		}
+	}
+	return nil
+}
+
+func validateCommonExecInput(nodeID, command, reason string, timeoutSec int, waitMS *int) error {
+	if strings.TrimSpace(nodeID) == "" {
+		return &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "node_id is required",
+		}
+	}
+	if strings.TrimSpace(command) == "" {
+		return &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "command is required",
+		}
+	}
+	if strings.TrimSpace(reason) == "" {
+		return &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "reason is required",
+		}
+	}
+	if timeoutSec < 0 || timeoutSec > execbus.MaxExecTimeoutSec {
+		return &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    fmt.Sprintf("timeout_sec must be between 1 and %d", execbus.MaxExecTimeoutSec),
+		}
+	}
+	if waitMS != nil && (*waitMS < 0 || *waitMS > execbus.MaxWaitMS) {
+		return &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    fmt.Sprintf("wait_ms must be between 0 and %d", execbus.MaxWaitMS),
+		}
+	}
+	return nil
+}
+
+// sliceOutputUTF8Safe slices output starting at byte offset without ever
+// panicking or splitting a multi-byte UTF-8 rune.
+func sliceOutputUTF8Safe(output string, offset int) (sliced string, effectiveOffset int, totalBytes int) {
+	totalBytes = len(output)
+	if offset <= 0 {
+		return output, 0, totalBytes
+	}
+	if offset >= totalBytes {
+		return "", offset, totalBytes
+	}
+	start := offset
+	for start < totalBytes && !utf8.RuneStart(output[start]) {
+		start++
+	}
+	return output[start:], start, totalBytes
+}

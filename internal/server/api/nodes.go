@@ -483,6 +483,10 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Node deletion cascades to cancel any pending external approvals for this node.
+	// Unconditionally broadcast after releasing the global scope barrier to avoid pre-check races.
+	s.broadcastExternalApprovalChanged(r.Context(), "")
+
 	writeAPIJSON(w, http.StatusOK, map[string]any{
 		"ok": true,
 		"id": id,

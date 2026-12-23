@@ -1,0 +1,341 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
+)
+
+// Tool names exposed by the APIS MCP gateway.
+const (
+	ToolNameListNodes     = "apis_list_nodes"
+	ToolNameExecReadonly  = "apis_exec_readonly"
+	ToolNameExecMutate    = "apis_exec_mutate"
+	ToolNameGetExecStatus = "apis_get_exec_status"
+	ToolNameCancelExec    = "apis_cancel_exec"
+	ToolNameSearchHistory = "apis_search_history"
+)
+
+var allToolDefinitions = []ToolDefinition{
+	{
+		Name:        ToolNameCancelExec,
+		Description: "Cancel a pending_approval or running external command execution owned by the current service token (triggers remote PGID process-group termination when running).",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"exec_id": map[string]any{
+					"type":        "string",
+					"description": "Execution ID (ext_...) owned by the current service token.",
+				},
+				"reason": map[string]any{
+					"type":        "string",
+					"description": "Optional cancellation reason for the audit log.",
+				},
+			},
+			"required":             []string{"exec_id"},
+			"additionalProperties": false,
+		},
+	},
+	{
+		Name:        ToolNameExecMutate,
+		Description: "Propose an L2 state-changing shell command on an authorized node (requires max_risk_level=L2). Subject to AST risk classification, L3 red-line blocking, idempotency protection, and the token's L2 approval policy.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"node_id": map[string]any{
+					"type":        "string",
+					"description": "Target managed node ID within the token's node_scope_ids.",
+				},
+				"command": map[string]any{
+					"type":        "string",
+					"description": "Shell command to execute.",
+				},
+				"reason": map[string]any{
+					"type":        "string",
+					"description": "Human-readable operational reason recorded in the audit trail.",
+				},
+				"idempotency_key": map[string]any{
+					"type":        "string",
+					"minLength":   16,
+					"maxLength":   64,
+					"description": "Optional 16-64 char ASCII idempotency key to prevent duplicate execution on retries.",
+				},
+				"timeout_sec": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"maximum":     120,
+					"description": "Optional remote execution timeout in seconds (1..120, default 30).",
+				},
+				"wait_ms": map[string]any{
+					"type":        "integer",
+					"minimum":     0,
+					"maximum":     30000,
+					"description": "Optional bounded wait in milliseconds for immediate execution results (0..30000, default 15000).",
+				},
+			},
+			"required":             []string{"node_id", "command", "reason"},
+			"additionalProperties": false,
+		},
+	},
+	{
+		Name:        ToolNameExecReadonly,
+		Description: "Execute an L1 read-only diagnostic shell command on an authorized node. Any L2 mutation or L3 red-line command is unconditionally rejected by the server AST guard.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"node_id": map[string]any{
+					"type":        "string",
+					"description": "Target managed node ID within the token's node_scope_ids.",
+				},
+				"command": map[string]any{
+					"type":        "string",
+					"description": "Read-only L1 shell command to execute.",
+				},
+				"reason": map[string]any{
+					"type":        "string",
+					"description": "Human-readable diagnostic reason recorded in the audit trail.",
+				},
+				"timeout_sec": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"maximum":     120,
+					"description": "Optional remote execution timeout in seconds (1..120, default 30).",
+				},
+				"wait_ms": map[string]any{
+					"type":        "integer",
+					"minimum":     0,
+					"maximum":     30000,
+					"description": "Optional bounded wait in milliseconds for execution completion (0..30000, default 15000).",
+				},
+			},
+			"required":             []string{"node_id", "command", "reason"},
+			"additionalProperties": false,
+		},
+	},
+	{
+		Name:        ToolNameGetExecStatus,
+		Description: "Fetch the latest status, exit code, and incremental output of an external execution owned by the current service token.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"exec_id": map[string]any{
+					"type":        "string",
+					"description": "Execution ID (ext_...) owned by the current service token.",
+				},
+				"output_offset": map[string]any{
+					"type":        "integer",
+					"minimum":     0,
+					"description": "Optional non-negative UTF-8 byte offset for incremental output polling (default 0).",
+				},
+			},
+			"required":             []string{"exec_id"},
+			"additionalProperties": false,
+		},
+	},
+	{
+		Name:        ToolNameListNodes,
+		Description: "List managed nodes within the current service token's node_scope_ids along with live status, OS/Arch, tags, metrics, agent version, and last heartbeat.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"status_filter": map[string]any{
+					"type":        "string",
+					"enum":        []string{"all", "online", "offline"},
+					"description": "Optional availability filter (default: all).",
+				},
+			},
+			"additionalProperties": false,
+		},
+	},
+	{
+		Name:        ToolNameSearchHistory,
+		Description: "Search historical troubleshooting sessions strictly scoped to nodes within the current service token's node_scope_ids.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query": map[string]any{
+					"type":        "string",
+					"description": "Search query keywords (1..200 chars, max 8 terms).",
+				},
+				"node_id": map[string]any{
+					"type":        "string",
+					"description": "Optional node ID filter (must be inside the token's node_scope_ids).",
+				},
+				"limit": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"maximum":     20,
+					"description": "Optional maximum number of sessions to return (1..20, default 10).",
+				},
+			},
+			"required":             []string{"query"},
+			"additionalProperties": false,
+		},
+	},
+}
+
+// VisibleToolsForToken dynamically prunes the tool catalog according to tok's
+// capabilities and max_risk_level, returning results sorted in deterministic
+// ASCII ascending order by tool name.
+func VisibleToolsForToken(tok *store.ServiceToken) []ToolDefinition {
+	if tok == nil {
+		return []ToolDefinition{}
+	}
+
+	hasNodesRead := tok.HasCapability(store.ServiceTokenCapNodesRead)
+	hasExecPropose := tok.HasCapability(store.ServiceTokenCapExecPropose)
+	hasAuditRead := tok.HasCapability(store.ServiceTokenCapAuditRead)
+	hasHistorySearch := tok.HasCapability(store.ServiceTokenCapHistorySearch)
+	allowMutate := hasExecPropose && tok.MaxRiskLevel == store.RiskLevelL2
+
+	out := make([]ToolDefinition, 0, len(allToolDefinitions))
+	for _, def := range allToolDefinitions {
+		switch def.Name {
+		case ToolNameListNodes:
+			if !hasNodesRead {
+				continue
+			}
+		case ToolNameExecReadonly, ToolNameCancelExec:
+			if !hasExecPropose {
+				continue
+			}
+		case ToolNameExecMutate:
+			if !allowMutate {
+				continue
+			}
+		case ToolNameGetExecStatus:
+			if !hasExecPropose && !hasAuditRead {
+				continue
+			}
+		case ToolNameSearchHistory:
+			if !hasHistorySearch {
+				continue
+			}
+		default:
+			continue
+		}
+		out = append(out, def)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+type listNodesArgs struct {
+	StatusFilter string `json:"status_filter,omitempty"`
+}
+
+type getExecStatusArgs struct {
+	ExecID       string `json:"exec_id"`
+	OutputOffset int    `json:"output_offset,omitempty"`
+}
+
+type cancelExecArgs struct {
+	ExecID string `json:"exec_id"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func isKnownToolName(name string) bool {
+	switch name {
+	case ToolNameListNodes,
+		ToolNameExecReadonly,
+		ToolNameExecMutate,
+		ToolNameGetExecStatus,
+		ToolNameCancelExec,
+		ToolNameSearchHistory:
+		return true
+	default:
+		return false
+	}
+}
+
+// decodeToolArgs decodes raw JSON tool arguments into dst, treating omitted or
+// null arguments as an empty JSON object "{}" and rejecting non-objects or
+// unknown fields.
+func decodeToolArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		trimmed = []byte("{}")
+	}
+	if trimmed[0] != '{' {
+		return fmt.Errorf("arguments must be a JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("unexpected trailing content in arguments")
+	}
+	return nil
+}
+
+func (h *Handler) invokeTool(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	toolName string,
+	rawArgs json.RawMessage,
+) (result any, invalidParams bool, err error) {
+	switch strings.TrimSpace(toolName) {
+	case ToolNameListNodes:
+		var args listNodesArgs
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.ListNodes(ctx, tok, args.StatusFilter)
+		return res, false, serr
+
+	case ToolNameExecReadonly:
+		var args ExecReadonlyInput
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.ExecReadonly(ctx, tok, store.ExternalOriginMCP, args)
+		return res, false, serr
+
+	case ToolNameExecMutate:
+		var args ExecMutateInput
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.ExecMutate(ctx, tok, store.ExternalOriginMCP, args)
+		return res, false, serr
+
+	case ToolNameGetExecStatus:
+		var args getExecStatusArgs
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.GetExecStatus(ctx, tok, args.ExecID, args.OutputOffset)
+		return res, false, serr
+
+	case ToolNameCancelExec:
+		var args cancelExecArgs
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.CancelExec(ctx, tok, args.ExecID, args.Reason)
+		return res, false, serr
+
+	case ToolNameSearchHistory:
+		var args SearchHistoryInput
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.SearchHistory(ctx, tok, args)
+		return res, false, serr
+
+	default:
+		return nil, true, fmt.Errorf("unknown tool %q", toolName)
+	}
+}

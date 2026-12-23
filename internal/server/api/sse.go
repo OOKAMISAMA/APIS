@@ -28,9 +28,10 @@ const (
 	sseEventConnected          = "connected"
 	sseEventResyncRequired     = "resync_required"
 	sseEventPing               = "ping"
-	sseEventNodeStatus         = "node_status"
-	sseEventNodeHeartbeat      = "node_heartbeat"
-	sseEventNodeUpgradeUpdated = "node_upgrade_updated"
+	sseEventNodeStatus              = "node_status"
+	sseEventNodeHeartbeat           = "node_heartbeat"
+	sseEventNodeUpgradeUpdated      = "node_upgrade_updated"
+	sseEventExternalApprovalChanged = "external_approval.changed"
 )
 
 var (
@@ -40,11 +41,22 @@ var (
 
 // ConnectedEvent is pushed immediately when a client establishes GET /api/v1/events.
 type ConnectedEvent struct {
-	PendingApprovalsCount int       `json:"pending_approvals_count"`
-	OfflineNodesCount     int       `json:"offline_nodes_count"`
-	RelayLostNodesCount   int       `json:"relay_lost_nodes_count"`
-	HasLLMProvider        bool      `json:"has_llm_provider"`
-	ServerTime            time.Time `json:"server_time"`
+	PendingApprovalsCount         int       `json:"pending_approvals_count"`
+	ExternalPendingApprovalsCount int       `json:"external_pending_approvals_count"`
+	OfflineNodesCount             int       `json:"offline_nodes_count"`
+	RelayLostNodesCount           int       `json:"relay_lost_nodes_count"`
+	HasLLMProvider                bool      `json:"has_llm_provider"`
+	ServerTime                    time.Time `json:"server_time"`
+}
+
+// ExternalApprovalChangedEvent is pushed globally over SSE as
+// `event: external_approval.changed` whenever the external L2 pending approval
+// queue changes (proposal, approval, rejection, cancellation, expiry, token
+// revocation, or node deletion).
+type ExternalApprovalChangedEvent struct {
+	PendingCount int       `json:"pending_count"`
+	ExecID       string    `json:"exec_id,omitempty"`
+	ServerTime   time.Time `json:"server_time"`
 }
 
 // ResyncRequiredEvent notifies an SSE client that events were dropped due to slow
@@ -292,6 +304,22 @@ func (b *SSEBroker) PublishNodeUpgradeUpdated(ev upgrade.UpgradeEvent) {
 	b.Publish(sseEventNodeUpgradeUpdated, "", ev)
 }
 
+// PublishExternalApprovalChanged publishes an ExternalApprovalChangedEvent
+// globally (empty session filter) as `event: external_approval.changed`.
+func (b *SSEBroker) PublishExternalApprovalChanged(pendingCount int, execID string) {
+	if b == nil {
+		return
+	}
+	if pendingCount < 0 {
+		pendingCount = 0
+	}
+	b.Publish(sseEventExternalApprovalChanged, "", ExternalApprovalChangedEvent{
+		PendingCount: pendingCount,
+		ExecID:       strings.TrimSpace(execID),
+		ServerTime:   time.Now().UTC(),
+	})
+}
+
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -475,6 +503,11 @@ func (s *Server) buildConnectedEvent(ctx context.Context) ConnectedEvent {
 	}
 	if s.orchestrator != nil {
 		ev.PendingApprovalsCount = len(s.orchestrator.ListPendingApprovals(""))
+	}
+	if s.store != nil && s.store.ExternalExecutions() != nil {
+		if extPending, err := s.store.ExternalExecutions().CountPendingApprovals(ctx, s.now()); err == nil {
+			ev.ExternalPendingApprovalsCount = extPending
+		}
 	}
 	if nodes, err := s.listMergedNodes(ctx); err == nil {
 		for _, n := range nodes {

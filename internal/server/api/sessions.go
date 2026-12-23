@@ -126,6 +126,10 @@ type CommandExecutionResponse struct {
 	ElapsedMS       *int64            `json:"elapsed_ms,omitempty"`
 	StartedAt       *time.Time        `json:"started_at,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
+	OriginKind      string            `json:"origin_kind,omitempty"`
+	ActorLabel      string            `json:"actor_label,omitempty"`
+	ToolName        string            `json:"tool_name,omitempty"`
+	ApprovalMode    string            `json:"approval_mode,omitempty"`
 }
 
 // SessionDetailResponse is returned by GET /api/v1/sessions/{id}.
@@ -265,6 +269,29 @@ func toMessageResponses(msgs []*store.Message) []MessageResponse {
 	return out
 }
 
+func webTriggerToApprovalMode(trigger store.TriggerType, status string) string {
+	switch trigger {
+	case store.TriggerL1Auto:
+		return string(store.ExternalApprovalModeNoneL1)
+	case store.TriggerApproved:
+		return "web_approved"
+	case store.TriggerModified:
+		return "web_modified"
+	case store.TriggerAutoMode:
+		return "web_auto_mode"
+	case store.TriggerRejected:
+		if strings.EqualFold(strings.TrimSpace(status), "blocked") {
+			return string(store.ExternalApprovalModeBlocked)
+		}
+		return "web_rejected"
+	default:
+		if strings.TrimSpace(string(trigger)) != "" {
+			return string(trigger)
+		}
+		return ""
+	}
+}
+
 func toExecutionResponseAt(c *store.CommandExecution, now time.Time) CommandExecutionResponse {
 	durationMS := c.DurationMS
 	if durationMS < 0 {
@@ -287,6 +314,9 @@ func toExecutionResponseAt(c *store.CommandExecution, now time.Time) CommandExec
 		DurationMS:      durationMS,
 		StartedAt:       c.StartedAt,
 		CreatedAt:       c.CreatedAt,
+		OriginKind:      "web_session",
+		ToolName:        "execute_command",
+		ApprovalMode:    webTriggerToApprovalMode(c.TriggerType, c.Status),
 	}
 	if store.IsRunningExecutionStatus(c.Status) {
 		elapsed := now.Sub(c.EffectiveStartedAt()).Milliseconds()

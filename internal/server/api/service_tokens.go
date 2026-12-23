@@ -312,6 +312,10 @@ func (s *Server) handleRevokeServiceToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if canceledCount > 0 {
+		s.broadcastExternalApprovalChanged(r.Context(), "")
+	}
+
 	writeAPIJSON(w, http.StatusOK, RevokeServiceTokenResponse{
 		OK:                       true,
 		ID:                       id,
@@ -320,15 +324,22 @@ func (s *Server) handleRevokeServiceToken(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (s *Server) deriveMCPEndpoint(ctx context.Context) string {
+func (s *Server) deriveExternalBaseURL(ctx context.Context) string {
 	if saved, err := loadPersistedAgentServerURL(ctx, s.store); err == nil && saved != "" {
-		return saved + "/api/v1/mcp"
+		return saved
 	}
 	if envOrigin := deriveEnvDefaultAgentServerURL(
 		s.cfg.RegisterConfig.DefaultServerURL,
 		s.cfg.RegisterConfig.DefaultServerAddr,
 	); envOrigin != "" {
-		return envOrigin + "/api/v1/mcp"
+		return envOrigin
+	}
+	return ""
+}
+
+func (s *Server) deriveMCPEndpoint(ctx context.Context) string {
+	if base := s.deriveExternalBaseURL(ctx); base != "" {
+		return base + "/api/v1/mcp"
 	}
 	return "/api/v1/mcp"
 }

@@ -35,6 +35,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/api"
 	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
+	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/releases"
@@ -367,11 +368,34 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	}()
 	h.SetUpgradeCallbacks(upgradeMgr.HubCallbacks())
 
+	execBus, err := execbus.New(execbus.Config{
+		Store:             st,
+		Dispatcher:        execbus.NewHubDispatcher(h),
+		Guard:             guardEngine,
+		OnApprovalChanged: api.NewExternalApprovalChangeHandler(st, broker),
+		Logger:            logger.With("component", "execbus"),
+	})
+	if err != nil {
+		return fmt.Errorf("init external execution bus: %w", err)
+	}
+	defer func() {
+		if cerr := execBus.Close(); cerr != nil {
+			logger.Warn("close external execution bus failed", "err", cerr)
+		}
+	}()
+	if expired, rerr := execBus.ReapOnce(ctx); rerr != nil {
+		logger.Warn("initial external approval reap failed", "err", rerr)
+	} else if expired > 0 {
+		logger.Info("expired stale pending external approvals on startup", "count", expired)
+	}
+	execBus.StartReaper(ctx)
+
 	apiSrv, err := api.NewServer(api.ServerConfig{
 		Store:          st,
 		Hub:            h,
 		Guard:          guardEngine,
 		Orchestrator:   orch,
+		ExecBus:        execBus,
 		SSEBroker:      broker,
 		Attachments:    attCfg,
 		ReleaseCatalog: releaseCatalog,

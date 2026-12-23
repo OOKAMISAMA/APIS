@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -11,8 +13,15 @@ import (
 )
 
 const (
-	defaultAuditLimit = 50
-	maxAuditLimit     = 200
+	defaultAuditLimit      = 50
+	maxAuditLimit          = 200
+	maxAuditOffset         = 10000
+	auditExternalBatchSize = 200
+	maxAuditTieDrainRows   = 1000
+
+	auditOriginAll      = "all"
+	auditOriginWeb      = "web"
+	auditOriginExternal = "external"
 )
 
 // AuditListResponse is returned by GET /api/v1/audit.
@@ -25,6 +34,17 @@ type AuditListResponse struct {
 
 func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+
+	origin := strings.ToLower(strings.TrimSpace(q.Get("origin")))
+	if origin == "" {
+		origin = auditOriginAll
+	}
+	switch origin {
+	case auditOriginAll, auditOriginWeb, auditOriginExternal:
+	default:
+		writeAPIError(w, http.StatusBadRequest, "invalid origin parameter; must be all, web, or external")
+		return
+	}
 
 	limit := defaultAuditLimit
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
@@ -44,6 +64,10 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 		parsed, err := strconv.Atoi(rawOffset)
 		if err != nil || parsed < 0 {
 			writeAPIError(w, http.StatusBadRequest, "invalid offset parameter")
+			return
+		}
+		if parsed > maxAuditOffset {
+			writeAPIError(w, http.StatusBadRequest, "offset exceeds maximum supported audit pagination window")
 			return
 		}
 		offset = parsed
@@ -67,32 +91,215 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 		toTime = &t
 	}
 
-	filter := store.AuditFilter{
-		SessionID:    strings.TrimSpace(q.Get("session_id")),
-		NodeID:       strings.TrimSpace(q.Get("node_id")),
-		RiskLevel:    store.RiskLevel(strings.TrimSpace(q.Get("risk_level"))),
-		TriggerType:  store.TriggerType(strings.TrimSpace(q.Get("trigger_type"))),
-		Status:       strings.TrimSpace(q.Get("status")),
-		CommandQuery: strings.TrimSpace(q.Get("q")),
-		From:         fromTime,
-		To:           toTime,
-		Limit:        limit,
-		Offset:       offset,
-	}
+	sessionID := strings.TrimSpace(q.Get("session_id"))
+	nodeID := strings.TrimSpace(q.Get("node_id"))
+	riskLevel := store.RiskLevel(strings.TrimSpace(q.Get("risk_level")))
+	triggerType := store.TriggerType(strings.TrimSpace(q.Get("trigger_type")))
+	status := strings.TrimSpace(q.Get("status"))
+	cmdQuery := strings.TrimSpace(q.Get("q"))
+	now := s.now()
 
-	execs, err := s.store.CommandExecutions().ListAudit(r.Context(), filter)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to query audit logs")
+	if origin == auditOriginWeb {
+		execs, err := s.store.CommandExecutions().ListAudit(r.Context(), store.AuditFilter{
+			SessionID:    sessionID,
+			NodeID:       nodeID,
+			RiskLevel:    riskLevel,
+			TriggerType:  triggerType,
+			Status:       status,
+			CommandQuery: cmdQuery,
+			From:         fromTime,
+			To:           toTime,
+			Limit:        limit,
+			Offset:       offset,
+		})
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to query audit logs")
+			return
+		}
+		writeAPIJSON(w, http.StatusOK, AuditListResponse{
+			Items:      toExecutionResponsesAt(execs, now),
+			Limit:      limit,
+			Offset:     offset,
+			ServerTime: now,
+		})
 		return
 	}
 
-	now := s.now()
+	need := offset + limit
+	merged := make([]CommandExecutionResponse, 0, need)
+
+	if origin == auditOriginAll {
+		webExecs, err := s.store.CommandExecutions().ListAudit(r.Context(), store.AuditFilter{
+			SessionID:    sessionID,
+			NodeID:       nodeID,
+			RiskLevel:    riskLevel,
+			TriggerType:  triggerType,
+			Status:       status,
+			CommandQuery: cmdQuery,
+			From:         fromTime,
+			To:           toTime,
+			Limit:        need,
+			Offset:       0,
+		})
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to query web audit logs")
+			return
+		}
+		merged = append(merged, toExecutionResponsesAt(webExecs, now)...)
+	}
+
+	// External executions do not have a web session_id or trigger_type, and only
+	// hold valid ExternalExecutionStatus values.
+	shouldQueryExternal := sessionID == "" && triggerType == ""
+	var extStatus store.ExternalExecutionStatus
+	if status != "" {
+		candidate := store.ExternalExecutionStatus(status)
+		if !candidate.IsValid() {
+			shouldQueryExternal = false
+		} else {
+			extStatus = candidate
+		}
+	}
+	if shouldQueryExternal && s.store.ExternalExecutions() != nil {
+		extExecs, err := s.listExternalExecutionsForAudit(r.Context(), store.ExternalExecutionFilter{
+			NodeID:       nodeID,
+			RiskLevel:    riskLevel,
+			Status:       extStatus,
+			CommandQuery: cmdQuery,
+			From:         fromTime,
+			To:           toTime,
+		}, need)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to query external audit logs")
+			return
+		}
+		for _, ext := range extExecs {
+			if ext == nil {
+				continue
+			}
+			merged = append(merged, externalExecutionToCommandResponse(ext, now))
+		}
+	}
+
+	// Stable deterministic merge order: created_at DESC (Unix ms), tie-break id DESC.
+	sort.Slice(merged, func(i, j int) bool {
+		ti := merged[i].CreatedAt.UTC().UnixMilli()
+		tj := merged[j].CreatedAt.UTC().UnixMilli()
+		if ti != tj {
+			return ti > tj
+		}
+		return merged[i].ID > merged[j].ID
+	})
+
+	start := offset
+	if start > len(merged) {
+		start = len(merged)
+	}
+	end := start + limit
+	if end > len(merged) {
+		end = len(merged)
+	}
+	page := merged[start:end]
+	if page == nil {
+		page = []CommandExecutionResponse{}
+	}
+
 	writeAPIJSON(w, http.StatusOK, AuditListResponse{
-		Items:      toExecutionResponsesAt(execs, now),
+		Items:      page,
 		Limit:      limit,
 		Offset:     offset,
 		ServerTime: now,
 	})
+}
+
+func (s *Server) listExternalExecutionsForAudit(
+	ctx context.Context,
+	baseFilter store.ExternalExecutionFilter,
+	need int,
+) ([]*store.ExternalExecution, error) {
+	if need <= 0 {
+		return nil, nil
+	}
+
+	collected := make([]*store.ExternalExecution, 0, need)
+	fetchOffset := 0
+	var (
+		boundaryMS    int64
+		drainingTie   bool
+		tieDrained    int
+		totalExpected int
+	)
+
+	for {
+		batchLimit := auditExternalBatchSize
+		if !drainingTie {
+			remaining := need - len(collected)
+			if remaining > 0 && remaining < batchLimit {
+				// Fetch one full batch when near boundary or remaining rows; keep SQL calls minimal.
+				batchLimit = remaining
+			}
+		}
+
+		f := baseFilter
+		f.Limit = batchLimit
+		f.Offset = fetchOffset
+
+		batch, total, err := s.store.ExternalExecutions().List(ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		totalExpected = total
+		if len(batch) == 0 {
+			break
+		}
+
+		fetchOffset += len(batch)
+
+		if !drainingTie {
+			collected = append(collected, batch...)
+			if len(collected) < need {
+				if fetchOffset >= totalExpected {
+					break
+				}
+				continue
+			}
+			// We have at least `need` rows. Because SQLite ExternalExecutions().List
+			// orders by (created_at DESC, id ASC) while unified audit tie-breaks by
+			// (created_at DESC, id DESC), drain any remaining rows sharing the exact
+			// same created_at millisecond as collected[need-1] before stopping.
+			if fetchOffset >= totalExpected {
+				break
+			}
+			boundaryMS = collected[need-1].CreatedAt.UTC().UnixMilli()
+			if collected[len(collected)-1].CreatedAt.UTC().UnixMilli() < boundaryMS {
+				break
+			}
+			drainingTie = true
+			continue
+		}
+
+		reachedOlder := false
+		for _, rec := range batch {
+			if rec == nil {
+				continue
+			}
+			if rec.CreatedAt.UTC().UnixMilli() < boundaryMS {
+				reachedOlder = true
+				break
+			}
+			collected = append(collected, rec)
+			tieDrained++
+			if tieDrained >= maxAuditTieDrainRows {
+				reachedOlder = true
+				break
+			}
+		}
+		if reachedOlder || fetchOffset >= totalExpected {
+			break
+		}
+	}
+
+	return collected, nil
 }
 
 func (s *Server) handleGetAudit(w http.ResponseWriter, r *http.Request) {
@@ -102,17 +309,120 @@ func (s *Server) handleGetAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	execRec, err := s.store.CommandExecutions().GetByID(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeAPIError(w, http.StatusNotFound, "audit record not found")
+	now := s.now()
+	if strings.HasPrefix(id, store.ExternalExecutionIDPrefix) && s.store.ExternalExecutions() != nil {
+		extRec, err := s.store.ExternalExecutions().GetByID(r.Context(), id)
+		if err == nil {
+			writeAPIJSON(w, http.StatusOK, externalExecutionToCommandResponse(extRec, now))
 			return
 		}
+		if !errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load audit record")
+			return
+		}
+		// Fallback to web command_executions if a legacy record happened to start with ext_.
+		execRec, webErr := s.store.CommandExecutions().GetByID(r.Context(), id)
+		if webErr != nil {
+			if errors.Is(webErr, store.ErrNotFound) {
+				writeAPIError(w, http.StatusNotFound, "audit record not found")
+				return
+			}
+			writeAPIError(w, http.StatusInternalServerError, "failed to load audit record")
+			return
+		}
+		writeAPIJSON(w, http.StatusOK, toExecutionResponseAt(execRec, now))
+		return
+	}
+
+	execRec, err := s.store.CommandExecutions().GetByID(r.Context(), id)
+	if err == nil {
+		writeAPIJSON(w, http.StatusOK, toExecutionResponseAt(execRec, now))
+		return
+	}
+	if !errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusInternalServerError, "failed to load audit record")
 		return
 	}
 
-	writeAPIJSON(w, http.StatusOK, toExecutionResponseAt(execRec, s.now()))
+	if s.store.ExternalExecutions() != nil {
+		extRec, extErr := s.store.ExternalExecutions().GetByID(r.Context(), id)
+		if extErr == nil {
+			writeAPIJSON(w, http.StatusOK, externalExecutionToCommandResponse(extRec, now))
+			return
+		}
+		if !errors.Is(extErr, store.ErrNotFound) {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load audit record")
+			return
+		}
+	}
+
+	writeAPIError(w, http.StatusNotFound, "audit record not found")
+}
+
+func externalExecutionToCommandResponse(e *store.ExternalExecution, now time.Time) CommandExecutionResponse {
+	durationMS := e.DurationMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+
+	triggerType := mapExternalApprovalModeToTriggerType(e.ApprovalMode, e.Status)
+	rejectReason := e.RejectReason
+	if rejectReason == "" && e.Status == store.ExternalExecStatusBlocked {
+		rejectReason = e.GuardReason
+	}
+
+	resp := CommandExecutionResponse{
+		ID:              e.ID,
+		SessionID:       "",
+		NodeID:          e.NodeID,
+		OriginalCommand: e.Command,
+		FinalCommand:    e.Command,
+		RiskLevel:       e.RiskLevel,
+		TriggerType:     triggerType,
+		RejectReason:    rejectReason,
+		Status:          string(e.Status),
+		ExitCode:        e.ExitCode,
+		OutputText:      e.OutputText,
+		Truncated:       e.OutputTruncated,
+		DurationMS:      durationMS,
+		StartedAt:       e.StartedAt,
+		CreatedAt:       e.CreatedAt,
+		OriginKind:      string(e.OriginKind),
+		ActorLabel:      e.ActorLabel,
+		ToolName:        string(e.ToolName),
+		ApprovalMode:    string(e.ApprovalMode),
+	}
+
+	if e.Status == store.ExternalExecStatusRunning {
+		base := e.CreatedAt.UTC()
+		if e.StartedAt != nil && !e.StartedAt.IsZero() {
+			base = e.StartedAt.UTC()
+		}
+		elapsed := now.Sub(base).Milliseconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		resp.ElapsedMS = &elapsed
+	}
+	return resp
+}
+
+func mapExternalApprovalModeToTriggerType(mode store.ExternalApprovalMode, status store.ExternalExecutionStatus) store.TriggerType {
+	if status == store.ExternalExecStatusRejected || status == store.ExternalExecStatusBlocked {
+		return store.TriggerRejected
+	}
+	switch mode {
+	case store.ExternalApprovalModeNoneL1:
+		return store.TriggerL1Auto
+	case store.ExternalApprovalModeAPISOOB:
+		return store.TriggerApproved
+	case store.ExternalApprovalModeClientDelegated:
+		return store.TriggerAutoMode
+	case store.ExternalApprovalModeBlocked:
+		return store.TriggerRejected
+	default:
+		return store.TriggerApproved
+	}
 }
 
 func parseFlexibleTime(raw string) (time.Time, error) {
