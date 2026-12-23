@@ -71,7 +71,7 @@ type RollupResult struct {
 }
 
 // ComputeRollupWatermarks calculates adaptive dual-watermark thresholds aligned with
-// docs/design-session-cache-affinity.md Section 8.1 and enforces the hard invariant:
+// docs/designs/design-session-cache-affinity.md Section 8.1 and enforces the hard invariant:
 // for any contextWindow >= 8192, 0 < keepRecentTokens < highWatermark < contextWindow.
 func ComputeRollupWatermarks(contextWindow, maxTokens int) (eligible bool, reserveTokens, highWatermark, keepRecentTokens int) {
 	if contextWindow < MinRollupContextWindow {

@@ -226,7 +226,7 @@ export type TranscodePipelineResult<TPayload = Blob> =
 
 /**
  * Pure deterministic clarity-first downscaling and format fallback pipeline
- * (docs/design-multimodal-vision.md §7.3).
+ * (docs/designs/design-multimodal-vision.md §7.3).
  *
  * Triggered whenever `sizeBytes > 3.5 MiB || max(width, height) > 2048px`:
  * 1. If original is PNG, tries downscaled PNG at <= 2048px first when <= 3.5 MiB.

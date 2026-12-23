@@ -9,7 +9,7 @@
 
 ## 1. 背景与核心目标
 
-APIS 在多模型接入改造（`docs/design-llm-providers.md`）后，已支持 5 套纯 Go Wire 协议驱动与 7 种供应商模式，但单次排障会话通常包含 **5～30 轮 ReAct 工具调用**，并伴随**人工 L2/L3 命令审批停顿**与**中途动态增删排查节点**。经 Step 0 全链路代码审计，当前实现存在以下核心瓶颈：
+APIS 在多模型接入改造（`docs/designs/design-llm-providers.md`）后，已支持 5 套纯 Go Wire 协议驱动与 7 种供应商模式，但单次排障会话通常包含 **5～30 轮 ReAct 工具调用**，并伴随**人工 L2/L3 命令审批停顿**与**中途动态增删排查节点**。经 Step 0 全链路代码审计，当前实现存在以下核心瓶颈：
 
 1. **Prompt 前缀每步击穿**：`BuildSystemPrompt` 直接把每秒/每心跳抖动的节点实时监控指标（CPU/MEM/DISK/Load1m）与节点在线状态拼入顶层 `SystemPrompt`，且每步重建。只要任意绑定节点上报一次心跳，上游 Prompt Cache（Anthropic / OpenAI / DeepSeek / Gemini）就会在最头部发生字节偏移并 **100% 级联失效**。
 2. **渠道亲和键不可换路**：当前 `openai_responses`（含 Codex）与 `opencode_go` 直接使用裸 `session_id` 作为 `prompt_cache_key` / `session-id` / `x-opencode-session`，缺少代际版本号。一旦上游聚合网关或中转池将某 `session_id` 粘性路由到异常后端节点（持续 5xx / 529 / 超时），重试仍会被永久钉死在故障通道；同时 `openai_chat` 驱动尚未透传 `prompt_cache_key`。

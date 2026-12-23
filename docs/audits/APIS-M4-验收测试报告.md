@@ -127,11 +127,11 @@ flowchart LR
 
 **桌面端（`1440×900`）— T4.1 跨机排障工作台（含历史会话、节点胶囊、修复复测结果与右侧实时状态）：**
 
-![桌面端 1440x900 排障工作台](assets/m4/m4_desktop_workbench.png)
+![桌面端 1440x900 排障工作台](../assets/m4/m4_desktop_workbench.png)
 
 **移动端（`375×812`）— 节点资产与中继拓扑看板（卡片自适应、零横向溢出、44px 触控按钮）：**
 
-![移动端 375x812 节点资产看板](assets/m4/m4_mobile_nodes.png)
+![移动端 375x812 节点资产看板](../assets/m4/m4_mobile_nodes.png)
 
 ---
 

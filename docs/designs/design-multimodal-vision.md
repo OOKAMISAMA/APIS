@@ -3,11 +3,11 @@
 > **文档状态**：Approved（已评审定稿）  
 > **适用仓库**：`github.com/OOKAMISAMA/APIS`（Go 1.26 / React 18 + TypeScript + Vite + Tailwind CSS）  
 > **前置规范与关联设计**：  
-> - 全局硬约束：[AGENTS.md](../AGENTS.md)  
-> - 后端编码规范：[.agents/rules/go-backend.md](../.agents/rules/go-backend.md)  
-> - 前端编码规范：[.agents/rules/web-frontend.md](../.agents/rules/web-frontend.md)  
-> - 多协议 LLM 抽象：[docs/design-llm-providers.md](./design-llm-providers.md)  
-> - 前缀缓存亲和性与 Rollup 压缩：[docs/design-session-cache-affinity.md](./design-session-cache-affinity.md)
+> - 全局硬约束：[AGENTS.md](../../AGENTS.md)  
+> - 后端编码规范：[.agents/rules/go-backend.md](../../.agents/rules/go-backend.md)  
+> - 前端编码规范：[.agents/rules/web-frontend.md](../../.agents/rules/web-frontend.md)  
+> - 多协议 LLM 抽象：[docs/designs/design-llm-providers.md](./design-llm-providers.md)  
+> - 前缀缓存亲和性与 Rollup 压缩：[docs/designs/design-session-cache-affinity.md](./design-session-cache-affinity.md)
 
 ---
 
@@ -723,7 +723,7 @@ APIS 存在多个不走主推理链路的侧路 LLM 请求，必须明确其对�
 
 ### 6.1 前缀缓存稳定性证明
 
-参照 `docs/design-session-cache-affinity.md` 与 `internal/server/ai/prefix_stability_test.go` 的核心要求：**第 N 轮之前的所有历史消息字节序列化结果在第 N+1 轮必须 100% 逐字节相同**。
+参照 `docs/designs/design-session-cache-affinity.md` 与 `internal/server/ai/prefix_stability_test.go` 的核心要求：**第 N 轮之前的所有历史消息字节序列化结果在第 N+1 轮必须 100% 逐字节相同**。
 
 本设计从五个维度保证含图会话的 KV Prefix Cache 零抖动：
 

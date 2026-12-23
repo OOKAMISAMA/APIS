@@ -3,9 +3,9 @@
 > **文档状态**：Approved（已审阅通过并合入 4 项修订，按 Phase 1 → Phase 4 实施）  
 > **适用仓库**：`github.com/OOKAMISAMA/APIS`（Go 1.26 / `modernc.org/sqlite v1.50.1` (SQLite 3.53.1) / React 18 + TypeScript + Vite + Tailwind CSS + shadcn/ui）  
 > **前置规范与关联基线**：  
-> - 全局硬约束：[AGENTS.md](../AGENTS.md)  
-> - Go 服务端规范：[.agents/rules/go-backend.md](../.agents/rules/go-backend.md)  
-> - Web 前端规范：[.agents/rules/web-frontend.md](../.agents/rules/web-frontend.md)  
+> - 全局硬约束：[AGENTS.md](../../AGENTS.md)  
+> - Go 服务端规范：[.agents/rules/go-backend.md](../../.agents/rules/go-backend.md)  
+> - Web 前端规范：[.agents/rules/web-frontend.md](../../.agents/rules/web-frontend.md)  
 > - 关联设计参考：[design-session-cache-affinity.md](./design-session-cache-affinity.md)、[design-multimodal-vision.md](./design-multimodal-vision.md)、[design-version-and-agent-upgrade.md](./design-version-and-agent-upgrade.md)
 
 ---

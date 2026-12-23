@@ -34,7 +34,7 @@ type ExecuteCommandArgs struct {
 var executeCommandSchemaBytes = json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string","description":"目标节点的 ID，必须属于当前会话作用域"},"command":{"type":"string","description":"要执行的单行非交互式 Linux 命令"},"reason":{"type":"string","description":"向运维人员解释执行此命令的目的（简短中文）"},"timeout_sec":{"type":"integer","description":"可选超时秒数，默认 60，最大 300"}},"required":["node_id","command","reason"]}`)
 
 // ExecuteCommandTool returns the canonical OpenAI function tool schema defined in
-// docs/APIS-tech-spec-v1.0.md Section 6.1.
+// docs/specs/APIS-tech-spec-v1.0.md Section 6.1.
 func ExecuteCommandTool() ToolDefinition {
 	return ToolDefinition{
 		Type: "function",

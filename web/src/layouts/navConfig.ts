@@ -18,7 +18,7 @@ export interface NavModuleItem {
 }
 
 /**
- * Four primary modules strictly defined in docs/APIS-UI-UX-v1.0.md Section 2.
+ * Four primary modules strictly defined in docs/specs/APIS-UI-UX-v1.0.md Section 2.
  */
 export const NAV_MODULES: readonly NavModuleItem[] = [
   {

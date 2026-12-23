@@ -487,7 +487,7 @@ func (f *ClientFactory) httpClientFor(providerType store.ProviderType) (*http.Cl
 }
 
 // buildDriverConfig constructs a wire.DriverConfig with all 7 provider-specific
-// CompatFlags and default parameters per docs/design-llm-providers.md Section 3.3.
+// CompatFlags and default parameters per docs/designs/design-llm-providers.md Section 3.3.
 func buildDriverConfig(
 	providerType store.ProviderType,
 	wireAPI store.WireAPI,

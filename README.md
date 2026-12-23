@@ -122,9 +122,10 @@ docker compose up -d
 ## 文档与工程规范
 
 - 生产部署与 Caddy/Nginx 反代指南：[DEPLOY.md](DEPLOY.md)
-- 产品需求基线（PRD v1.1）：[docs/APIS-prd-v1.1.md](docs/APIS-prd-v1.1.md)
-- 技术架构与通信协议（Tech Spec v1.0）：[docs/APIS-tech-spec-v1.0.md](docs/APIS-tech-spec-v1.0.md)
-- M4 端到端与红队验收报告：[docs/APIS-M4-验收测试报告.md](docs/APIS-M4-验收测试报告.md)
+- 文档总索引：[docs/README.md](docs/README.md)
+- 产品需求基线（PRD v1.1）：[docs/specs/APIS-prd-v1.1.md](docs/specs/APIS-prd-v1.1.md)
+- 技术架构与通信协议（Tech Spec v1.0）：[docs/specs/APIS-tech-spec-v1.0.md](docs/specs/APIS-tech-spec-v1.0.md)
+- M4 端到端与红队验收报告：[docs/audits/APIS-M4-验收测试报告.md](docs/audits/APIS-M4-验收测试报告.md)
 - 全局工程硬约束：[AGENTS.md](AGENTS.md)
 
 ## License

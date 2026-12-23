@@ -20,7 +20,7 @@ var (
 
 // NormalizeEndpointURL resolves the canonical inference endpoint URL for a
 // given wire protocol, user-configured baseURL, modelID, and Codex mode flag,
-// strictly implementing docs/design-llm-providers.md Section 3.2(1).
+// strictly implementing docs/designs/design-llm-providers.md Section 3.2(1).
 func NormalizeEndpointURL(wireAPI store.WireAPI, baseURL, modelID string, codexMode bool) (string, error) {
 	trimmed := strings.TrimSpace(baseURL)
 	if trimmed == "" {

@@ -1,7 +1,7 @@
 /**
  * APIS Four-Color Security Semantic System & Multi-Node Color Capsules
  *
- * Strictly aligned with docs/APIS-UI-UX-v1.0.md & .agents/rules/web-frontend.md:
+ * Strictly aligned with docs/specs/APIS-UI-UX-v1.0.md & .agents/rules/web-frontend.md:
  * - emerald: node online, L1 read-only auto-allow, Exit 0 success
  * - blue:    AI reasoning, command running (breathing), general info
  * - amber:   L2 mutation pending approval, relay_lost warning, truncated output, auto-mode tag

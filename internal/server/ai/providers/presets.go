@@ -259,7 +259,7 @@ func OpenCodeGoRules() []OpenCodeGoPrefixRule {
 }
 
 // ResolveOpenCodeGoDefaults resolves the default (wire_api, base_url) pair for an OpenCode Go
-// model ID according to docs/design-llm-providers.md Section 3.3 (case-insensitive prefix match).
+// model ID according to docs/designs/design-llm-providers.md Section 3.3 (case-insensitive prefix match).
 func ResolveOpenCodeGoDefaults(modelID string) (store.WireAPI, string) {
 	lower := strings.ToLower(strings.TrimSpace(modelID))
 	for _, rule := range openCodeGoPrefixRules {

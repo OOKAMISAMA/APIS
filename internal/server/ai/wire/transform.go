@@ -64,7 +64,7 @@ func (t TransformTarget) requiresAlternatingRoles() bool {
 // TransformMessages deterministically sanitizes conversation history before a
 // wire driver serializes a request, without mutating the input slice.
 //
-// It enforces all 5 replay rules from docs/design-llm-providers.md Section 3.1(2):
+// It enforces all 5 replay rules from docs/designs/design-llm-providers.md Section 3.1(2):
 //  1. Same-origin signature preservation vs. cross-model/cross-protocol stripping
 //     and target-compliant ToolCallID normalization (with synchronized ToolResult
 //     ToolCallID rewriting).

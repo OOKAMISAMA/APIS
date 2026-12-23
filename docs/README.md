@@ -1,0 +1,60 @@
+# APIS 文档索引
+
+本目录按文档职责与生命周期分类组织，便于快速检索核心基线、专项设计、安全审计与版本发布记录。
+
+> 仓库级工程规范见根目录 [AGENTS.md](../AGENTS.md)，生产部署与反代指南见 [DEPLOY.md](../DEPLOY.md)。
+
+---
+
+## 目录结构
+
+| 目录 | 说明 |
+| :--- | :--- |
+| [`specs/`](./specs/) | 产品需求基线、交互规范、系统架构与通信协议、研发排期 |
+| [`designs/`](./designs/) | 各版本重大特性的专项技术设计方案（Design Docs / RFC） |
+| [`audits/`](./audits/) | 里程碑验收测试报告、零信任安全审计与红队复核归档 |
+| [`releases/`](./releases/) | 各版本 Release Notes（由 `.github/workflows/release.yml` 自动读取） |
+| [`assets/`](./assets/) | 文档引用的截图与静态图片资源 |
+
+---
+
+## 1. 产品基线与架构规范（`specs/`）
+
+| 文档 | 说明 |
+| :--- | :--- |
+| [APIS-立项评审与需求收敛纪要.md](./specs/APIS-立项评审与需求收敛纪要.md) | MVP 立项评审结论与核心架构决策 |
+| [APIS-prd-v1.1.md](./specs/APIS-prd-v1.1.md) | 产品需求规格说明（含内网代理与定向中继规范） |
+| [APIS-UI-UX-v1.0.md](./specs/APIS-UI-UX-v1.0.md) | 核心界面、四色安全语义色系与移动端交互规范 |
+| [APIS-tech-spec-v1.0.md](./specs/APIS-tech-spec-v1.0.md) | 系统架构、通信协议、风控引擎与输出截断设计基线 |
+| [APIS-roadmap-antigravity-v1.0.md](./specs/APIS-roadmap-antigravity-v1.0.md) | 研发里程碑排期与任务拆解 |
+
+---
+
+## 2. 专项技术设计方案（`designs/`）
+
+| 文档 | 说明 |
+| :--- | :--- |
+| [design-llm-providers.md](./designs/design-llm-providers.md) | 多模型与多协议 LLM Wire 驱动接入架构设计 |
+| [design-session-cache-affinity.md](./designs/design-session-cache-affinity.md) | 会话 Prompt 前缀缓存、渠道亲和与 Rollup 压缩设计 |
+| [design-multimodal-vision.md](./designs/design-multimodal-vision.md) | 会话多模态视觉排查（图片上传与 LLM Vision）设计 |
+| [design-version-and-agent-upgrade.md](./designs/design-version-and-agent-upgrade.md) | 中央端版本显示与远程控制 Agent 自更新工程设计 |
+| [design-session-history-search.md](./designs/design-session-history-search.md) | 历史会话全文查询与深度链接导航设计 |
+| [design-headless-kernel-mcp.md](./designs/design-headless-kernel-mcp.md) | Phase 1（v1.8.0）无头执行内核、Agent Service Token 与 MCP 网关设计 |
+
+---
+
+## 3. 安全审计与验收报告（`audits/`）
+
+| 文档 | 说明 |
+| :--- | :--- |
+| [APIS-M4-验收测试报告.md](./audits/APIS-M4-验收测试报告.md) | M4 多容器端到端联调与安全红队验收测试报告 |
+| [APIS-Agent客户端防非授权中心端控制安全审计报告.md](./audits/APIS-Agent客户端防非授权中心端控制安全审计报告.md) | 客户端防非授权中心端控制专项安全审计 |
+| [APIS-安全加固零信任红队复核报告.md](./audits/APIS-安全加固零信任红队复核报告.md) | 零信任加固红队初审与二轮闭环复核终版报告 |
+| [APIS-外部独立审计报告.md](./audits/APIS-外部独立审计报告.md) | `v1.6.0` → `v1.7.0` 六轮外部独立安全审计最终闭环归档版 |
+| [phase1-v1.8.0/security-audit-phase1-v1.8.0-r4.md](./audits/phase1-v1.8.0/security-audit-phase1-v1.8.0-r4.md) | Phase 1（`v1.8.0`）独立零信任安全终审签发报告（R4；过程稿 [R1](./audits/phase1-v1.8.0/security-audit-phase1-v1.8.0.md) / [R2](./audits/phase1-v1.8.0/security-audit-phase1-v1.8.0-r2.md) / [R3](./audits/phase1-v1.8.0/security-audit-phase1-v1.8.0-r3.md) 同目录归档） |
+
+---
+
+## 4. 版本发布记录（`releases/`）
+
+- [v1.8.0](./releases/v1.8.0.md) · [v1.7.0](./releases/v1.7.0.md) · [v1.6.0](./releases/v1.6.0.md) · [v1.5.0](./releases/v1.5.0.md) · [v1.4.0](./releases/v1.4.0.md) · [v1.3.4](./releases/v1.3.4.md) · [v1.3.3](./releases/v1.3.3.md) · [v1.3.2](./releases/v1.3.2.md) · [v1.3.1](./releases/v1.3.1.md) · [v1.3.0](./releases/v1.3.0.md) · [v1.2.1](./releases/v1.2.1.md) · [v1.2.0](./releases/v1.2.0.md)

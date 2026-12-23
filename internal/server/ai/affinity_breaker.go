@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	// Sticky Affinity Breaker parameters (docs/design-session-cache-affinity.md Section 6.3).
+	// Sticky Affinity Breaker parameters (docs/designs/design-session-cache-affinity.md Section 6.3).
 	AffinityRetryDelaySameEpoch = 500 * time.Millisecond
 	AffinityRetryDelayRotated   = 1000 * time.Millisecond
 	AffinityCooldownWindow      = 5 * time.Minute

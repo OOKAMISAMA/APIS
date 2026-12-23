@@ -3,7 +3,7 @@ package protocol
 import "errors"
 
 // Frame size, heartbeat, execution, and transport fallback limits defined in
-// docs/APIS-tech-spec-v1.0.md Section 3.
+// docs/specs/APIS-tech-spec-v1.0.md Section 3.
 const (
 	MaxFrameBytes               = 2 * 1024 * 1024 // 2 MiB hard limit per WSS text frame
 	DefaultAuthTimeoutSec       = 5

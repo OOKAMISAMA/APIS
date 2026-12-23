@@ -527,7 +527,7 @@ func ResolveSupportsVision(providerType, modelID string, extra *ProviderExtraCon
 }
 
 // DetectSupportsVision deterministically classifies whether a known provider+model
-// accepts image inputs based on built-in model family rules (docs/design-multimodal-vision.md §5.1).
+// accepts image inputs based on built-in model family rules (docs/designs/design-multimodal-vision.md §5.1).
 // Unrecognized models conservatively return false.
 func DetectSupportsVision(providerType, modelID string) bool {
 	pt := strings.ToLower(strings.TrimSpace(providerType))

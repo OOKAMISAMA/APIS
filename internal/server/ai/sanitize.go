@@ -10,7 +10,7 @@ import (
 )
 
 // TruncateConfig configures the dual-path output pipeline defined in
-// docs/APIS-tech-spec-v1.0.md Section 6.3.
+// docs/specs/APIS-tech-spec-v1.0.md Section 6.3.
 type TruncateConfig struct {
 	MaxAuditBytes int
 	MaxLLMBytes   int

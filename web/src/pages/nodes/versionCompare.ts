@@ -4,7 +4,7 @@
  * Strictly aligned with:
  * - `internal/buildinfo/semver.go`
  * - `internal/server/api/system.go` (`classifyNodeVersionStatus`)
- * - `docs/design-version-and-agent-upgrade.md` Section 3.3
+ * - `docs/designs/design-version-and-agent-upgrade.md` Section 3.3
  */
 
 import type { SemanticTone } from "../../lib/semantics.ts";

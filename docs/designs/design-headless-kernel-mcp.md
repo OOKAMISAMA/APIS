@@ -5,7 +5,7 @@
 | 项目代号 | APIS |
 | 目标版本 | v1.8.0（Phase 1：内核解耦 \+ DSH/MCP 接入基座） |
 | 前置基线 | APIS v1.7.0（Schema Migration 012\_api\_key\_bound\_origin） |
-| 建议仓库落盘路径 | docs/design-headless-kernel-mcp.md |
+| 建议仓库落盘路径 | docs/designs/design-headless-kernel-mcp.md |
 | 更新日期 | 2026-12-23 |
 | 适用范围 | internal/server/store/、internal/server/execbus/、internal/server/ai/、internal/server/mcp/、internal/server/api/、cmd/server/、web/src/ |
 

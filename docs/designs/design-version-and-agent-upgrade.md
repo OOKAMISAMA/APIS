@@ -3,12 +3,12 @@
 > **文档状态**：Approved（已定稿，待分阶段实施）  
 > **适用仓库**：`github.com/OOKAMISAMA/APIS`（Go 1.26 / React 18 + TypeScript + Vite + Tailwind CSS + shadcn/ui）  
 > **前置规范与关联基线**：  
-> - 全局硬约束：[AGENTS.md](../AGENTS.md)  
-> - 后端开发规范：[.agents/rules/go-backend.md](../.agents/rules/go-backend.md)  
-> - Agent 执行器与中继规范：[.agents/rules/agent-executor.md](../.agents/rules/agent-executor.md)  
-> - Web 前端开发规范：[.agents/rules/web-frontend.md](../.agents/rules/web-frontend.md)  
-> - 双架构构建 / Docker / 安全回归技能：[agent-cross-build](../.agents/skills/agent-cross-build/SKILL.md)、[docker-release-build](../.agents/skills/docker-release-build/SKILL.md)、[security-regression](../.agents/skills/security-regression/SKILL.md)  
-> - 零信任安全基线：[APIS-Agent客户端防非授权中心端控制安全审计报告.md](./APIS-Agent客户端防非授权中心端控制安全审计报告.md)、[APIS-安全加固零信任红队复核报告.md](./APIS-安全加固零信任红队复核报告.md)
+> - 全局硬约束：[AGENTS.md](../../AGENTS.md)  
+> - 后端开发规范：[.agents/rules/go-backend.md](../../.agents/rules/go-backend.md)  
+> - Agent 执行器与中继规范：[.agents/rules/agent-executor.md](../../.agents/rules/agent-executor.md)  
+> - Web 前端开发规范：[.agents/rules/web-frontend.md](../../.agents/rules/web-frontend.md)  
+> - 双架构构建 / Docker / 安全回归技能：[agent-cross-build](../../.agents/skills/agent-cross-build/SKILL.md)、[docker-release-build](../../.agents/skills/docker-release-build/SKILL.md)、[security-regression](../../.agents/skills/security-regression/SKILL.md)  
+> - 零信任安全基线：[APIS-Agent客户端防非授权中心端控制安全审计报告.md](../audits/APIS-Agent客户端防非授权中心端控制安全审计报告.md)、[APIS-安全加固零信任红队复核报告.md](../audits/APIS-安全加固零信任红队复核报告.md)
 
 ---
 
