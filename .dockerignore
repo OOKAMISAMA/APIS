@@ -3,6 +3,7 @@
 .env
 **/.env*
 private/
+docs/WAF/
 data/
 dist/*
 !dist/release

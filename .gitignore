@@ -38,5 +38,6 @@ downloads/
 pi/
 PromptReference/
 
-# Local private deployment configs
+# Local private deployment & WAF configs
 private/
+docs/WAF/
