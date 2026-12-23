@@ -14,9 +14,13 @@ import (
 )
 
 const (
-	// ExecuteCommandToolName is the sole converged tool registered to the LLM
+	// ExecuteCommandToolName is the built-in shell execution tool registered to the LLM
 	// (Tech Spec Section 6.1).
 	ExecuteCommandToolName = "execute_command"
+
+	// LoadSkillToolName is the built-in read-only Tier 1 Ops Skill hydration tool
+	// exposed to sessions with enabled Ops Skills (Phase 2A Section 5.2).
+	LoadSkillToolName = "load_skill"
 
 	// DefaultMaxToolSteps bounds consecutive automatic ReAct tool-calling turns
 	// before pausing for user confirmation (PRD Section 3.4 / Section 5).
@@ -304,6 +308,7 @@ const (
 	EventCommandStart     EventType = "command_start"
 	EventCommandStream    EventType = "command_stream"
 	EventCommandDone      EventType = "command_done"
+	EventToolResult       EventType = "tool_result"
 	EventAutoModeChanged  EventType = "auto_mode_changed"
 	EventAutoModeExpired  EventType = "auto_mode_expired"
 	EventStepLimitReached       EventType = "step_limit_reached"
@@ -354,18 +359,45 @@ type Event struct {
 	Title                   string                   `json:"title,omitempty"`
 	TitleSource             store.SessionTitleSource `json:"title_source,omitempty"`
 	UpdatedAt               *time.Time               `json:"updated_at,omitempty"`
+	ToolCallID              string                   `json:"tool_call_id,omitempty"`
+	ToolName                string                   `json:"tool_name,omitempty"`
+	Slug                    string                   `json:"slug,omitempty"`
+	Name                    string                   `json:"name,omitempty"`
+	AlreadyLoaded           bool                     `json:"already_loaded,omitempty"`
 	Error                   string                   `json:"error,omitempty"`
 }
 
 type toolMessageMeta struct {
-	ToolCallID string `json:"tool_call_id"`
-	Name       string `json:"name,omitempty"`
+	ToolCallID         string `json:"tool_call_id"`
+	Name               string `json:"name,omitempty"`
+	SkillSlug          string `json:"skill_slug,omitempty"`
+	SkillName          string `json:"skill_name,omitempty"`
+	SkillContentSHA256 string `json:"skill_content_sha256,omitempty"`
+	AlreadyLoaded      bool   `json:"already_loaded,omitempty"`
 }
 
 func marshalToolMessageMeta(toolCallID, name string) string {
 	raw, err := json.Marshal(toolMessageMeta{
 		ToolCallID: toolCallID,
 		Name:       name,
+	})
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func marshalSkillToolMessageMeta(toolCallID, name string, meta *skillToolMeta) string {
+	if meta == nil {
+		return marshalToolMessageMeta(toolCallID, name)
+	}
+	raw, err := json.Marshal(toolMessageMeta{
+		ToolCallID:         toolCallID,
+		Name:               name,
+		SkillSlug:          meta.Slug,
+		SkillName:          meta.Name,
+		SkillContentSHA256: meta.ContentSHA256,
+		AlreadyLoaded:      meta.AlreadyLoaded,
 	})
 	if err != nil {
 		return "{}"

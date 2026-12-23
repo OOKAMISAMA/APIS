@@ -70,13 +70,43 @@ type activeSessionRun struct {
 	sessionID string
 	cancel    context.CancelFunc
 
-	mu              sync.Mutex
-	tasks           map[string]string // taskID -> nodeID
-	warmingSnap     *warmingSnapshot
-	approvalWaiters int
-	warmer          *approvalWarmer
-	titleResolved   resolvedLLM
-	titleHint       string
+	mu                sync.Mutex
+	tasks             map[string]string // taskID -> nodeID
+	roundLoadedSkills map[string]struct{}
+	warmingSnap       *warmingSnapshot
+	approvalWaiters   int
+	warmer            *approvalWarmer
+	titleResolved     resolvedLLM
+	titleHint         string
+}
+
+func (r *activeSessionRun) resetRoundLoadedSkills() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.roundLoadedSkills = nil
+	r.mu.Unlock()
+}
+
+// claimRoundSkill atomically marks (slug, contentSHA256) as loaded in the
+// current tool round. It returns true if already claimed by a concurrent call
+// in the same round, or false if this caller claimed it first.
+func (r *activeSessionRun) claimRoundSkill(slug, contentSHA256 string) bool {
+	if r == nil || slug == "" || contentSHA256 == "" {
+		return false
+	}
+	key := slug + "\x00" + contentSHA256
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.roundLoadedSkills == nil {
+		r.roundLoadedSkills = make(map[string]struct{})
+	}
+	if _, exists := r.roundLoadedSkills[key]; exists {
+		return true
+	}
+	r.roundLoadedSkills[key] = struct{}{}
+	return false
 }
 
 func (r *activeSessionRun) setAutoTitleHint(resolved resolvedLLM, hint string) {
@@ -386,7 +416,10 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 	if cfg.Tools != nil {
 		orch.tools = cfg.Tools
 	} else {
-		reg, regErr := NewToolRegistry(newExecuteCommandTool(orch))
+		reg, regErr := NewToolRegistry(
+			newExecuteCommandTool(orch),
+			newLoadSkillTool(orch),
+		)
 		if regErr != nil {
 			baseCancel()
 			return nil, fmt.Errorf("new orchestrator: init default tool registry: %w", regErr)
@@ -1610,8 +1643,18 @@ func (o *Orchestrator) SubmitBatchApproval(
 }
 
 type toolExecOutcome struct {
-	text    string
-	isError bool
+	text      string
+	isError   bool
+	skillMeta *skillToolMeta
+}
+
+func sessionToolFilter(skillsToolEnabled bool) func(string) bool {
+	return func(name string) bool {
+		if name == LoadSkillToolName && !skillsToolEnabled {
+			return false
+		}
+		return true
+	}
 }
 
 func (o *Orchestrator) runLoop(
@@ -1720,13 +1763,16 @@ func (o *Orchestrator) runLoop(
 		}
 		msgs = o.transformMessagesForResolvedWithVision(msgs, resolved, supportsVision)
 
+		sessMeta := ParsePromptSnapshotMeta(sessNow.PromptSnapshotMetaJSON)
+		toolFilter := sessionToolFilter(sessMeta.SkillsToolEnabled)
+
 		baseReq := wire.ChatRequest{
 			SessionID:      sessionID,
 			Model:          resolved.modelID,
 			SystemPrompt:   sysPrompt,
 			EphemeralTail:  ephemeralTail,
 			Messages:       msgs,
-			Tools:          o.tools.Definitions(),
+			Tools:          o.tools.DefinitionsFiltered(toolFilter),
 			ToolChoice:     "auto",
 			Temperature:    resolved.temperature,
 			MaxTokens:      resolved.maxTokens,
@@ -1941,6 +1987,7 @@ func (o *Orchestrator) runLoop(
 
 		// Execute all tool calls in this round with bounded concurrency and collect
 		// results in their original order (BUG-05).
+		run.resetRoundLoadedSkills()
 		results := make([]toolExecOutcome, len(toolCalls))
 		sem := make(chan struct{}, o.maxConcurrentToolCalls)
 		var wg sync.WaitGroup
@@ -1955,11 +2002,11 @@ func (o *Orchestrator) runLoop(
 					return
 				}
 				defer func() { <-sem }()
-				text, isErr := o.executeSingleToolCall(runCtx, run, sessionID, assistantMsg.ID, call, scopedNodes, sink)
-				results[idx] = toolExecOutcome{text: text, isError: isErr}
+				results[idx] = o.executeSingleToolCall(runCtx, run, sessionID, assistantMsg.ID, call, scopedNodes, toolFilter, sink)
 			}(i, tc)
 		}
 		wg.Wait()
+		run.resetRoundLoadedSkills()
 		run.stopAllWarmers()
 
 		if runCtx.Err() != nil {
@@ -1995,12 +2042,16 @@ func (o *Orchestrator) runLoop(
 			if toolCreatedAt.Before(assistantMsg.CreatedAt) {
 				toolCreatedAt = assistantMsg.CreatedAt
 			}
+			toolCallsMeta := marshalToolMessageMeta(tc.ID, tc.Function.Name)
+			if results[i].skillMeta != nil {
+				toolCallsMeta = marshalSkillToolMessageMeta(tc.ID, tc.Function.Name, results[i].skillMeta)
+			}
 			toolMsg := &store.Message{
 				ID:            newID("msg"),
 				SessionID:     sessionID,
 				Role:          store.RoleTool,
 				Content:       results[i].text,
-				ToolCallsJSON: marshalToolMessageMeta(tc.ID, tc.Function.Name),
+				ToolCallsJSON: toolCallsMeta,
 				BlocksJSON:    toolBlocksJSON,
 				CreatedAt:     toolCreatedAt,
 			}
@@ -2035,15 +2086,22 @@ func (o *Orchestrator) executeSingleToolCall(
 	assistantMsgID string,
 	tc ToolCall,
 	scopedNodes map[string]*store.Node,
+	toolFilter func(string) bool,
 	sink func(Event),
-) (string, bool) {
-	tool, ok := o.tools.Lookup(tc.Function.Name)
+) toolExecOutcome {
+	tool, ok := o.tools.LookupFiltered(tc.Function.Name, toolFilter)
 	if !ok {
-		names := o.tools.Names()
+		names := o.tools.NamesFiltered(toolFilter)
 		if len(names) == 0 {
-			return fmt.Sprintf("错误: 不支持的工具 %q，当前未注册任何可用工具。", tc.Function.Name), true
+			return toolExecOutcome{
+				text:    fmt.Sprintf("错误: 不支持的工具 %q，当前未注册任何可用工具。", tc.Function.Name),
+				isError: true,
+			}
 		}
-		return fmt.Sprintf("错误: 不支持的工具 %q，仅允许调用 %s。", tc.Function.Name, strings.Join(names, ", ")), true
+		return toolExecOutcome{
+			text:    fmt.Sprintf("错误: 不支持的工具 %q，仅允许调用 %s。", tc.Function.Name, strings.Join(names, ", ")),
+			isError: true,
+		}
 	}
 
 	outcome, err := tool.Execute(runCtx, ToolCallContext{
@@ -2058,11 +2116,18 @@ func (o *Orchestrator) executeSingleToolCall(
 	})
 	if err != nil {
 		if outcome.Text != "" {
-			return outcome.Text, true
+			return toolExecOutcome{text: outcome.Text, isError: true}
 		}
-		return fmt.Sprintf("错误: 工具 %q 执行失败: %v", tc.Function.Name, err), true
+		return toolExecOutcome{
+			text:    fmt.Sprintf("错误: 工具 %q 执行失败: %v", tc.Function.Name, err),
+			isError: true,
+		}
 	}
-	return outcome.Text, outcome.IsError
+	return toolExecOutcome{
+		text:      outcome.Text,
+		isError:   outcome.IsError,
+		skillMeta: outcome.skillMeta,
+	}
 }
 
 func (o *Orchestrator) executeCommandToolCall(
@@ -2944,13 +3009,17 @@ func (o *Orchestrator) preparePromptState(ctx context.Context, sessionID string)
 	if err != nil {
 		return err
 	}
+	skillsIdx, skillsHash, err := LoadEnabledSkillsIndex(ctx, o.store)
+	if err != nil {
+		return err
+	}
 
 	now := o.now()
 
 	// Lazy freeze on first inference (also handles legacy pre-003 sessions seamlessly).
 	if strings.TrimSpace(sess.SystemPromptSnapshot) == "" {
-		staticPrompt := BuildStaticSystemPrompt(globalCtx, nodeCtxs)
-		meta := BuildPromptSnapshotMeta(globalCtx, nodeCtxs)
+		staticPrompt := BuildStaticSystemPromptWithSkills(globalCtx, nodeCtxs, skillsIdx)
+		meta := BuildPromptSnapshotMetaWithSkills(globalCtx, nodeCtxs, skillsIdx)
 		if err := o.store.Sessions().FreezePromptSnapshot(ctx, sessionID, staticPrompt, MarshalPromptSnapshotMeta(meta), now); err != nil {
 			return fmt.Errorf("freeze prompt snapshot %q: %w", sessionID, err)
 		}
@@ -2973,6 +3042,13 @@ func (o *Orchestrator) preparePromptState(ctx context.Context, sessionID string)
 		}
 		uiLabels = append(uiLabels, "全局运维偏好已更新")
 		meta.GlobalContextHash = globalHash
+		metaChanged = true
+	}
+
+	if meta.SkillsToolEnabled && skillsHash != meta.SkillsIndexHash {
+		deltaParts = append(deltaParts, formatSkillsIndexDeltaText(skillsIdx))
+		uiLabels = append(uiLabels, "运维技能索引已更新")
+		meta.SkillsIndexHash = skillsHash
 		metaChanged = true
 	}
 
@@ -3064,7 +3140,11 @@ func (o *Orchestrator) buildPromptMessages(
 		if err != nil {
 			return "", nil, "", nil, nil, err
 		}
-		sysPrompt = BuildStaticSystemPrompt(globalCtx, nodeCtxs)
+		skillsIdx, _, err := LoadEnabledSkillsIndex(ctx, o.store)
+		if err != nil {
+			return "", nil, "", nil, nil, err
+		}
+		sysPrompt = BuildStaticSystemPromptWithSkills(globalCtx, nodeCtxs, skillsIdx)
 	}
 
 	history, err := o.store.Messages().ListBySession(ctx, sessionID)

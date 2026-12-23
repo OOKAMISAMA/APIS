@@ -27,11 +27,20 @@ type ToolCallContext struct {
 	run *activeSessionRun
 }
 
+type skillToolMeta struct {
+	Slug          string
+	Name          string
+	ContentSHA256 string
+	AlreadyLoaded bool
+}
+
 // ToolExecutionOutcome holds the textual tool result returned to the LLM and
 // whether the tool call ended in an error state.
 type ToolExecutionOutcome struct {
 	Text    string
 	IsError bool
+
+	skillMeta *skillToolMeta
 }
 
 // Tool defines a pluggable LLM tool registered with ToolRegistry.
@@ -98,14 +107,32 @@ func (r *ToolRegistry) Lookup(name string) (Tool, bool) {
 	return t, ok
 }
 
+// LookupFiltered retrieves a registered tool by exact name only when allow is
+// nil or allow(name) returns true.
+func (r *ToolRegistry) LookupFiltered(name string, allow func(name string) bool) (Tool, bool) {
+	if allow != nil && !allow(name) {
+		return nil, false
+	}
+	return r.Lookup(name)
+}
+
 // Names returns all registered tool names sorted in strict ASCII lexicographical order.
 func (r *ToolRegistry) Names() []string {
+	return r.NamesFiltered(nil)
+}
+
+// NamesFiltered returns registered tool names matching allow (or all names if
+// allow is nil), sorted in strict ASCII lexicographical order.
+func (r *ToolRegistry) NamesFiltered(allow func(name string) bool) []string {
 	if r == nil {
 		return nil
 	}
 	r.mu.RLock()
 	names := make([]string, 0, len(r.tools))
 	for name := range r.tools {
+		if allow != nil && !allow(name) {
+			continue
+		}
 		names = append(names, name)
 	}
 	r.mu.RUnlock()
@@ -118,6 +145,13 @@ func (r *ToolRegistry) Names() []string {
 // by Name() in ASCII lexicographical order to guarantee byte-identical prompt
 // prefixes across turns and server restarts.
 func (r *ToolRegistry) Definitions() []wire.ToolDefinition {
+	return r.DefinitionsFiltered(nil)
+}
+
+// DefinitionsFiltered returns registered wire.ToolDefinition schemas matching
+// allow (or all definitions if allow is nil), strictly sorted by Name() in
+// ASCII lexicographical order.
+func (r *ToolRegistry) DefinitionsFiltered(allow func(name string) bool) []wire.ToolDefinition {
 	if r == nil {
 		return nil
 	}
@@ -128,6 +162,9 @@ func (r *ToolRegistry) Definitions() []wire.ToolDefinition {
 	}
 	names := make([]string, 0, len(r.tools))
 	for name := range r.tools {
+		if allow != nil && !allow(name) {
+			continue
+		}
 		names = append(names, name)
 	}
 	slices.Sort(names)

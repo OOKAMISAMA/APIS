@@ -944,7 +944,7 @@ func (o *Orchestrator) executeRollupWithCutSelector(
 		return nil, fmt.Errorf("rollup summarization returned empty summary")
 	}
 
-	// Rebuild fresh static system_prompt_snapshot and meta from current GlobalContext + bound nodes.
+	// Rebuild fresh static system_prompt_snapshot and meta from current GlobalContext + bound nodes + enabled Ops Skills.
 	globalCtx, err := LoadGlobalContext(ctx, o.store)
 	if err != nil {
 		return nil, fmt.Errorf("rollup load global context: %w", err)
@@ -953,8 +953,12 @@ func (o *Orchestrator) executeRollupWithCutSelector(
 	if err != nil {
 		return nil, fmt.Errorf("rollup load session nodes: %w", err)
 	}
-	newSnapshot := BuildStaticSystemPrompt(globalCtx, nodeCtxs)
-	newMeta := BuildPromptSnapshotMeta(globalCtx, nodeCtxs)
+	skillsIdx, _, err := LoadEnabledSkillsIndex(ctx, o.store)
+	if err != nil {
+		return nil, fmt.Errorf("rollup load enabled skills: %w", err)
+	}
+	newSnapshot := BuildStaticSystemPromptWithSkills(globalCtx, nodeCtxs, skillsIdx)
+	newMeta := BuildPromptSnapshotMetaWithSkills(globalCtx, nodeCtxs, skillsIdx)
 
 	afterTokens := EstimateTextTokens(newSnapshot) + EstimateTextTokens(FormatRollupCheckpointMessage(summaryText))
 	for _, m := range kept {

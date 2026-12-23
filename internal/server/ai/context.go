@@ -14,6 +14,7 @@ import (
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
+	"github.com/OOKAMISAMA/APIS/internal/server/skills"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
@@ -36,12 +37,15 @@ type NodeContextInfo struct {
 	Metrics        *protocol.HeartbeatPayload
 }
 
-// PromptSnapshotMeta tracks the hashes of GlobalContext and bound nodes already
-// synchronized into a session's frozen system_prompt_snapshot or appended Delta messages.
+// PromptSnapshotMeta tracks the hashes of GlobalContext, bound nodes, and Tier 0
+// Ops Skills index already synchronized into a session's frozen system_prompt_snapshot
+// or appended Delta messages.
 type PromptSnapshotMeta struct {
 	Version           int               `json:"v"`
 	GlobalContextHash string            `json:"global_context_hash"`
 	KnownNodes        map[string]string `json:"known_nodes"` // node_id -> sha256(static node card)
+	SkillsIndexHash   string            `json:"skills_index_hash,omitempty"`
+	SkillsToolEnabled bool              `json:"skills_tool_enabled,omitempty"`
 }
 
 // NormalizePromptText normalizes CRLF/CR line endings to LF and trims outer whitespace
@@ -108,6 +112,48 @@ func BuildPromptSnapshotMeta(globalContext string, nodes []NodeContextInfo) Prom
 		meta.KnownNodes[n.ID] = sha256Hex(FormatNodeStaticCard(n))
 	}
 	return meta
+}
+
+// BuildPromptSnapshotMetaWithSkills computes the baseline snapshot metadata for
+// (globalContext, nodes, skillsIndex). When skillsIndex is empty, both
+// SkillsIndexHash and SkillsToolEnabled remain zero-valued so marshaled JSON is
+// 100% byte-identical to v1.8.0.
+func BuildPromptSnapshotMetaWithSkills(globalContext string, nodes []NodeContextInfo, skillsIndex string) PromptSnapshotMeta {
+	meta := BuildPromptSnapshotMeta(globalContext, nodes)
+	if skillsIndex != "" {
+		meta.SkillsIndexHash = skills.IndexHash(skillsIndex)
+		meta.SkillsToolEnabled = true
+	}
+	return meta
+}
+
+// LoadEnabledSkillsIndex fetches all currently enabled Ops Skills from st,
+// converts them via (*store.Skill).ToDomain(), and renders the deterministic
+// Tier 0 catalog and its SHA-256 fingerprint via package skills.
+func LoadEnabledSkillsIndex(ctx context.Context, st store.Store) (string, string, error) {
+	if st == nil {
+		return "", "", fmt.Errorf("load enabled skills index: nil store: %w", ErrInvalidConfig)
+	}
+	skillRepo := st.Skills()
+	if skillRepo == nil {
+		return "", "", nil
+	}
+	recs, err := skillRepo.List(ctx, store.SkillFilter{EnabledOnly: true})
+	if err != nil {
+		return "", "", fmt.Errorf("load enabled skills: %w", err)
+	}
+	if len(recs) == 0 {
+		return "", "", nil
+	}
+	domain := make([]skills.Skill, 0, len(recs))
+	for _, rec := range recs {
+		if rec == nil {
+			continue
+		}
+		domain = append(domain, rec.ToDomain())
+	}
+	idx := skills.BuildTier0Index(domain)
+	return idx, skills.IndexHash(idx), nil
 }
 
 // LoadGlobalContext reads and decodes store.SettingKeyGlobalContext.
@@ -284,6 +330,14 @@ func FormatNodeStaticCard(n NodeContextInfo) string {
 // baselines. It strictly forbids Status, heartbeat Metrics, and timestamps so upstream
 // Prompt Cache remains 100% intact across heartbeats and multi-step ReAct turns.
 func BuildStaticSystemPrompt(globalContext string, nodes []NodeContextInfo) string {
+	return BuildStaticSystemPromptWithSkills(globalContext, nodes, "")
+}
+
+// BuildStaticSystemPromptWithSkills constructs the byte-stable L0 frozen System Prompt
+// with an optional Tier 0 Ops Skills catalog injected after Global Context and before
+// Session Nodes. When skillsIndex is empty, the output is 100% byte-identical to
+// BuildStaticSystemPrompt.
+func BuildStaticSystemPromptWithSkills(globalContext string, nodes []NodeContextInfo, skillsIndex string) string {
 	var b strings.Builder
 
 	b.WriteString(`你是 APIS（轻量化 AI 交互式运维排障平台）的中心端运维排障专家。
@@ -298,6 +352,11 @@ func BuildStaticSystemPrompt(globalContext string, nodes []NodeContextInfo) stri
 	if gc := NormalizePromptText(globalContext); gc != "" {
 		b.WriteString("\n\n## 全局运维偏好 (Global Context)\n")
 		b.WriteString(gc)
+	}
+
+	if idx := NormalizePromptText(skillsIndex); idx != "" {
+		b.WriteString("\n\n")
+		b.WriteString(idx)
 	}
 
 	b.WriteString("\n\n## 初始会话作用域节点基线 (Session Nodes)\n")
@@ -432,6 +491,27 @@ func BuildScopeChangeDeltaBlocksJSON(added []NodeContextInfo, removed [][2]strin
 	}
 	raw, err := marshalMessageBlocks([]wire.ContentBlock{
 		{Type: wire.BlockTypeText, Text: strings.Join(parts, "\n\n")},
+	}, nil)
+	if err != nil {
+		return ""
+	}
+	return raw
+}
+
+func formatSkillsIndexDeltaText(skillsIndex string) string {
+	norm := NormalizePromptText(skillsIndex)
+	if norm == "" {
+		return "[运维技能索引更新]\n管理员已禁用或清空所有运维技能，当前暂无可用的 Ops Skills，后续请勿再调用 load_skill 工具。"
+	}
+	return "[运维技能索引更新]\n以下为当前最新的已启用运维技能目录（请以本目录为准按需调用 load_skill，忽略此前旧目录中已移除或已禁用的技能）：\n" + norm
+}
+
+// BuildSkillsIndexDeltaBlocksJSON creates the structured blocks_json payload for a
+// mid-session Ops Skills index change L1 system Delta message.
+func BuildSkillsIndexDeltaBlocksJSON(skillsIndex string) string {
+	text := formatSkillsIndexDeltaText(skillsIndex)
+	raw, err := marshalMessageBlocks([]wire.ContentBlock{
+		{Type: wire.BlockTypeText, Text: text},
 	}, nil)
 	if err != nil {
 		return ""
