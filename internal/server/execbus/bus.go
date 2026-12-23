@@ -171,6 +171,12 @@ func (b *Bus) ProposeExternal(ctx context.Context, req ProposeExternalRequest) (
 	if strings.TrimSpace(req.Command) == "" {
 		return nil, fmt.Errorf("propose external: missing command: %w", ErrInvalidRequest)
 	}
+	if len(req.Command) > MaxCommandBytes {
+		return nil, fmt.Errorf("propose external: command exceeds %d bytes: %w", MaxCommandBytes, ErrInvalidRequest)
+	}
+	if len(req.Reason) > MaxReasonBytes {
+		return nil, fmt.Errorf("propose external: reason exceeds %d bytes: %w", MaxReasonBytes, ErrInvalidRequest)
+	}
 	if req.IdempotencyKey != "" {
 		if err := validateIdempotencyKey(req.IdempotencyKey); err != nil {
 			return nil, fmt.Errorf("propose external: %w", err)
@@ -194,10 +200,7 @@ func (b *Bus) ProposeExternal(ctx context.Context, req ProposeExternalRequest) (
 	if req.IdempotencyKey != "" {
 		existing, err := b.store.ExternalExecutions().GetByIdempotencyKey(ctx, req.Token.ID, req.IdempotencyKey)
 		if err == nil {
-			if err := verifyIdempotencyMatch(existing, req.Tool, nodeID, cmdSHA256); err != nil {
-				return nil, err
-			}
-			return b.enrichRunningSnapshot(existing), nil
+			return b.replayIdempotentRecord(existing, req.Tool, nodeID, cmdSHA256)
 		}
 		if !errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("propose external idempotency lookup: %w", err)
@@ -253,6 +256,14 @@ func (b *Bus) ProposeExternal(ctx context.Context, req ProposeExternalRequest) (
 		execRec.FinishedAt = &finishedAt
 		blockedErr = ErrRedlineBlocked
 
+	case guardRes.IsUndecidable():
+		// Fail-closed on undecidable AST / NUL / comment-only input across all tools and policies.
+		execRec.ApprovalMode = store.ExternalApprovalModeBlocked
+		execRec.Status = store.ExternalExecStatusBlocked
+		finishedAt := now
+		execRec.FinishedAt = &finishedAt
+		blockedErr = ErrMalformedCommand
+
 	case req.Tool == store.ExternalToolExecReadonly && guardRes.Level != guard.RiskLevelL1:
 		// Hard-lock apis_exec_readonly to L1 regardless of token policy or risk ceiling.
 		execRec.ApprovalMode = store.ExternalApprovalModeBlocked
@@ -300,11 +311,6 @@ func (b *Bus) ProposeExternal(ctx context.Context, req ProposeExternalRequest) (
 		blockedErr = ErrRiskCeilingExceeded
 	}
 
-	// Blocked records must never squat on the unique idempotency index.
-	if execRec.Status == store.ExternalExecStatusBlocked {
-		execRec.IdempotencyKey = ""
-	}
-
 	if err := b.store.ExternalExecutions().Create(ctx, execRec); err != nil {
 		// Concurrent idempotency race: re-query winner on unique index collision.
 		if req.IdempotencyKey != "" && errors.Is(err, store.ErrAlreadyExists) {
@@ -312,10 +318,7 @@ func (b *Bus) ProposeExternal(ctx context.Context, req ProposeExternalRequest) (
 			if getErr != nil {
 				return nil, fmt.Errorf("propose external idempotency conflict re-query: %w", getErr)
 			}
-			if matchErr := verifyIdempotencyMatch(existing, req.Tool, nodeID, cmdSHA256); matchErr != nil {
-				return nil, matchErr
-			}
-			return b.enrichRunningSnapshot(existing), nil
+			return b.replayIdempotentRecord(existing, req.Tool, nodeID, cmdSHA256)
 		}
 		return nil, fmt.Errorf("propose external persist record: %w", err)
 	}
@@ -415,6 +418,9 @@ func (b *Bus) ApproveExternal(ctx context.Context, execID, approverUserID, comme
 		guardRes := b.guard.Evaluate(exec.Command)
 		if guardRes.Level == guard.RiskLevelL3 || (guardRes.Level != guard.RiskLevelL1 && guardRes.Level != guard.RiskLevelL2) {
 			return fmt.Errorf("approve external %q blocked by L3 AST re-evaluation: %w", exec.ID, ErrRedlineBlocked)
+		}
+		if guardRes.IsUndecidable() {
+			return fmt.Errorf("approve external %q blocked by undecidable AST re-evaluation: %w", exec.ID, ErrMalformedCommand)
 		}
 		if exec.ToolName == store.ExternalToolExecReadonly && guardRes.Level != guard.RiskLevelL1 {
 			return fmt.Errorf("approve external %q readonly tool mutation denied: %w", exec.ID, ErrReadonlyMutationDenied)
@@ -996,6 +1002,34 @@ func validateIdempotencyKey(key string) error {
 		}
 	}
 	return nil
+}
+
+func (b *Bus) replayIdempotentRecord(
+	existing *store.ExternalExecution,
+	tool store.ExternalToolName,
+	nodeID, cmdSHA256 string,
+) (*store.ExternalExecution, error) {
+	if err := verifyIdempotencyMatch(existing, tool, nodeID, cmdSHA256); err != nil {
+		return nil, err
+	}
+	if existing.Status == store.ExternalExecStatusBlocked {
+		return existing, fmt.Errorf("propose external %q blocked: %w", existing.ID, replayBlockedError(existing))
+	}
+	return b.enrichRunningSnapshot(existing), nil
+}
+
+func replayBlockedError(rec *store.ExternalExecution) error {
+	if rec == nil || rec.RiskLevel == store.RiskLevelL3 ||
+		(rec.RiskLevel != store.RiskLevelL1 && rec.RiskLevel != store.RiskLevelL2) {
+		return ErrRedlineBlocked
+	}
+	if (guard.Result{RuleID: guard.RuleID(rec.GuardRule)}).IsUndecidable() {
+		return ErrMalformedCommand
+	}
+	if rec.ToolName == store.ExternalToolExecReadonly {
+		return ErrReadonlyMutationDenied
+	}
+	return ErrRiskCeilingExceeded
 }
 
 func verifyIdempotencyMatch(existing *store.ExternalExecution, tool store.ExternalToolName, nodeID, cmdSHA256 string) error {

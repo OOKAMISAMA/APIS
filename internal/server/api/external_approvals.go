@@ -293,6 +293,8 @@ func (s *Server) writeExternalApprovalMutationError(w http.ResponseWriter, r *ht
 		writeAPIErrorCode(w, http.StatusConflict, errCodeCommandTampered, "command payload integrity verification failed")
 	case errors.Is(err, execbus.ErrRedlineBlocked):
 		writeAPIErrorCode(w, http.StatusForbidden, mcp.CodeRedlineBlocked, "command is blocked by L3 red-line security policy")
+	case errors.Is(err, execbus.ErrMalformedCommand):
+		writeAPIErrorCode(w, http.StatusForbidden, mcp.CodeMalformedCommandBlocked, "command could not be parsed into a valid Shell AST or contains illegal/empty input")
 	case errors.Is(err, execbus.ErrReadonlyMutationDenied):
 		writeAPIErrorCode(w, http.StatusForbidden, mcp.CodeReadonlyToolMutationDenied, "readonly tool cannot execute non-L1 commands")
 	case errors.Is(err, execbus.ErrRiskCeilingExceeded):

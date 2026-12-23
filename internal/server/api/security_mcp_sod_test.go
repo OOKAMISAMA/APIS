@@ -4,11 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -113,11 +117,15 @@ type mcpRedTeamHarness struct {
 
 func newMCPRedTeamHarness(t *testing.T, opts ...func(*ServerConfig)) *mcpRedTeamHarness {
 	t.Helper()
-	ctx := context.Background()
-	st, err := store.OpenSQLite(ctx, ":memory:")
+	st, err := store.OpenSQLite(context.Background(), ":memory:")
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
+	return newMCPRedTeamHarnessWithStore(t, st, opts...)
+}
+
+func newMCPRedTeamHarnessWithStore(t *testing.T, st *store.SQLiteStore, opts ...func(*ServerConfig)) *mcpRedTeamHarness {
+	t.Helper()
 
 	h := &mcpRedTeamHarness{
 		store:      st,
@@ -1638,4 +1646,797 @@ func TestSSEExternalApprovalChangedGlobalBroadcast(t *testing.T) {
 
 	// Ensure unused import safety & clean exit.
 	_, _ = io.Copy(io.Discard, strings.NewReader(""))
+}
+
+// H-01 regression (API/MCP/REST): undecidable AST / NUL / comment-only inputs MUST be blocked
+// across L2+client_delegated & L2+apis_oob tokens, MCP (apis_exec_mutate & apis_exec_readonly)
+// and REST endpoints, AND rejected inside POST /api/v1/external-approvals/{id}/approve with 0 dispatches.
+func TestSecurityH01_MCPAndRESTUndecidableASTAndApproveVerifyFailClosed(t *testing.T) {
+	h := newMCPRedTeamHarness(t)
+	h.seedNode(t, "node_1", "Node 1", store.NodeStatusOnline)
+
+	tokDel := h.createServiceToken(t, map[string]any{
+		"name":               "H01 Delegated",
+		"actor_label":        "dsh:h01del",
+		"node_scope_ids":     []string{"node_1"},
+		"max_risk_level":     "L2",
+		"l2_approval_policy": "client_delegated",
+		"capabilities":       []string{"nodes:read", "exec:propose"},
+	})
+	tokOOB := h.createServiceToken(t, map[string]any{
+		"name":               "H01 OOB",
+		"actor_label":        "dsh:h01oob",
+		"node_scope_ids":     []string{"node_1"},
+		"max_risk_level":     "L2",
+		"l2_approval_policy": "apis_oob",
+		"capabilities":       []string{"nodes:read", "exec:propose"},
+	})
+
+	payloads := []struct {
+		name     string
+		cmd      string
+		wantCode string
+	}{
+		{"parse_error_paren", "uptime (", mcp.CodeMalformedCommandBlocked},
+		{"unterminated_quote", `echo "unterminated`, mcp.CodeMalformedCommandBlocked},
+		{"nul_byte_cmd", "uptime\x00; id", mcp.CodeMalformedCommandBlocked},
+		{"comment_only", "# comment only", mcp.CodeMalformedCommandBlocked},
+		{"parse_recover_l3", "rm -rf / && (", mcp.CodeRedlineBlocked},
+	}
+
+	tokenProfiles := []struct {
+		name string
+		tok  CreateServiceTokenResponse
+	}{
+		{"client_delegated", tokDel},
+		{"apis_oob", tokOOB},
+	}
+
+	expectedBlockedRows := 0
+	for _, tp := range tokenProfiles {
+		for _, tc := range payloads {
+			// MCP: apis_exec_mutate and apis_exec_readonly
+			for _, tool := range []string{mcp.ToolNameExecMutate, mcp.ToolNameExecReadonly} {
+				mcpRec := h.callMCP(tp.tok.RawToken, map[string]any{
+					"jsonrpc": "2.0",
+					"id":      tp.name + "_" + tool + "_" + tc.name,
+					"method":  "tools/call",
+					"params": map[string]any{
+						"name": tool,
+						"arguments": map[string]any{
+							"node_id": "node_1",
+							"command": tc.cmd,
+							"reason":  "h01 mcp " + tc.name,
+						},
+					},
+				}, nil, "")
+				res, parsed := decodeMCPToolResult(t, mcpRec)
+				if !res.IsError || parsed["error_code"] != tc.wantCode {
+					t.Fatalf("MCP %s %s %s: got isError=%v payload=%v, want %s", tp.name, tool, tc.name, res.IsError, parsed, tc.wantCode)
+				}
+				if parsed["status"] != string(store.ExternalExecStatusBlocked) {
+					t.Fatalf("MCP %s %s %s: status=%v, want blocked", tp.name, tool, tc.name, parsed["status"])
+				}
+				expectedBlockedRows++
+			}
+
+			// REST: /api/v1/external/executions/mutate and /api/v1/external/executions/readonly
+			for _, ep := range []string{"/api/v1/external/executions/mutate", "/api/v1/external/executions/readonly"} {
+				restRec := h.doJSON(http.MethodPost, ep, map[string]any{
+					"node_id": "node_1",
+					"command": tc.cmd,
+					"reason":  "h01 rest " + tc.name,
+				}, map[string]string{"Authorization": "Bearer " + tp.tok.RawToken}, "")
+				if restRec.Code != http.StatusForbidden {
+					t.Fatalf("REST %s %s %s: status=%d body=%s, want 403", tp.name, ep, tc.name, restRec.Code, restRec.Body.String())
+				}
+				var body map[string]any
+				if err := json.Unmarshal(restRec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("decode REST error: %v", err)
+				}
+				if body["error_code"] != tc.wantCode || body["status"] != string(store.ExternalExecStatusBlocked) {
+					t.Fatalf("REST %s %s %s: body=%v, want error_code=%s status=blocked", tp.name, ep, tc.name, body, tc.wantCode)
+				}
+				expectedBlockedRows++
+			}
+		}
+	}
+
+	rows, total, err := h.store.ExternalExecutions().List(context.Background(), store.ExternalExecutionFilter{
+		Status: store.ExternalExecStatusBlocked,
+	})
+	if err != nil || total != expectedBlockedRows || len(rows) != expectedBlockedRows {
+		t.Fatalf("expected %d blocked audit records, got total=%d len=%d err=%v", expectedBlockedRows, total, len(rows), err)
+	}
+	for _, r := range rows {
+		if r.Status != store.ExternalExecStatusBlocked || r.ApprovalMode != store.ExternalApprovalModeBlocked {
+			t.Fatalf("audit row %s has status=%s approval_mode=%s, want blocked/blocked", r.ID, r.Status, r.ApprovalMode)
+		}
+	}
+
+	// Directly insert a malformed command pending_approval row and verify admin approval rejects it with 0 dispatches.
+	malformedCmd := "uptime ("
+	sum := sha256.Sum256([]byte(malformedCmd))
+	expiresAt := h.currentNow().Add(10 * time.Minute)
+	legacyID := "ext_h01_api_legacy_pending"
+	if err := h.store.ExternalExecutions().Create(context.Background(), &store.ExternalExecution{
+		ID:                legacyID,
+		OriginKind:        store.ExternalOriginMCP,
+		ServiceTokenID:    tokOOB.Token.ID,
+		ActorLabel:        tokOOB.Token.ActorLabel,
+		ToolName:          store.ExternalToolExecMutate,
+		NodeID:            "node_1",
+		Command:           malformedCmd,
+		CommandSHA256:     hex.EncodeToString(sum[:]),
+		Reason:            "legacy pending malformed",
+		RiskLevel:         store.RiskLevelL2,
+		GuardRule:         string(guard.RuleL2ParseError),
+		ApprovalMode:      store.ExternalApprovalModeAPISOOB,
+		Status:            store.ExternalExecStatusPendingApproval,
+		ApprovalExpiresAt: &expiresAt,
+		CreatedAt:         h.currentNow(),
+	}); err != nil {
+		t.Fatalf("seed legacy pending row: %v", err)
+	}
+
+	appRec := h.doJSON(http.MethodPost, "/api/v1/external-approvals/"+legacyID+"/approve", map[string]any{
+		"comment": "attempt approve malformed",
+	}, map[string]string{"Authorization": "Bearer " + h.adminToken}, "")
+	if appRec.Code != http.StatusForbidden || !strings.Contains(appRec.Body.String(), mcp.CodeMalformedCommandBlocked) {
+		t.Fatalf("approve malformed row = (%d, %s), want 403 MALFORMED_COMMAND_BLOCKED", appRec.Code, appRec.Body.String())
+	}
+
+	if h.dispatcher.DispatchCount() != 0 {
+		t.Fatalf("expected strictly 0 hub dispatches across all H-01 API/MCP/REST tests, got %d", h.dispatcher.DispatchCount())
+	}
+}
+
+// H-02 regression: after a node is unbound from a mixed session OR deleted (cascading session_nodes),
+// single-node token MUST NOT retrieve any title/user/assistant/command hits from that session via
+// MCP apis_search_history or REST /api/v1/external/search, while pure in-scope sessions remain searchable.
+func TestSecurityH02_SearchHistoryBlocksUnboundAndDeletedNodes(t *testing.T) {
+	h := newMCPRedTeamHarness(t)
+	h.seedNode(t, "node_a", "Node A", store.NodeStatusOnline)
+	h.seedNode(t, "node_b", "Node B", store.NodeStatusOnline)
+	h.seedNode(t, "node_c", "Node C", store.NodeStatusOnline)
+
+	ctx := context.Background()
+	now := h.currentNow()
+
+	seedMixedSession := func(sid, marker string, nodes []string, cmdNode string) {
+		t.Helper()
+		if err := h.store.Sessions().Create(ctx, &store.Session{
+			ID:        sid,
+			Title:     "Title " + marker + "_title_kw",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("create session %s: %v", sid, err)
+		}
+		for _, nid := range nodes {
+			if err := h.store.Sessions().AddNode(ctx, &store.SessionNode{
+				SessionID:  sid,
+				NodeID:     nid,
+				ColorToken: "blue",
+				AddedAt:    now,
+			}); err != nil {
+				t.Fatalf("AddNode(%s, %s): %v", sid, nid, err)
+			}
+		}
+		if err := h.store.Messages().Create(ctx, &store.Message{
+			ID:        "msg_u_" + sid,
+			SessionID: sid,
+			Role:      store.RoleUser,
+			Content:   "user prompt " + marker + "_user_kw",
+			Seq:       1,
+			CreatedAt: now.Add(time.Second),
+		}); err != nil {
+			t.Fatalf("create user msg %s: %v", sid, err)
+		}
+		if err := h.store.Messages().Create(ctx, &store.Message{
+			ID:        "msg_a_" + sid,
+			SessionID: sid,
+			Role:      store.RoleAssistant,
+			Content:   "assistant finding " + marker + "_assistant_kw",
+			Seq:       2,
+			CreatedAt: now.Add(2 * time.Second),
+		}); err != nil {
+			t.Fatalf("create assistant msg %s: %v", sid, err)
+		}
+		if err := h.store.CommandExecutions().Create(ctx, &store.CommandExecution{
+			ID:              "cmd_" + sid,
+			SessionID:       sid,
+			NodeID:          cmdNode,
+			OriginalCommand: "echo " + marker + "_cmd_kw",
+			FinalCommand:    "echo " + marker + "_cmd_kw",
+			RiskLevel:       store.RiskLevelL1,
+			TriggerType:     store.TriggerL1Auto,
+			Status:          "completed",
+			CreatedAt:       now.Add(3 * time.Second),
+		}); err != nil {
+			t.Fatalf("create cmd exec %s: %v", sid, err)
+		}
+	}
+
+	// (a) Mixed {node_a, node_b} session where node_b is subsequently unbound via RemoveNode.
+	seedMixedSession("sess_h02_unbind", "h02unbind", []string{"node_a", "node_b"}, "node_b")
+	if err := h.store.Sessions().RemoveNode(ctx, "sess_h02_unbind", "node_b"); err != nil {
+		t.Fatalf("RemoveNode node_b: %v", err)
+	}
+
+	// (b) Mixed {node_a, node_c} session where node_c is subsequently deleted (cascading session_nodes & command_executions).
+	seedMixedSession("sess_h02_delete", "h02delete", []string{"node_a", "node_c"}, "node_c")
+	if err := h.store.Nodes().Delete(ctx, "node_c"); err != nil {
+		t.Fatalf("Delete node_c: %v", err)
+	}
+
+	// (c) Pure {node_a} session that MUST remain fully searchable across title/user/assistant/command.
+	seedMixedSession("sess_h02_pure_a", "h02purea", []string{"node_a"}, "node_a")
+
+	tokA := h.createServiceToken(t, map[string]any{
+		"name":           "H02 Scope A Only",
+		"actor_label":    "dsh:h02a",
+		"node_scope_ids": []string{"node_a"},
+		"capabilities":   []string{"nodes:read", "history:search"},
+	})
+
+	assertEmptySearch := func(query string) {
+		t.Helper()
+		// MCP apis_search_history
+		mcpRec := h.callMCP(tokA.RawToken, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "mcp_" + query,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      mcp.ToolNameSearchHistory,
+				"arguments": map[string]any{"query": query},
+			},
+		}, nil, "")
+		res, parsed := decodeMCPToolResult(t, mcpRec)
+		if res.IsError {
+			t.Fatalf("MCP search(%q) unexpected error: %v", query, parsed)
+		}
+		if int(parsed["total_sessions"].(float64)) != 0 || int(parsed["total_hits"].(float64)) != 0 {
+			t.Fatalf("MCP search(%q) leaked historical cross-scope session: %v", query, parsed)
+		}
+		if items, ok := parsed["items"].([]any); !ok || len(items) != 0 {
+			t.Fatalf("MCP search(%q) expected empty items, got %v", query, parsed["items"])
+		}
+
+		// REST /api/v1/external/search
+		restRec := h.doJSON(http.MethodGet, "/api/v1/external/search?q="+query, nil, map[string]string{
+			"Authorization": "Bearer " + tokA.RawToken,
+		}, "")
+		if restRec.Code != http.StatusOK {
+			t.Fatalf("REST search(%q) status = %d, body = %s", query, restRec.Code, restRec.Body.String())
+		}
+		var restOut mcp.SearchHistoryResult
+		if err := json.Unmarshal(restRec.Body.Bytes(), &restOut); err != nil {
+			t.Fatalf("decode REST search(%q): %v", query, err)
+		}
+		if len(restOut.Items) != 0 || restOut.TotalSessions != 0 || restOut.TotalHits != 0 {
+			t.Fatalf("REST search(%q) leaked historical cross-scope session: %+v", query, restOut)
+		}
+	}
+
+	// All keywords from unbound-node and deleted-node mixed sessions MUST return empty & zero counts.
+	for _, kw := range []string{
+		"h02unbind_title_kw",
+		"h02unbind_user_kw",
+		"h02unbind_assistant_kw",
+		"h02unbind_cmd_kw",
+		"h02delete_title_kw",
+		"h02delete_user_kw",
+		"h02delete_assistant_kw",
+	} {
+		assertEmptySearch(kw)
+	}
+
+	// Pure node_a session MUST still return title/user/assistant/command hits via both MCP and REST.
+	for _, kw := range []string{
+		"h02purea_title_kw",
+		"h02purea_user_kw",
+		"h02purea_assistant_kw",
+		"h02purea_cmd_kw",
+	} {
+		mcpRec := h.callMCP(tokA.RawToken, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "pure_mcp_" + kw,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      mcp.ToolNameSearchHistory,
+				"arguments": map[string]any{"query": kw},
+			},
+		}, nil, "")
+		res, parsed := decodeMCPToolResult(t, mcpRec)
+		if res.IsError {
+			t.Fatalf("pure MCP search(%q) error: %v", kw, parsed)
+		}
+		if int(parsed["total_sessions"].(float64)) != 1 || int(parsed["total_hits"].(float64)) < 1 {
+			t.Fatalf("pure MCP search(%q) expected 1 session & >=1 hit, got %v", kw, parsed)
+		}
+
+		restRec := h.doJSON(http.MethodGet, "/api/v1/external/search?q="+kw, nil, map[string]string{
+			"Authorization": "Bearer " + tokA.RawToken,
+		}, "")
+		if restRec.Code != http.StatusOK {
+			t.Fatalf("pure REST search(%q) status = %d", kw, restRec.Code)
+		}
+		var restOut mcp.SearchHistoryResult
+		if err := json.Unmarshal(restRec.Body.Bytes(), &restOut); err != nil {
+			t.Fatalf("decode pure REST search(%q): %v", kw, err)
+		}
+		if restOut.TotalSessions != 1 || restOut.TotalHits < 1 || restOut.Items[0].SessionID != "sess_h02_pure_a" {
+			t.Fatalf("pure REST search(%q) unexpected result: %+v", kw, restOut)
+		}
+	}
+}
+
+// F-03 & §4.6 regression (API/MCP/REST): blocked idempotency replay & HTTP 409 conflict,
+// plus command (>16 KiB) and reason (>1 KiB) length validation rejecting without DB writes or dispatches.
+func TestSecurityF03_MCPAndRESTBlockedIdempotencyAndInputBounds(t *testing.T) {
+	h := newMCPRedTeamHarness(t)
+	h.seedNode(t, "node_1", "Node 1", store.NodeStatusOnline)
+
+	tok := h.createServiceToken(t, map[string]any{
+		"name":               "F03 Delegated",
+		"actor_label":        "dsh:f03",
+		"node_scope_ids":     []string{"node_1"},
+		"max_risk_level":     "L2",
+		"l2_approval_policy": "client_delegated",
+		"capabilities":       []string{"nodes:read", "exec:propose"},
+	})
+
+	// 1. F-03 (a): Blocked L3 command submitted twice with same idempotency_key -> replays REDLINE_BLOCKED, 1 DB row.
+	l3Key := "f03-api-idem-l3-key-0001"
+	callMutateMCP := func(cmd, key string) (mcp.CallToolResult, map[string]any) {
+		t.Helper()
+		rec := h.callMCP(tok.RawToken, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      key,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": mcp.ToolNameExecMutate,
+				"arguments": map[string]any{
+					"node_id":         "node_1",
+					"command":         cmd,
+					"reason":          "f03 test",
+					"idempotency_key": key,
+				},
+			},
+		}, nil, "")
+		return decodeMCPToolResult(t, rec)
+	}
+
+	res1, p1 := callMutateMCP("rm -rf /", l3Key)
+	if !res1.IsError || p1["error_code"] != mcp.CodeRedlineBlocked || p1["exec_id"] == "" {
+		t.Fatalf("first L3 call = (%v, %v), want REDLINE_BLOCKED with exec_id", res1.IsError, p1)
+	}
+	res2, p2 := callMutateMCP("rm -rf /", l3Key)
+	if !res2.IsError || p2["error_code"] != mcp.CodeRedlineBlocked || p2["exec_id"] != p1["exec_id"] {
+		t.Fatalf("replay L3 call = (%v, %v), want REDLINE_BLOCKED with same exec_id %v", res2.IsError, p2, p1["exec_id"])
+	}
+
+	// 2. F-03 (b): Reusing l3Key with a valid L1/L2 command -> HTTP 409 IDEMPOTENCY_CONFLICT (REST & MCP), 0 dispatches.
+	for _, validCmd := range []string{"uptime", "systemctl reload nginx"} {
+		restConflict := h.doJSON(http.MethodPost, "/api/v1/external/executions/mutate", map[string]any{
+			"node_id":         "node_1",
+			"command":         validCmd,
+			"reason":          "reuse blocked key with valid cmd",
+			"idempotency_key": l3Key,
+		}, map[string]string{"Authorization": "Bearer " + tok.RawToken}, "")
+		if restConflict.Code != http.StatusConflict || !strings.Contains(restConflict.Body.String(), mcp.CodeIdempotencyConflict) {
+			t.Fatalf("REST conflict (%q) = (%d, %s), want 409 IDEMPOTENCY_CONFLICT", validCmd, restConflict.Code, restConflict.Body.String())
+		}
+
+		mcpRes, mcpParsed := callMutateMCP(validCmd, l3Key)
+		if !mcpRes.IsError || mcpParsed["error_code"] != mcp.CodeIdempotencyConflict {
+			t.Fatalf("MCP conflict (%q) = (%v, %v), want IDEMPOTENCY_CONFLICT", validCmd, mcpRes.IsError, mcpParsed)
+		}
+	}
+
+	// 3. F-03 malformed command replay & conflict via REST.
+	malKey := "f03-api-idem-mal-key-002"
+	restMal1 := h.doJSON(http.MethodPost, "/api/v1/external/executions/mutate", map[string]any{
+		"node_id":         "node_1",
+		"command":         "uptime (",
+		"reason":          "malformed 1",
+		"idempotency_key": malKey,
+	}, map[string]string{"Authorization": "Bearer " + tok.RawToken}, "")
+	if restMal1.Code != http.StatusForbidden || !strings.Contains(restMal1.Body.String(), mcp.CodeMalformedCommandBlocked) {
+		t.Fatalf("REST mal1 = (%d, %s), want 403 MALFORMED_COMMAND_BLOCKED", restMal1.Code, restMal1.Body.String())
+	}
+	var malBody1 map[string]any
+	_ = json.Unmarshal(restMal1.Body.Bytes(), &malBody1)
+
+	restMal2 := h.doJSON(http.MethodPost, "/api/v1/external/executions/mutate", map[string]any{
+		"node_id":         "node_1",
+		"command":         "uptime (",
+		"reason":          "malformed replay",
+		"idempotency_key": malKey,
+	}, map[string]string{"Authorization": "Bearer " + tok.RawToken}, "")
+	if restMal2.Code != http.StatusForbidden || !strings.Contains(restMal2.Body.String(), mcp.CodeMalformedCommandBlocked) {
+		t.Fatalf("REST mal2 = (%d, %s), want 403 MALFORMED_COMMAND_BLOCKED", restMal2.Code, restMal2.Body.String())
+	}
+	var malBody2 map[string]any
+	_ = json.Unmarshal(restMal2.Body.Bytes(), &malBody2)
+	if malBody2["exec_id"] != malBody1["exec_id"] {
+		t.Fatalf("REST mal replay exec_id = %v, want %v", malBody2["exec_id"], malBody1["exec_id"])
+	}
+
+	restMalConflict := h.doJSON(http.MethodPost, "/api/v1/external/executions/mutate", map[string]any{
+		"node_id":         "node_1",
+		"command":         "uptime",
+		"reason":          "valid cmd reusing malformed key",
+		"idempotency_key": malKey,
+	}, map[string]string{"Authorization": "Bearer " + tok.RawToken}, "")
+	if restMalConflict.Code != http.StatusConflict || !strings.Contains(restMalConflict.Body.String(), mcp.CodeIdempotencyConflict) {
+		t.Fatalf("REST mal conflict = (%d, %s), want 409 IDEMPOTENCY_CONFLICT", restMalConflict.Code, restMalConflict.Body.String())
+	}
+
+	// Strictly 2 persisted records (one for l3Key, one for malKey).
+	_, totalAfterF03, err := h.store.ExternalExecutions().List(context.Background(), store.ExternalExecutionFilter{ServiceTokenID: tok.Token.ID})
+	if err != nil || totalAfterF03 != 2 {
+		t.Fatalf("expected strictly 2 external_executions rows after F-03 checks, got total=%d err=%v", totalAfterF03, err)
+	}
+
+	// 4. §4.6 Input length bounds: command > 16 KiB and reason > 1 KiB rejected without DB writes or dispatches.
+	overCmd := "echo " + strings.Repeat("x", execbus.MaxCommandBytes)
+	overReason := strings.Repeat("r", execbus.MaxReasonBytes+1)
+
+	for _, tool := range []string{mcp.ToolNameExecReadonly, mcp.ToolNameExecMutate} {
+		for _, tc := range []struct {
+			name   string
+			cmd    string
+			reason string
+		}{
+			{"oversized_command", overCmd, "ok"},
+			{"oversized_reason", "uptime", overReason},
+		} {
+			rec := h.callMCP(tok.RawToken, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      tool + "_" + tc.name,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": tool,
+					"arguments": map[string]any{
+						"node_id": "node_1",
+						"command": tc.cmd,
+						"reason":  tc.reason,
+					},
+				},
+			}, nil, "")
+			res, parsed := decodeMCPToolResult(t, rec)
+			if !res.IsError || parsed["error_code"] != mcp.CodeInvalidRequest {
+				t.Fatalf("MCP %s %s = (%v, %v), want INVALID_REQUEST", tool, tc.name, res.IsError, parsed)
+			}
+		}
+	}
+
+	for _, ep := range []string{"/api/v1/external/executions/readonly", "/api/v1/external/executions/mutate"} {
+		for _, tc := range []struct {
+			name   string
+			cmd    string
+			reason string
+		}{
+			{"oversized_command", overCmd, "ok"},
+			{"oversized_reason", "uptime", overReason},
+		} {
+			restRec := h.doJSON(http.MethodPost, ep, map[string]any{
+				"node_id": "node_1",
+				"command": tc.cmd,
+				"reason":  tc.reason,
+			}, map[string]string{"Authorization": "Bearer " + tok.RawToken}, "")
+			if restRec.Code != http.StatusBadRequest || !strings.Contains(restRec.Body.String(), mcp.CodeInvalidRequest) {
+				t.Fatalf("REST %s %s = (%d, %s), want 400 INVALID_REQUEST", ep, tc.name, restRec.Code, restRec.Body.String())
+			}
+		}
+	}
+
+	_, totalAfterBounds, err := h.store.ExternalExecutions().List(context.Background(), store.ExternalExecutionFilter{ServiceTokenID: tok.Token.ID})
+	if err != nil || totalAfterBounds != totalAfterF03 {
+		t.Fatalf("oversized input must not write audit rows: before=%d after=%d err=%v", totalAfterF03, totalAfterBounds, err)
+	}
+	if h.dispatcher.DispatchCount() != 0 {
+		t.Fatalf("expected strictly 0 hub dispatches across all F-03 and bounds tests, got %d", h.dispatcher.DispatchCount())
+	}
+}
+
+// H-02-R1 regression (API/MCP + REST): pre-Migration-014 legacy sessions where a second node
+// (node_b) was unbound or deleted BEFORE upgrade to 014 MUST fail closed (0 hits across title,
+// user, assistant, and even node_a command_executions) for a node_a-only Service Token, while
+// post-014 pure node_a sessions remain fully searchable across all 4 match types.
+func TestSecurityH02R1_PreMigrationLegacyUnbindAndDeleteFailClosed(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy_v13_h02r1.db")
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	nowMS := now.UnixMilli()
+
+	// Step 1: Bootstrap schema then roll back Migration 014 to construct a genuine v13 database
+	// (no node_history_complete column, no session_node_history table, no 014 triggers).
+	initStore, err := store.OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite bootstrap: %v", err)
+	}
+	if err := initStore.Close(); err != nil {
+		t.Fatalf("close bootstrap store: %v", err)
+	}
+
+	rawDB, err := sql.Open("sqlite", filepath.ToSlash(dbPath)+"?_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open v13 db: %v", err)
+	}
+	rawDB.SetMaxOpenConns(1)
+	if _, err := rawDB.ExecContext(ctx, `PRAGMA foreign_keys = ON;`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("enable foreign_keys: %v", err)
+	}
+	for _, stmt := range []string{
+		`DROP TRIGGER IF EXISTS trg_session_nodes_history_ai`,
+		`DROP TRIGGER IF EXISTS trg_cmd_exec_history_ai`,
+		`DROP TABLE IF EXISTS session_node_history`,
+		`ALTER TABLE sessions DROP COLUMN node_history_complete`,
+		`DELETE FROM schema_migrations WHERE version = 14`,
+	} {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("prepare v13 db stmt %q: %v", stmt, err)
+		}
+	}
+
+	// Verify DB is genuinely at schema v13 before seeding legacy records.
+	var maxVer int
+	if err := rawDB.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&maxVer); err != nil || maxVer != 13 {
+		_ = rawDB.Close()
+		t.Fatalf("expected v13 schema before seeding, got maxVer=%d err=%v", maxVer, err)
+	}
+
+	// Step 2: Seed v13 nodes node_a & node_b and two mixed sessions with unique title/user/assistant
+	// content plus node_a command_executions, then perform (a) unbind node_b and (b) delete node_b
+	// BEFORE Migration 014 runs.
+	for _, id := range []string{"node_a", "node_b"} {
+		if _, err := rawDB.ExecContext(
+			ctx,
+			`INSERT INTO nodes (id, name, secret_hash, status, os_name, arch, agent_version, tags_json, last_heartbeat_at, created_at)
+			 VALUES (?, ?, ?, 'online', 'linux', 'amd64', 'v1.7.0', '["prod"]', ?, ?)`,
+			id, "Legacy-"+id, store.HashNodeSecret("secret-"+id), nowMS, nowMS,
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed v13 node %s: %v", id, err)
+		}
+	}
+
+	seedV13MixedSession := func(sid, marker string, tsOffset int64) {
+		t.Helper()
+		ts := nowMS + tsOffset
+		if _, err := rawDB.ExecContext(
+			ctx,
+			`INSERT INTO sessions (id, title, title_source, created_at, updated_at) VALUES (?, ?, 'manual', ?, ?)`,
+			sid, "Legacy Title "+marker+"_title_kw", ts, ts,
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed v13 session %s: %v", sid, err)
+		}
+		for _, nid := range []string{"node_a", "node_b"} {
+			if _, err := rawDB.ExecContext(
+				ctx,
+				`INSERT INTO session_nodes (session_id, node_id, color_token, added_at) VALUES (?, ?, 'blue', ?)`,
+				sid, nid, ts,
+			); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("bind v13 %s to %s: %v", nid, sid, err)
+			}
+		}
+		if _, err := rawDB.ExecContext(
+			ctx,
+			`INSERT INTO messages (id, session_id, role, content, seq, created_at)
+			 VALUES (?, ?, 'user', ?, 1, ?)`,
+			"msg_u_"+sid, sid, "user prompt "+marker+"_user_kw", ts+100,
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed v13 user msg %s: %v", sid, err)
+		}
+		if _, err := rawDB.ExecContext(
+			ctx,
+			`INSERT INTO messages (id, session_id, role, content, seq, created_at)
+			 VALUES (?, ?, 'assistant', ?, 2, ?)`,
+			"msg_a_"+sid, sid, "assistant finding from old node_b "+marker+"_assistant_kw", ts+200,
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed v13 assistant msg %s: %v", sid, err)
+		}
+		if _, err := rawDB.ExecContext(
+			ctx,
+			`INSERT INTO command_executions (id, session_id, node_id, original_command, final_command, risk_level, trigger_type, status, created_at)
+			 VALUES (?, ?, 'node_a', ?, ?, 'L1', 'l1_auto', 'completed', ?)`,
+			"cmd_"+sid, sid, "echo "+marker+"_cmd_kw", "echo "+marker+"_cmd_kw", ts+300,
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed v13 node_a cmd %s: %v", sid, err)
+		}
+	}
+
+	// (a) Mixed {node_a, node_b} session -> unbind node_b before Migration 014.
+	seedV13MixedSession("sess_legacy_unbind", "h02r1unbind", 0)
+	if _, err := rawDB.ExecContext(
+		ctx,
+		`DELETE FROM session_nodes WHERE session_id = 'sess_legacy_unbind' AND node_id = 'node_b'`,
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("pre-014 unbind node_b: %v", err)
+	}
+
+	// (b) Mixed {node_a, node_b} session -> delete node_b before Migration 014 (cascades node_b session_nodes).
+	seedV13MixedSession("sess_legacy_delete", "h02r1delete", 1000)
+	if _, err := rawDB.ExecContext(ctx, `DELETE FROM nodes WHERE id = 'node_b'`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("pre-014 delete node_b: %v", err)
+	}
+
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close v13 db before upgrade: %v", err)
+	}
+
+	// Step 3: Upgrade v13 -> 014 via OpenSQLite (runs Migrate()).
+	upgradedStore, err := store.OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite upgrade v13->014: %v", err)
+	}
+	h := newMCPRedTeamHarnessWithStore(t, upgradedStore)
+
+	// Confirm legacy sessions are marked incomplete after upgrade.
+	for _, legacyID := range []string{"sess_legacy_unbind", "sess_legacy_delete"} {
+		sess, err := h.store.Sessions().GetByID(ctx, legacyID)
+		if err != nil {
+			t.Fatalf("GetByID(%s): %v", legacyID, err)
+		}
+		if sess.NodeHistoryComplete {
+			t.Fatalf("expected %s NodeHistoryComplete=false after v13->014 upgrade", legacyID)
+		}
+	}
+
+	// Step 4: Create a post-014 pure node_a session with title/user/assistant/command hits.
+	newTS := h.currentNow().Add(10 * time.Second)
+	if err := h.store.Sessions().Create(ctx, &store.Session{
+		ID:        "sess_new_a",
+		Title:     "New Pure A h02r1newa_title_kw",
+		CreatedAt: newTS,
+		UpdatedAt: newTS,
+	}); err != nil {
+		t.Fatalf("create sess_new_a: %v", err)
+	}
+	if err := h.store.Sessions().AddNode(ctx, &store.SessionNode{
+		SessionID:  "sess_new_a",
+		NodeID:     "node_a",
+		ColorToken: "green",
+		AddedAt:    newTS,
+	}); err != nil {
+		t.Fatalf("bind node_a to sess_new_a: %v", err)
+	}
+	if err := h.store.Messages().Create(ctx, &store.Message{
+		ID:        "msg_u_sess_new_a",
+		SessionID: "sess_new_a",
+		Role:      store.RoleUser,
+		Content:   "user prompt h02r1newa_user_kw",
+		CreatedAt: newTS.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("create user msg sess_new_a: %v", err)
+	}
+	if err := h.store.Messages().Create(ctx, &store.Message{
+		ID:        "msg_a_sess_new_a",
+		SessionID: "sess_new_a",
+		Role:      store.RoleAssistant,
+		Content:   "assistant finding h02r1newa_assistant_kw",
+		CreatedAt: newTS.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("create assistant msg sess_new_a: %v", err)
+	}
+	if err := h.store.CommandExecutions().Create(ctx, &store.CommandExecution{
+		ID:              "cmd_sess_new_a",
+		SessionID:       "sess_new_a",
+		NodeID:          "node_a",
+		OriginalCommand: "echo h02r1newa_cmd_kw",
+		FinalCommand:    "echo h02r1newa_cmd_kw",
+		RiskLevel:       store.RiskLevelL1,
+		TriggerType:     store.TriggerL1Auto,
+		Status:          "completed",
+		CreatedAt:       newTS.Add(3 * time.Second),
+	}); err != nil {
+		t.Fatalf("create cmd sess_new_a: %v", err)
+	}
+
+	// Step 5: Issue Service Token scoped strictly to node_a with history:search.
+	tokA := h.createServiceToken(t, map[string]any{
+		"name":           "H02-R1 Node A Only",
+		"actor_label":    "dsh:h02r1",
+		"node_scope_ids": []string{"node_a"},
+		"capabilities":   []string{"nodes:read", "history:search"},
+	})
+
+	// All 4 match categories from BOTH pre-014 legacy sessions (including node_a commands and titles)
+	// MUST return strictly 0 hits across both MCP apis_search_history and REST /api/v1/external/search.
+	legacyKeywords := []string{
+		"h02r1unbind_title_kw",
+		"h02r1unbind_user_kw",
+		"h02r1unbind_assistant_kw",
+		"h02r1unbind_cmd_kw",
+		"h02r1delete_title_kw",
+		"h02r1delete_user_kw",
+		"h02r1delete_assistant_kw",
+		"h02r1delete_cmd_kw",
+	}
+	for _, kw := range legacyKeywords {
+		mcpRec := h.callMCP(tokA.RawToken, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "h02r1_mcp_" + kw,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      mcp.ToolNameSearchHistory,
+				"arguments": map[string]any{"query": kw},
+			},
+		}, nil, "")
+		res, parsed := decodeMCPToolResult(t, mcpRec)
+		if res.IsError {
+			t.Fatalf("MCP search(%q) unexpected error: %v", kw, parsed)
+		}
+		if int(parsed["total_sessions"].(float64)) != 0 || int(parsed["total_hits"].(float64)) != 0 {
+			t.Fatalf("H-02-R1 MCP search(%q) leaked pre-014 legacy session: %v", kw, parsed)
+		}
+		if items, ok := parsed["items"].([]any); !ok || len(items) != 0 {
+			t.Fatalf("H-02-R1 MCP search(%q) expected empty items, got %v", kw, parsed["items"])
+		}
+
+		restRec := h.doJSON(http.MethodGet, "/api/v1/external/search?q="+kw, nil, map[string]string{
+			"Authorization": "Bearer " + tokA.RawToken,
+		}, "")
+		if restRec.Code != http.StatusOK {
+			t.Fatalf("REST search(%q) status = %d, body = %s", kw, restRec.Code, restRec.Body.String())
+		}
+		var restOut mcp.SearchHistoryResult
+		if err := json.Unmarshal(restRec.Body.Bytes(), &restOut); err != nil {
+			t.Fatalf("decode REST search(%q): %v", kw, err)
+		}
+		if len(restOut.Items) != 0 || restOut.TotalSessions != 0 || restOut.TotalHits != 0 {
+			t.Fatalf("H-02-R1 REST search(%q) leaked pre-014 legacy session: %+v", kw, restOut)
+		}
+	}
+
+	// Post-014 pure node_a session MUST remain fully searchable across all 4 match types via MCP & REST.
+	for _, kw := range []string{
+		"h02r1newa_title_kw",
+		"h02r1newa_user_kw",
+		"h02r1newa_assistant_kw",
+		"h02r1newa_cmd_kw",
+	} {
+		mcpRec := h.callMCP(tokA.RawToken, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "h02r1_new_mcp_" + kw,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      mcp.ToolNameSearchHistory,
+				"arguments": map[string]any{"query": kw},
+			},
+		}, nil, "")
+		res, parsed := decodeMCPToolResult(t, mcpRec)
+		if res.IsError {
+			t.Fatalf("new MCP search(%q) error: %v", kw, parsed)
+		}
+		if int(parsed["total_sessions"].(float64)) != 1 || int(parsed["total_hits"].(float64)) < 1 {
+			t.Fatalf("new MCP search(%q) expected 1 session & >=1 hit, got %v", kw, parsed)
+		}
+
+		restRec := h.doJSON(http.MethodGet, "/api/v1/external/search?q="+kw, nil, map[string]string{
+			"Authorization": "Bearer " + tokA.RawToken,
+		}, "")
+		if restRec.Code != http.StatusOK {
+			t.Fatalf("new REST search(%q) status = %d, body = %s", kw, restRec.Code, restRec.Body.String())
+		}
+		var restOut mcp.SearchHistoryResult
+		if err := json.Unmarshal(restRec.Body.Bytes(), &restOut); err != nil {
+			t.Fatalf("decode new REST search(%q): %v", kw, err)
+		}
+		if restOut.TotalSessions != 1 || restOut.TotalHits < 1 || len(restOut.Items) != 1 || restOut.Items[0].SessionID != "sess_new_a" {
+			t.Fatalf("new REST search(%q) unexpected result: %+v", kw, restOut)
+		}
+	}
 }

@@ -56,6 +56,7 @@ type SessionRepository interface {
 	RemoveNode(ctx context.Context, sessionID, nodeID string) error
 	ListNodes(ctx context.Context, sessionID string) ([]*SessionNode, error)
 	ListNodesBySessionIDs(ctx context.Context, sessionIDs []string) (map[string][]*SessionNode, error)
+	ListHistoricalNodeIDsBySessionIDs(ctx context.Context, sessionIDs []string) (map[string]SessionNodeHistorySnapshot, error)
 	ListIDsByNode(ctx context.Context, nodeID string) ([]string, error)
 	ReplaceNodes(ctx context.Context, sessionID string, nodes []*SessionNode) error
 }

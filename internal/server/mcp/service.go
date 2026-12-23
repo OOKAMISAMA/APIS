@@ -610,8 +610,11 @@ func (s *Service) CancelExec(
 }
 
 // SearchHistory implements apis_search_history and GET /api/v1/external/search.
-// It strictly retains only sessions whose bound node set is non-empty AND a
-// subset of token.NodeScopeIDs, eliminating mixed-node leakage and any existence
+// It strictly retains only sessions with complete post-Migration-014 node history
+// provenance (node_history_complete = 1) whose full historical node set
+// (append-only session_node_history UNION session_nodes UNION command_executions)
+// is non-empty AND a subset of token.NodeScopeIDs, eliminating cross-scope leakage
+// after node unbind/deletion or v1.7/v13 upgrades and preventing any existence
 // oracle from unfiltered global counts.
 func (s *Service) SearchHistory(
 	ctx context.Context,
@@ -706,17 +709,18 @@ func (s *Service) SearchHistory(
 
 	for pageIdx := 0; pageIdx < maxSearchScanPages && len(filteredGroups) < limit; pageIdx++ {
 		page, err := s.store.Sessions().Search(ctx, store.SessionSearchFilter{
-			Query:           rawQuery,
-			Terms:           terms,
-			IncludeCommands: true,
-			IncludeOutput:   false,
-			NodeID:          filterNodeID,
-			Sort:            store.SearchSortRelevance,
-			Limit:           searchScanPageSize,
-			Offset:          pageIdx * searchScanPageSize,
-			HitsPerSession:  10,
-			Now:             now,
-			SanitizeOutput:  s.sanitizeOutput,
+			Query:                   rawQuery,
+			Terms:                   terms,
+			IncludeCommands:         true,
+			IncludeOutput:           false,
+			OnlyCompleteNodeHistory: true,
+			NodeID:                  filterNodeID,
+			Sort:                    store.SearchSortRelevance,
+			Limit:                   searchScanPageSize,
+			Offset:                  pageIdx * searchScanPageSize,
+			HitsPerSession:          10,
+			Now:                     now,
+			SanitizeOutput:          s.sanitizeOutput,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("search session history: %w", err)
@@ -730,30 +734,28 @@ func (s *Service) SearchHistory(
 			sessionIDs = append(sessionIDs, g.SessionID)
 		}
 
-		bindingsBySession, err := s.store.Sessions().ListNodesBySessionIDs(ctx, sessionIDs)
+		historicalBySession, err := s.store.Sessions().ListHistoricalNodeIDsBySessionIDs(ctx, sessionIDs)
 		if err != nil {
-			return nil, fmt.Errorf("load session node bindings for scope filter: %w", err)
+			return nil, fmt.Errorf("load historical session node ids for scope filter: %w", err)
 		}
 
 		for _, g := range page.Items {
 			if len(filteredGroups) >= limit {
 				break
 			}
-			bindings := bindingsBySession[g.SessionID]
-			if len(bindings) == 0 {
-				// Reject sessions with no bound nodes.
+			snap, ok := historicalBySession[g.SessionID]
+			if !ok || !snap.Complete || len(snap.NodeIDs) == 0 {
+				// Fail-closed: reject pre-014 legacy sessions with incomplete node history
+				// provenance and sessions with no historical or active bound nodes.
 				continue
 			}
 
-			// Strict subset check: EVERY bound node of the session MUST be in allowedSet.
+			// Strict subset check: EVERY historical node of the session MUST be in allowedSet.
 			allAllowed := true
 			hasRequestedNode := requestedNodeID == ""
-			boundNodeIDs := make([]string, 0, len(bindings))
-			for _, b := range bindings {
-				if b == nil {
-					continue
-				}
-				nid := strings.TrimSpace(b.NodeID)
+			scopedNodeIDs := make([]string, 0, len(snap.NodeIDs))
+			for _, rawNodeID := range snap.NodeIDs {
+				nid := strings.TrimSpace(rawNodeID)
 				if nid == "" {
 					allAllowed = false
 					break
@@ -765,15 +767,14 @@ func (s *Service) SearchHistory(
 				if nid == requestedNodeID {
 					hasRequestedNode = true
 				}
-				boundNodeIDs = append(boundNodeIDs, nid)
+				scopedNodeIDs = append(scopedNodeIDs, nid)
 			}
-			if !allAllowed || !hasRequestedNode || len(boundNodeIDs) == 0 {
+			if !allAllowed || !hasRequestedNode || len(scopedNodeIDs) == 0 {
 				continue
 			}
-			sort.Strings(boundNodeIDs)
+			sort.Strings(scopedNodeIDs)
 
-			// Defense-in-depth hit filter: drop any hit referencing a node outside allowedSet
-			// (e.g. a historical execution from a node later unbound from the session).
+			// Defense-in-depth hit filter: drop any hit referencing a node outside allowedSet.
 			hits := make([]SearchHistoryHit, 0, len(g.Matches))
 			for _, h := range g.Matches {
 				if h.NodeID != "" {
@@ -802,7 +803,7 @@ func (s *Service) SearchHistory(
 				SessionID:        g.SessionID,
 				SessionTitle:     g.SessionTitle,
 				SessionUpdatedAt: g.SessionUpdatedAt,
-				NodeIDs:          boundNodeIDs,
+				NodeIDs:          scopedNodeIDs,
 				MatchCount:       len(hits),
 				Matches:          hits,
 			})
@@ -881,6 +882,13 @@ func (s *Service) mapProposeError(rec *store.ExternalExecution, err error) error
 		se.Code = CodeRedlineBlocked
 		se.Message = "command matches an absolute L3 destructive red-line policy and is blocked"
 		se.Hint = "Destructive L3 commands cannot be executed through APIS external tools."
+		return se
+
+	case errors.Is(err, execbus.ErrMalformedCommand):
+		se.HTTPStatus = http.StatusForbidden
+		se.Code = CodeMalformedCommandBlocked
+		se.Message = "command could not be parsed into a valid Shell AST or contains illegal/empty input and is blocked"
+		se.Hint = "Submit a syntactically valid, non-empty shell command without NUL bytes."
 		return se
 
 	case errors.Is(err, store.ErrScopeForbidden):
@@ -967,11 +975,25 @@ func validateCommonExecInput(nodeID, command, reason string, timeoutSec int, wai
 			Message:    "command is required",
 		}
 	}
+	if len(command) > execbus.MaxCommandBytes {
+		return &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    fmt.Sprintf("command exceeds maximum length of %d bytes", execbus.MaxCommandBytes),
+		}
+	}
 	if strings.TrimSpace(reason) == "" {
 		return &ServiceError{
 			HTTPStatus: http.StatusBadRequest,
 			Code:       CodeInvalidRequest,
 			Message:    "reason is required",
+		}
+	}
+	if len(reason) > execbus.MaxReasonBytes {
+		return &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    fmt.Sprintf("reason exceeds maximum length of %d bytes", execbus.MaxReasonBytes),
 		}
 	}
 	if timeoutSec < 0 || timeoutSec > execbus.MaxExecTimeoutSec {

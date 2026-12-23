@@ -28,6 +28,10 @@ const (
 	// MaxOutputBytes caps persisted external execution output at 64 KiB on UTF-8 boundaries.
 	MaxOutputBytes = 64 * 1024
 
+	// MaxCommandBytes and MaxReasonBytes bound external execution proposal inputs.
+	MaxCommandBytes = 16 * 1024
+	MaxReasonBytes  = 1024
+
 	// IdempotencyKeyMinLen and IdempotencyKeyMaxLen bound external idempotency keys.
 	IdempotencyKeyMinLen = 16
 	IdempotencyKeyMaxLen = 64
@@ -75,6 +79,7 @@ var (
 	ErrReadonlyMutationDenied = errors.New("execbus: readonly tool cannot execute non-L1 commands")
 	ErrRiskCeilingExceeded    = errors.New("execbus: command risk level exceeds token max_risk_level")
 	ErrRedlineBlocked         = errors.New("execbus: L3 red-line command is unconditionally blocked")
+	ErrMalformedCommand       = errors.New("execbus: command failed AST parsing or contains illegal/empty input and is blocked")
 	ErrIdempotencyConflict    = errors.New("execbus: idempotency key already used with different tool, node, or command")
 	ErrCommandTampered        = errors.New("execbus: command payload SHA-256 mismatch during TOCTOU verification")
 )

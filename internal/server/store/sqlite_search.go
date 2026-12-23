@@ -725,6 +725,9 @@ func (r *sqliteSessionRepo) searchHotTextFTS(
 		clauses = append(clauses, `d.session_id = ?`)
 		args = append(args, sid)
 	}
+	if filter.OnlyCompleteNodeHistory {
+		clauses = append(clauses, `s.node_history_complete = 1`)
+	}
 	if nid := strings.TrimSpace(filter.NodeID); nid != "" {
 		clauses = append(clauses, `EXISTS (SELECT 1 FROM session_nodes sn WHERE sn.session_id = s.id AND sn.node_id = ?)`)
 		args = append(args, nid)
@@ -865,6 +868,9 @@ func (r *sqliteSessionRepo) searchHotTextLikeFallback(
 		if sid := strings.TrimSpace(filter.SessionID); sid != "" {
 			*clauses = append(*clauses, `s.id = ?`)
 			*args = append(*args, sid)
+		}
+		if filter.OnlyCompleteNodeHistory {
+			*clauses = append(*clauses, `s.node_history_complete = 1`)
 		}
 		if nid := strings.TrimSpace(filter.NodeID); nid != "" {
 			*clauses = append(*clauses, `EXISTS (SELECT 1 FROM session_nodes sn WHERE sn.session_id = s.id AND sn.node_id = ?)`)
@@ -1125,6 +1131,9 @@ func (r *sqliteSessionRepo) searchCommandOutputBatched(
 	if sid := strings.TrimSpace(filter.SessionID); sid != "" {
 		baseClauses = append(baseClauses, `c.session_id = ?`)
 		baseArgs = append(baseArgs, sid)
+	}
+	if filter.OnlyCompleteNodeHistory {
+		baseClauses = append(baseClauses, `s.node_history_complete = 1`)
 	}
 	if nid := strings.TrimSpace(filter.NodeID); nid != "" {
 		baseClauses = append(baseClauses, `c.node_id = ?`)

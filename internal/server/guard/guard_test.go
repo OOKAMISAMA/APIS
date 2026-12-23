@@ -661,3 +661,53 @@ func FuzzEvaluateNoPanic(f *testing.F) {
 		}
 	})
 }
+
+func TestResultIsUndecidable(t *testing.T) {
+	eng := NewDefault()
+
+	undecidableCases := []struct {
+		name     string
+		cmd      string
+		wantRule RuleID
+	}{
+		{"nul_byte", "uptime\x00; id", RuleL2InvalidInput},
+		{"parse_error_paren", "uptime (", RuleL2ParseError},
+		{"parse_error_unterminated_quote", `echo "unterminated`, RuleL2ParseError},
+		{"empty_comment_only", "# comment only", RuleL2EmptyCommand},
+		{"empty_whitespace", "   \n\t  ", RuleL2EmptyCommand},
+	}
+	for _, tc := range undecidableCases {
+		res := eng.Evaluate(tc.cmd)
+		if res.Level != RiskLevelL2 {
+			t.Fatalf("%s: Evaluate(%q).Level = %s, want L2 (must preserve legacy RiskLevel)", tc.name, tc.cmd, res.Level)
+		}
+		if res.RuleID != tc.wantRule {
+			t.Fatalf("%s: Evaluate(%q).RuleID = %s, want %s", tc.name, tc.cmd, res.RuleID, tc.wantRule)
+		}
+		if !res.IsUndecidable() {
+			t.Fatalf("%s: Evaluate(%q).IsUndecidable() = false, want true", tc.name, tc.cmd)
+		}
+	}
+
+	decidableCases := []struct {
+		name      string
+		cmd       string
+		wantLevel RiskLevel
+	}{
+		{"l1_uptime", "uptime", RiskLevelL1},
+		{"l2_systemctl_restart", "systemctl restart nginx", RiskLevelL2},
+		{"l2_auto_blocked_dynamic", "c=echo; $c hi", RiskLevelL2},
+		{"l2_auto_blocked_inline_interp", "python3 -c 'print(1)'", RiskLevelL2},
+		{"l3_rm_root", "rm -rf /", RiskLevelL3},
+		{"l3_parse_recover_rm_root", "rm -rf / && (", RiskLevelL3},
+	}
+	for _, tc := range decidableCases {
+		res := eng.Evaluate(tc.cmd)
+		if res.Level != tc.wantLevel {
+			t.Fatalf("%s: Evaluate(%q).Level = %s, want %s", tc.name, tc.cmd, res.Level, tc.wantLevel)
+		}
+		if res.IsUndecidable() {
+			t.Fatalf("%s: Evaluate(%q).IsUndecidable() = true, want false (rule=%s)", tc.name, tc.cmd, res.RuleID)
+		}
+	}
+}

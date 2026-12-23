@@ -539,6 +539,38 @@ var schemaMigrations = []migration{
 				WHERE idempotency_key != '';`,
 		},
 	},
+	{
+		version: 14,
+		name:    "014_session_node_history",
+		stmts: []string{
+			`ALTER TABLE sessions ADD COLUMN node_history_complete INTEGER NOT NULL DEFAULT 1 CHECK (node_history_complete IN (0, 1));`,
+			`UPDATE sessions SET node_history_complete = 0;`,
+			`CREATE TABLE IF NOT EXISTS session_node_history (
+				session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+				node_id        TEXT NOT NULL,
+				first_bound_at INTEGER NOT NULL,
+				PRIMARY KEY (session_id, node_id)
+			);`,
+			`CREATE TRIGGER IF NOT EXISTS trg_session_nodes_history_ai
+			AFTER INSERT ON session_nodes BEGIN
+				INSERT OR IGNORE INTO session_node_history(session_id, node_id, first_bound_at)
+				VALUES (new.session_id, new.node_id, new.added_at);
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_cmd_exec_history_ai
+			AFTER INSERT ON command_executions
+			WHEN new.node_id != '' BEGIN
+				INSERT OR IGNORE INTO session_node_history(session_id, node_id, first_bound_at)
+				VALUES (new.session_id, new.node_id, new.created_at);
+			END;`,
+			`INSERT OR IGNORE INTO session_node_history(session_id, node_id, first_bound_at)
+				SELECT session_id, node_id, added_at FROM session_nodes
+				WHERE node_id != '';`,
+			`INSERT OR IGNORE INTO session_node_history(session_id, node_id, first_bound_at)
+				SELECT session_id, node_id, MIN(created_at) FROM command_executions
+				WHERE node_id != ''
+				GROUP BY session_id, node_id;`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations in version order inside explicit transactions.

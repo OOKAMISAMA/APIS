@@ -26,6 +26,7 @@ const (
 	CodeReadonlyToolMutationDenied = "READONLY_TOOL_MUTATION_DENIED"
 	CodeRiskCeilingExceeded        = "RISK_CEILING_EXCEEDED"
 	CodeRedlineBlocked             = "REDLINE_BLOCKED"
+	CodeMalformedCommandBlocked    = "MALFORMED_COMMAND_BLOCKED"
 	CodeScopeForbidden             = "SCOPE_FORBIDDEN"
 	CodeCapabilityForbidden        = "CAPABILITY_FORBIDDEN"
 	CodeIdempotencyConflict        = "IDEMPOTENCY_CONFLICT"

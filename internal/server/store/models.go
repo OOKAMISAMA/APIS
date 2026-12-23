@@ -250,6 +250,7 @@ type Session struct {
 	RollupAnchorMessageID  string
 	RollupSummaryText      string
 	ScopeGeneration        int64
+	NodeHistoryComplete    bool
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
 }
@@ -326,6 +327,15 @@ type SessionNode struct {
 	NodeID     string
 	ColorToken string
 	AddedAt    time.Time
+}
+
+// SessionNodeHistorySnapshot holds the append-only historical node set for a
+// session together with its node_history_complete provenance flag.
+// Complete is false for pre-Migration-014 sessions whose prior unbind or
+// node-deletion events cannot be reconstructed.
+type SessionNodeHistorySnapshot struct {
+	NodeIDs  []string
+	Complete bool
 }
 
 // Message maps to the `messages` table (conversation history and system markers).
@@ -567,11 +577,12 @@ type SnippetSegment struct {
 
 // SessionSearchFilter specifies cross-session full-text search criteria and budgets.
 type SessionSearchFilter struct {
-	Query              string
-	Terms              []string
-	IncludeCommands    bool
-	IncludeOutput      bool
-	SessionID          string
+	Query                   string
+	Terms                   []string
+	IncludeCommands         bool
+	IncludeOutput           bool
+	OnlyCompleteNodeHistory bool
+	SessionID               string
 	NodeID             string
 	From               *time.Time
 	To                 *time.Time

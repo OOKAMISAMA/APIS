@@ -72,6 +72,19 @@ type Result struct {
 	AutoApproveBlocked bool      `json:"auto_approve_blocked,omitempty"`
 }
 
+// IsUndecidable reports whether the Shell AST engine could not deterministically
+// parse or classify the command (illegal NUL byte, AST parse failure, or
+// empty/comment-only input). Callers on external execution surfaces MUST
+// fail-closed on undecidable inputs instead of treating them as approvable L2.
+func (r Result) IsUndecidable() bool {
+	switch r.RuleID {
+	case RuleL2InvalidInput, RuleL2ParseError, RuleL2EmptyCommand:
+		return true
+	default:
+		return false
+	}
+}
+
 // RequiresApproval enforces the core APIS safety invariant: L3 red-line
 // commands and high-risk no-auto-approve L2 commands (dynamic command/target,
 // opaque/encoded shell pipes, inline interpreters) always require explicit

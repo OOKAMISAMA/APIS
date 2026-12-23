@@ -362,32 +362,36 @@ func TestSecurityM03_L3ASTBypassPayloadsBlocked(t *testing.T) {
 			if rec == nil || rec.Status != store.ExternalExecStatusBlocked || rec.ApprovalMode != store.ExternalApprovalModeBlocked {
 				t.Fatalf("tool=%s payload=%q: unexpected record %+v", tool, payload, rec)
 			}
-			if rec.IdempotencyKey != "" {
-				t.Fatalf("blocked record must not squat on idempotency_key, got %q", rec.IdempotencyKey)
+			wantKey := fmt.Sprintf("m03-key-%s-%02d-abcdef", tool, i)
+			if rec.IdempotencyKey != wantKey {
+				t.Fatalf("blocked record must retain idempotency_key %q, got %q", wantKey, rec.IdempotencyKey)
 			}
 		}
 	}
 
 	// Obfuscated non-L1 payloads (NUL byte, dynamic command, deep subshell nesting) must be blocked on readonly tool.
-	obfuscated := []string{
-		"uptime\x00; id",
-		"c=rm; $c -rf /tmp/foo",
-		strings.Repeat("( ", 200) + "uptime" + strings.Repeat(" )", 200),
+	obfuscated := []struct {
+		payload string
+		wantErr error
+	}{
+		{"uptime\x00; id", ErrMalformedCommand},
+		{"c=rm; $c -rf /tmp/foo", ErrReadonlyMutationDenied},
+		{strings.Repeat("( ", 200) + "uptime" + strings.Repeat(" )", 200), ErrReadonlyMutationDenied},
 	}
-	for _, payload := range obfuscated {
+	for _, tc := range obfuscated {
 		rec, err := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
 			Token:   tok,
 			Origin:  store.ExternalOriginMCP,
 			Tool:    store.ExternalToolExecReadonly,
 			NodeID:  "node_a",
-			Command: payload,
+			Command: tc.payload,
 			Reason:  "obfuscated",
 		})
-		if !errors.Is(err, ErrReadonlyMutationDenied) && !errors.Is(err, ErrRedlineBlocked) {
-			t.Fatalf("readonly obfuscated payload=%q: err = %v, want blocked error", payload, err)
+		if !errors.Is(err, tc.wantErr) && !errors.Is(err, ErrRedlineBlocked) {
+			t.Fatalf("readonly obfuscated payload=%q: err = %v, want %v (or ErrRedlineBlocked)", tc.payload, err, tc.wantErr)
 		}
 		if rec == nil || rec.Status != store.ExternalExecStatusBlocked {
-			t.Fatalf("readonly obfuscated payload=%q: expected blocked record, got %+v", payload, rec)
+			t.Fatalf("readonly obfuscated payload=%q: expected blocked record, got %+v", tc.payload, rec)
 		}
 	}
 
@@ -600,14 +604,30 @@ func TestSecurityM07_ReadonlyToolBlocksL2EvenWhenClientDelegated(t *testing.T) {
 	if rec == nil || rec.Status != store.ExternalExecStatusBlocked || rec.ApprovalMode != store.ExternalApprovalModeBlocked {
 		t.Fatalf("unexpected record: %+v", rec)
 	}
-	if rec.IdempotencyKey != "" {
-		t.Fatalf("blocked record must clear idempotency_key, got %q", rec.IdempotencyKey)
+	if rec.IdempotencyKey != idemKey {
+		t.Fatalf("blocked record must retain idempotency_key %q, got %q", idemKey, rec.IdempotencyKey)
 	}
 	if env.disp.DispatchCount() != 0 {
 		t.Fatalf("expected 0 hub dispatches, got %d", env.disp.DispatchCount())
 	}
 
-	// Reusing the same idempotency key on apis_exec_mutate must succeed since blocked did not squat.
+	// Reusing the same idempotency key on a different tool (apis_exec_mutate) must return ErrIdempotencyConflict (F-03).
+	if _, err := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
+		Token:          tok,
+		Origin:         store.ExternalOriginMCP,
+		Tool:           store.ExternalToolExecMutate,
+		NodeID:         "node_a",
+		Command:        "systemctl restart nginx",
+		Reason:         "conflicting reuse after blocked",
+		IdempotencyKey: idemKey,
+	}); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("mutate reusing blocked key err = %v, want ErrIdempotencyConflict", err)
+	}
+	if env.disp.DispatchCount() != 0 {
+		t.Fatalf("expected 0 hub dispatches on idempotency conflict, got %d", env.disp.DispatchCount())
+	}
+
+	// Using a fresh idempotency key on apis_exec_mutate succeeds cleanly.
 	mutRec, err := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
 		Token:          tok,
 		Origin:         store.ExternalOriginMCP,
@@ -615,10 +635,10 @@ func TestSecurityM07_ReadonlyToolBlocksL2EvenWhenClientDelegated(t *testing.T) {
 		NodeID:         "node_a",
 		Command:        "systemctl restart nginx",
 		Reason:         "proper mutate call",
-		IdempotencyKey: idemKey,
+		IdempotencyKey: "m07-mutate-fresh-key-0002",
 	})
 	if err != nil {
-		t.Fatalf("mutate with reused key after blocked failed: %v", err)
+		t.Fatalf("mutate with fresh key failed: %v", err)
 	}
 	if mutRec.ApprovalMode != store.ExternalApprovalModeClientDelegated || mutRec.Status != store.ExternalExecStatusCompleted {
 		t.Fatalf("unexpected mutate record: status=%s mode=%s", mutRec.Status, mutRec.ApprovalMode)
@@ -1138,5 +1158,321 @@ func TestCloseConcurrentWithDispatchAndReaper(t *testing.T) {
 		Reason:  "after close",
 	}); !errors.Is(err, ErrBusClosed) {
 		t.Fatalf("ProposeExternal after Close err = %v, want ErrBusClosed", err)
+	}
+}
+
+// H-01 regression: undecidable AST / NUL / comment-only inputs MUST fail-closed
+// across L2+client_delegated and L2+apis_oob, both mutate & readonly tools,
+// AND inside ApproveExternal's transactional TOCTOU verifyFn (0 Hub dispatches).
+func TestSecurityH01_UndecidableASTAndNULFailClosed(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, nil)
+
+	tokDelegated := env.seedToken(t, "st_h01_del", []string{"node_a"}, store.RiskLevelL2, store.L2ApprovalPolicyClientDelegated, time.Hour)
+	tokOOB := env.seedToken(t, "st_h01_oob", []string{"node_a"}, store.RiskLevelL2, store.L2ApprovalPolicyAPISOOB, time.Hour)
+
+	payloads := []struct {
+		name    string
+		cmd     string
+		wantErr error
+	}{
+		{"parse_error_paren", "uptime (", ErrMalformedCommand},
+		{"unterminated_quote", `echo "unterminated`, ErrMalformedCommand},
+		{"nul_byte_normal_cmd", "uptime\x00; id", ErrMalformedCommand},
+		{"comment_only", "# comment only", ErrMalformedCommand},
+		{"parse_recover_l3", "rm -rf / && (", ErrRedlineBlocked},
+		{"nul_with_l3", "rm -rf /\x00", ErrRedlineBlocked},
+	}
+
+	tokens := []*store.ServiceToken{tokDelegated, tokOOB}
+	tools := []store.ExternalToolName{store.ExternalToolExecMutate, store.ExternalToolExecReadonly}
+
+	for _, tok := range tokens {
+		for _, tool := range tools {
+			for _, tc := range payloads {
+				rec, err := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
+					Token:   tok,
+					Origin:  store.ExternalOriginMCP,
+					Tool:    tool,
+					NodeID:  "node_a",
+					Command: tc.cmd,
+					Reason:  "h01 " + tc.name,
+				})
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("token=%s tool=%s case=%s: err = %v, want %v", tok.ID, tool, tc.name, err, tc.wantErr)
+				}
+				if rec == nil || rec.Status != store.ExternalExecStatusBlocked || rec.ApprovalMode != store.ExternalApprovalModeBlocked {
+					t.Fatalf("token=%s tool=%s case=%s: unexpected record %+v", tok.ID, tool, tc.name, rec)
+				}
+			}
+		}
+	}
+
+	// Directly insert legacy/corrupted pending_approval rows with malformed commands into SQLite
+	// and verify ApproveExternal rejects them inside the transaction with 0 Hub dispatches.
+	for i, badCmd := range []string{"uptime (", "uptime\x00; id", `echo "unterminated`, "# comment only"} {
+		expiresAt := env.now.Add(10 * time.Minute)
+		legacyID := fmt.Sprintf("ext_h01_legacy_%02d", i)
+		if err := env.st.ExternalExecutions().Create(ctx, &store.ExternalExecution{
+			ID:                legacyID,
+			OriginKind:        store.ExternalOriginMCP,
+			ServiceTokenID:    tokOOB.ID,
+			ActorLabel:        tokOOB.ActorLabel,
+			ToolName:          store.ExternalToolExecMutate,
+			NodeID:            "node_a",
+			Command:           badCmd,
+			CommandSHA256:     sha256Hex(badCmd),
+			Reason:            "legacy pending malformed row",
+			RiskLevel:         store.RiskLevelL2,
+			GuardRule:         string(guard.RuleL2ParseError),
+			ApprovalMode:      store.ExternalApprovalModeAPISOOB,
+			Status:            store.ExternalExecStatusPendingApproval,
+			ApprovalExpiresAt: &expiresAt,
+			CreatedAt:         env.now,
+		}); err != nil {
+			t.Fatalf("seed legacy pending %s: %v", legacyID, err)
+		}
+
+		if _, err := env.bus.ApproveExternal(ctx, legacyID, "admin", "attempt approve malformed"); !errors.Is(err, ErrMalformedCommand) {
+			t.Fatalf("ApproveExternal(%q) err = %v, want ErrMalformedCommand", badCmd, err)
+		}
+		persisted, err := env.st.ExternalExecutions().GetByID(ctx, legacyID)
+		if err != nil {
+			t.Fatalf("reload %s: %v", legacyID, err)
+		}
+		if persisted.Status != store.ExternalExecStatusPendingApproval {
+			t.Fatalf("expected tx rollback leaving %s pending_approval, got %s", legacyID, persisted.Status)
+		}
+	}
+
+	if env.disp.DispatchCount() != 0 {
+		t.Fatalf("expected 0 hub dispatches across all H-01 cases, got %d", env.disp.DispatchCount())
+	}
+}
+
+// F-03 regression: blocked records MUST retain idempotency_key so identical retries
+// replay the original semantic error without duplicating rows, and conflicting
+// commands/tools/nodes reusing the key fail with ErrIdempotencyConflict (0 dispatches).
+func TestSecurityF03_BlockedIdempotencyReplayAndConflict(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, nil)
+
+	tokDel := env.seedToken(t, "st_f03_del", []string{"node_a", "node_b"}, store.RiskLevelL2, store.L2ApprovalPolicyClientDelegated, time.Hour)
+	tokL1 := env.seedToken(t, "st_f03_l1", []string{"node_a"}, store.RiskLevelL1, store.L2ApprovalPolicyAPISOOB, time.Hour)
+
+	cases := []struct {
+		name      string
+		tok       *store.ServiceToken
+		tool      store.ExternalToolName
+		cmd       string
+		idemKey   string
+		wantErr   error
+		altCmd    string
+		altTool   store.ExternalToolName
+	}{
+		{
+			name:    "l3_redline",
+			tok:     tokDel,
+			tool:    store.ExternalToolExecMutate,
+			cmd:     "rm -rf /",
+			idemKey: "f03-idem-key-l3-redline-001",
+			wantErr: ErrRedlineBlocked,
+			altCmd:  "uptime",
+			altTool: store.ExternalToolExecMutate,
+		},
+		{
+			name:    "malformed_ast",
+			tok:     tokDel,
+			tool:    store.ExternalToolExecMutate,
+			cmd:     "uptime (",
+			idemKey: "f03-idem-key-malformed-002",
+			wantErr: ErrMalformedCommand,
+			altCmd:  "systemctl reload nginx",
+			altTool: store.ExternalToolExecMutate,
+		},
+		{
+			name:    "readonly_mutation_denied",
+			tok:     tokDel,
+			tool:    store.ExternalToolExecReadonly,
+			cmd:     "systemctl restart nginx",
+			idemKey: "f03-idem-key-readonly-003",
+			wantErr: ErrReadonlyMutationDenied,
+			altCmd:  "uptime",
+			altTool: store.ExternalToolExecReadonly,
+		},
+		{
+			name:    "l1_risk_ceiling",
+			tok:     tokL1,
+			tool:    store.ExternalToolExecMutate,
+			cmd:     "systemctl restart nginx",
+			idemKey: "f03-idem-key-ceiling-004",
+			wantErr: ErrRiskCeilingExceeded,
+			altCmd:  "uptime",
+			altTool: store.ExternalToolExecMutate,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeRows, beforeTotal, err := env.st.ExternalExecutions().List(ctx, store.ExternalExecutionFilter{ServiceTokenID: tc.tok.ID})
+			if err != nil {
+				t.Fatalf("list before: %v", err)
+			}
+			_ = beforeRows
+
+			// First submission: persisted as blocked with idempotency_key preserved.
+			rec1, err1 := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
+				Token:          tc.tok,
+				Origin:         store.ExternalOriginMCP,
+				Tool:           tc.tool,
+				NodeID:         "node_a",
+				Command:        tc.cmd,
+				Reason:         "f03 initial",
+				IdempotencyKey: tc.idemKey,
+			})
+			if !errors.Is(err1, tc.wantErr) {
+				t.Fatalf("initial err = %v, want %v", err1, tc.wantErr)
+			}
+			if rec1 == nil || rec1.IdempotencyKey != tc.idemKey || rec1.Status != store.ExternalExecStatusBlocked {
+				t.Fatalf("unexpected initial blocked rec: %+v", rec1)
+			}
+
+			// Sequential identical replay -> same error sentinel, same exec_id, no extra DB row.
+			rec2, err2 := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
+				Token:          tc.tok,
+				Origin:         store.ExternalOriginMCP,
+				Tool:           tc.tool,
+				NodeID:         "node_a",
+				Command:        tc.cmd,
+				Reason:         "f03 replay",
+				IdempotencyKey: tc.idemKey,
+			})
+			if !errors.Is(err2, tc.wantErr) {
+				t.Fatalf("replay err = %v, want %v", err2, tc.wantErr)
+			}
+			if rec2 == nil || rec2.ID != rec1.ID {
+				t.Fatalf("replay exec_id = %v, want %s", rec2, rec1.ID)
+			}
+
+			// Conflicting valid L1/L2 command reusing the same idempotency_key -> ErrIdempotencyConflict, 0 dispatches, no new row.
+			if _, errConflict := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
+				Token:          tc.tok,
+				Origin:         store.ExternalOriginMCP,
+				Tool:           tc.altTool,
+				NodeID:         "node_a",
+				Command:        tc.altCmd,
+				Reason:         "f03 conflict reuse",
+				IdempotencyKey: tc.idemKey,
+			}); !errors.Is(errConflict, ErrIdempotencyConflict) {
+				t.Fatalf("conflicting reuse err = %v, want ErrIdempotencyConflict", errConflict)
+			}
+
+			_, afterTotal, err := env.st.ExternalExecutions().List(ctx, store.ExternalExecutionFilter{ServiceTokenID: tc.tok.ID})
+			if err != nil {
+				t.Fatalf("list after: %v", err)
+			}
+			if afterTotal != beforeTotal+1 {
+				t.Fatalf("expected strictly 1 persisted record for %s, got delta=%d", tc.name, afterTotal-beforeTotal)
+			}
+		})
+	}
+
+	// Concurrent 5x identical blocked submission with a brand new key -> 1 DB row, all replay ErrMalformedCommand.
+	const workers = 5
+	concKey := "f03-idem-concurrent-blocked-01"
+	startCh := make(chan struct{})
+	var (
+		wg  sync.WaitGroup
+		mu  sync.Mutex
+		ids = make(map[string]struct{})
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			rec, err := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
+				Token:          tokDel,
+				Origin:         store.ExternalOriginMCP,
+				Tool:           store.ExternalToolExecMutate,
+				NodeID:         "node_a",
+				Command:        "uptime (",
+				Reason:         "concurrent blocked",
+				IdempotencyKey: concKey,
+			})
+			if !errors.Is(err, ErrMalformedCommand) {
+				t.Errorf("concurrent blocked err = %v, want ErrMalformedCommand", err)
+				return
+			}
+			if rec == nil {
+				t.Errorf("concurrent blocked rec is nil")
+				return
+			}
+			mu.Lock()
+			ids[rec.ID] = struct{}{}
+			mu.Unlock()
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+
+	if len(ids) != 1 {
+		t.Fatalf("expected strictly 1 exec_id across %d concurrent blocked calls, got %d (%v)", workers, len(ids), ids)
+	}
+	if env.disp.DispatchCount() != 0 {
+		t.Fatalf("expected 0 hub dispatches across all F-03 cases, got %d", env.disp.DispatchCount())
+	}
+}
+
+// §4.6 input bounds regression: oversized command (>16 KiB) or reason (>1 KiB)
+// rejected before writing audit rows or touching Hub.
+func TestSecurityBounds_CommandAndReasonLengthLimits(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, nil)
+	tok := env.seedToken(t, "st_bounds", []string{"node_a"}, store.RiskLevelL2, store.L2ApprovalPolicyClientDelegated, time.Hour)
+
+	oversizedCmd := "echo " + strings.Repeat("a", MaxCommandBytes)
+	if _, err := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
+		Token:   tok,
+		Origin:  store.ExternalOriginMCP,
+		Tool:    store.ExternalToolExecReadonly,
+		NodeID:  "node_a",
+		Command: oversizedCmd,
+		Reason:  "ok reason",
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("oversized command err = %v, want ErrInvalidRequest", err)
+	}
+
+	oversizedReason := strings.Repeat("r", MaxReasonBytes+1)
+	if _, err := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
+		Token:   tok,
+		Origin:  store.ExternalOriginMCP,
+		Tool:    store.ExternalToolExecMutate,
+		NodeID:  "node_a",
+		Command: "uptime",
+		Reason:  oversizedReason,
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("oversized reason err = %v, want ErrInvalidRequest", err)
+	}
+
+	_, total, err := env.st.ExternalExecutions().List(ctx, store.ExternalExecutionFilter{ServiceTokenID: tok.ID})
+	if err != nil || total != 0 {
+		t.Fatalf("expected 0 audit rows after oversized input rejection, got total=%d err=%v", total, err)
+	}
+	if env.disp.DispatchCount() != 0 {
+		t.Fatalf("expected 0 hub dispatches after oversized input rejection, got %d", env.disp.DispatchCount())
+	}
+
+	// Exact boundary reason (1024 bytes) with valid command succeeds.
+	rec, err := env.bus.ProposeExternal(ctx, ProposeExternalRequest{
+		Token:   tok,
+		Origin:  store.ExternalOriginMCP,
+		Tool:    store.ExternalToolExecReadonly,
+		NodeID:  "node_a",
+		Command: "uptime",
+		Reason:  strings.Repeat("r", MaxReasonBytes),
+	})
+	if err != nil || rec == nil || rec.Status != store.ExternalExecStatusCompleted {
+		t.Fatalf("exact 1 KiB reason should succeed, got rec=%+v err=%v", rec, err)
 	}
 }

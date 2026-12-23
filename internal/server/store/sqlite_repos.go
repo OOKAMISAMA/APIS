@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -433,7 +434,7 @@ const sessionSelectColumns = `
 	id, title, title_source, llm_provider_id, auto_mode_until,
 	system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
 	cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
-	scope_generation, created_at, updated_at`
+	scope_generation, node_history_complete, created_at, updated_at`
 
 func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error {
 	if session == nil || session.ID == "" {
@@ -490,17 +491,19 @@ func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error 
 	if err != nil {
 		return mapSQLiteErr("create session", err)
 	}
+	session.NodeHistoryComplete = true
 	return nil
 }
 
 func scanSession(scanner rowScanner) (*Session, error) {
 	var (
-		s             Session
-		titleSource   string
-		llmProviderID sql.NullString
-		autoModeUntil sql.NullInt64
-		createdAt     int64
-		updatedAt     int64
+		s                   Session
+		titleSource         string
+		llmProviderID       sql.NullString
+		autoModeUntil       sql.NullInt64
+		nodeHistoryComplete int
+		createdAt           int64
+		updatedAt           int64
 	)
 	err := scanner.Scan(
 		&s.ID,
@@ -515,6 +518,7 @@ func scanSession(scanner rowScanner) (*Session, error) {
 		&s.RollupAnchorMessageID,
 		&s.RollupSummaryText,
 		&s.ScopeGeneration,
+		&nodeHistoryComplete,
 		&createdAt,
 		&updatedAt,
 	)
@@ -526,6 +530,7 @@ func scanSession(scanner rowScanner) (*Session, error) {
 	s.AutoModeUntil = nullableTimeFromSQL(autoModeUntil)
 	s.PromptSnapshotMetaJSON = defaultIfEmpty(s.PromptSnapshotMetaJSON, "{}")
 	s.CacheStatsJSON = defaultIfEmpty(s.CacheStatsJSON, "{}")
+	s.NodeHistoryComplete = nodeHistoryComplete != 0
 	s.CreatedAt = time.UnixMilli(createdAt).UTC()
 	s.UpdatedAt = time.UnixMilli(updatedAt).UTC()
 	return &s, nil
@@ -574,17 +579,18 @@ const sessionListSelectColumns = `
 	CASE WHEN TRIM(s.system_prompt_snapshot) != '' THEN 1 ELSE 0 END AS prompt_frozen,
 	s.prompt_snapshot_meta_json, s.affinity_epoch,
 	s.cache_stats_json, s.rollup_anchor_message_id, s.rollup_summary_text,
-	s.scope_generation, s.created_at, s.updated_at`
+	s.scope_generation, s.node_history_complete, s.created_at, s.updated_at`
 
 func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 	var (
-		s             Session
-		titleSource   string
-		llmProviderID sql.NullString
-		autoModeUntil sql.NullInt64
-		promptFrozen  int
-		createdAt     int64
-		updatedAt     int64
+		s                   Session
+		titleSource         string
+		llmProviderID       sql.NullString
+		autoModeUntil       sql.NullInt64
+		promptFrozen        int
+		nodeHistoryComplete int
+		createdAt           int64
+		updatedAt           int64
 	)
 	err := scanner.Scan(
 		&s.ID,
@@ -599,6 +605,7 @@ func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 		&s.RollupAnchorMessageID,
 		&s.RollupSummaryText,
 		&s.ScopeGeneration,
+		&nodeHistoryComplete,
 		&createdAt,
 		&updatedAt,
 	)
@@ -610,6 +617,7 @@ func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 	s.AutoModeUntil = nullableTimeFromSQL(autoModeUntil)
 	s.PromptSnapshotMetaJSON = defaultIfEmpty(s.PromptSnapshotMetaJSON, "{}")
 	s.CacheStatsJSON = defaultIfEmpty(s.CacheStatsJSON, "{}")
+	s.NodeHistoryComplete = nodeHistoryComplete != 0
 	s.CreatedAt = time.UnixMilli(createdAt).UTC()
 	s.UpdatedAt = time.UnixMilli(updatedAt).UTC()
 	return &SessionListRow{
@@ -1157,6 +1165,119 @@ func (r *sqliteSessionRepo) ListNodesBySessionIDs(ctx context.Context, sessionID
 		if err := rows.Close(); err != nil {
 			return nil, fmt.Errorf("close session nodes batch rows: %w", err)
 		}
+	}
+	return out, nil
+}
+
+// ListHistoricalNodeIDsBySessionIDs returns, for each existing session in sessionIDs,
+// its node_history_complete provenance flag together with the deduplicated, sorted
+// union of all node IDs ever associated with that session across session_node_history,
+// active session_nodes, and command_executions (node_id != ''). Because
+// session_node_history has no ON DELETE CASCADE from nodes, historical taint survives
+// both unbind and node deletion; pre-Migration-014 sessions report Complete=false so
+// callers can fail closed.
+func (r *sqliteSessionRepo) ListHistoricalNodeIDsBySessionIDs(ctx context.Context, sessionIDs []string) (map[string]SessionNodeHistorySnapshot, error) {
+	unique := dedupeNonEmptyStrings(sessionIDs)
+	out := make(map[string]SessionNodeHistorySnapshot, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	const chunkSize = 150
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		sessArgs := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			sessArgs[i] = id
+		}
+		inClause := strings.Join(placeholders, ",")
+
+		sessRows, err := r.store.db.QueryContext(
+			ctx,
+			`SELECT id, node_history_complete FROM sessions WHERE id IN (`+inClause+`)`,
+			sessArgs...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("list session node history completeness: %w", err)
+		}
+		for sessRows.Next() {
+			var (
+				sessionID string
+				complete  int
+			)
+			if scanErr := sessRows.Scan(&sessionID, &complete); scanErr != nil {
+				_ = sessRows.Close()
+				return nil, fmt.Errorf("scan session node history completeness: %w", scanErr)
+			}
+			out[sessionID] = SessionNodeHistorySnapshot{
+				Complete: complete != 0,
+			}
+		}
+		if err := sessRows.Err(); err != nil {
+			_ = sessRows.Close()
+			return nil, fmt.Errorf("iterate session node history completeness: %w", err)
+		}
+		if err := sessRows.Close(); err != nil {
+			return nil, fmt.Errorf("close session node history completeness rows: %w", err)
+		}
+
+		args := make([]any, 0, len(chunk)*3)
+		for pass := 0; pass < 3; pass++ {
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+		}
+
+		query := `SELECT session_id, node_id FROM session_node_history
+			WHERE session_id IN (` + inClause + `) AND node_id != ''
+			UNION
+			SELECT session_id, node_id FROM session_nodes
+			WHERE session_id IN (` + inClause + `) AND node_id != ''
+			UNION
+			SELECT session_id, node_id FROM command_executions
+			WHERE session_id IN (` + inClause + `) AND node_id != ''
+			ORDER BY session_id ASC, node_id ASC`
+
+		rows, err := r.store.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("list historical session node ids: %w", err)
+		}
+		for rows.Next() {
+			var sessionID, nodeID string
+			if scanErr := rows.Scan(&sessionID, &nodeID); scanErr != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan historical session node id: %w", scanErr)
+			}
+			nodeID = strings.TrimSpace(nodeID)
+			if nodeID == "" {
+				continue
+			}
+			snap, exists := out[sessionID]
+			if !exists {
+				continue
+			}
+			snap.NodeIDs = append(snap.NodeIDs, nodeID)
+			out[sessionID] = snap
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("iterate historical session node ids: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("close historical session node ids rows: %w", err)
+		}
+	}
+
+	for sid, snap := range out {
+		snap.NodeIDs = dedupeNonEmptyStrings(snap.NodeIDs)
+		sort.Strings(snap.NodeIDs)
+		out[sid] = snap
 	}
 	return out, nil
 }
