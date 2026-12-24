@@ -41,11 +41,12 @@ type NodeContextInfo struct {
 // Ops Skills index already synchronized into a session's frozen system_prompt_snapshot
 // or appended Delta messages.
 type PromptSnapshotMeta struct {
-	Version           int               `json:"v"`
-	GlobalContextHash string            `json:"global_context_hash"`
-	KnownNodes        map[string]string `json:"known_nodes"` // node_id -> sha256(static node card)
-	SkillsIndexHash   string            `json:"skills_index_hash,omitempty"`
-	SkillsToolEnabled bool              `json:"skills_tool_enabled,omitempty"`
+	Version               int               `json:"v"`
+	GlobalContextHash     string            `json:"global_context_hash"`
+	KnownNodes            map[string]string `json:"known_nodes"` // node_id -> sha256(static node card)
+	SkillsIndexHash       string            `json:"skills_index_hash,omitempty"`
+	SkillsToolEnabled     bool              `json:"skills_tool_enabled,omitempty"`
+	RollupCutoffMessageID string            `json:"rollup_cutoff_message_id,omitempty"`
 }
 
 // NormalizePromptText normalizes CRLF/CR line endings to LF and trims outer whitespace

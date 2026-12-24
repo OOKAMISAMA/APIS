@@ -959,6 +959,9 @@ func (o *Orchestrator) executeRollupWithCutSelector(
 	}
 	newSnapshot := BuildStaticSystemPromptWithSkills(globalCtx, nodeCtxs, skillsIdx)
 	newMeta := BuildPromptSnapshotMetaWithSkills(globalCtx, nodeCtxs, skillsIdx)
+	if len(kept) > 0 && kept[len(kept)-1] != nil {
+		newMeta.RollupCutoffMessageID = kept[len(kept)-1].ID
+	}
 
 	afterTokens := EstimateTextTokens(newSnapshot) + EstimateTextTokens(FormatRollupCheckpointMessage(summaryText))
 	for _, m := range kept {
@@ -1057,4 +1060,92 @@ func skipLeadingSystemMessages(history []*store.Message) []*store.Message {
 		}
 	}
 	return nil
+}
+
+const (
+	skillsIndexDeltaHeader      = "[运维技能索引更新]"
+	skillsIndexDeltaLegacyLabel = "— 运维技能索引已更新 —"
+	archivedSkillRollupNote     = "该技能早期正文已在上下文压缩中归档，如需参考请重新调用 `load_skill`。"
+)
+
+// stripSkillsIndexDeltaText removes stale pre-rollup `[运维技能索引更新]` sections
+// from a system Delta text payload while preserving any unrelated delta sections
+// (e.g. node scope or global context updates) bundled in the same message.
+func stripSkillsIndexDeltaText(text string) string {
+	trimmedAll := strings.TrimSpace(text)
+	if trimmedAll == skillsIndexDeltaLegacyLabel {
+		return ""
+	}
+	if !strings.Contains(text, skillsIndexDeltaHeader) {
+		return text
+	}
+	parts := strings.Split(text, "\n\n")
+	kept := make([]string, 0, len(parts))
+	skipping := false
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if strings.HasPrefix(trimmed, skillsIndexDeltaHeader) {
+			skipping = true
+			continue
+		}
+		if skipping {
+			if strings.HasPrefix(trimmed, "[") && strings.Contains(trimmed, "]") {
+				skipping = false
+			} else {
+				continue
+			}
+		}
+		if trimmed != "" {
+			kept = append(kept, part)
+		}
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n\n"))
+}
+
+// stripStaleSkillsDeltaFromMessage sanitizes a pre-rollup RoleSystem message in
+// memory so stale `[运维技能索引更新]` deltas already superseded by the rebuilt L0
+// snapshot are not forwarded to the LLM. Returns ok=false when nothing remains.
+func stripStaleSkillsDeltaFromMessage(msg wire.UnifiedMessage) (wire.UnifiedMessage, bool) {
+	if len(msg.Blocks) == 0 {
+		return wire.UnifiedMessage{}, false
+	}
+	outBlocks := make([]wire.ContentBlock, 0, len(msg.Blocks))
+	for _, blk := range msg.Blocks {
+		if blk.Type == wire.BlockTypeText {
+			cleaned := stripSkillsIndexDeltaText(blk.Text)
+			if cleaned == "" {
+				continue
+			}
+			blk.Text = cleaned
+		}
+		outBlocks = append(outBlocks, blk)
+	}
+	if len(outBlocks) == 0 {
+		return wire.UnifiedMessage{}, false
+	}
+	msg.Blocks = outBlocks
+	return msg, true
+}
+
+// rewriteArchivedAlreadyLoadedSkillMsg rewrites a kept `already_loaded`
+// load_skill tool result in memory when its full body was archived before
+// RollupAnchorMessageID, prompting the model to re-call load_skill if needed.
+func rewriteArchivedAlreadyLoadedSkillMsg(msg wire.UnifiedMessage, slug string) wire.UnifiedMessage {
+	if len(msg.Blocks) == 0 {
+		return msg
+	}
+	rewrittenText := marshalLoadSkillJSON(loadSkillAlreadyLoadedPayload{
+		Slug:   slug,
+		Status: "archived_by_rollup",
+		Note:   archivedSkillRollupNote,
+	})
+	cloned := make([]wire.ContentBlock, len(msg.Blocks))
+	copy(cloned, msg.Blocks)
+	for i := range cloned {
+		if cloned[i].Type == wire.BlockTypeToolResult {
+			cloned[i].ToolResultText = rewrittenText
+		}
+	}
+	msg.Blocks = cloned
+	return msg
 }

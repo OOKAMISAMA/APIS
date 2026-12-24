@@ -976,3 +976,106 @@ func TestSecurity_S2A06_ConcurrentMutationsAndReadsRace(t *testing.T) {
 		t.Fatalf("post-storm builtin count=%d, want 5", builtinCount)
 	}
 }
+
+// L-01: Capability check MUST run before JSON parameter decoding in MCP tools/call
+// so a token lacking skills:read receives CAPABILITY_FORBIDDEN even with malformed params.
+func TestSecurity_L01_MCPCapabilityBeforeParamDecode(t *testing.T) {
+	h := newMCPRedTeamHarness(t)
+	seedSkillTestNode(t, h.store, "node_l01")
+	noSkillsCaps := []string{store.ServiceTokenCapNodesRead}
+	noSkillsTok := h.createServiceTokenForSkills(t, "node_l01", &noSkillsCaps, store.RiskLevelL1)
+
+	cases := []struct {
+		name string
+		tool string
+		args any
+	}{
+		{"get_skill_int_slug", mcp.ToolNameGetSkill, map[string]any{"slug": 123}},
+		{"get_skill_unknown_field", mcp.ToolNameGetSkill, map[string]any{"slug": "linux-high-load-oom", "extra": true}},
+		{"get_skill_array_args", mcp.ToolNameGetSkill, []any{"linux-high-load-oom"}},
+		{"list_skills_int_tag", mcp.ToolNameListSkills, map[string]any{"tag": 999}},
+		{"list_skills_unknown_field", mcp.ToolNameListSkills, map[string]any{"bogus": "x"}},
+		{"search_history_int_query", mcp.ToolNameSearchHistory, map[string]any{"query": 42}},
+	}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rpc := h.callSkillsMCP(t, noSkillsTok.RawToken, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      500 + idx,
+				"method":  "tools/call",
+				"params":  map[string]any{"name": tc.tool, "arguments": tc.args},
+			})
+			if rpc.Error != nil {
+				t.Fatalf("expected CAPABILITY_FORBIDDEN tool error before param decode, got JSON-RPC error %+v", rpc.Error)
+			}
+			rawRes, _ := json.Marshal(rpc.Result)
+			var callRes mcp.CallToolResult
+			if err := json.Unmarshal(rawRes, &callRes); err != nil {
+				t.Fatalf("unmarshal CallToolResult: %v", err)
+			}
+			if !callRes.IsError {
+				t.Fatalf("expected IsError=true for unauthorized %s", tc.tool)
+			}
+			rawSC, _ := json.Marshal(callRes.StructuredContent)
+			var errPayload mcp.ToolErrorPayload
+			if err := json.Unmarshal(rawSC, &errPayload); err != nil {
+				t.Fatalf("unmarshal ToolErrorPayload: %v", err)
+			}
+			if errPayload.ErrorCode != mcp.CodeCapabilityForbidden {
+				t.Fatalf("error_code = %q, want %q", errPayload.ErrorCode, mcp.CodeCapabilityForbidden)
+			}
+		})
+	}
+}
+
+// M-02: PUT /api/v1/skills/{id} without `enabled` preserves concurrent PATCH /enabled state.
+func TestSecurity_M02_PutWithoutEnabledPreservesConcurrentToggle(t *testing.T) {
+	h := newMCPRedTeamHarness(t)
+
+	// Create an enabled custom skill.
+	createRec := h.doAdminSkillRequest(http.MethodPost, "/api/v1/skills", map[string]any{
+		"slug":          "m02-api-toggle-test",
+		"name":          "M02 Initial",
+		"description":   "Initial description",
+		"tags":          []string{"linux"},
+		"body_markdown": "# Initial",
+		"enabled":       true,
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/skills status=%d body=%s", createRec.Code, createRec.Body.String())
+	}
+	var created SkillDTO
+	_ = json.Unmarshal(createRec.Body.Bytes(), &created)
+	if !created.Enabled {
+		t.Fatalf("expected created skill to be enabled")
+	}
+
+	// Admin B disables the skill via PATCH /enabled.
+	patchRec := h.doAdminSkillRequest(http.MethodPatch, "/api/v1/skills/"+created.ID+"/enabled", map[string]any{
+		"enabled": false,
+	})
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH enabled status=%d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+
+	// Admin A saves text edits via PUT WITHOUT `enabled` field -> MUST stay disabled!
+	putRec := h.doAdminSkillRequest(http.MethodPut, "/api/v1/skills/"+created.ID, map[string]any{
+		"slug":          "m02-api-toggle-test",
+		"name":          "M02 Updated Name",
+		"description":   "Updated description",
+		"tags":          []string{"linux", "ops"},
+		"body_markdown": "# Updated SOP",
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/skills/{id} status=%d body=%s", putRec.Code, putRec.Body.String())
+	}
+	var updated SkillDTO
+	_ = json.Unmarshal(putRec.Body.Bytes(), &updated)
+	if updated.Enabled {
+		t.Fatalf("PUT without enabled silently re-enabled skill!")
+	}
+	if updated.Name != "M02 Updated Name" {
+		t.Fatalf("updated name = %q, want M02 Updated Name", updated.Name)
+	}
+}

@@ -27,4 +27,5 @@ var (
 	ErrSkillIndexBudgetExceeded    = skills.ErrIndexBudgetExceeded
 	ErrSkillBuiltinDeleteForbidden = skills.ErrBuiltinDeleteForbidden
 	ErrSkillBuiltinSlugImmutable   = skills.ErrBuiltinSlugImmutable
+	ErrSkillNotBuiltin             = errors.New("store: skill is not a builtin template")
 )

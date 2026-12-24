@@ -1164,3 +1164,26 @@ type SkillFilter struct {
 	Tag         string
 	Query       string
 }
+
+// SkillUpdateParams describes an atomic read-validate-update mutation for an
+// existing Ops Skill. When Slug or Enabled is nil, the persisted database value
+// is preserved inside the write transaction without risking lost updates.
+type SkillUpdateParams struct {
+	ID           string
+	Slug         *string
+	Name         string
+	Description  string
+	Tags         []string
+	BodyMarkdown string
+	Enabled      *bool
+	UpdatedAt    time.Time
+}
+
+// SkillImportParams describes an atomic SKILL.md import operation (create or
+// optional overwrite by slug) executed inside a single SQLite transaction.
+type SkillImportParams struct {
+	ID            string
+	Skill         skills.Skill
+	OverwriteSlug bool
+	Now           time.Time
+}

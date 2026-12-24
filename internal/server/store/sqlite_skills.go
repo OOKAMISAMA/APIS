@@ -143,7 +143,7 @@ func (r *sqliteSkillRepo) Create(ctx context.Context, skill *Skill) error {
 		updatedAt = skill.UpdatedAt.UTC().UnixMilli()
 	}
 
-	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	if err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if domain.Enabled {
 			if err := checkEnabledSkillBudgetsTx(ctx, tx, "", domain); err != nil {
 				return fmt.Errorf("create skill %q: %w", domain.Slug, err)
@@ -171,7 +171,21 @@ func (r *sqliteSkillRepo) Create(ctx context.Context, skill *Skill) error {
 			return mapSQLiteErr("create skill", execErr)
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+
+	skill.Slug = domain.Slug
+	skill.Name = domain.Name
+	skill.Description = domain.Description
+	skill.Tags = append([]string(nil), domain.Tags...)
+	skill.BodyMarkdown = domain.BodyMarkdown
+	skill.Source = domain.Source
+	skill.Enabled = domain.Enabled
+	skill.ContentSHA256 = domain.ContentSHA256
+	skill.CreatedAt = time.UnixMilli(createdAt).UTC()
+	skill.UpdatedAt = time.UnixMilli(updatedAt).UTC()
+	return nil
 }
 
 func (r *sqliteSkillRepo) GetByID(ctx context.Context, id string) (*Skill, error) {
@@ -329,6 +343,325 @@ func (r *sqliteSkillRepo) Update(ctx context.Context, skill *Skill) error {
 		}
 		return ensureRowsAffected(res, "update skill")
 	})
+}
+
+func (r *sqliteSkillRepo) UpdatePartial(ctx context.Context, params SkillUpdateParams) (*Skill, error) {
+	if strings.TrimSpace(params.ID) == "" {
+		return nil, fmt.Errorf("update skill partial: missing id: %w", ErrInvalidInput)
+	}
+	updatedAt := timeOrNowMillis(params.UpdatedAt)
+
+	var committed *Skill
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		row := tx.QueryRowContext(
+			ctx,
+			`SELECT `+skillSelectColumns+` FROM ops_skills WHERE id = ?`,
+			params.ID,
+		)
+		existing, err := scanSkill(row)
+		if err != nil {
+			return mapSQLiteErr("update skill partial", err)
+		}
+
+		slug := existing.Slug
+		if params.Slug != nil {
+			slug = *params.Slug
+		}
+		if existing.Source == skills.SourceBuiltin && slug != existing.Slug {
+			return fmt.Errorf("update skill %q: %w", existing.ID, ErrSkillBuiltinSlugImmutable)
+		}
+
+		enabled := existing.Enabled
+		if params.Enabled != nil {
+			enabled = *params.Enabled
+		}
+
+		domain := skills.Skill{
+			ID:           existing.ID,
+			Slug:         slug,
+			Name:         params.Name,
+			Description:  params.Description,
+			Tags:         params.Tags,
+			BodyMarkdown: params.BodyMarkdown,
+			Source:       existing.Source,
+			Enabled:      enabled,
+		}
+		if err := skills.NormalizeAndValidate(&domain); err != nil {
+			return fmt.Errorf("update skill %q: %w", existing.ID, err)
+		}
+		tagsJSON, err := encodeSkillTagsJSON(domain.Tags)
+		if err != nil {
+			return fmt.Errorf("update skill %q: %w", existing.ID, err)
+		}
+
+		if domain.Enabled {
+			if err := checkEnabledSkillBudgetsTx(ctx, tx, existing.ID, domain); err != nil {
+				return fmt.Errorf("update skill %q: %w", existing.ID, err)
+			}
+		}
+
+		res, execErr := tx.ExecContext(
+			ctx,
+			`UPDATE ops_skills
+			 SET slug = ?, name = ?, description = ?, tags_json = ?,
+			     body_markdown = ?, source = ?, enabled = ?, content_sha256 = ?,
+			     updated_at = ?
+			 WHERE id = ?`,
+			domain.Slug,
+			domain.Name,
+			domain.Description,
+			tagsJSON,
+			domain.BodyMarkdown,
+			string(domain.Source),
+			boolToSQL(domain.Enabled),
+			domain.ContentSHA256,
+			updatedAt,
+			existing.ID,
+		)
+		if execErr != nil {
+			return mapSQLiteErr("update skill partial", execErr)
+		}
+		if err := ensureRowsAffected(res, "update skill partial"); err != nil {
+			return err
+		}
+
+		committed = &Skill{
+			ID:            existing.ID,
+			Slug:          domain.Slug,
+			Name:          domain.Name,
+			Description:   domain.Description,
+			Tags:          append([]string(nil), domain.Tags...),
+			BodyMarkdown:  domain.BodyMarkdown,
+			Source:        domain.Source,
+			Enabled:       domain.Enabled,
+			ContentSHA256: domain.ContentSHA256,
+			CreatedAt:     existing.CreatedAt,
+			UpdatedAt:     time.UnixMilli(updatedAt).UTC(),
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return committed, nil
+}
+
+func (r *sqliteSkillRepo) Import(ctx context.Context, params SkillImportParams) (*Skill, bool, error) {
+	if strings.TrimSpace(params.ID) == "" {
+		return nil, false, fmt.Errorf("import skill: missing id: %w", ErrInvalidInput)
+	}
+	domain := params.Skill.Clone()
+	domain.Source = skills.SourceImported
+	domain.Enabled = false
+	if err := skills.NormalizeAndValidate(&domain); err != nil {
+		return nil, false, fmt.Errorf("import skill: %w", err)
+	}
+	tagsJSON, err := encodeSkillTagsJSON(domain.Tags)
+	if err != nil {
+		return nil, false, fmt.Errorf("import skill: %w", err)
+	}
+
+	nowMillis := timeOrNowMillis(params.Now)
+	nowTime := time.UnixMilli(nowMillis).UTC()
+
+	var (
+		committed   *Skill
+		overwritten bool
+	)
+	err = r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		row := tx.QueryRowContext(
+			ctx,
+			`SELECT `+skillSelectColumns+` FROM ops_skills WHERE slug = ?`,
+			domain.Slug,
+		)
+		existing, scanErr := scanSkill(row)
+		if scanErr != nil && scanErr != sql.ErrNoRows {
+			return mapSQLiteErr("import skill lookup", scanErr)
+		}
+
+		if existing != nil {
+			if !params.OverwriteSlug {
+				return fmt.Errorf("import skill %q: %w", domain.Slug, ErrAlreadyExists)
+			}
+			targetSource := skills.SourceImported
+			if existing.Source == skills.SourceBuiltin {
+				targetSource = skills.SourceBuiltin
+			}
+			res, execErr := tx.ExecContext(
+				ctx,
+				`UPDATE ops_skills
+				 SET name = ?, description = ?, tags_json = ?,
+				     body_markdown = ?, source = ?, enabled = 0,
+				     content_sha256 = ?, updated_at = ?
+				 WHERE id = ?`,
+				domain.Name,
+				domain.Description,
+				tagsJSON,
+				domain.BodyMarkdown,
+				string(targetSource),
+				domain.ContentSHA256,
+				nowMillis,
+				existing.ID,
+			)
+			if execErr != nil {
+				return mapSQLiteErr("import skill overwrite", execErr)
+			}
+			if err := ensureRowsAffected(res, "import skill overwrite"); err != nil {
+				return err
+			}
+			overwritten = true
+			committed = &Skill{
+				ID:            existing.ID,
+				Slug:          domain.Slug,
+				Name:          domain.Name,
+				Description:   domain.Description,
+				Tags:          append([]string(nil), domain.Tags...),
+				BodyMarkdown:  domain.BodyMarkdown,
+				Source:        targetSource,
+				Enabled:       false,
+				ContentSHA256: domain.ContentSHA256,
+				CreatedAt:     existing.CreatedAt,
+				UpdatedAt:     nowTime,
+			}
+			return nil
+		}
+
+		_, execErr := tx.ExecContext(
+			ctx,
+			`INSERT INTO ops_skills (
+				id, slug, name, description, tags_json, body_markdown,
+				source, enabled, content_sha256, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+			params.ID,
+			domain.Slug,
+			domain.Name,
+			domain.Description,
+			tagsJSON,
+			domain.BodyMarkdown,
+			string(skills.SourceImported),
+			domain.ContentSHA256,
+			nowMillis,
+			nowMillis,
+		)
+		if execErr != nil {
+			return mapSQLiteErr("import skill create", execErr)
+		}
+		overwritten = false
+		committed = &Skill{
+			ID:            params.ID,
+			Slug:          domain.Slug,
+			Name:          domain.Name,
+			Description:   domain.Description,
+			Tags:          append([]string(nil), domain.Tags...),
+			BodyMarkdown:  domain.BodyMarkdown,
+			Source:        skills.SourceImported,
+			Enabled:       false,
+			ContentSHA256: domain.ContentSHA256,
+			CreatedAt:     nowTime,
+			UpdatedAt:     nowTime,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return committed, overwritten, nil
+}
+
+func (r *sqliteSkillRepo) ResetBuiltin(ctx context.Context, id string, now time.Time) (*Skill, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, fmt.Errorf("reset builtin skill: missing id: %w", ErrInvalidInput)
+	}
+	nowMillis := timeOrNowMillis(now)
+	nowTime := time.UnixMilli(nowMillis).UTC()
+
+	var committed *Skill
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		row := tx.QueryRowContext(
+			ctx,
+			`SELECT `+skillSelectColumns+` FROM ops_skills WHERE id = ?`,
+			id,
+		)
+		existing, err := scanSkill(row)
+		if err != nil {
+			return mapSQLiteErr("reset builtin skill", err)
+		}
+		if existing.Source != skills.SourceBuiltin {
+			return fmt.Errorf("reset builtin skill %q: %w", existing.ID, ErrSkillNotBuiltin)
+		}
+
+		tpl, ok := skills.BuiltinBySlug(existing.Slug)
+		if !ok {
+			tpl, ok = skills.BuiltinByID(existing.ID)
+		}
+		if !ok {
+			return fmt.Errorf("reset builtin skill %q: %w", existing.Slug, ErrNotFound)
+		}
+
+		domain := skills.Skill{
+			ID:           existing.ID,
+			Slug:         existing.Slug,
+			Name:         tpl.Name,
+			Description:  tpl.Description,
+			Tags:         append([]string(nil), tpl.Tags...),
+			BodyMarkdown: tpl.BodyMarkdown,
+			Source:       skills.SourceBuiltin,
+			Enabled:      existing.Enabled,
+		}
+		if err := skills.NormalizeAndValidate(&domain); err != nil {
+			return fmt.Errorf("reset builtin skill %q: %w", existing.ID, err)
+		}
+		tagsJSON, err := encodeSkillTagsJSON(domain.Tags)
+		if err != nil {
+			return fmt.Errorf("reset builtin skill %q: %w", existing.ID, err)
+		}
+
+		if existing.Enabled {
+			if err := checkEnabledSkillBudgetsTx(ctx, tx, existing.ID, domain); err != nil {
+				return fmt.Errorf("reset builtin skill %q: %w", existing.ID, err)
+			}
+		}
+
+		res, execErr := tx.ExecContext(
+			ctx,
+			`UPDATE ops_skills
+			 SET name = ?, description = ?, tags_json = ?,
+			     body_markdown = ?, content_sha256 = ?, updated_at = ?
+			 WHERE id = ?`,
+			domain.Name,
+			domain.Description,
+			tagsJSON,
+			domain.BodyMarkdown,
+			domain.ContentSHA256,
+			nowMillis,
+			existing.ID,
+		)
+		if execErr != nil {
+			return mapSQLiteErr("reset builtin skill", execErr)
+		}
+		if err := ensureRowsAffected(res, "reset builtin skill"); err != nil {
+			return err
+		}
+
+		committed = &Skill{
+			ID:            existing.ID,
+			Slug:          existing.Slug,
+			Name:          domain.Name,
+			Description:   domain.Description,
+			Tags:          append([]string(nil), domain.Tags...),
+			BodyMarkdown:  domain.BodyMarkdown,
+			Source:        skills.SourceBuiltin,
+			Enabled:       existing.Enabled,
+			ContentSHA256: domain.ContentSHA256,
+			CreatedAt:     existing.CreatedAt,
+			UpdatedAt:     nowTime,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return committed, nil
 }
 
 func (r *sqliteSkillRepo) SetEnabled(ctx context.Context, id string, enabled bool, updatedAt time.Time) error {

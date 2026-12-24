@@ -1304,29 +1304,31 @@ export function OpsSkillsSection() {
                   )}
                 </div>
 
-                {/* Enabled checkbox */}
-                <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-lg border border-border bg-background/60 px-3 py-2 text-xs md:min-h-[38px]">
-                  <input
-                    type="checkbox"
-                    checked={draft.enabled}
-                    disabled={
-                      !draft.enabled &&
-                      !(editingSkill?.enabled ?? false) &&
-                      !budget.canEnableMore
-                    }
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        enabled: e.target.checked,
-                      }))
-                    }
-                    data-testid="skill-form-enabled"
-                    className="h-4 w-4 rounded border-input accent-primary"
-                  />
-                  <span className="text-foreground">
-                    保存后启用此技能（将注入新建会话的 Tier 0 目录索引）
-                  </span>
-                </label>
+                {/* Enabled checkbox: create mode only; enable/disable for existing skills strictly uses PATCH switch */}
+                {editorMode === "create" ? (
+                  <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-lg border border-border bg-background/60 px-3 py-2 text-xs md:min-h-[38px]">
+                    <input
+                      type="checkbox"
+                      checked={draft.enabled}
+                      disabled={!draft.enabled && !budget.canEnableMore}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          enabled: e.target.checked,
+                        }))
+                      }
+                      data-testid="skill-form-enabled"
+                      className="h-4 w-4 rounded border-input accent-primary"
+                    />
+                    <span className="text-foreground">
+                      创建后立即启用此技能（将注入新建会话的 Tier 0 目录索引）
+                    </span>
+                  </label>
+                ) : (
+                  <p className="rounded-lg border border-border/70 bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
+                    启停状态由技能列表开关独立控制（PATCH），编辑并保存文案不会覆盖并发启停状态。
+                  </p>
+                )}
 
                 {/* Markdown Editor / Preview */}
                 <div className="overflow-hidden rounded-xl border border-border bg-background/60">

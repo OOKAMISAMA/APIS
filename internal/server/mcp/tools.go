@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strings"
 
@@ -326,13 +327,49 @@ func decodeToolArgs(raw json.RawMessage, dst any) error {
 	return nil
 }
 
+func requireToolCapability(tok *store.ServiceToken, toolName string) error {
+	switch toolName {
+	case ToolNameListNodes:
+		return requireTokenCapability(tok, store.ServiceTokenCapNodesRead)
+	case ToolNameExecReadonly, ToolNameExecMutate, ToolNameCancelExec:
+		return requireTokenCapability(tok, store.ServiceTokenCapExecPropose)
+	case ToolNameGetExecStatus:
+		if tok == nil || (!tok.HasCapability(store.ServiceTokenCapExecPropose) && !tok.HasCapability(store.ServiceTokenCapAuditRead)) {
+			return &ServiceError{
+				HTTPStatus: http.StatusForbidden,
+				Code:       CodeCapabilityForbidden,
+				Message:    "service token lacks required capability (exec:propose or audit:read)",
+				Hint:       "Grant exec:propose or audit:read to this service token.",
+			}
+		}
+		return nil
+	case ToolNameSearchHistory:
+		return requireTokenCapability(tok, store.ServiceTokenCapHistorySearch)
+	case ToolNameListSkills, ToolNameGetSkill:
+		return requireTokenCapability(tok, store.ServiceTokenCapSkillsRead)
+	default:
+		return nil
+	}
+}
+
 func (h *Handler) invokeTool(
 	ctx context.Context,
 	tok *store.ServiceToken,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (result any, invalidParams bool, err error) {
-	switch strings.TrimSpace(toolName) {
+	name := strings.TrimSpace(toolName)
+	if !isKnownToolName(name) {
+		return nil, true, fmt.Errorf("unknown tool %q", toolName)
+	}
+	// Check token capability BEFORE decoding JSON arguments so callers lacking
+	// required permissions uniformly receive CAPABILITY_FORBIDDEN even with
+	// malformed arguments (preventing parameter-oracle responses).
+	if capErr := requireToolCapability(tok, name); capErr != nil {
+		return nil, false, capErr
+	}
+
+	switch name {
 	case ToolNameListNodes:
 		var args listNodesArgs
 		if derr := decodeToolArgs(rawArgs, &args); derr != nil {

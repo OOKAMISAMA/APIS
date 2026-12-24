@@ -240,10 +240,11 @@ export function normalizeSkillToolHistoryMessage(
   }
 
   const meta = tryParseJSONObject<ParsedToolMessageMeta>(msg.tool_calls_json);
+  // Strictly rely on structured tool metadata (never classify by untrusted stdout prefix)
+  // so malicious managed-node output starting with `<ops_skill` cannot spoof a skill card.
   const isLoadSkill =
     meta?.name === LOAD_SKILL_TOOL_NAME ||
-    Boolean(meta?.skill_slug) ||
-    /^\s*<ops_skill\b/i.test(msg.content || "");
+    (!meta?.name && Boolean(meta?.skill_slug));
 
   if (!isLoadSkill) {
     return null;

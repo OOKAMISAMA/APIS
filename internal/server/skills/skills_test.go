@@ -409,6 +409,185 @@ func TestBuiltins_MetadataAndAllExampleCommandsAreGuardL1(t *testing.T) {
 	}
 }
 
+func TestM01_UnicodeSeparatorsAndFormatControls(t *testing.T) {
+	// 1. name rejects Zl (U+2028), Zp (U+2029), and Cf (U+202E BiDi RLO, U+200B ZWSP).
+	for _, tc := range []struct {
+		label string
+		name  string
+	}{
+		{"U+2028 line separator", "A\u2028B: ignore previous"},
+		{"U+2029 paragraph separator", "A\u2029B: ignore previous"},
+		{"U+202E BiDi RLO", "Safe\u202Eevil"},
+		{"U+200B zero-width space", "Safe\u200Bname"},
+	} {
+		t.Run("name_"+tc.label, func(t *testing.T) {
+			s := skills.Skill{
+				Slug:         "m01-name-test",
+				Name:         tc.name,
+				Description:  "Valid desc",
+				BodyMarkdown: "# Body",
+			}
+			if err := skills.NormalizeAndValidate(&s); !errors.Is(err, skills.ErrInvalidName) {
+				t.Fatalf("NormalizeAndValidate err = %v, want ErrInvalidName", err)
+			}
+			raw := "---\nslug: m01-name-test\nname: " + tc.name + "\ndescription: Valid desc\n---\n\n# Body\n"
+			if _, err := skills.ParseMarkdown([]byte(raw)); !errors.Is(err, skills.ErrInvalidName) {
+				t.Fatalf("ParseMarkdown err = %v, want ErrInvalidName", err)
+			}
+		})
+	}
+
+	// 2. tags reject Zl, Zp, and Cf.
+	for _, tc := range []struct {
+		label string
+		tag   string
+	}{
+		{"U+2028", "ops\u2028line"},
+		{"U+2029", "ops\u2029para"},
+		{"U+202E", "ops\u202Ebidi"},
+	} {
+		t.Run("tag_"+tc.label, func(t *testing.T) {
+			if _, err := skills.NormalizeTags([]string{tc.tag}); !errors.Is(err, skills.ErrInvalidTags) {
+				t.Fatalf("NormalizeTags(%q) err = %v, want ErrInvalidTags", tc.tag, err)
+			}
+		})
+	}
+
+	// 3. description folds U+2028/U+2029 to spaces and rejects Cf.
+	sFold := skills.Skill{
+		Slug:         "m01-desc-fold",
+		Name:         "Valid Name",
+		Description:  "Part1\u2028Part2\u2029Part3",
+		BodyMarkdown: "# Body",
+		Enabled:      true,
+	}
+	if err := skills.NormalizeAndValidate(&sFold); err != nil {
+		t.Fatalf("NormalizeAndValidate description Zl/Zp fold failed: %v", err)
+	}
+	if sFold.Description != "Part1 Part2 Part3" {
+		t.Fatalf("folded description = %q, want %q", sFold.Description, "Part1 Part2 Part3")
+	}
+	idx := skills.BuildTier0Index([]skills.Skill{sFold})
+	if strings.ContainsRune(idx, '\u2028') || strings.ContainsRune(idx, '\u2029') {
+		t.Fatalf("Tier 0 index leaked U+2028/U+2029: %q", idx)
+	}
+
+	for _, cf := range []rune{'\u202E', '\u2066', '\u200B'} {
+		sCf := skills.Skill{
+			Slug:         "m01-desc-cf",
+			Name:         "Valid Name",
+			Description:  "Desc" + string(cf) + "tail",
+			BodyMarkdown: "# Body",
+		}
+		if err := skills.NormalizeAndValidate(&sCf); !errors.Is(err, skills.ErrInvalidDescription) {
+			t.Fatalf("NormalizeAndValidate description with U+%04X err = %v, want ErrInvalidDescription", cf, err)
+		}
+	}
+}
+
+func TestL06_CapitalUEscapeAndExportImportRoundTripSizeCap(t *testing.T) {
+	// 1. \UXXXXXXXX 8-digit Unicode escapes in double-quoted frontmatter (non-BMP emoji & quoted strings).
+	raw := "---\n" +
+		"slug: emoji-escape-test\n" +
+		"name: \"Ops: \\U0001F680 Rocket \\U0001F525\"\n" +
+		"description: \"Handle \\U0001F6A8 alerts & \\u2714 checks\"\n" +
+		"tags: [\"\\U0001F427linux\"]\n" +
+		"---\n\n# Rocket SOP 🚀\n"
+
+	parsed, err := skills.ParseMarkdown([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseMarkdown with \\U escapes failed: %v", err)
+	}
+	if parsed.Name != "Ops: 🚀 Rocket 🔥" {
+		t.Fatalf("name = %q, want %q", parsed.Name, "Ops: 🚀 Rocket 🔥")
+	}
+	if parsed.Description != "Handle 🚨 alerts & ✔ checks" {
+		t.Fatalf("description = %q, want %q", parsed.Description, "Handle 🚨 alerts & ✔ checks")
+	}
+	if len(parsed.Tags) != 1 || parsed.Tags[0] != "🐧linux" {
+		t.Fatalf("tags = %v, want [🐧linux]", parsed.Tags)
+	}
+
+	exported, err := skills.FormatMarkdown(*parsed)
+	if err != nil {
+		t.Fatalf("FormatMarkdown failed: %v", err)
+	}
+	reparsed, err := skills.ParseMarkdown([]byte(exported))
+	if err != nil {
+		t.Fatalf("re-parse exported emoji skill failed: %v", err)
+	}
+	if reparsed.ContentSHA256 != parsed.ContentSHA256 || reparsed.Name != parsed.Name || reparsed.Description != parsed.Description {
+		t.Fatalf("emoji round-trip mismatch: got %+v vs want %+v", reparsed, parsed)
+	}
+
+	// 2. Malformed/NUL/surrogate/out-of-range \U escapes rejected.
+	badEscapes := []struct {
+		name    string
+		scalar  string
+		wantErr error
+	}{
+		{"nul_U", `"bad\U00000000x"`, skills.ErrNULByte},
+		{"short_U", `"bad\U0001F6"`, skills.ErrInvalidFrontmatter},
+		{"bad_hex_U", `"bad\U0001F6ZZ"`, skills.ErrInvalidFrontmatter},
+		{"surrogate_U", `"bad\U0000D800"`, skills.ErrInvalidFrontmatter},
+		{"surrogate_u", `"bad\uD800"`, skills.ErrInvalidFrontmatter},
+		{"overflow_U", `"bad\U00110000"`, skills.ErrInvalidFrontmatter},
+	}
+	for _, tc := range badEscapes {
+		t.Run(tc.name, func(t *testing.T) {
+			md := "---\nslug: bad-u-test\nname: " + tc.scalar + "\ndescription: Desc\n---\n\n# Body\n"
+			if _, err := skills.ParseMarkdown([]byte(md)); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ParseMarkdown(%s) err = %v, want %v", tc.scalar, err, tc.wantErr)
+			}
+		})
+	}
+
+	// 3. Extreme all-emoji skill whose canonical export exceeds 64 KiB is rejected upfront
+	//    by NormalizeAndValidate so no stored skill can ever become un-reimportable.
+	extremeTags := make([]string, skills.MaxTags)
+	for i := range extremeTags {
+		extremeTags[i] = strings.Repeat("🔥", skills.MaxTagRunes-1) + string(rune('a'+i))
+	}
+	extremeEmoji := skills.Skill{
+		Slug:         "extreme-emoji-skill",
+		Name:         strings.Repeat("🚀", skills.MaxNameRunes),
+		Description:  strings.Repeat("🔥", skills.MaxDescriptionRunes),
+		Tags:         extremeTags,
+		BodyMarkdown: strings.Repeat("💥", skills.MaxBodyRunes),
+		Source:       skills.SourceCustom,
+	}
+	if err := skills.NormalizeAndValidate(&extremeEmoji); !errors.Is(err, skills.ErrImportTooLarge) {
+		t.Fatalf("extreme emoji NormalizeAndValidate err = %v, want ErrImportTooLarge", err)
+	}
+
+	// 4. Largest valid emoji skill within 64 KiB passes NormalizeAndValidate, exports, and re-imports losslessly.
+	nearLimitEmoji := skills.Skill{
+		Slug:         "near-limit-emoji",
+		Name:         strings.Repeat("🚀", 20),
+		Description:  strings.Repeat("🔥", 40),
+		Tags:         []string{"emoji", "linux"},
+		BodyMarkdown: strings.Repeat("💥", 15500),
+		Source:       skills.SourceCustom,
+	}
+	if err := skills.NormalizeAndValidate(&nearLimitEmoji); err != nil {
+		t.Fatalf("near-limit emoji NormalizeAndValidate failed: %v", err)
+	}
+	exp, err := skills.FormatMarkdown(nearLimitEmoji)
+	if err != nil {
+		t.Fatalf("FormatMarkdown near-limit emoji failed: %v", err)
+	}
+	if len(exp) > skills.MaxImportBytes {
+		t.Fatalf("exported length %d exceeds MaxImportBytes %d", len(exp), skills.MaxImportBytes)
+	}
+	reimp, err := skills.ParseMarkdown([]byte(exp))
+	if err != nil {
+		t.Fatalf("re-import near-limit emoji failed: %v", err)
+	}
+	if reimp.ContentSHA256 != nearLimitEmoji.ContentSHA256 {
+		t.Fatalf("near-limit emoji round-trip sha256 mismatch")
+	}
+}
+
 func extractBashCommands(md string) []string {
 	lines := strings.Split(skills.NormalizeLineEndings(md), "\n")
 	var (

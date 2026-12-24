@@ -159,10 +159,6 @@ type Server struct {
 	// lastHeartbeats tracks last published heartbeat timestamp per node for Hub polling.
 	hbMu           sync.Mutex
 	lastHeartbeats map[string]time.Time
-
-	// skillsMu serializes read-modify-write Ops Skill mutations (update/import/reset/toggle/delete)
-	// so concurrent admin actions never lose an enabled toggle or overwrite races.
-	skillsMu sync.Mutex
 }
 
 // NewServer constructs a fully wired APIS HTTP API & SSE server.

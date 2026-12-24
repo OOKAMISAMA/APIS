@@ -578,3 +578,151 @@ func TestS2A06_ConcurrentEnablementBudgetRace(t *testing.T) {
 		}
 	})
 }
+
+func TestM02_L03_AtomicUpdatePartialImportAndResetBuiltin(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenSQLite(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 1. M-02: UpdatePartial with Enabled == nil preserves concurrent SetEnabled state atomically.
+	custom := &Skill{
+		ID:           "skill_m02_1",
+		Slug:         "m02-preserve-enabled",
+		Name:         "Initial",
+		Description:  "Initial desc",
+		Tags:         []string{"ops"},
+		BodyMarkdown: "# Initial body",
+		Source:       skills.SourceCustom,
+		Enabled:      true,
+	}
+	if err := st.Skills().Create(ctx, custom); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// Admin B disables the skill via PATCH /enabled.
+	if err := st.Skills().SetEnabled(ctx, custom.ID, false, time.Now().UTC()); err != nil {
+		t.Fatalf("SetEnabled(false): %v", err)
+	}
+	// Admin A submits PUT without `enabled` (nil): must keep Enabled == false!
+	updated, err := st.Skills().UpdatePartial(ctx, SkillUpdateParams{
+		ID:           custom.ID,
+		Name:         "Edited Name",
+		Description:  "Edited desc",
+		Tags:         []string{"ops", "linux"},
+		BodyMarkdown: "# Edited body",
+		Enabled:      nil,
+		UpdatedAt:    time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("UpdatePartial(Enabled=nil): %v", err)
+	}
+	if updated.Enabled {
+		t.Fatalf("UpdatePartial with Enabled=nil overwrote disabled state to enabled=true")
+	}
+	if updated.Name != "Edited Name" {
+		t.Fatalf("updated.Name = %q, want Edited Name", updated.Name)
+	}
+	// Re-enable via PATCH and submit another PUT without `enabled`: must keep Enabled == true!
+	if err := st.Skills().SetEnabled(ctx, custom.ID, true, time.Now().UTC()); err != nil {
+		t.Fatalf("SetEnabled(true): %v", err)
+	}
+	updated2, err := st.Skills().UpdatePartial(ctx, SkillUpdateParams{
+		ID:           custom.ID,
+		Name:         "Edited Name 2",
+		Description:  "Edited desc 2",
+		Tags:         []string{"ops"},
+		BodyMarkdown: "# Edited body 2",
+		Enabled:      nil,
+		UpdatedAt:    time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("UpdatePartial second call: %v", err)
+	}
+	if !updated2.Enabled {
+		t.Fatalf("UpdatePartial with Enabled=nil overwrote enabled state to enabled=false")
+	}
+
+	// 2. L-03: Atomic Import (new, conflict without overwrite, overwrite preserving builtin source)
+	//    under concurrent contention.
+	parsedNew, err := skills.ParseMarkdown([]byte("---\nslug: atomic-import-race\nname: Import V1\ndescription: Desc V1\n---\n\n# V1\n"))
+	if err != nil {
+		t.Fatalf("ParseMarkdown: %v", err)
+	}
+	start := make(chan struct{})
+	var (
+		wg        sync.WaitGroup
+		createdN  atomic.Int32
+		conflictN atomic.Int32
+	)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			_, _, impErr := st.Skills().Import(ctx, SkillImportParams{
+				ID:            fmt.Sprintf("skill_imp_race_%d", idx),
+				Skill:         *parsedNew,
+				OverwriteSlug: false,
+				Now:           time.Now().UTC(),
+			})
+			switch {
+			case impErr == nil:
+				createdN.Add(1)
+			case errors.Is(impErr, ErrAlreadyExists):
+				conflictN.Add(1)
+			default:
+				t.Errorf("unexpected concurrent Import err: %v", impErr)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if createdN.Load() != 1 || conflictN.Load() != 7 {
+		t.Fatalf("concurrent non-overwrite Import created=%d conflict=%d, want 1 and 7", createdN.Load(), conflictN.Load())
+	}
+
+	parsedV2, err := skills.ParseMarkdown([]byte("---\nslug: atomic-import-race\nname: Import V2\ndescription: Desc V2\n---\n\n# V2\n"))
+	if err != nil {
+		t.Fatalf("ParseMarkdown V2: %v", err)
+	}
+	overwrittenRec, overwritten, err := st.Skills().Import(ctx, SkillImportParams{
+		ID:            "skill_imp_unused",
+		Skill:         *parsedV2,
+		OverwriteSlug: true,
+		Now:           time.Now().UTC(),
+	})
+	if err != nil || !overwritten || overwrittenRec.Name != "Import V2" || overwrittenRec.Enabled {
+		t.Fatalf("Import overwrite unexpected result: rec=%+v overwritten=%v err=%v", overwrittenRec, overwritten, err)
+	}
+
+	// 3. L-03: Atomic ResetBuiltin rejects non-builtin and restores builtin while preserving Enabled.
+	if _, err := st.Skills().ResetBuiltin(ctx, custom.ID, time.Now().UTC()); !errors.Is(err, ErrSkillNotBuiltin) {
+		t.Fatalf("ResetBuiltin on custom err = %v, want ErrSkillNotBuiltin", err)
+	}
+	builtinRec, err := st.Skills().GetBySlug(ctx, "linux-high-load-oom")
+	if err != nil {
+		t.Fatalf("GetBySlug builtin: %v", err)
+	}
+	if err := st.Skills().SetEnabled(ctx, builtinRec.ID, true, time.Now().UTC()); err != nil {
+		t.Fatalf("enable builtin: %v", err)
+	}
+	if _, err := st.Skills().UpdatePartial(ctx, SkillUpdateParams{
+		ID:           builtinRec.ID,
+		Name:         "Modified Builtin",
+		Description:  "Modified desc",
+		BodyMarkdown: "# Modified",
+		UpdatedAt:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("modify builtin: %v", err)
+	}
+	resetRec, err := st.Skills().ResetBuiltin(ctx, builtinRec.ID, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ResetBuiltin: %v", err)
+	}
+	tpl, _ := skills.BuiltinBySlug("linux-high-load-oom")
+	if !resetRec.Enabled || resetRec.Name != tpl.Name || resetRec.ContentSHA256 != tpl.ContentSHA256 {
+		t.Fatalf("ResetBuiltin did not restore template cleanly while preserving enabled: %+v", resetRec)
+	}
+}

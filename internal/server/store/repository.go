@@ -185,6 +185,9 @@ type SkillRepository interface {
 	GetBySlug(ctx context.Context, slug string) (*Skill, error)
 	List(ctx context.Context, filter SkillFilter) ([]*Skill, error)
 	Update(ctx context.Context, skill *Skill) error
+	UpdatePartial(ctx context.Context, params SkillUpdateParams) (*Skill, error)
+	Import(ctx context.Context, params SkillImportParams) (rec *Skill, overwritten bool, err error)
+	ResetBuiltin(ctx context.Context, id string, now time.Time) (*Skill, error)
 	SetEnabled(ctx context.Context, id string, enabled bool, updatedAt time.Time) error
 	CountEnabled(ctx context.Context) (int, error)
 	Delete(ctx context.Context, id string) error

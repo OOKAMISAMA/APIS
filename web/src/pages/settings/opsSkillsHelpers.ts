@@ -216,7 +216,6 @@ export function validateSkillFormDraft(
     description: collapsedDescription,
     tags,
     body_markdown: body,
-    enabled: draft.enabled,
   };
 
   return { ok: true, createPayload, updatePayload };

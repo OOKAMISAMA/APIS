@@ -41,6 +41,18 @@ func NormalizeLineEndings(s string) string {
 	return s
 }
 
+func isLineOrParagraphSeparator(r rune) bool {
+	return unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
+}
+
+func isForbiddenFormatControl(r rune) bool {
+	return unicode.Is(unicode.Cf, r)
+}
+
+func isForbiddenSingleLineRune(r rune) bool {
+	return unicode.IsControl(r) || isLineOrParagraphSeparator(r) || isForbiddenFormatControl(r)
+}
+
 // NormalizeTags trims, lowercases, validates, deduplicates, and sorts tags in
 // deterministic ASCII ascending order.
 func NormalizeTags(tags []string) ([]string, error) {
@@ -57,9 +69,12 @@ func NormalizeTags(tags []string) ([]string, error) {
 		if strings.ContainsRune(raw, '\x00') {
 			return nil, fmt.Errorf("normalize tags: %w", ErrNULByte)
 		}
+		if !utf8.ValidString(raw) {
+			return nil, fmt.Errorf("normalize tags: invalid UTF-8: %w", ErrInvalidTags)
+		}
 		for _, r := range raw {
-			if unicode.IsControl(r) {
-				return nil, fmt.Errorf("normalize tags: control character in %q: %w", raw, ErrInvalidTags)
+			if isForbiddenSingleLineRune(r) {
+				return nil, fmt.Errorf("normalize tags: forbidden character U+%04X in %q: %w", r, raw, ErrInvalidTags)
 			}
 		}
 		clean := strings.ToLower(strings.TrimSpace(raw))
@@ -112,11 +127,17 @@ func NormalizeAndValidate(skill *Skill) error {
 		return fmt.Errorf("validate skill: unsupported source %q: %w", skill.Source, ErrInvalidSource)
 	}
 
+	canonical := renderCanonicalMarkdown(skill.Slug, name, desc, tags, body)
+	if len(canonical) > MaxImportBytes {
+		return fmt.Errorf("validate skill: canonical SKILL.md size %d bytes exceeds %d: %w", len(canonical), MaxImportBytes, ErrImportTooLarge)
+	}
+
 	skill.Name = name
 	skill.Description = desc
 	skill.Tags = tags
 	skill.BodyMarkdown = body
-	skill.ContentSHA256 = ComputeContentSHA256(skill.Slug, skill.Name, skill.Description, skill.Tags, skill.BodyMarkdown)
+	sum := sha256.Sum256([]byte(canonical))
+	skill.ContentSHA256 = hex.EncodeToString(sum[:])
 	return nil
 }
 
@@ -128,8 +149,8 @@ func normalizeName(raw string) (string, error) {
 		return "", fmt.Errorf("validate name: invalid UTF-8: %w", ErrInvalidName)
 	}
 	for _, r := range raw {
-		if unicode.IsControl(r) {
-			return "", fmt.Errorf("validate name: control characters and newlines are forbidden: %w", ErrInvalidName)
+		if isForbiddenSingleLineRune(r) {
+			return "", fmt.Errorf("validate name: forbidden character U+%04X: %w", r, ErrInvalidName)
 		}
 	}
 	clean := strings.TrimSpace(raw)
@@ -152,10 +173,10 @@ func normalizeDescription(raw string) (string, error) {
 	b.Grow(len(normalized))
 	for _, r := range normalized {
 		switch {
-		case r == '\n' || r == '\t':
+		case r == '\n' || r == '\t' || isLineOrParagraphSeparator(r):
 			b.WriteByte(' ')
-		case unicode.IsControl(r):
-			return "", fmt.Errorf("validate description: control character U+%04X is forbidden: %w", r, ErrInvalidDescription)
+		case unicode.IsControl(r) || isForbiddenFormatControl(r):
+			return "", fmt.Errorf("validate description: forbidden character U+%04X: %w", r, ErrInvalidDescription)
 		default:
 			b.WriteRune(r)
 		}
@@ -266,7 +287,7 @@ func needsYAMLQuoting(s string) bool {
 		return true
 	}
 	for _, r := range s {
-		if unicode.IsControl(r) {
+		if isForbiddenSingleLineRune(r) {
 			return true
 		}
 	}
@@ -554,8 +575,29 @@ func parseDoubleQuotedYAML(raw string, lineNo int) (string, error) {
 				if code == 0 {
 					return "", fmt.Errorf("parse frontmatter line %d: escaped NUL byte: %w", lineNo, ErrNULByte)
 				}
-				b.WriteRune(rune(code))
+				r := rune(code)
+				if !utf8.ValidRune(r) {
+					return "", fmt.Errorf("parse frontmatter line %d: invalid unicode scalar \\u%s: %w", lineNo, raw[i+1:i+5], ErrInvalidFrontmatter)
+				}
+				b.WriteRune(r)
 				i += 5
+			case 'U':
+				if i+9 > len(raw) {
+					return "", fmt.Errorf("parse frontmatter line %d: invalid \\U escape: %w", lineNo, ErrInvalidFrontmatter)
+				}
+				code, err := strconv.ParseUint(raw[i+1:i+9], 16, 32)
+				if err != nil {
+					return "", fmt.Errorf("parse frontmatter line %d: invalid \\U escape: %w", lineNo, ErrInvalidFrontmatter)
+				}
+				if code == 0 {
+					return "", fmt.Errorf("parse frontmatter line %d: escaped NUL byte: %w", lineNo, ErrNULByte)
+				}
+				r := rune(code)
+				if code > utf8.MaxRune || !utf8.ValidRune(r) {
+					return "", fmt.Errorf("parse frontmatter line %d: invalid unicode scalar \\U%s: %w", lineNo, raw[i+1:i+9], ErrInvalidFrontmatter)
+				}
+				b.WriteRune(r)
+				i += 9
 			default:
 				return "", fmt.Errorf("parse frontmatter line %d: unsupported escape \\%c: %w", lineNo, esc, ErrInvalidFrontmatter)
 			}

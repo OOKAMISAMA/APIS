@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -1995,6 +1996,24 @@ func (o *Orchestrator) runLoop(
 			wg.Add(1)
 			go func(idx int, call ToolCall) {
 				defer wg.Done()
+				defer func() {
+					if r := recover(); r != nil {
+						if o.logger != nil {
+							o.logger.Error("tool call goroutine panicked",
+								slog.String("session_id", sessionID),
+								slog.String("assistant_msg_id", assistantMsg.ID),
+								slog.String("tool_call_id", call.ID),
+								slog.String("tool_name", call.Function.Name),
+								slog.Any("panic", r),
+								slog.String("stack", string(debug.Stack())),
+							)
+						}
+						results[idx] = toolExecOutcome{
+							text:    fmt.Sprintf("错误: 工具 %q 执行发生内部异常，已安全拦截。", call.Function.Name),
+							isError: true,
+						}
+					}
+				}()
 				select {
 				case sem <- struct{}{}:
 				case <-runCtx.Done():
@@ -3172,8 +3191,21 @@ func (o *Orchestrator) buildPromptMessages(
 		}
 	}
 
+	sessMeta := ParsePromptSnapshotMeta(sess.PromptSnapshotMetaJSON)
+	cacheStats := store.ParseSessionCacheStats(sess.CacheStatsJSON)
+	rollupCutoffIdx := -1
+	if anchorActive && sessMeta.RollupCutoffMessageID != "" {
+		for idx, m := range activeHistory {
+			if m != nil && m.ID == sessMeta.RollupCutoffMessageID {
+				rollupCutoffIdx = idx
+				break
+			}
+		}
+	}
+
+	seenFullSkillVersions := make(map[string]struct{})
 	seenNonSystem := anchorActive
-	for _, m := range activeHistory {
+	for idx, m := range activeHistory {
 		if m == nil {
 			continue
 		}
@@ -3186,9 +3218,43 @@ func (o *Orchestrator) buildPromptMessages(
 			}
 			seenNonSystem = true
 		}
-		if msg, ok := parseStoredMessageBlocks(m); ok {
-			msgs = append(msgs, msg)
+
+		msg, ok := parseStoredMessageBlocks(m)
+		if !ok {
+			continue
 		}
+
+		if anchorActive && m.Role == store.RoleSystem {
+			isPreRollup := false
+			if rollupCutoffIdx >= 0 {
+				isPreRollup = idx <= rollupCutoffIdx
+			} else if cacheStats.LastRollupAt != nil {
+				isPreRollup = !m.CreatedAt.After(*cacheStats.LastRollupAt)
+			}
+			if isPreRollup {
+				sanitized, keep := stripStaleSkillsDeltaFromMessage(msg)
+				if !keep {
+					continue
+				}
+				msg = sanitized
+			}
+		}
+
+		if m.Role == store.RoleTool && strings.TrimSpace(m.ToolCallsJSON) != "" {
+			var tmeta toolMessageMeta
+			if json.Unmarshal([]byte(m.ToolCallsJSON), &tmeta) == nil && tmeta.Name == LoadSkillToolName {
+				skillKey := tmeta.SkillSlug + "\x00" + tmeta.SkillContentSHA256
+				if !tmeta.AlreadyLoaded && tmeta.SkillSlug != "" && tmeta.SkillContentSHA256 != "" {
+					seenFullSkillVersions[skillKey] = struct{}{}
+				} else if anchorActive && tmeta.AlreadyLoaded {
+					if _, hasFull := seenFullSkillVersions[skillKey]; !hasFull {
+						msg = rewriteArchivedAlreadyLoadedSkillMsg(msg, tmeta.SkillSlug)
+					}
+				}
+			}
+		}
+
+		msgs = append(msgs, msg)
 	}
 
 	var ephemeralTail string

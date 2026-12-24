@@ -51,9 +51,11 @@ describe("opsSkillsHelpers validation & Unicode rune counting", () => {
       assert.deepEqual(created.createPayload.tags, ["linux", "network"]);
       assert.equal(created.createPayload.body_markdown, "# 排查步骤\n1. 执行 `ss -s`");
       assert.equal(created.createPayload.enabled, true);
+      // M-02: updatePayload must NEVER carry enabled (toggle strictly uses PATCH /enabled)
+      assert.equal("enabled" in created.updatePayload, false);
     }
 
-    // Builtin edit omits slug from updatePayload even if draft slug isn't validated as new
+    // Builtin edit omits both slug and enabled from updatePayload
     const builtinEdit = validateSkillFormDraft(
       { ...validDraft, slug: "linux-high-load-oom" },
       { mode: "edit", isBuiltin: true }
@@ -61,6 +63,7 @@ describe("opsSkillsHelpers validation & Unicode rune counting", () => {
     assert.equal(builtinEdit.ok, true);
     if (builtinEdit.ok) {
       assert.equal("slug" in builtinEdit.updatePayload, false);
+      assert.equal("enabled" in builtinEdit.updatePayload, false);
     }
 
     // Invalid kebab-case slug

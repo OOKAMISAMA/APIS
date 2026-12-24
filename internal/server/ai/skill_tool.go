@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/skills"
@@ -111,26 +113,116 @@ var xmlAttrEscaper = strings.NewReplacer(
 	">", "&gt;",
 )
 
+func asciiEqualFoldPrefix(s, lowerTarget string) bool {
+	if len(s) < len(lowerTarget) {
+		return false
+	}
+	for i := 0; i < len(lowerTarget); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerTarget[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isSkillTagNameContinue(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// matchOpsSkillTagStart checks whether body[start:] begins with an opening or
+// closing <ops_skill / </ops_skill tag (arbitrary ASCII case, arbitrary
+// Unicode whitespace between '<', optional '/', and "ops_skill", and any
+// trailing attributes/whitespace/closing '>').
+func matchOpsSkillTagStart(body string, start int) bool {
+	if start >= len(body) || body[start] != '<' {
+		return false
+	}
+	j := start + 1
+	for j < len(body) {
+		r, size := utf8.DecodeRuneInString(body[j:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		j += size
+	}
+	if j < len(body) && body[j] == '/' {
+		j++
+		for j < len(body) {
+			r, size := utf8.DecodeRuneInString(body[j:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			j += size
+		}
+	}
+	const tagName = "ops_skill"
+	if !asciiEqualFoldPrefix(body[j:], tagName) {
+		return false
+	}
+	after := j + len(tagName)
+	if after < len(body) && isSkillTagNameContinue(body[after]) {
+		return false
+	}
+	return true
+}
+
 func sanitizeSkillBodyTagBreakout(body string) string {
-	// Neutralize any case-variant closing </ops_skill> tag inside skill markdown
-	// so untrusted SOP text cannot prematurely break out of the advisory envelope.
-	const closeTag = "</ops_skill>"
-	lower := strings.ToLower(body)
-	if !strings.Contains(lower, closeTag) {
+	// Neutralize any case-, whitespace-, or attribute-variant opening/closing
+	// <ops_skill / </ops_skill tag directly on original body byte indices.
+	// NEVER index body using offsets from strings.ToLower(body), because Unicode
+	// case folding can change UTF-8 byte lengths (e.g. U+023A 2->3 bytes, U+212A 3->1 bytes).
+	if !strings.ContainsRune(body, '<') {
 		return body
 	}
 	var b strings.Builder
-	b.Grow(len(body) + 16)
-	pos := 0
-	for {
-		idx := strings.Index(lower[pos:], closeTag)
-		if idx < 0 {
-			b.WriteString(body[pos:])
-			break
+	last := 0
+	i := 0
+	for i < len(body) {
+		if body[i] != '<' || !matchOpsSkillTagStart(body, i) {
+			i++
+			continue
 		}
-		b.WriteString(body[pos : pos+idx])
-		b.WriteString("&lt;/ops_skill&gt;")
-		pos += idx + len(closeTag)
+		if b.Cap() == 0 {
+			b.Grow(len(body) + 16)
+		}
+		b.WriteString(body[last:i])
+		b.WriteString("&lt;")
+		i++ // advance past '<'
+		innerStart := i
+		closed := false
+		for i < len(body) {
+			if body[i] == '>' {
+				b.WriteString(body[innerStart:i])
+				b.WriteString("&gt;")
+				i++
+				last = i
+				closed = true
+				break
+			}
+			if body[i] == '<' {
+				// Another '<' begins before closing '>'; flush up to it and re-inspect.
+				b.WriteString(body[innerStart:i])
+				last = i
+				closed = true
+				break
+			}
+			i++
+		}
+		if !closed {
+			// Unclosed tag reaching EOF: flush remaining inner text after escaped '&lt;'.
+			b.WriteString(body[innerStart:])
+			last = len(body)
+		}
+	}
+	if last == 0 {
+		return body
+	}
+	if last < len(body) {
+		b.WriteString(body[last:])
 	}
 	return b.String()
 }
@@ -175,6 +267,85 @@ func (t *loadSkillTool) Execute(ctx context.Context, call ToolCallContext) (Tool
 		return ToolExecutionOutcome{Text: "技能加载已取消。", IsError: true}, ctx.Err()
 	}
 
+	if t.orch == nil || t.orch.store == nil || t.orch.store.Skills() == nil || t.orch.store.Sessions() == nil {
+		errText := marshalLoadSkillJSON(loadSkillErrorPayload{
+			Status: "error",
+			Error:  "SKILL_STORE_UNAVAILABLE",
+			Note:   "运维技能库暂不可用，请按常规方式排查。",
+		})
+		t.orch.emit(call.EventSink, Event{
+			Type:       EventToolResult,
+			SessionID:  call.SessionID,
+			MessageID:  call.AssistantMsgID,
+			ToolCallID: call.ToolCallID,
+			ToolName:   LoadSkillToolName,
+			Status:     "error",
+			Error:      "SKILL_STORE_UNAVAILABLE",
+		})
+		return ToolExecutionOutcome{Text: errText, IsError: true}, nil
+	}
+
+	// Defense in depth: verify the session actually enabled SkillsToolEnabled
+	// even if load_skill is invoked directly through the ToolRegistry outside runLoop.
+	if strings.TrimSpace(call.SessionID) == "" {
+		errText := marshalLoadSkillJSON(loadSkillErrorPayload{
+			Status: "disabled",
+			Error:  "SKILLS_TOOL_DISABLED",
+			Note:   "当前会话未启用运维技能加载工具。",
+		})
+		t.orch.emit(call.EventSink, Event{
+			Type:       EventToolResult,
+			SessionID:  call.SessionID,
+			MessageID:  call.AssistantMsgID,
+			ToolCallID: call.ToolCallID,
+			ToolName:   LoadSkillToolName,
+			Status:     "error",
+			Error:      "SKILLS_TOOL_DISABLED",
+		})
+		return ToolExecutionOutcome{Text: errText, IsError: true}, nil
+	}
+	sess, err := t.orch.store.Sessions().GetByID(ctx, call.SessionID)
+	if err != nil {
+		if t.orch.logger != nil {
+			t.orch.logger.Warn("load_skill session gate check failed",
+				slog.String("session_id", call.SessionID),
+				slog.Any("err", err),
+			)
+		}
+		errText := marshalLoadSkillJSON(loadSkillErrorPayload{
+			Status: "error",
+			Error:  "SKILL_LOAD_FAILED",
+			Note:   "校验会话运维技能状态失败，请按常规方式排查。",
+		})
+		t.orch.emit(call.EventSink, Event{
+			Type:       EventToolResult,
+			SessionID:  call.SessionID,
+			MessageID:  call.AssistantMsgID,
+			ToolCallID: call.ToolCallID,
+			ToolName:   LoadSkillToolName,
+			Status:     "error",
+			Error:      "SKILL_LOAD_FAILED",
+		})
+		return ToolExecutionOutcome{Text: errText, IsError: true}, nil
+	}
+	if !ParsePromptSnapshotMeta(sess.PromptSnapshotMetaJSON).SkillsToolEnabled {
+		errText := marshalLoadSkillJSON(loadSkillErrorPayload{
+			Status: "disabled",
+			Error:  "SKILLS_TOOL_DISABLED",
+			Note:   "当前会话未启用运维技能加载工具。",
+		})
+		t.orch.emit(call.EventSink, Event{
+			Type:       EventToolResult,
+			SessionID:  call.SessionID,
+			MessageID:  call.AssistantMsgID,
+			ToolCallID: call.ToolCallID,
+			ToolName:   LoadSkillToolName,
+			Status:     "error",
+			Error:      "SKILLS_TOOL_DISABLED",
+		})
+		return ToolExecutionOutcome{Text: errText, IsError: true}, nil
+	}
+
 	args, err := ParseLoadSkillArgs(call.RawArguments)
 	if err != nil {
 		errText := marshalLoadSkillJSON(loadSkillErrorPayload{
@@ -190,26 +361,6 @@ func (t *loadSkillTool) Execute(ctx context.Context, call ToolCallContext) (Tool
 			ToolName:   LoadSkillToolName,
 			Status:     "error",
 			Error:      "INVALID_ARGUMENTS",
-		})
-		return ToolExecutionOutcome{Text: errText, IsError: true}, nil
-	}
-
-	if t.orch == nil || t.orch.store == nil || t.orch.store.Skills() == nil {
-		errText := marshalLoadSkillJSON(loadSkillErrorPayload{
-			Slug:   args.Slug,
-			Status: "error",
-			Error:  "SKILL_STORE_UNAVAILABLE",
-			Note:   "运维技能库暂不可用，请按常规方式排查。",
-		})
-		t.orch.emit(call.EventSink, Event{
-			Type:       EventToolResult,
-			SessionID:  call.SessionID,
-			MessageID:  call.AssistantMsgID,
-			ToolCallID: call.ToolCallID,
-			ToolName:   LoadSkillToolName,
-			Slug:       args.Slug,
-			Status:     "error",
-			Error:      "SKILL_STORE_UNAVAILABLE",
 		})
 		return ToolExecutionOutcome{Text: errText, IsError: true}, nil
 	}

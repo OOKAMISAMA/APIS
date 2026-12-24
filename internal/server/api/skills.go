@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -248,20 +249,8 @@ func (s *Server) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:     now,
 	}
 
-	s.skillsMu.Lock()
-	err = s.store.Skills().Create(r.Context(), rec)
-	var created *store.Skill
-	if err == nil {
-		created, _ = s.store.Skills().GetByID(r.Context(), rec.ID)
-	}
-	s.skillsMu.Unlock()
-
-	if err != nil {
+	if err := s.store.Skills().Create(r.Context(), rec); err != nil {
 		writeSkillError(w, err, "failed to create skill")
-		return
-	}
-	if created != nil {
-		writeAPIJSON(w, http.StatusCreated, toSkillDTO(created))
 		return
 	}
 	writeAPIJSON(w, http.StatusCreated, toSkillDTO(rec))
@@ -280,83 +269,21 @@ func (s *Server) handleUpdateSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.skillsMu.Lock()
-	existing, err := s.store.Skills().GetByID(r.Context(), id)
-	if err != nil {
-		s.skillsMu.Unlock()
-		writeSkillError(w, err, "failed to load skill")
-		return
-	}
-
-	slug := existing.Slug
-	if req.Slug != nil {
-		slug = *req.Slug
-	}
-	if existing.Source == skills.SourceBuiltin && slug != existing.Slug {
-		s.skillsMu.Unlock()
-		writeSkillError(w, store.ErrSkillBuiltinSlugImmutable, "builtin skill slug cannot be modified")
-		return
-	}
-
-	enabled := existing.Enabled
-	if req.Enabled != nil {
-		enabled = *req.Enabled
-	}
-
-	domain := skills.Skill{
-		ID:           existing.ID,
-		Slug:         slug,
+	updated, err := s.store.Skills().UpdatePartial(r.Context(), store.SkillUpdateParams{
+		ID:           id,
+		Slug:         req.Slug,
 		Name:         req.Name,
 		Description:  req.Description,
 		Tags:         req.Tags,
 		BodyMarkdown: req.BodyMarkdown,
-		Source:       existing.Source,
-		Enabled:      enabled,
-	}
-	if err := skills.NormalizeAndValidate(&domain); err != nil {
-		s.skillsMu.Unlock()
-		writeSkillError(w, err, "invalid skill payload")
-		return
-	}
-	domain.ContentSHA256 = skills.ComputeContentSHA256(
-		domain.Slug,
-		domain.Name,
-		domain.Description,
-		domain.Tags,
-		domain.BodyMarkdown,
-	)
-
-	now := s.now()
-	rec := &store.Skill{
-		ID:            existing.ID,
-		Slug:          domain.Slug,
-		Name:          domain.Name,
-		Description:   domain.Description,
-		Tags:          domain.Tags,
-		BodyMarkdown:  domain.BodyMarkdown,
-		Source:        existing.Source,
-		Enabled:       domain.Enabled,
-		ContentSHA256: domain.ContentSHA256,
-		CreatedAt:     existing.CreatedAt,
-		UpdatedAt:     now,
-	}
-
-	err = s.store.Skills().Update(r.Context(), rec)
-	var updated *store.Skill
-	if err == nil {
-		updated, _ = s.store.Skills().GetByID(r.Context(), existing.ID)
-	}
-	s.skillsMu.Unlock()
-
+		Enabled:      req.Enabled,
+		UpdatedAt:    s.now(),
+	})
 	if err != nil {
 		writeSkillError(w, err, "failed to update skill")
 		return
 	}
-	if updated != nil {
-		writeAPIJSON(w, http.StatusOK, toSkillDTO(updated))
-		return
-	}
-	writeAPIJSON(w, http.StatusOK, toSkillDTO(rec))
+	writeAPIJSON(w, http.StatusOK, toSkillDTO(updated))
 }
 
 func (s *Server) handleSetSkillEnabled(w http.ResponseWriter, r *http.Request) {
@@ -376,16 +303,13 @@ func (s *Server) handleSetSkillEnabled(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.skillsMu.Lock()
-	err := s.store.Skills().SetEnabled(r.Context(), id, *req.Enabled, s.now())
-	var updated *store.Skill
-	if err == nil {
-		updated, err = s.store.Skills().GetByID(r.Context(), id)
-	}
-	s.skillsMu.Unlock()
-
-	if err != nil {
+	if err := s.store.Skills().SetEnabled(r.Context(), id, *req.Enabled, s.now()); err != nil {
 		writeSkillError(w, err, "failed to update skill enabled state")
+		return
+	}
+	updated, err := s.store.Skills().GetByID(r.Context(), id)
+	if err != nil {
+		writeSkillError(w, err, "failed to reload updated skill")
 		return
 	}
 	writeAPIJSON(w, http.StatusOK, toSkillDTO(updated))
@@ -410,86 +334,21 @@ func (s *Server) handleImportSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.skillsMu.Lock()
-	now := s.now()
-	existing, err := s.store.Skills().GetBySlug(r.Context(), parsed.Slug)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		s.skillsMu.Unlock()
-		writeAPIError(w, http.StatusInternalServerError, "failed to check existing skill")
-		return
-	}
-
-	if existing != nil {
-		if !req.OverwriteSlug {
-			s.skillsMu.Unlock()
-			writeAPIErrorCode(w, http.StatusConflict, errCodeSkillSlugConflict, "a skill with this slug already exists")
-			return
-		}
-		targetSource := skills.SourceImported
-		if existing.Source == skills.SourceBuiltin {
-			targetSource = skills.SourceBuiltin
-		}
-		updatedRec := &store.Skill{
-			ID:            existing.ID,
-			Slug:          parsed.Slug,
-			Name:          parsed.Name,
-			Description:   parsed.Description,
-			Tags:          parsed.Tags,
-			BodyMarkdown:  parsed.BodyMarkdown,
-			Source:        targetSource,
-			Enabled:       false,
-			ContentSHA256: parsed.ContentSHA256,
-			CreatedAt:     existing.CreatedAt,
-			UpdatedAt:     now,
-		}
-		err = s.store.Skills().Update(r.Context(), updatedRec)
-		var refetched *store.Skill
-		if err == nil {
-			refetched, _ = s.store.Skills().GetByID(r.Context(), existing.ID)
-		}
-		s.skillsMu.Unlock()
-		if err != nil {
-			writeSkillError(w, err, "failed to overwrite skill")
-			return
-		}
-		if refetched != nil {
-			writeAPIJSON(w, http.StatusOK, toSkillDTO(refetched))
-			return
-		}
-		writeAPIJSON(w, http.StatusOK, toSkillDTO(updatedRec))
-		return
-	}
-
-	newRec := &store.Skill{
+	committed, overwritten, err := s.store.Skills().Import(r.Context(), store.SkillImportParams{
 		ID:            id,
-		Slug:          parsed.Slug,
-		Name:          parsed.Name,
-		Description:   parsed.Description,
-		Tags:          parsed.Tags,
-		BodyMarkdown:  parsed.BodyMarkdown,
-		Source:        skills.SourceImported,
-		Enabled:       false,
-		ContentSHA256: parsed.ContentSHA256,
-		CreatedAt:     now,
-		UpdatedAt:     now,
-	}
-
-	err = s.store.Skills().Create(r.Context(), newRec)
-	var created *store.Skill
-	if err == nil {
-		created, _ = s.store.Skills().GetByID(r.Context(), newRec.ID)
-	}
-	s.skillsMu.Unlock()
-
+		Skill:         *parsed,
+		OverwriteSlug: req.OverwriteSlug,
+		Now:           s.now(),
+	})
 	if err != nil {
 		writeSkillError(w, err, "failed to import skill")
 		return
 	}
-	if created != nil {
-		writeAPIJSON(w, http.StatusCreated, toSkillDTO(created))
-		return
+	status := http.StatusCreated
+	if overwritten {
+		status = http.StatusOK
 	}
-	writeAPIJSON(w, http.StatusCreated, toSkillDTO(newRec))
+	writeAPIJSON(w, status, toSkillDTO(committed))
 }
 
 func (s *Server) handleExportSkill(w http.ResponseWriter, r *http.Request) {
@@ -521,7 +380,13 @@ func (s *Server) handleExportSkill(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, rendered)
+	if _, writeErr := io.WriteString(w, rendered); writeErr != nil {
+		slog.Warn("failed to write exported skill markdown response",
+			slog.String("skill_id", rec.ID),
+			slog.String("slug", rec.Slug),
+			slog.Any("err", writeErr),
+		)
+	}
 }
 
 func (s *Server) handleResetBuiltinSkill(w http.ResponseWriter, r *http.Request) {
@@ -531,61 +396,12 @@ func (s *Server) handleResetBuiltinSkill(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	s.skillsMu.Lock()
-	existing, err := s.store.Skills().GetByID(r.Context(), id)
-	if err != nil {
-		s.skillsMu.Unlock()
-		writeSkillError(w, err, "failed to load skill")
-		return
-	}
-	if existing.Source != skills.SourceBuiltin {
-		s.skillsMu.Unlock()
-		writeAPIErrorCode(w, http.StatusBadRequest, errCodeSkillNotBuiltin, "only builtin skills can be reset to default template")
-		return
-	}
-
-	tpl, ok := skills.BuiltinBySlug(existing.Slug)
-	if !ok {
-		tpl, ok = skills.BuiltinByID(existing.ID)
-	}
-	if !ok {
-		s.skillsMu.Unlock()
-		writeAPIErrorCode(w, http.StatusNotFound, errCodeSkillNotFound, "embedded builtin template not found")
-		return
-	}
-
-	// Preserve existing.Enabled; Update runs transactionally and enforces the
-	// 4,000-rune Tier 0 index budget when existing.Enabled is true.
-	restored := &store.Skill{
-		ID:            existing.ID,
-		Slug:          existing.Slug,
-		Name:          tpl.Name,
-		Description:   tpl.Description,
-		Tags:          append([]string(nil), tpl.Tags...),
-		BodyMarkdown:  tpl.BodyMarkdown,
-		Source:        skills.SourceBuiltin,
-		Enabled:       existing.Enabled,
-		ContentSHA256: tpl.ContentSHA256,
-		CreatedAt:     existing.CreatedAt,
-		UpdatedAt:     s.now(),
-	}
-
-	err = s.store.Skills().Update(r.Context(), restored)
-	var updated *store.Skill
-	if err == nil {
-		updated, _ = s.store.Skills().GetByID(r.Context(), existing.ID)
-	}
-	s.skillsMu.Unlock()
-
+	updated, err := s.store.Skills().ResetBuiltin(r.Context(), id, s.now())
 	if err != nil {
 		writeSkillError(w, err, "failed to reset builtin skill")
 		return
 	}
-	if updated != nil {
-		writeAPIJSON(w, http.StatusOK, toSkillDTO(updated))
-		return
-	}
-	writeAPIJSON(w, http.StatusOK, toSkillDTO(restored))
+	writeAPIJSON(w, http.StatusOK, toSkillDTO(updated))
 }
 
 func (s *Server) handleDeleteSkill(w http.ResponseWriter, r *http.Request) {
@@ -595,11 +411,7 @@ func (s *Server) handleDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.skillsMu.Lock()
-	err := s.store.Skills().Delete(r.Context(), id)
-	s.skillsMu.Unlock()
-
-	if err != nil {
+	if err := s.store.Skills().Delete(r.Context(), id); err != nil {
 		writeSkillError(w, err, "failed to delete skill")
 		return
 	}
@@ -651,6 +463,8 @@ func writeSkillError(w http.ResponseWriter, err error, fallbackMsg string) {
 		writeAPIErrorCode(w, http.StatusBadRequest, errCodeSkillBuiltinDeleteDenied, "builtin ops skills cannot be deleted; disable them instead")
 	case errors.Is(err, store.ErrSkillBuiltinSlugImmutable):
 		writeAPIErrorCode(w, http.StatusBadRequest, errCodeSkillBuiltinSlugImmutable, "builtin ops skill slug cannot be modified")
+	case errors.Is(err, store.ErrSkillNotBuiltin):
+		writeAPIErrorCode(w, http.StatusBadRequest, errCodeSkillNotBuiltin, "only builtin skills can be reset to default template")
 	case errors.Is(err, skills.ErrImportTooLarge):
 		writeAPIErrorCode(w, http.StatusBadRequest, errCodeSkillImportTooLarge, "SKILL.md payload exceeds 64 KiB limit")
 	case errors.Is(err, skills.ErrNULByte):
