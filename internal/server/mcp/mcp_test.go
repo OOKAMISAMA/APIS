@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
@@ -24,7 +25,7 @@ func TestVisibleToolsForTokenPruningAndASCIISort(t *testing.T) {
 			want: []string{},
 		},
 		{
-			name: "full L2 token without skills:read hides skill tools",
+			name: "full L2 token without skills:read or triage:delegate hides skill and delegate/cancel triage tools",
 			tok: &store.ServiceToken{
 				MaxRiskLevel:     store.RiskLevelL2,
 				CapabilitiesJSON: `["history:search","nodes:read","exec:propose","audit:read"]`,
@@ -34,25 +35,41 @@ func TestVisibleToolsForTokenPruningAndASCIISort(t *testing.T) {
 				ToolNameExecMutate,
 				ToolNameExecReadonly,
 				ToolNameGetExecStatus,
+				ToolNameGetTriageStatus,
 				ToolNameListNodes,
 				ToolNameSearchHistory,
 			},
 		},
 		{
-			name: "full L2 token with skills:read exposes all 8 tools in ASCII order",
+			name: "full L2 token with skills:read and triage:delegate exposes all 11 tools in ASCII order",
 			tok: &store.ServiceToken{
 				MaxRiskLevel:     store.RiskLevelL2,
-				CapabilitiesJSON: `["history:search","nodes:read","exec:propose","audit:read","skills:read"]`,
+				CapabilitiesJSON: `["history:search","nodes:read","exec:propose","audit:read","skills:read","triage:delegate"]`,
 			},
 			want: []string{
 				ToolNameCancelExec,
+				ToolNameCancelTriage,
+				ToolNameDelegateTriage,
 				ToolNameExecMutate,
 				ToolNameExecReadonly,
 				ToolNameGetExecStatus,
 				ToolNameGetSkill,
+				ToolNameGetTriageStatus,
 				ToolNameListNodes,
 				ToolNameListSkills,
 				ToolNameSearchHistory,
+			},
+		},
+		{
+			name: "triage:delegate only exposes all 3 triage tools",
+			tok: &store.ServiceToken{
+				MaxRiskLevel:     store.RiskLevelL1,
+				CapabilitiesJSON: `["triage:delegate"]`,
+			},
+			want: []string{
+				ToolNameCancelTriage,
+				ToolNameDelegateTriage,
+				ToolNameGetTriageStatus,
 			},
 		},
 		{
@@ -76,17 +93,21 @@ func TestVisibleToolsForTokenPruningAndASCIISort(t *testing.T) {
 				ToolNameCancelExec,
 				ToolNameExecReadonly,
 				ToolNameGetExecStatus,
+				ToolNameGetTriageStatus,
 				ToolNameListNodes,
 				ToolNameSearchHistory,
 			},
 		},
 		{
-			name: "audit:read only exposes get_exec_status",
+			name: "audit:read only exposes get_exec_status and get_triage_status",
 			tok: &store.ServiceToken{
 				MaxRiskLevel:     store.RiskLevelL2,
 				CapabilitiesJSON: `["audit:read"]`,
 			},
-			want: []string{ToolNameGetExecStatus},
+			want: []string{
+				ToolNameGetExecStatus,
+				ToolNameGetTriageStatus,
+			},
 		},
 		{
 			name: "history:search only",
@@ -342,4 +363,158 @@ func TestMCPSkillsToolsVisibilityAndEnforcement(t *testing.T) {
 	if nfPayload.ErrorCode != CodeSkillNotFound {
 		t.Fatalf("error_code = %q, want %q", nfPayload.ErrorCode, CodeSkillNotFound)
 	}
+}
+
+func TestMCPTriageToolsCapabilityFirstAndOwnership(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	// Seed token A and a triage run owned by token A.
+	if err := st.ServiceTokens().Create(ctx, &store.ServiceToken{
+		ID:               "st_owner_a",
+		Name:             "owner-a",
+		ActorLabel:       "dsh:a",
+		TokenHash:        store.HashServiceToken("apis_st_owner_a_secret"),
+		TokenPrefix:      "apis_st_owner_",
+		NodeScopeJSON:    `["node_1"]`,
+		MaxRiskLevel:     store.RiskLevelL1,
+		L2ApprovalPolicy: store.L2ApprovalPolicyAPISOOB,
+		CapabilitiesJSON: `["triage:delegate"]`,
+		ExpiresAt:        stNowPlusHour(),
+		CreatedBy:        "admin",
+	}); err != nil {
+		t.Fatalf("create token A: %v", err)
+	}
+	ownerA := "st_owner_a"
+	if err := st.Triage().CreateRun(ctx, &store.TriageRun{
+		ID:                   "trg_owned_by_a",
+		OriginKind:           store.TriageOriginExternalMCP,
+		ServiceTokenID:       &ownerA,
+		ActorLabel:           "dsh:a",
+		NodeIDsJSON:          `["node_1"]`,
+		SkillSlugsJSON:       `[]`,
+		Objective:            "check cpu",
+		Status:               store.TriageRunStatusCompleted,
+		StepsUsed:            2,
+		MaxSteps:             8,
+		SummaryMarkdown:      "cpu ok",
+		SuggestedActionsJSON: `[]`,
+	}); err != nil {
+		t.Fatalf("create triage run: %v", err)
+	}
+
+	svc, err := NewService(ServiceConfig{
+		Store: st,
+		ApprovalBaseURL: func(context.Context) string {
+			return "https://apis.internal.example/"
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var activeTok *store.ServiceToken
+	h, err := NewHandler(svc, func(context.Context) (*store.ServiceToken, bool) {
+		return activeTok, activeTok != nil
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	call := func(body string) JSONRPCResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HTTP status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp JSONRPCResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal jsonrpc: %v", err)
+		}
+		return resp
+	}
+
+	// 1. Capability check MUST happen before JSON argument decoding (even malformed non-object/unknown-field args).
+	activeTok = &store.ServiceToken{
+		ID:               "st_no_triage",
+		MaxRiskLevel:     store.RiskLevelL2,
+		CapabilitiesJSON: `["nodes:read","exec:propose"]`,
+	}
+	for _, reqBody := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apis_delegate_triage","arguments":["malformed_array"]}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apis_delegate_triage","arguments":{"unknown_field":123}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"apis_get_triage_status","arguments":"not-an-object"}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"apis_cancel_triage","arguments":{"bad":true}}}`,
+	} {
+		resp := call(reqBody)
+		if resp.Error != nil {
+			t.Fatalf("expected CAPABILITY_FORBIDDEN tool result (not rpc error), got %+v for %s", resp.Error, reqBody)
+		}
+		rawRes, _ := json.Marshal(resp.Result)
+		var cr CallToolResult
+		if err := json.Unmarshal(rawRes, &cr); err != nil || !cr.IsError {
+			t.Fatalf("expected IsError=true, got %+v", cr)
+		}
+		rawErr, _ := json.Marshal(cr.StructuredContent)
+		var payload ToolErrorPayload
+		_ = json.Unmarshal(rawErr, &payload)
+		if payload.ErrorCode != CodeCapabilityForbidden {
+			t.Fatalf("error_code = %q, want %q for %s", payload.ErrorCode, CodeCapabilityForbidden, reqBody)
+		}
+	}
+
+	// 2. Token B with triage:delegate querying or canceling Token A's run gets identical TRIAGE_NOT_FOUND as missing ID.
+	activeTok = &store.ServiceToken{
+		ID:               "st_owner_b",
+		MaxRiskLevel:     store.RiskLevelL1,
+		CapabilitiesJSON: `["triage:delegate"]`,
+	}
+	crossGet := call(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"apis_get_triage_status","arguments":{"triage_id":"trg_owned_by_a"}}}`)
+	missingGet := call(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"apis_get_triage_status","arguments":{"triage_id":"trg_does_not_exist"}}}`)
+	rawCross, _ := json.Marshal(crossGet.Result)
+	rawMissing, _ := json.Marshal(missingGet.Result)
+	if !bytes.Equal(rawCross, rawMissing) {
+		t.Fatalf("cross-token vs missing get responses differ:\ncross  =%s\nmissing=%s", rawCross, rawMissing)
+	}
+	var crNotFound CallToolResult
+	_ = json.Unmarshal(rawCross, &crNotFound)
+	rawNF, _ := json.Marshal(crNotFound.StructuredContent)
+	var nfPayload ToolErrorPayload
+	_ = json.Unmarshal(rawNF, &nfPayload)
+	if !crNotFound.IsError || nfPayload.ErrorCode != CodeTriageNotFound {
+		t.Fatalf("expected TRIAGE_NOT_FOUND, got %+v", nfPayload)
+	}
+
+	// 3. Token A (or audit:read owned by A) gets its run + trusted triage_url.
+	activeTok = &store.ServiceToken{
+		ID:               "st_owner_a",
+		MaxRiskLevel:     store.RiskLevelL1,
+		CapabilitiesJSON: `["audit:read"]`,
+	}
+	okGet := call(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"apis_get_triage_status","arguments":{"triage_id":"trg_owned_by_a"}}}`)
+	rawOK, _ := json.Marshal(okGet.Result)
+	var okCR CallToolResult
+	if err := json.Unmarshal(rawOK, &okCR); err != nil || okCR.IsError {
+		t.Fatalf("expected success for owner A with audit:read, got %+v", okCR)
+	}
+	rawDTO, _ := json.Marshal(okCR.StructuredContent)
+	var dto TriageRunResultDTO
+	if err := json.Unmarshal(rawDTO, &dto); err != nil {
+		t.Fatalf("decode TriageRunResultDTO: %v", err)
+	}
+	wantURL := "https://apis.internal.example/audit?tab=triage&run=trg_owned_by_a"
+	if dto.TriageURL != wantURL {
+		t.Fatalf("triage_url = %q, want %q", dto.TriageURL, wantURL)
+	}
+}
+
+func stNowPlusHour() time.Time {
+	return time.Now().UTC().Add(time.Hour)
 }

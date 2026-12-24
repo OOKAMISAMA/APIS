@@ -15,14 +15,17 @@ import (
 
 // Tool names exposed by the APIS MCP gateway.
 const (
-	ToolNameListNodes     = "apis_list_nodes"
-	ToolNameExecReadonly  = "apis_exec_readonly"
-	ToolNameExecMutate    = "apis_exec_mutate"
-	ToolNameGetExecStatus = "apis_get_exec_status"
-	ToolNameCancelExec    = "apis_cancel_exec"
-	ToolNameSearchHistory = "apis_search_history"
-	ToolNameListSkills    = "apis_list_skills"
-	ToolNameGetSkill      = "apis_get_skill"
+	ToolNameListNodes       = "apis_list_nodes"
+	ToolNameExecReadonly    = "apis_exec_readonly"
+	ToolNameExecMutate      = "apis_exec_mutate"
+	ToolNameGetExecStatus   = "apis_get_exec_status"
+	ToolNameCancelExec      = "apis_cancel_exec"
+	ToolNameSearchHistory   = "apis_search_history"
+	ToolNameListSkills      = "apis_list_skills"
+	ToolNameGetSkill        = "apis_get_skill"
+	ToolNameDelegateTriage  = "apis_delegate_triage"
+	ToolNameGetTriageStatus = "apis_get_triage_status"
+	ToolNameCancelTriage    = "apis_cancel_triage"
 )
 
 var allToolDefinitions = []ToolDefinition{
@@ -42,6 +45,75 @@ var allToolDefinitions = []ToolDefinition{
 				},
 			},
 			"required":             []string{"exec_id"},
+			"additionalProperties": false,
+		},
+	},
+	{
+		Name:        ToolNameCancelTriage,
+		Description: "Cancel a running autonomous L1 triage task owned by the current service token (cascades remote PGID process-group termination). Terminal runs return idempotently.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"triage_id": map[string]any{
+					"type":        "string",
+					"description": "Triage run ID (trg_...) owned by the current service token.",
+				},
+			},
+			"required":             []string{"triage_id"},
+			"additionalProperties": false,
+		},
+	},
+	{
+		Name:        ToolNameDelegateTriage,
+		Description: "Delegate a multi-node autonomous L1 read-only troubleshooting investigation to APIS. Strictly read-only (L2/L3 commands are hard-blocked), returns structured diagnosis summary, evidence exec IDs, read-only suggested actions, and a Web audit link.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"node_ids": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"minItems":    1,
+					"maxItems":    5,
+					"description": "Target managed node IDs (1..5), all within the token's node_scope_ids.",
+				},
+				"objective": map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"maxLength":   500,
+					"description": "Clear diagnostic objective (1..500 characters).",
+				},
+				"skill_slugs": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"maxItems":    3,
+					"description": "Optional 0..3 enabled Ops Skill slugs to preload into the triage subagent.",
+				},
+				"idempotency_key": map[string]any{
+					"type":        "string",
+					"minLength":   16,
+					"maxLength":   64,
+					"description": "Optional 16..64 char ASCII idempotency key to prevent duplicate triage runs on retries.",
+				},
+				"max_steps": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"maximum":     12,
+					"description": "Optional maximum ReAct reasoning steps (1..12, default 8).",
+				},
+				"timeout_sec": map[string]any{
+					"type":        "integer",
+					"minimum":     15,
+					"maximum":     180,
+					"description": "Optional total triage timeout in seconds (15..180, default 120).",
+				},
+				"wait_ms": map[string]any{
+					"type":        "integer",
+					"minimum":     0,
+					"maximum":     30000,
+					"description": "Optional bounded wait in milliseconds for fast completion before returning (0..30000, default 15000).",
+				},
+			},
+			"required":             []string{"node_ids", "objective"},
 			"additionalProperties": false,
 		},
 	},
@@ -157,6 +229,21 @@ var allToolDefinitions = []ToolDefinition{
 		},
 	},
 	{
+		Name:        ToolNameGetTriageStatus,
+		Description: "Fetch the latest status, step progress, token usage, diagnostic summary, evidence exec IDs, and suggested read-only actions of a delegated triage run owned by the current service token.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"triage_id": map[string]any{
+					"type":        "string",
+					"description": "Triage run ID (trg_...) owned by the current service token.",
+				},
+			},
+			"required":             []string{"triage_id"},
+			"additionalProperties": false,
+		},
+	},
+	{
 		Name:        ToolNameListNodes,
 		Description: "List managed nodes within the current service token's node_scope_ids along with live status, OS/Arch, tags, metrics, agent version, and last heartbeat.",
 		InputSchema: map[string]any{
@@ -229,6 +316,7 @@ func VisibleToolsForToken(tok *store.ServiceToken) []ToolDefinition {
 	hasAuditRead := tok.HasCapability(store.ServiceTokenCapAuditRead)
 	hasHistorySearch := tok.HasCapability(store.ServiceTokenCapHistorySearch)
 	hasSkillsRead := tok.HasCapability(store.ServiceTokenCapSkillsRead)
+	hasTriageDelegate := tok.HasCapability(store.ServiceTokenCapTriageDelegate)
 	allowMutate := hasExecPropose && tok.MaxRiskLevel == store.RiskLevelL2
 
 	out := make([]ToolDefinition, 0, len(allToolDefinitions))
@@ -256,6 +344,14 @@ func VisibleToolsForToken(tok *store.ServiceToken) []ToolDefinition {
 			}
 		case ToolNameListSkills, ToolNameGetSkill:
 			if !hasSkillsRead {
+				continue
+			}
+		case ToolNameDelegateTriage, ToolNameCancelTriage:
+			if !hasTriageDelegate {
+				continue
+			}
+		case ToolNameGetTriageStatus:
+			if !hasTriageDelegate && !hasAuditRead {
 				continue
 			}
 		default:
@@ -288,6 +384,10 @@ type getSkillArgs struct {
 	Slug string `json:"slug"`
 }
 
+type triageIDArgs struct {
+	TriageID string `json:"triage_id"`
+}
+
 func isKnownToolName(name string) bool {
 	switch name {
 	case ToolNameListNodes,
@@ -297,7 +397,10 @@ func isKnownToolName(name string) bool {
 		ToolNameCancelExec,
 		ToolNameSearchHistory,
 		ToolNameListSkills,
-		ToolNameGetSkill:
+		ToolNameGetSkill,
+		ToolNameDelegateTriage,
+		ToolNameGetTriageStatus,
+		ToolNameCancelTriage:
 		return true
 	default:
 		return false
@@ -347,6 +450,18 @@ func requireToolCapability(tok *store.ServiceToken, toolName string) error {
 		return requireTokenCapability(tok, store.ServiceTokenCapHistorySearch)
 	case ToolNameListSkills, ToolNameGetSkill:
 		return requireTokenCapability(tok, store.ServiceTokenCapSkillsRead)
+	case ToolNameDelegateTriage, ToolNameCancelTriage:
+		return requireTokenCapability(tok, store.ServiceTokenCapTriageDelegate)
+	case ToolNameGetTriageStatus:
+		if tok == nil || (!tok.HasCapability(store.ServiceTokenCapTriageDelegate) && !tok.HasCapability(store.ServiceTokenCapAuditRead)) {
+			return &ServiceError{
+				HTTPStatus: http.StatusForbidden,
+				Code:       CodeCapabilityForbidden,
+				Message:    "service token lacks required capability (triage:delegate or audit:read)",
+				Hint:       "Grant triage:delegate or audit:read to this service token.",
+			}
+		}
+		return nil
 	default:
 		return nil
 	}
@@ -432,6 +547,30 @@ func (h *Handler) invokeTool(
 			return nil, true, derr
 		}
 		res, serr := h.service.GetSkill(ctx, tok, args.Slug)
+		return res, false, serr
+
+	case ToolNameDelegateTriage:
+		var args DelegateTriageInput
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.DelegateTriage(ctx, tok, store.TriageOriginExternalMCP, args)
+		return res, false, serr
+
+	case ToolNameGetTriageStatus:
+		var args triageIDArgs
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.GetTriageStatus(ctx, tok, args.TriageID)
+		return res, false, serr
+
+	case ToolNameCancelTriage:
+		var args triageIDArgs
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.CancelTriage(ctx, tok, args.TriageID)
 		return res, false, serr
 
 	default:

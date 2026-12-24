@@ -245,6 +245,83 @@ func (s *Server) handleExternalGetSkill(w http.ResponseWriter, r *http.Request) 
 	writeAPIJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleExternalDelegateTriage(w http.ResponseWriter, r *http.Request) {
+	tok, ok := ServiceTokenFromContext(r.Context())
+	if !ok {
+		writeAPIErrorCode(w, http.StatusUnauthorized, errCodeServiceTokenRequired, "service token authentication is required")
+		return
+	}
+	// Check capability BEFORE decoding JSON body to eliminate parameter-oracle probing.
+	if !tok.HasCapability(store.ServiceTokenCapTriageDelegate) {
+		writeExternalServiceError(w, &mcp.ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       mcp.CodeCapabilityForbidden,
+			Message:    `service token lacks required capability "triage:delegate"`,
+			Hint:       `Create a service token with "triage:delegate" capability to use this operation.`,
+		})
+		return
+	}
+
+	var req mcp.DelegateTriageInput
+	if err := decodeExternalJSONBody(w, r, &req, false); err != nil {
+		writeExternalDecodeError(w, err)
+		return
+	}
+
+	res, err := s.externalSvc.DelegateTriage(r.Context(), tok, store.TriageOriginExternalREST, req)
+	if err != nil {
+		writeExternalServiceError(w, err)
+		return
+	}
+
+	status := http.StatusOK
+	if res.Status == store.TriageRunStatusRunning {
+		status = http.StatusAccepted
+	}
+	writeAPIJSON(w, status, res)
+}
+
+func (s *Server) handleExternalGetTriageStatus(w http.ResponseWriter, r *http.Request) {
+	tok, ok := ServiceTokenFromContext(r.Context())
+	if !ok {
+		writeAPIErrorCode(w, http.StatusUnauthorized, errCodeServiceTokenRequired, "service token authentication is required")
+		return
+	}
+
+	triageID := strings.TrimSpace(r.PathValue("id"))
+	res, err := s.externalSvc.GetTriageStatus(r.Context(), tok, triageID)
+	if err != nil {
+		writeExternalServiceError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleExternalCancelTriage(w http.ResponseWriter, r *http.Request) {
+	tok, ok := ServiceTokenFromContext(r.Context())
+	if !ok {
+		writeAPIErrorCode(w, http.StatusUnauthorized, errCodeServiceTokenRequired, "service token authentication is required")
+		return
+	}
+	if !tok.HasCapability(store.ServiceTokenCapTriageDelegate) {
+		writeExternalServiceError(w, &mcp.ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       mcp.CodeCapabilityForbidden,
+			Message:    `service token lacks required capability "triage:delegate"`,
+			Hint:       `Create a service token with "triage:delegate" capability to use this operation.`,
+		})
+		return
+	}
+
+	triageID := strings.TrimSpace(r.PathValue("id"))
+	res, err := s.externalSvc.CancelTriage(r.Context(), tok, triageID)
+	if err != nil {
+		writeExternalServiceError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, res)
+}
+
 func decodeExternalJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
 	if r.Body == nil {
 		if allowEmpty {
@@ -295,6 +372,9 @@ func writeExternalServiceError(w http.ResponseWriter, err error) {
 		}
 		if se.ExecID != "" {
 			payload["exec_id"] = se.ExecID
+		}
+		if se.TriageID != "" {
+			payload["triage_id"] = se.TriageID
 		}
 		if se.Status != "" {
 			payload["status"] = se.Status

@@ -40,6 +40,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/releases"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
+	"github.com/OOKAMISAMA/APIS/internal/server/triage"
 	"github.com/OOKAMISAMA/APIS/internal/server/upgrade"
 	"github.com/OOKAMISAMA/APIS/scripts"
 	webui "github.com/OOKAMISAMA/APIS/web"
@@ -182,6 +183,12 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		logger.Info("recovered stale running command executions on startup", "count", recovered)
 	}
 
+	if recoveredTriage, terr := st.Triage().MarkOrphanedRunningAsFailed(ctx, "server_restarted", time.Now().UTC()); terr != nil {
+		logger.Warn("recover orphaned running triage runs failed", "err", terr)
+	} else if recoveredTriage > 0 {
+		logger.Info("recovered orphaned running triage runs on startup", "count", recoveredTriage)
+	}
+
 	broker := api.NewSSEBroker()
 	defer broker.Close()
 
@@ -283,11 +290,28 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		"gc_interval", attCfg.GCInterval.String(),
 	)
 
+	triageEngine, err := triage.NewEngine(triage.Config{
+		Store:           st,
+		Dispatcher:      triage.NewHubDispatcher(h),
+		Guard:           guardEngine,
+		ProviderFactory: llmClientFactory,
+		Logger:          logger.With("component", "triage"),
+	})
+	if err != nil {
+		return fmt.Errorf("init autonomous triage engine: %w", err)
+	}
+	defer func() {
+		if cerr := triageEngine.Close(); cerr != nil {
+			logger.Warn("close autonomous triage engine failed", "err", cerr)
+		}
+	}()
+
 	orch, err := ai.NewOrchestrator(ai.OrchestratorConfig{
 		Store:                    st,
 		Attachments:              attStore,
 		Dispatcher:               ai.NewHubDispatcher(h),
 		Guard:                    guardEngine,
+		SubagentRunner:           api.NewTriageSubagentRunner(triageEngine),
 		ProviderFactory:          llmClientFactory,
 		MasterKey:                masterKey,
 		MaxAttachmentsPerMessage: attCfg.MaxPerMessage,
@@ -396,6 +420,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		Guard:          guardEngine,
 		Orchestrator:   orch,
 		ExecBus:        execBus,
+		TriageEngine:   triageEngine,
 		SSEBroker:      broker,
 		Attachments:    attCfg,
 		ReleaseCatalog: releaseCatalog,

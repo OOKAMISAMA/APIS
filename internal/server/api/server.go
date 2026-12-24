@@ -22,6 +22,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/mcp"
 	"github.com/OOKAMISAMA/APIS/internal/server/releases"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
+	"github.com/OOKAMISAMA/APIS/internal/server/triage"
 	"github.com/OOKAMISAMA/APIS/internal/server/upgrade"
 )
 
@@ -51,6 +52,7 @@ type ServerConfig struct {
 	Guard        *guard.Engine
 	Orchestrator *ai.Orchestrator
 	ExecBus      *execbus.Bus
+	TriageEngine *triage.Engine
 	SSEBroker    *SSEBroker
 
 	// RegistrationService may be injected; if nil, NewServer initializes one using Store, Hub, and RegisterConfig.
@@ -135,6 +137,8 @@ type Server struct {
 	ownsSSE          bool
 	execBus          *execbus.Bus
 	ownsExecBus      bool
+	triageEngine     *triage.Engine
+	ownsTriageEngine bool
 	externalSvc      *mcp.Service
 	mcpHandler       *mcp.Handler
 	approvalChangedFn func(ctx context.Context, execID string)
@@ -393,6 +397,32 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		execBus.StartReaper(baseCtx)
 	}
 
+	triageEngine := cfg.TriageEngine
+	ownsTriageEngine := false
+	if triageEngine == nil && cfg.Hub != nil && cfg.Store != nil && guardEngine != nil {
+		triageEngine, err = triage.NewEngine(triage.Config{
+			Store:           cfg.Store,
+			Dispatcher:      triage.NewHubDispatcher(cfg.Hub),
+			Guard:           guardEngine,
+			ProviderFactory: clientFactory,
+			Now:             nowFn,
+		})
+		if err != nil {
+			if ownsExecBus && execBus != nil {
+				_ = execBus.Close()
+			}
+			if ownsUpgrades && upgradeMgr != nil {
+				_ = upgradeMgr.Close()
+			}
+			if ownedAttDir != "" {
+				_ = os.RemoveAll(ownedAttDir)
+			}
+			cleanupOnErrFull()
+			return nil, fmt.Errorf("new api server init triage engine: %w", err)
+		}
+		ownsTriageEngine = true
+	}
+
 	s := &Server{
 		cfg:               cfg,
 		store:             cfg.Store,
@@ -411,6 +441,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		ownsSSE:           ownsSSE,
 		execBus:           execBus,
 		ownsExecBus:       ownsExecBus,
+		triageEngine:      triageEngine,
+		ownsTriageEngine:  ownsTriageEngine,
 		approvalChangedFn: approvalChangedFn,
 		attachments:       attStore,
 		ownedAttDir:       ownedAttDir,
@@ -430,12 +462,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	externalSvc, err := mcp.NewService(mcp.ServiceConfig{
 		Store:           cfg.Store,
 		ExecBus:         execBus,
+		TriageEngine:    triageEngine,
 		ListNodesByIDs:  s.listExternalNodesByIDs,
 		ApprovalBaseURL: s.deriveExternalBaseURL,
 		SanitizeOutput:  ai.StripANSI,
 		Now:             nowFn,
 	})
 	if err != nil {
+		if ownsTriageEngine && triageEngine != nil {
+			_ = triageEngine.Close()
+		}
 		if ownsExecBus && execBus != nil {
 			_ = execBus.Close()
 		}
@@ -450,6 +486,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	mcpHandler, err := mcp.NewHandler(externalSvc, ServiceTokenFromContext)
 	if err != nil {
+		if ownsTriageEngine && triageEngine != nil {
+			_ = triageEngine.Close()
+		}
 		if ownsExecBus && execBus != nil {
 			_ = execBus.Close()
 		}
@@ -472,6 +511,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	hydrateCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 	if err := s.hydrateGuardPolicy(hydrateCtx); err != nil {
+		if ownsTriageEngine && triageEngine != nil {
+			_ = triageEngine.Close()
+		}
 		if ownsExecBus && execBus != nil {
 			_ = execBus.Close()
 		}
@@ -593,6 +635,11 @@ func (s *Server) SSEBroker() *SSEBroker {
 	return s.sse
 }
 
+// TriageEngine returns the autonomous L1 triage engine managed by this Server (may be nil).
+func (s *Server) TriageEngine() *triage.Engine {
+	return s.triageEngine
+}
+
 // RegisterRoutes registers all REST API, Agent Hub (if configured), and SSE
 // endpoints on mux. Note: callers using RegisterRoutes directly should apply
 // Server.AuthMiddleware(mux) or prefer Server.Handler().
@@ -658,9 +705,13 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/external-approvals/{id}/approve", s.handleApproveExternalApproval)
 	mux.HandleFunc("POST /api/v1/external-approvals/{id}/reject", s.handleRejectExternalApproval)
 
-	// 6. Audit logs
+	// 6. Audit logs & Autonomous Triage Traces (Web Admin Domain)
 	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
 	mux.HandleFunc("GET /api/v1/audit/{id}", s.handleGetAudit)
+	mux.HandleFunc("GET /api/v1/triages", s.handleListTriages)
+	mux.HandleFunc("GET /api/v1/triages/{id}", s.handleGetTriage)
+	mux.HandleFunc("POST /api/v1/triages/{id}/cancel", s.handleCancelTriage)
+	mux.HandleFunc("POST /api/v1/triages/{id}/handoff", s.handleHandoffTriage)
 
 	// 7. System version, release catalog, settings & LLM providers
 	mux.HandleFunc("GET /api/v1/system/version", s.handleGetSystemVersion)
@@ -714,6 +765,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/external/search", s.handleExternalSearchHistory)
 	mux.HandleFunc("GET /api/v1/external/skills", s.handleExternalListSkills)
 	mux.HandleFunc("GET /api/v1/external/skills/{slug}", s.handleExternalGetSkill)
+	mux.HandleFunc("POST /api/v1/external/triages", s.handleExternalDelegateTriage)
+	mux.HandleFunc("GET /api/v1/external/triages/{id}", s.handleExternalGetTriageStatus)
+	mux.HandleFunc("POST /api/v1/external/triages/{id}/cancel", s.handleExternalCancelTriage)
 }
 
 // AuthMiddleware wraps h with APIS route-domain isolation:
@@ -748,6 +802,9 @@ func (s *Server) Close() error {
 	s.runsMu.Unlock()
 
 	s.baseCancel()
+	if s.ownsTriageEngine && s.triageEngine != nil {
+		_ = s.triageEngine.Close()
+	}
 	if s.ownsExecBus && s.execBus != nil {
 		_ = s.execBus.Close()
 	}

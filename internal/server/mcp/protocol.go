@@ -32,6 +32,9 @@ const (
 	CodeIdempotencyConflict        = "IDEMPOTENCY_CONFLICT"
 	CodeNotFound                   = "NOT_FOUND"
 	CodeSkillNotFound              = "SKILL_NOT_FOUND"
+	CodeTriageNotFound             = "TRIAGE_NOT_FOUND"
+	CodeConcurrencyLimitExceeded   = "CONCURRENCY_LIMIT_EXCEEDED"
+	CodeNoDefaultLLMProvider       = "NO_DEFAULT_LLM_PROVIDER"
 	CodeConflict                   = "CONFLICT"
 	CodeInvalidRequest             = "INVALID_REQUEST"
 	CodeServiceTokenRevoked        = "SERVICE_TOKEN_REVOKED"
@@ -137,6 +140,7 @@ type ToolErrorPayload struct {
 	Message     string `json:"message"`
 	Hint        string `json:"hint,omitempty"`
 	ExecID      string `json:"exec_id,omitempty"`
+	TriageID    string `json:"triage_id,omitempty"`
 	Status      string `json:"status,omitempty"`
 	RiskLevel   string `json:"risk_level,omitempty"`
 	GuardRule   string `json:"guard_rule,omitempty"`

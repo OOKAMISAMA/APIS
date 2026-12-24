@@ -443,6 +443,12 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Cancel any in-flight triage commands targeting this node while the transport
+	// is still reachable so remote PGID termination signals are delivered promptly.
+	if s.triageEngine != nil {
+		s.triageEngine.CancelByNode(r.Context(), id)
+	}
+
 	// Kick active agent session first if Hub is attached.
 	if s.hub != nil {
 		if err := s.hub.RevokeNode(r.Context(), id); err != nil && !errors.Is(err, hub.ErrNodeNotFound) {
@@ -481,6 +487,11 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		}
 		writeAPIError(w, http.StatusInternalServerError, "failed to delete node")
 		return
+	}
+
+	// Sweep any triage commands dispatched during the delete window.
+	if s.triageEngine != nil {
+		s.triageEngine.CancelByNode(r.Context(), id)
 	}
 
 	// Node deletion cascades to cancel any pending external approvals for this node.

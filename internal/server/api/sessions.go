@@ -97,14 +97,15 @@ type MessageAttachmentDTO struct {
 
 // MessageResponse is the HTTP representation of a persisted session message.
 type MessageResponse struct {
-	ID               string                 `json:"id"`
-	SessionID        string                 `json:"session_id"`
-	Role             store.MessageRole      `json:"role"`
-	Content          string                 `json:"content"`
-	ReasoningContent string                 `json:"reasoning_content,omitempty"`
-	ToolCallsJSON    string                 `json:"tool_calls_json"`
-	Attachments      []MessageAttachmentDTO `json:"attachments,omitempty"`
-	CreatedAt        time.Time              `json:"created_at"`
+	ID               string                    `json:"id"`
+	SessionID        string                    `json:"session_id"`
+	Role             store.MessageRole         `json:"role"`
+	Content          string                    `json:"content"`
+	ReasoningContent string                    `json:"reasoning_content,omitempty"`
+	ToolCallsJSON    string                    `json:"tool_calls_json"`
+	Attachments      []MessageAttachmentDTO    `json:"attachments,omitempty"`
+	Handoff          *TriageHandoffContextMeta `json:"handoff,omitempty"`
+	CreatedAt        time.Time                 `json:"created_at"`
 }
 
 // CommandExecutionResponse is the HTTP representation of a command execution / audit record.
@@ -130,6 +131,7 @@ type CommandExecutionResponse struct {
 	ActorLabel      string            `json:"actor_label,omitempty"`
 	ToolName        string            `json:"tool_name,omitempty"`
 	ApprovalMode    string            `json:"approval_mode,omitempty"`
+	TriageRunID     string            `json:"triage_run_id,omitempty"`
 }
 
 // SessionDetailResponse is returned by GET /api/v1/sessions/{id}.
@@ -263,6 +265,7 @@ func toMessageResponses(msgs []*store.Message) []MessageResponse {
 			ReasoningContent: extractMessageReasoningContent(m),
 			ToolCallsJSON:    m.ToolCallsJSON,
 			Attachments:      extractMessageAttachments(m),
+			Handoff:          extractMessageHandoffMeta(m),
 			CreatedAt:        m.CreatedAt,
 		})
 	}

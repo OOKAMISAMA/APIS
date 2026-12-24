@@ -22,6 +22,7 @@ const (
 	auditOriginAll      = "all"
 	auditOriginWeb      = "web"
 	auditOriginExternal = "external"
+	auditOriginTriage   = "triage"
 )
 
 // AuditListResponse is returned by GET /api/v1/audit.
@@ -40,9 +41,9 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 		origin = auditOriginAll
 	}
 	switch origin {
-	case auditOriginAll, auditOriginWeb, auditOriginExternal:
+	case auditOriginAll, auditOriginWeb, auditOriginExternal, auditOriginTriage:
 	default:
-		writeAPIError(w, http.StatusBadRequest, "invalid origin parameter; must be all, web, or external")
+		writeAPIError(w, http.StatusBadRequest, "invalid origin parameter; must be all, web, external, or triage")
 		return
 	}
 
@@ -92,6 +93,7 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sessionID := strings.TrimSpace(q.Get("session_id"))
+	triageRunID := strings.TrimSpace(q.Get("triage_run_id"))
 	nodeID := strings.TrimSpace(q.Get("node_id"))
 	riskLevel := store.RiskLevel(strings.TrimSpace(q.Get("risk_level")))
 	triggerType := store.TriggerType(strings.TrimSpace(q.Get("trigger_type")))
@@ -100,6 +102,15 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 
 	if origin == auditOriginWeb {
+		if triageRunID != "" {
+			writeAPIJSON(w, http.StatusOK, AuditListResponse{
+				Items:      []CommandExecutionResponse{},
+				Limit:      limit,
+				Offset:     offset,
+				ServerTime: now,
+			})
+			return
+		}
 		execs, err := s.store.CommandExecutions().ListAudit(r.Context(), store.AuditFilter{
 			SessionID:    sessionID,
 			NodeID:       nodeID,
@@ -125,10 +136,42 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if origin == auditOriginTriage {
+		triageFilter, match := buildTriageAuditFilter(sessionID, triageRunID, nodeID, riskLevel, triggerType, status, cmdQuery, fromTime, toTime, limit, offset)
+		if !match || s.store.Triage() == nil {
+			writeAPIJSON(w, http.StatusOK, AuditListResponse{
+				Items:      []CommandExecutionResponse{},
+				Limit:      limit,
+				Offset:     offset,
+				ServerTime: now,
+			})
+			return
+		}
+		triageExecs, err := s.store.Triage().ListExecutionsForAudit(r.Context(), triageFilter)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to query triage audit logs")
+			return
+		}
+		items := make([]CommandExecutionResponse, 0, len(triageExecs))
+		for _, te := range triageExecs {
+			if te == nil {
+				continue
+			}
+			items = append(items, triageExecutionToCommandResponse(te, now))
+		}
+		writeAPIJSON(w, http.StatusOK, AuditListResponse{
+			Items:      items,
+			Limit:      limit,
+			Offset:     offset,
+			ServerTime: now,
+		})
+		return
+	}
+
 	need := offset + limit
 	merged := make([]CommandExecutionResponse, 0, need)
 
-	if origin == auditOriginAll {
+	if origin == auditOriginAll && triageRunID == "" {
 		webExecs, err := s.store.CommandExecutions().ListAudit(r.Context(), store.AuditFilter{
 			SessionID:    sessionID,
 			NodeID:       nodeID,
@@ -148,9 +191,9 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 		merged = append(merged, toExecutionResponsesAt(webExecs, now)...)
 	}
 
-	// External executions do not have a web session_id or trigger_type, and only
-	// hold valid ExternalExecutionStatus values.
-	shouldQueryExternal := sessionID == "" && triggerType == ""
+	// External executions do not have a web session_id, triage_run_id, or trigger_type,
+	// and only hold valid ExternalExecutionStatus values.
+	shouldQueryExternal := sessionID == "" && triggerType == "" && triageRunID == ""
 	var extStatus store.ExternalExecutionStatus
 	if status != "" {
 		candidate := store.ExternalExecutionStatus(status)
@@ -178,6 +221,25 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			merged = append(merged, externalExecutionToCommandResponse(ext, now))
+		}
+	}
+
+	// Triage executions (web_subagent, external_mcp_triage, external_rest_triage)
+	// are ordered by (created_at DESC, id DESC) directly in SQLite.
+	if origin == auditOriginAll && s.store.Triage() != nil {
+		triageFilter, match := buildTriageAuditFilter(sessionID, triageRunID, nodeID, riskLevel, triggerType, status, cmdQuery, fromTime, toTime, need, 0)
+		if match {
+			triageExecs, err := s.store.Triage().ListExecutionsForAudit(r.Context(), triageFilter)
+			if err != nil {
+				writeAPIError(w, http.StatusInternalServerError, "failed to query triage audit logs")
+				return
+			}
+			for _, te := range triageExecs {
+				if te == nil {
+					continue
+				}
+				merged = append(merged, triageExecutionToCommandResponse(te, now))
+			}
 		}
 	}
 
@@ -310,6 +372,18 @@ func (s *Server) handleGetAudit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := s.now()
+	if strings.HasPrefix(id, store.TriageExecutionIDPrefix) && s.store.Triage() != nil {
+		triageRec, err := s.store.Triage().GetExecutionByID(r.Context(), id)
+		if err == nil {
+			writeAPIJSON(w, http.StatusOK, triageExecutionToCommandResponse(triageRec, now))
+			return
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load audit record")
+			return
+		}
+	}
+
 	if strings.HasPrefix(id, store.ExternalExecutionIDPrefix) && s.store.ExternalExecutions() != nil {
 		extRec, err := s.store.ExternalExecutions().GetByID(r.Context(), id)
 		if err == nil {
@@ -320,18 +394,6 @@ func (s *Server) handleGetAudit(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusInternalServerError, "failed to load audit record")
 			return
 		}
-		// Fallback to web command_executions if a legacy record happened to start with ext_.
-		execRec, webErr := s.store.CommandExecutions().GetByID(r.Context(), id)
-		if webErr != nil {
-			if errors.Is(webErr, store.ErrNotFound) {
-				writeAPIError(w, http.StatusNotFound, "audit record not found")
-				return
-			}
-			writeAPIError(w, http.StatusInternalServerError, "failed to load audit record")
-			return
-		}
-		writeAPIJSON(w, http.StatusOK, toExecutionResponseAt(execRec, now))
-		return
 	}
 
 	execRec, err := s.store.CommandExecutions().GetByID(r.Context(), id)
@@ -344,7 +406,7 @@ func (s *Server) handleGetAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.store.ExternalExecutions() != nil {
+	if !strings.HasPrefix(id, store.ExternalExecutionIDPrefix) && s.store.ExternalExecutions() != nil {
 		extRec, extErr := s.store.ExternalExecutions().GetByID(r.Context(), id)
 		if extErr == nil {
 			writeAPIJSON(w, http.StatusOK, externalExecutionToCommandResponse(extRec, now))
@@ -356,7 +418,129 @@ func (s *Server) handleGetAudit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !strings.HasPrefix(id, store.TriageExecutionIDPrefix) && s.store.Triage() != nil {
+		triageRec, tErr := s.store.Triage().GetExecutionByID(r.Context(), id)
+		if tErr == nil {
+			writeAPIJSON(w, http.StatusOK, triageExecutionToCommandResponse(triageRec, now))
+			return
+		}
+		if !errors.Is(tErr, store.ErrNotFound) {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load audit record")
+			return
+		}
+	}
+
 	writeAPIError(w, http.StatusNotFound, "audit record not found")
+}
+
+func buildTriageAuditFilter(
+	sessionID, triageRunID, nodeID string,
+	riskLevel store.RiskLevel,
+	triggerType store.TriggerType,
+	status string,
+	cmdQuery string,
+	fromTime, toTime *time.Time,
+	limit, offset int,
+) (store.TriageExecutionAuditFilter, bool) {
+	f := store.TriageExecutionAuditFilter{
+		SessionID:    sessionID,
+		TriageRunID:  triageRunID,
+		NodeID:       nodeID,
+		RiskLevel:    riskLevel,
+		CommandQuery: cmdQuery,
+		From:         fromTime,
+		To:           toTime,
+		Limit:        limit,
+		Offset:       offset,
+	}
+
+	if status != "" {
+		cand := store.TriageExecutionStatus(status)
+		if !cand.IsValid() {
+			return f, false
+		}
+		f.Status = cand
+	}
+
+	if triggerType != "" {
+		switch triggerType {
+		case store.TriggerL1Auto:
+			if f.Status == store.TriageExecStatusBlocked {
+				return f, false
+			}
+			if f.RiskLevel != "" && f.RiskLevel != store.RiskLevelL1 {
+				return f, false
+			}
+			f.RiskLevel = store.RiskLevelL1
+		case store.TriggerRejected:
+			if f.Status != "" && f.Status != store.TriageExecStatusBlocked {
+				return f, false
+			}
+			f.Status = store.TriageExecStatusBlocked
+		default:
+			// Triage is strictly L1-only auto or guard-blocked; never approved/modified/auto_mode.
+			return f, false
+		}
+	}
+
+	return f, true
+}
+
+func triageExecutionToCommandResponse(e *store.TriageExecution, now time.Time) CommandExecutionResponse {
+	durationMS := e.DurationMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+
+	sessionID := ""
+	if e.ParentSessionID != nil {
+		sessionID = strings.TrimSpace(*e.ParentSessionID)
+	}
+
+	triggerType := store.TriggerL1Auto
+	approvalMode := string(store.ExternalApprovalModeNoneL1)
+	rejectReason := ""
+	if e.Status == store.TriageExecStatusBlocked {
+		triggerType = store.TriggerRejected
+		approvalMode = string(store.ExternalApprovalModeBlocked)
+		rejectReason = e.GuardReason
+	}
+
+	resp := CommandExecutionResponse{
+		ID:              e.ID,
+		SessionID:       sessionID,
+		NodeID:          e.NodeID,
+		OriginalCommand: e.Command,
+		FinalCommand:    e.Command,
+		RiskLevel:       e.RiskLevel,
+		TriggerType:     triggerType,
+		RejectReason:    rejectReason,
+		Status:          string(e.Status),
+		ExitCode:        e.ExitCode,
+		OutputText:      e.OutputText,
+		Truncated:       e.OutputTruncated,
+		DurationMS:      durationMS,
+		StartedAt:       e.StartedAt,
+		CreatedAt:       e.CreatedAt,
+		OriginKind:      string(e.OriginKind),
+		ActorLabel:      e.ActorLabel,
+		ToolName:        "execute_command",
+		ApprovalMode:    approvalMode,
+		TriageRunID:     e.TriageRunID,
+	}
+
+	if e.Status == store.TriageExecStatusRunning {
+		base := e.CreatedAt.UTC()
+		if e.StartedAt != nil && !e.StartedAt.IsZero() {
+			base = e.StartedAt.UTC()
+		}
+		elapsed := now.Sub(base).Milliseconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		resp.ElapsedMS = &elapsed
+	}
+	return resp
 }
 
 func externalExecutionToCommandResponse(e *store.ExternalExecution, now time.Time) CommandExecutionResponse {

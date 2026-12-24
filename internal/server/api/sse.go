@@ -32,6 +32,7 @@ const (
 	sseEventNodeHeartbeat           = "node_heartbeat"
 	sseEventNodeUpgradeUpdated      = "node_upgrade_updated"
 	sseEventExternalApprovalChanged = "external_approval.changed"
+	sseEventSubagentProgress        = string(ai.EventSubagentProgress)
 )
 
 var (
@@ -302,6 +303,16 @@ func (b *SSEBroker) PublishNodeUpgradeUpdated(ev upgrade.UpgradeEvent) {
 		return
 	}
 	b.Publish(sseEventNodeUpgradeUpdated, "", ev)
+}
+
+// PublishSubagentProgress pushes a real-time subagent progress update as
+// `event: subagent.progress` to subscribers attached to ev.SessionID.
+func (b *SSEBroker) PublishSubagentProgress(ev ai.Event) {
+	if b == nil {
+		return
+	}
+	ev.Type = ai.EventSubagentProgress
+	b.Publish(sseEventSubagentProgress, ev.SessionID, ev)
 }
 
 // PublishExternalApprovalChanged publishes an ExternalApprovalChangedEvent

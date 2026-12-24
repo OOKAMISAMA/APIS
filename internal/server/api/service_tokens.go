@@ -68,6 +68,7 @@ type RevokeServiceTokenResponse struct {
 	ID                       string `json:"id"`
 	Revoked                  bool   `json:"revoked"`
 	CanceledPendingApprovals int64  `json:"canceled_pending_approvals"`
+	CanceledTriageRuns       int    `json:"canceled_triage_runs,omitempty"`
 }
 
 // cidrListInput accepts either a JSON array of CIDR strings or a comma-separated CIDR string.
@@ -312,6 +313,11 @@ func (s *Server) handleRevokeServiceToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	canceledTriageRuns := 0
+	if s.triageEngine != nil {
+		canceledTriageRuns = s.triageEngine.CancelByToken(r.Context(), id)
+	}
+
 	if canceledCount > 0 {
 		s.broadcastExternalApprovalChanged(r.Context(), "")
 	}
@@ -321,6 +327,7 @@ func (s *Server) handleRevokeServiceToken(w http.ResponseWriter, r *http.Request
 		ID:                       id,
 		Revoked:                  true,
 		CanceledPendingApprovals: canceledCount,
+		CanceledTriageRuns:       canceledTriageRuns,
 	})
 }
 

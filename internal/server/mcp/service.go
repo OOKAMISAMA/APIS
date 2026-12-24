@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
 	"github.com/OOKAMISAMA/APIS/internal/server/skills"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
+	"github.com/OOKAMISAMA/APIS/internal/server/triage"
 )
 
 const (
@@ -38,6 +40,7 @@ type ServiceError struct {
 	Message     string
 	Hint        string
 	ExecID      string
+	TriageID    string
 	Status      store.ExternalExecutionStatus
 	RiskLevel   store.RiskLevel
 	GuardRule   string
@@ -69,6 +72,7 @@ func (e *ServiceError) ToToolErrorPayload() ToolErrorPayload {
 		Message:     e.Message,
 		Hint:        e.Hint,
 		ExecID:      e.ExecID,
+		TriageID:    e.TriageID,
 		Status:      string(e.Status),
 		RiskLevel:   string(e.RiskLevel),
 		GuardRule:   e.GuardRule,
@@ -242,21 +246,58 @@ type ExternalSkillDetailDTO struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
+// DelegateTriageInput carries parameters for apis_delegate_triage and
+// POST /api/v1/external/triages.
+type DelegateTriageInput struct {
+	NodeIDs        []string `json:"node_ids"`
+	Objective      string   `json:"objective"`
+	SkillSlugs     []string `json:"skill_slugs,omitempty"`
+	IdempotencyKey string   `json:"idempotency_key,omitempty"`
+	MaxSteps       int      `json:"max_steps,omitempty"`
+	TimeoutSec     int      `json:"timeout_sec,omitempty"`
+	WaitMS         *int     `json:"wait_ms,omitempty"`
+}
+
+// TriageRunResultDTO is the unified external response returned by
+// apis_delegate_triage, apis_get_triage_status, apis_cancel_triage, and their
+// isomorphic External REST endpoints.
+type TriageRunResultDTO struct {
+	TriageID         string                   `json:"triage_id"`
+	Status           store.TriageRunStatus    `json:"status"`
+	NodeIDs          []string                 `json:"node_ids"`
+	SkillSlugs       []string                 `json:"skill_slugs"`
+	Objective        string                   `json:"objective"`
+	StepsUsed        int                      `json:"steps_used"`
+	MaxSteps         int                      `json:"max_steps"`
+	TokenUsage       triage.TokenUsage        `json:"token_usage"`
+	SummaryMarkdown  string                   `json:"summary_markdown"`
+	EvidenceExecIDs  []string                 `json:"evidence_exec_ids"`
+	SuggestedActions []triage.SuggestedAction `json:"suggested_actions"`
+	TriageURL        string                   `json:"triage_url"`
+	ErrorMessage     string                   `json:"error_message,omitempty"`
+	DurationMS       int64                    `json:"duration_ms"`
+	StartedAt        time.Time                `json:"started_at"`
+	FinishedAt       *time.Time               `json:"finished_at,omitempty"`
+	CreatedAt        time.Time                `json:"created_at"`
+}
+
 // ServiceConfig configures the shared headless external execution service.
 type ServiceConfig struct {
 	Store           store.Store
 	ExecBus         *execbus.Bus
+	TriageEngine    *triage.Engine
 	ListNodesByIDs  func(ctx context.Context, ids []string) ([]ExternalNodeDTO, error)
 	ApprovalBaseURL func(ctx context.Context) string
 	SanitizeOutput  func(string) string
 	Now             func() time.Time
 }
 
-// Service implements the 6 external agent operations shared by the MCP gateway
+// Service implements the external agent operations shared by the MCP gateway
 // and the isomorphic Headless REST API.
 type Service struct {
 	store           store.Store
 	execBus         *execbus.Bus
+	triageEngine    *triage.Engine
 	listNodesByIDs  func(ctx context.Context, ids []string) ([]ExternalNodeDTO, error)
 	approvalBaseURL func(ctx context.Context) string
 	sanitizeOutput  func(string) string
@@ -275,6 +316,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return &Service{
 		store:           cfg.Store,
 		execBus:         cfg.ExecBus,
+		triageEngine:    cfg.TriageEngine,
 		listNodesByIDs:  cfg.ListNodesByIDs,
 		approvalBaseURL: cfg.ApprovalBaseURL,
 		sanitizeOutput:  cfg.SanitizeOutput,
@@ -286,6 +328,20 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 // only the trusted server base URL resolver (never request Host headers).
 func (s *Service) BuildApprovalURL(ctx context.Context, execID string) string {
 	relPath := "/audit?tab=external-approvals&approval=" + url.QueryEscape(strings.TrimSpace(execID))
+	if s == nil || s.approvalBaseURL == nil {
+		return relPath
+	}
+	base := strings.TrimRight(strings.TrimSpace(s.approvalBaseURL(ctx)), "/")
+	if base == "" {
+		return relPath
+	}
+	return base + relPath
+}
+
+// BuildTriageURL safely constructs the Web audit deep link for a triage run
+// using only the trusted server base URL resolver (never untrusted Host headers).
+func (s *Service) BuildTriageURL(ctx context.Context, triageID string) string {
+	relPath := "/audit?tab=triage&run=" + url.QueryEscape(strings.TrimSpace(triageID))
 	if s == nil || s.approvalBaseURL == nil {
 		return relPath
 	}
@@ -993,6 +1049,319 @@ func (s *Service) GetSkill(
 		ContentSHA256: rec.ContentSHA256,
 		UpdatedAt:     rec.UpdatedAt,
 	}, nil
+}
+
+// DelegateTriage implements apis_delegate_triage and POST /api/v1/external/triages.
+// The delegated triage run executes asynchronously under triage.Engine's server
+// lifecycle context (never canceled when HTTP wait_ms expires), strictly locked
+// to L1 read-only commands, reusing the system default primary LLM provider.
+func (s *Service) DelegateTriage(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	origin store.TriageOriginKind,
+	in DelegateTriageInput,
+) (*TriageRunResultDTO, error) {
+	if err := requireTokenCapability(tok, store.ServiceTokenCapTriageDelegate); err != nil {
+		return nil, err
+	}
+
+	waitMS := triage.DefaultExternalWaitMS
+	if in.WaitMS != nil {
+		if *in.WaitMS < 0 || *in.WaitMS > triage.MaxExternalWaitMS {
+			return nil, &ServiceError{
+				HTTPStatus: http.StatusBadRequest,
+				Code:       CodeInvalidRequest,
+				Message:    fmt.Sprintf("wait_ms must be between 0 and %d", triage.MaxExternalWaitMS),
+			}
+		}
+		waitMS = *in.WaitMS
+	}
+
+	if origin == "" {
+		origin = store.TriageOriginExternalMCP
+	}
+	if origin != store.TriageOriginExternalMCP && origin != store.TriageOriginExternalREST {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "invalid triage origin",
+		}
+	}
+
+	if s.triageEngine == nil {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       CodeServiceUnavailable,
+			Message:    "autonomous triage engine is unavailable",
+			Hint:       "Ensure the central APIS triage engine is initialized.",
+		}
+	}
+
+	tokenID := tok.ID
+	scopeChecker := func(checkCtx context.Context, nodeID string) error {
+		freshTok, err := s.store.ServiceTokens().GetByID(checkCtx, tokenID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return store.ErrServiceTokenRevoked
+			}
+			return err
+		}
+		if freshTok.RevokedAt != nil {
+			return store.ErrServiceTokenRevoked
+		}
+		if !freshTok.ExpiresAt.After(s.nowFn().UTC()) {
+			return store.ErrServiceTokenExpired
+		}
+		if !freshTok.HasNodeInScope(nodeID) {
+			return triage.ErrScopeForbidden
+		}
+		if _, err := s.store.Nodes().GetByID(checkCtx, nodeID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return triage.ErrScopeForbidden
+			}
+			return err
+		}
+		return nil
+	}
+
+	run, err := s.triageEngine.Delegate(ctx, triage.RunRequest{
+		Origin:         origin,
+		ServiceTokenID: tok.ID,
+		ActorLabel:     tok.ActorLabel,
+		IdempotencyKey: strings.TrimSpace(in.IdempotencyKey),
+		NodeIDs:        in.NodeIDs,
+		SkillSlugs:     in.SkillSlugs,
+		Objective:      in.Objective,
+		MaxSteps:       in.MaxSteps,
+		TimeoutSec:     in.TimeoutSec,
+		ScopeChecker:   scopeChecker,
+	}, waitMS)
+	if err != nil {
+		return nil, s.mapTriageError(err)
+	}
+	return s.toTriageRunResultDTO(ctx, run), nil
+}
+
+// GetTriageStatus implements apis_get_triage_status and GET /api/v1/external/triages/{id}.
+// Enforces strong service-token ownership: non-owned and non-existent IDs both
+// uniformly return 404 / TRIAGE_NOT_FOUND to prevent enumeration.
+func (s *Service) GetTriageStatus(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	triageID string,
+) (*TriageRunResultDTO, error) {
+	if tok == nil || (!tok.HasCapability(store.ServiceTokenCapTriageDelegate) && !tok.HasCapability(store.ServiceTokenCapAuditRead)) {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       CodeCapabilityForbidden,
+			Message:    "service token lacks required capability (triage:delegate or audit:read)",
+			Hint:       "Grant triage:delegate or audit:read to this service token.",
+		}
+	}
+	triageID = strings.TrimSpace(triageID)
+	if triageID == "" {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "triage_id is required",
+		}
+	}
+
+	run, err := s.store.Triage().GetRunByID(ctx, triageID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, triageNotFoundError(err)
+		}
+		return nil, fmt.Errorf("get triage run %q: %w", triageID, err)
+	}
+	if run == nil || run.ServiceTokenID == nil || *run.ServiceTokenID != tok.ID {
+		return nil, triageNotFoundError(store.ErrNotFound)
+	}
+	return s.toTriageRunResultDTO(ctx, run), nil
+}
+
+// CancelTriage implements apis_cancel_triage and POST /api/v1/external/triages/{id}/cancel.
+// Enforces strong ownership before canceling; terminal runs return idempotently.
+func (s *Service) CancelTriage(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	triageID string,
+) (*TriageRunResultDTO, error) {
+	if err := requireTokenCapability(tok, store.ServiceTokenCapTriageDelegate); err != nil {
+		return nil, err
+	}
+	triageID = strings.TrimSpace(triageID)
+	if triageID == "" {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "triage_id is required",
+		}
+	}
+
+	run, err := s.store.Triage().GetRunByID(ctx, triageID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, triageNotFoundError(err)
+		}
+		return nil, fmt.Errorf("lookup triage run %q for cancel: %w", triageID, err)
+	}
+	if run == nil || run.ServiceTokenID == nil || *run.ServiceTokenID != tok.ID {
+		return nil, triageNotFoundError(store.ErrNotFound)
+	}
+
+	if run.Status.IsTerminal() {
+		return s.toTriageRunResultDTO(ctx, run), nil
+	}
+
+	if s.triageEngine == nil {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       CodeServiceUnavailable,
+			Message:    "autonomous triage engine is unavailable",
+		}
+	}
+
+	updated, err := s.triageEngine.CancelRun(ctx, triageID)
+	if err != nil {
+		return nil, s.mapTriageError(err)
+	}
+	return s.toTriageRunResultDTO(ctx, updated), nil
+}
+
+func triageNotFoundError(cause error) *ServiceError {
+	return &ServiceError{
+		HTTPStatus: http.StatusNotFound,
+		Code:       CodeTriageNotFound,
+		Message:    "triage run not found",
+		Err:        cause,
+	}
+}
+
+func (s *Service) toTriageRunResultDTO(ctx context.Context, run *store.TriageRun) *TriageRunResultDTO {
+	if run == nil {
+		return nil
+	}
+	evidenceIDs := []string{}
+	if s.store != nil && s.store.Triage() != nil {
+		if execs, err := s.store.Triage().ListExecutionsByRun(ctx, run.ID); err == nil {
+			evidenceIDs = make([]string, 0, len(execs))
+			for _, ex := range execs {
+				if ex != nil && strings.TrimSpace(ex.ID) != "" {
+					evidenceIDs = append(evidenceIDs, ex.ID)
+				}
+			}
+		}
+	}
+	var actions []triage.SuggestedAction
+	if err := json.Unmarshal([]byte(run.SuggestedActionsJSON), &actions); err != nil || actions == nil {
+		actions = []triage.SuggestedAction{}
+	}
+	durationMS := run.DurationMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+	return &TriageRunResultDTO{
+		TriageID:   run.ID,
+		Status:     run.Status,
+		NodeIDs:    run.NodeIDs(),
+		SkillSlugs: run.SkillSlugs(),
+		Objective:  run.Objective,
+		StepsUsed:  run.StepsUsed,
+		MaxSteps:   run.MaxSteps,
+		TokenUsage: triage.TokenUsage{
+			PromptTokens:     run.PromptTokens,
+			CompletionTokens: run.CompletionTokens,
+			CachedTokens:     run.CachedTokens,
+		},
+		SummaryMarkdown:  run.SummaryMarkdown,
+		EvidenceExecIDs:  evidenceIDs,
+		SuggestedActions: actions,
+		TriageURL:        s.BuildTriageURL(ctx, run.ID),
+		ErrorMessage:     run.ErrorMessage,
+		DurationMS:       durationMS,
+		StartedAt:        run.StartedAt,
+		FinishedAt:       run.FinishedAt,
+		CreatedAt:        run.CreatedAt,
+	}
+}
+
+func (s *Service) mapTriageError(err error) error {
+	switch {
+	case errors.Is(err, triage.ErrScopeForbidden):
+		return &ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       CodeScopeForbidden,
+			Message:    "one or more requested node_ids are outside service token node scope or unavailable",
+			Hint:       "Call apis_list_nodes to inspect the node IDs authorized for this token.",
+			Err:        err,
+		}
+	case errors.Is(err, triage.ErrIdempotencyConflict):
+		return &ServiceError{
+			HTTPStatus: http.StatusConflict,
+			Code:       CodeIdempotencyConflict,
+			Message:    "idempotency_key was already used with different node_ids or objective",
+			Hint:       "Generate a fresh idempotency_key for distinct triage parameters.",
+			Err:        err,
+		}
+	case errors.Is(err, triage.ErrConcurrencyLimitExceeded):
+		return &ServiceError{
+			HTTPStatus: http.StatusTooManyRequests,
+			Code:       CodeConcurrencyLimitExceeded,
+			Message:    "triage concurrency limit exceeded for this token or server",
+			Hint:       "Wait for an active triage run to finish or cancel one before starting another.",
+			Err:        err,
+		}
+	case errors.Is(err, triage.ErrNoDefaultLLMProvider):
+		return &ServiceError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       CodeNoDefaultLLMProvider,
+			Message:    "no default primary LLM provider is configured on APIS",
+			Hint:       "Configure and activate a default LLM provider in APIS Settings before delegating triage.",
+			Err:        err,
+		}
+	case errors.Is(err, triage.ErrSkillNotAvailable):
+		return &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeSkillNotFound,
+			Message:    "one or more requested skill_slugs do not exist or are disabled",
+			Hint:       "Call apis_list_skills to inspect currently enabled Ops Skills.",
+			Err:        err,
+		}
+	case errors.Is(err, triage.ErrTriageNotFound):
+		return triageNotFoundError(err)
+	case errors.Is(err, store.ErrServiceTokenRevoked):
+		return &ServiceError{
+			HTTPStatus: http.StatusUnauthorized,
+			Code:       CodeServiceTokenRevoked,
+			Message:    "service token has been revoked",
+			Err:        err,
+		}
+	case errors.Is(err, store.ErrServiceTokenExpired):
+		return &ServiceError{
+			HTTPStatus: http.StatusUnauthorized,
+			Code:       CodeServiceTokenExpired,
+			Message:    "service token has expired",
+			Err:        err,
+		}
+	case errors.Is(err, triage.ErrInvalidRequest):
+		return &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "invalid triage delegation parameters",
+			Hint:       "Verify node_ids (1..5), objective (1..500 chars), skill_slugs (0..3), max_steps (1..12), timeout_sec (15..180), wait_ms (0..30000), and idempotency_key (16..64 ASCII).",
+			Err:        err,
+		}
+	case errors.Is(err, triage.ErrEngineClosed):
+		return &ServiceError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       CodeServiceUnavailable,
+			Message:    "autonomous triage engine is shutting down",
+			Err:        err,
+		}
+	default:
+		return fmt.Errorf("delegate triage: %w", err)
+	}
 }
 
 func (s *Service) toExecResult(ctx context.Context, rec *store.ExternalExecution) *ExecResult {
