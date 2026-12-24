@@ -1,4 +1,4 @@
-import type { MessageAttachment } from "@/lib/api";
+import type { MessageAttachment, TriageHandoffContextMeta } from "@/lib/api";
 
 export const STREAMING_DRAFT_ID = "streaming-draft";
 
@@ -9,6 +9,8 @@ export interface TimelineSourceMessage {
   reasoningContent?: string;
   reasoning_content?: string;
   attachments?: MessageAttachment[];
+  handoff?: TriageHandoffContextMeta | null;
+  tool_calls_json?: string;
   created_at: string;
   isError?: boolean;
   errorMessage?: string;
@@ -28,6 +30,8 @@ export interface TimelineMessageOutput {
   content: string;
   reasoningContent?: string;
   attachments?: MessageAttachment[];
+  handoff?: TriageHandoffContextMeta | null;
+  toolCallsJson?: string;
   createdAt: string;
   isStreaming?: boolean;
   isError?: boolean;
@@ -182,6 +186,8 @@ export function assembleWorkbenchTimeline<TCard extends TimelineToolCardLike>(
         content: msg.content,
         reasoningContent,
         attachments: msg.attachments,
+        handoff: msg.handoff ?? null,
+        toolCallsJson: msg.tool_calls_json,
         createdAt: msg.created_at,
         isError: msg.isError,
         errorMessage: msg.errorMessage,

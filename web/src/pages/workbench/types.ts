@@ -13,10 +13,12 @@ import type {
   SessionNodeBinding,
   SessionRollupStateDTO,
   SessionTitleSource,
+  TriageHandoffContextMeta,
   TriggerType,
 } from "@/lib/api";
 import type { NodeAvailability, NodeColorToken, RiskLevel } from "@/lib/semantics";
 import type { SkillLoadCardModel } from "@/pages/workbench/skillToolCard";
+import type { SubagentRunCardModel } from "@/pages/workbench/subagentToolCard";
 import {
   isTerminalToolCardStatus,
   mapExecutionStatus,
@@ -64,8 +66,9 @@ export interface ToolCardItem {
   id: string;
   taskId: string;
   toolCallId?: string;
-  toolName?: "execute_command" | "load_skill" | string;
+  toolName?: "execute_command" | "load_skill" | "spawn_readonly_subagent" | string;
   skillLoad?: SkillLoadCardModel;
+  subagentRun?: SubagentRunCardModel;
   sessionId: string;
   messageId?: string | null;
   groupKey: string;
@@ -115,6 +118,8 @@ export interface TimelineMessageItem {
   content: string;
   reasoningContent?: string;
   attachments?: MessageAttachment[];
+  handoff?: TriageHandoffContextMeta | null;
+  toolCallsJson?: string;
   createdAt: string;
   isStreaming?: boolean;
   isError?: boolean;

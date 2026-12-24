@@ -224,6 +224,36 @@ describe("APISSEClient BUG-02 switchSession & resync_required", () => {
     client.close();
   });
 
+  it("registers and dispatches subagent.progress SSE event", () => {
+    installMockEventSource();
+    assert.ok(
+      (ALL_SSE_EVENT_TYPES as readonly string[]).includes("subagent.progress"),
+      "subagent.progress must be registered in ALL_SSE_EVENT_TYPES"
+    );
+
+    const events: APISSEEventEnvelope[] = [];
+    const client = new APISSEClient({
+      endpoint: "/api/v1/events",
+      onEvent: (ev) => events.push(ev),
+    });
+    client.connect("sess_sub");
+    MockEventSource.instances[0].emitEvent("subagent.progress", {
+      session_id: "sess_sub",
+      tool_call_id: "call_sub_1",
+      triage_id: "trg_sub_1",
+      status: "running",
+      steps_used: 2,
+      max_steps: 6,
+      exec_count: 3,
+      latest_node_id: "node_1",
+      latest_command: "ss -tulpn",
+      duration_ms: 1500,
+    });
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "subagent.progress");
+    client.close();
+  });
+
   it("advances lastEventId strictly monotonically and ignores older/smaller numeric IDs (R-10)", async () => {
     installMockEventSource();
     const client = new APISSEClient({

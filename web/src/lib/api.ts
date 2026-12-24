@@ -766,6 +766,7 @@ export interface MessageDTO {
   reasoning_content?: string;
   tool_calls_json?: string;
   attachments?: MessageAttachment[];
+  handoff?: TriageHandoffContextMeta | null;
   created_at: string;
 }
 
@@ -786,9 +787,144 @@ export type TriggerType =
   | "auto_mode"
   | "rejected";
 
-export type AuditOriginFilter = "all" | "web" | "external";
+export type AuditOriginFilter = "all" | "web" | "external" | "triage";
 
 export type ExternalOriginKind = "external_mcp" | "external_rest";
+
+export type TriageOriginKind =
+  | "web_subagent"
+  | "external_mcp_triage"
+  | "external_rest_triage";
+
+export type TriageRunStatus =
+  | "running"
+  | "completed"
+  | "partial"
+  | "failed"
+  | "canceled";
+
+export type TriageExecutionStatus =
+  | "blocked"
+  | "running"
+  | "completed"
+  | "failed"
+  | "canceled";
+
+export interface TriageTokenUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+}
+
+export interface TriageSuggestedAction {
+  node_id: string;
+  command: string;
+  reason: string;
+  risk_hint?: string;
+}
+
+export interface TriageRunDTO {
+  id: string;
+  origin_kind: TriageOriginKind;
+  parent_session_id?: string;
+  parent_tool_call_id?: string;
+  service_token_id?: string;
+  actor_label?: string;
+  node_ids: string[];
+  skill_slugs: string[];
+  objective: string;
+  status: TriageRunStatus;
+  steps_used: number;
+  max_steps: number;
+  provider_id?: string;
+  model_id?: string;
+  token_usage: TriageTokenUsage;
+  summary_markdown: string;
+  suggested_actions: TriageSuggestedAction[];
+  error_message?: string;
+  handoff_session_id?: string;
+  duration_ms: number;
+  started_at: string;
+  finished_at?: string | null;
+  created_at: string;
+}
+
+export interface TriageExecutionDTO {
+  id: string;
+  triage_run_id: string;
+  step_index: number;
+  node_id: string;
+  command: string;
+  risk_level: RiskLevel;
+  guard_rule?: string;
+  guard_reason?: string;
+  status: TriageExecutionStatus;
+  exit_code?: number | null;
+  output_text: string;
+  output_truncated: boolean;
+  duration_ms: number;
+  started_at?: string | null;
+  finished_at?: string | null;
+  created_at: string;
+}
+
+export interface TriageRunListQuery {
+  origin?: TriageOriginKind | "all" | "";
+  status?: TriageRunStatus | "";
+  node_id?: string;
+  q?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface TriageRunListResponse {
+  items: TriageRunDTO[];
+  total: number;
+  running_count: number;
+  limit: number;
+  offset: number;
+  server_time: string;
+}
+
+export interface TriageRunDetailResponse extends TriageRunDTO {
+  run: TriageRunDTO;
+  evidence_exec_ids: string[];
+  executions: TriageExecutionDTO[];
+  server_time: string;
+}
+
+export interface TriageHandoffContextMeta {
+  kind: "triage_handoff" | string;
+  triage_id: string;
+  origin_kind: TriageOriginKind;
+  actor_label?: string;
+  status: TriageRunStatus;
+  objective: string;
+  node_ids: string[];
+  bound_node_ids: string[];
+  missing_node_ids?: string[];
+  summary_markdown: string;
+  evidence_exec_ids: string[];
+  suggested_actions: TriageSuggestedAction[];
+  steps_used: number;
+  max_steps: number;
+  duration_ms: number;
+}
+
+export interface TriageHandoffRequest {
+  force_new?: boolean;
+}
+
+export interface TriageHandoffResponse {
+  session_id: string;
+  workbench_url: string;
+  reused: boolean;
+  bound_node_ids: string[];
+  missing_node_ids?: string[];
+  notice?: string;
+}
 
 export type ExternalToolName =
   | "apis_exec_readonly"
@@ -820,7 +956,8 @@ export type ServiceTokenCapability =
   | "exec:propose"
   | "audit:read"
   | "history:search"
-  | "skills:read";
+  | "skills:read"
+  | "triage:delegate";
 
 export type SkillSource = "builtin" | "custom" | "imported";
 
@@ -1010,10 +1147,11 @@ export interface CommandExecutionDTO {
   elapsed_ms?: number | null;
   started_at?: string | null;
   created_at: string;
-  origin_kind?: ExternalOriginKind | "web_session" | string;
+  origin_kind?: ExternalOriginKind | TriageOriginKind | "web_session" | string;
   actor_label?: string;
   tool_name?: ExternalToolName | string;
   approval_mode?: ExternalApprovalMode | string;
+  triage_run_id?: string;
 }
 
 export interface PendingApprovalDTO {
@@ -1059,6 +1197,7 @@ export interface ListApprovalsResponse {
 export interface AuditQuery {
   origin?: AuditOriginFilter;
   session_id?: string;
+  triage_run_id?: string;
   node_id?: string;
   risk_level?: RiskLevel | "";
   trigger_type?: TriggerType | "";
@@ -1712,6 +1851,38 @@ export const api = {
       request<CommandExecutionDTO>(`/api/v1/audit/${encodeURIComponent(id)}`, {
         signal,
       }),
+  },
+
+  triages: {
+    list: (query?: TriageRunListQuery, signal?: AbortSignal) =>
+      request<TriageRunListResponse>("/api/v1/triages", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    get: (id: string, signal?: AbortSignal) =>
+      request<TriageRunDetailResponse>(
+        `/api/v1/triages/${encodeURIComponent(id)}`,
+        { signal }
+      ),
+
+    cancel: (id: string) =>
+      request<TriageRunDTO>(
+        `/api/v1/triages/${encodeURIComponent(id)}/cancel`,
+        {
+          method: "POST",
+          body: {},
+        }
+      ),
+
+    handoff: (id: string, payload?: TriageHandoffRequest) =>
+      request<TriageHandoffResponse>(
+        `/api/v1/triages/${encodeURIComponent(id)}/handoff`,
+        {
+          method: "POST",
+          body: payload ?? {},
+        }
+      ),
   },
 
   system: {

@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { AlertCircle, AlertTriangle, Info, Loader2, X } from "lucide-react";
+import type { CommandExecutionDTO, NodeDTO } from "@/lib/api";
+import { ExecutionSnapshotDrawer } from "@/pages/audit/ExecutionSnapshotDrawer";
 import { AutoModeBanner } from "@/pages/workbench/components/AutoModeBanner";
 import { ChatComposer } from "@/pages/workbench/components/ChatComposer";
 import { ChatStream } from "@/pages/workbench/components/ChatStream";
@@ -34,6 +36,35 @@ export const WorkbenchPage: React.FC = () => {
   >(undefined);
   const [forceExpandTask, setForceExpandTask] =
     useState<ForceExpandTaskSignal | null>(null);
+  const [snapshotDrawerState, setSnapshotDrawerState] = useState<{
+    executionId: string | null;
+    initialItem: CommandExecutionDTO | null;
+  }>({ executionId: null, initialItem: null });
+
+  const allNodesMap = useMemo(() => {
+    const map: Record<string, NodeDTO> = {};
+    for (const node of ctrl.allNodes) {
+      map[node.id] = node;
+    }
+    return map;
+  }, [ctrl.allNodes]);
+
+  const handleOpenExecutionSnapshot = useCallback(
+    (exec: CommandExecutionDTO) => {
+      setSnapshotDrawerState({ executionId: exec.id, initialItem: exec });
+    },
+    []
+  );
+
+  const handleOpenEvidenceExecId = useCallback((execId: string) => {
+    const clean = execId.trim();
+    if (!clean) return;
+    setSnapshotDrawerState({ executionId: clean, initialItem: null });
+  }, []);
+
+  const handleCloseSnapshotDrawer = useCallback(() => {
+    setSnapshotDrawerState({ executionId: null, initialItem: null });
+  }, []);
 
   const chatViewportRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
@@ -353,6 +384,8 @@ export const WorkbenchPage: React.FC = () => {
                   onSubmitApproval={ctrl.submitApproval}
                   onSubmitBatchL2={ctrl.submitBatchL2}
                   onCancelTask={ctrl.cancelTask}
+                  onOpenExecutionSnapshot={handleOpenExecutionSnapshot}
+                  onOpenEvidenceExecId={handleOpenEvidenceExecId}
                   onContinueSteps={() => void ctrl.continueSteps(10)}
                   onSummarizeNow={() => void ctrl.summarizeNow()}
                   onQuickPrompt={(prompt) => {
@@ -444,6 +477,13 @@ export const WorkbenchPage: React.FC = () => {
           setMobileSessionsOpen(false);
           void ctrl.navigateToSearchHit(hit);
         }}
+      />
+      {/* Execution Snapshot Drawer for Subagent Step Commands & Handoff Evidence */}
+      <ExecutionSnapshotDrawer
+        executionId={snapshotDrawerState.executionId}
+        initialItem={snapshotDrawerState.initialItem}
+        nodesMap={allNodesMap}
+        onClose={handleCloseSnapshotDrawer}
       />
     </section>
   );

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  AUDIT_ORIGIN_OPTIONS,
   computeApprovalCountdown,
   computeServerClockOffsetMs,
   formatExternalApprovalError,
@@ -9,12 +10,13 @@ import {
 } from "./externalApprovalHelpers.ts";
 
 describe("externalApprovalHelpers URL deep-link parsing", () => {
-  it("parses ?tab=external-approvals&approval=<exec_id> and standalone ?approval=<exec_id>", () => {
+  it("parses external-approvals, triage (?tab=triage&run=<id>), upgrades, and commands deep links", () => {
     assert.deepEqual(
       parseAuditSearchParams("?tab=external-approvals&approval=ext_01abc"),
       {
         tab: "external-approvals",
         approvalId: "ext_01abc",
+        triageRunId: null,
       }
     );
 
@@ -22,24 +24,52 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
     assert.deepEqual(parseAuditSearchParams("?approval=ext_02def"), {
       tab: "external-approvals",
       approvalId: "ext_02def",
+      triageRunId: null,
     });
 
-    // Explicit commands or upgrades tab ignores/clears approvalId
+    // Triage deep link: ?tab=triage&run=<triage_id> and standalone ?run=<triage_id>
+    assert.deepEqual(parseAuditSearchParams("?tab=triage&run=trg_01xyz"), {
+      tab: "triage",
+      approvalId: null,
+      triageRunId: "trg_01xyz",
+    });
+    assert.deepEqual(parseAuditSearchParams("?run=trg_02uvw"), {
+      tab: "triage",
+      approvalId: null,
+      triageRunId: "trg_02uvw",
+    });
+    assert.deepEqual(parseAuditSearchParams("?tab=triage"), {
+      tab: "triage",
+      approvalId: null,
+      triageRunId: null,
+    });
+
+    // Explicit commands or upgrades tab ignores/clears approvalId and triageRunId
     assert.deepEqual(
-      parseAuditSearchParams("?tab=commands&approval=ext_stale"),
+      parseAuditSearchParams("?tab=commands&approval=ext_stale&run=trg_stale"),
       {
         tab: "commands",
         approvalId: null,
+        triageRunId: null,
       }
     );
     assert.deepEqual(parseAuditSearchParams("?tab=upgrades"), {
       tab: "upgrades",
       approvalId: null,
+      triageRunId: null,
     });
     assert.deepEqual(parseAuditSearchParams(""), {
       tab: "commands",
       approvalId: null,
+      triageRunId: null,
     });
+  });
+
+  it("exposes triage in AUDIT_ORIGIN_OPTIONS for unified three-table audit filtering", () => {
+    assert.deepEqual(
+      AUDIT_ORIGIN_OPTIONS.map((o) => o.value),
+      ["all", "web", "external", "triage"]
+    );
   });
 });
 
@@ -149,6 +179,45 @@ describe("externalApprovalHelpers origin/approval-mode badges & error messages",
       status: "completed",
     });
     assert.equal(webRecord, null);
+
+    // Triage executions (web_subagent, external_mcp_triage, external_rest_triage)
+    const webSubagent = getAuditOriginBadgeMeta({
+      session_id: "sess_123",
+      origin_kind: "web_subagent",
+      approval_mode: "none_l1",
+      status: "completed",
+      triage_run_id: "trg_sub_1",
+    });
+    assert.ok(webSubagent);
+    assert.equal(webSubagent.label, "子代理 · L1 只读");
+    assert.equal(webSubagent.tone, "emerald");
+    assert.equal(webSubagent.triageRunId, "trg_sub_1");
+    assert.equal(webSubagent.isTriage, true);
+
+    const mcpTriage = getAuditOriginBadgeMeta({
+      session_id: "",
+      origin_kind: "external_mcp_triage",
+      actor_label: "dsh-wsl2",
+      approval_mode: "none_l1",
+      status: "completed",
+      triage_run_id: "trg_mcp_1",
+    });
+    assert.ok(mcpTriage);
+    assert.equal(mcpTriage.label, "MCP 委托 · L1 只读");
+    assert.equal(mcpTriage.actorLabel, "dsh-wsl2");
+    assert.equal(mcpTriage.triageRunId, "trg_mcp_1");
+
+    const blockedTriage = getAuditOriginBadgeMeta({
+      session_id: "",
+      origin_kind: "external_rest_triage",
+      actor_label: "ops-bot",
+      approval_mode: "blocked",
+      status: "blocked",
+      triage_run_id: "trg_rest_1",
+    });
+    assert.ok(blockedTriage);
+    assert.equal(blockedTriage.label, "REST 委托 · 策略阻断");
+    assert.equal(blockedTriage.tone, "rose");
   });
 
   it("localizes known backend external approval error codes clearly", () => {

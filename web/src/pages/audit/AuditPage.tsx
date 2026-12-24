@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
+  Bot,
   Cable,
   ChevronLeft,
   ChevronRight,
   Clock,
+  ExternalLink,
   FileSearch,
   Filter,
   GitCompareArrows,
@@ -28,6 +30,7 @@ import {
   type AuditQuery,
   type CommandExecutionDTO,
   type NodeDTO,
+  type TriageRunDTO,
   type TriggerType,
 } from "@/lib/api";
 import {
@@ -39,6 +42,8 @@ import { cn } from "@/lib/utils";
 import { useSSEStore } from "@/stores/sseStore";
 import { ExecutionSnapshotDrawer } from "./ExecutionSnapshotDrawer";
 import { ExternalApprovalsTab } from "./ExternalApprovalsTab";
+import { TriageRunDrawer } from "./TriageRunDrawer";
+import { TriageRunsTab } from "./TriageRunsTab";
 import { UpgradeAuditTab } from "./UpgradeAuditTab";
 import {
   buildAuditListCommandPreview,
@@ -68,14 +73,18 @@ const CLIENT_FILTER_FETCH_LIMIT = 200;
 
 export function AuditPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { tab: activeTab, approvalId: targetApprovalId } = useMemo(
-    () => parseAuditSearchParams(searchParams),
-    [searchParams]
-  );
+  const {
+    tab: activeTab,
+    approvalId: targetApprovalId,
+    triageRunId: targetTriageRunId,
+  } = useMemo(() => parseAuditSearchParams(searchParams), [searchParams]);
 
   const externalPendingApprovalsCount = useSSEStore(
     (s) => s.externalPendingApprovalsCount
   );
+  const [runningTriageCount, setRunningTriageCount] = useState(0);
+  const [selectedTriageRun, setSelectedTriageRun] =
+    useState<TriageRunDTO | null>(null);
 
   const handleSelectTab = useCallback(
     (tab: AuditTabKey) => {
@@ -83,11 +92,17 @@ export function AuditPage() {
       if (tab === "upgrades") {
         next.set("tab", "upgrades");
         next.delete("approval");
+        next.delete("run");
       } else if (tab === "external-approvals") {
         next.set("tab", "external-approvals");
+        next.delete("run");
+      } else if (tab === "triage") {
+        next.set("tab", "triage");
+        next.delete("approval");
       } else {
         next.delete("tab");
         next.delete("approval");
+        next.delete("run");
       }
       setSearchParams(next, { replace: true });
     },
@@ -98,6 +113,28 @@ export function AuditPage() {
     if (!searchParams.has("approval")) return;
     const next = new URLSearchParams(searchParams);
     next.delete("approval");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  const handleOpenTriageRun = useCallback(
+    (runId: string, initialRun?: TriageRunDTO | null) => {
+      const cleanId = runId.trim();
+      if (!cleanId) return;
+      setSelectedTriageRun(initialRun ?? null);
+      const next = new URLSearchParams(searchParams);
+      next.set("tab", "triage");
+      next.set("run", cleanId);
+      next.delete("approval");
+      setSearchParams(next, { replace: false });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const handleCloseTriageDrawer = useCallback(() => {
+    setSelectedTriageRun(null);
+    if (!searchParams.has("run")) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("run");
     setSearchParams(next, { replace: true });
   }, [searchParams, setSearchParams]);
 
@@ -312,7 +349,9 @@ export function AuditPage() {
               ? "全量追踪 Agent 远程升级任务、阶段时间轴、离线验签摘要与回滚诊断"
               : activeTab === "external-approvals"
                 ? "处理外部 MCP / REST Agent 发起的 L2 变更待审批单据，支持实时推送与一键批准/拒绝"
-                : "全量追踪 Web 与外部 Agent 命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果"}
+                : activeTab === "triage"
+                  ? "按排障任务维度聚合查看工作台子代理与外部委托 L1 只读排障轨迹，支持一键转入工作台修复"
+                  : "全量追踪 Web、子代理自主排障与外部 Agent 命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果"}
           </p>
         </div>
 
@@ -350,7 +389,7 @@ export function AuditPage() {
         </div>
       </header>
 
-      {/* Segmented Tab Switcher (Commands | External Approvals | Agent Upgrades) */}
+      {/* Segmented Tab Switcher (All Records | External Approvals | Triage Runs | Agent Upgrades) */}
       <div
         role="tablist"
         aria-label="审计日志分类切换"
@@ -370,7 +409,7 @@ export function AuditPage() {
           )}
         >
           <Terminal className="h-3.5 w-3.5 shrink-0" />
-          <span>命令审计</span>
+          <span>全部记录</span>
         </button>
 
         <button
@@ -406,6 +445,31 @@ export function AuditPage() {
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "triage"}
+          data-testid="audit-tab-triage"
+          onClick={() => handleSelectTab("triage")}
+          className={cn(
+            "inline-flex min-h-[44px] shrink-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:flex-none sm:px-4 md:min-h-[36px]",
+            activeTab === "triage"
+              ? "bg-card text-foreground shadow-sm"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <Bot className="h-3.5 w-3.5 shrink-0" />
+          <span>自主排障轨迹</span>
+          {runningTriageCount > 0 && (
+            <span
+              data-testid="audit-tab-triage-running-count"
+              className="inline-flex min-w-[20px] items-center justify-center rounded-full bg-blue-500 px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-white"
+            >
+              {runningTriageCount > 99 ? "99+" : runningTriageCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "upgrades"}
           data-testid="audit-tab-upgrades"
           onClick={() => handleSelectTab("upgrades")}
@@ -434,6 +498,14 @@ export function AuditPage() {
           targetApprovalId={targetApprovalId}
           onClearTargetApproval={handleClearApprovalParam}
           onOpenSnapshot={handleOpenSnapshot}
+        />
+      ) : activeTab === "triage" ? (
+        <TriageRunsTab
+          nodes={nodes}
+          nodesMap={nodesMap}
+          refreshToken={refreshTick}
+          onSelectRun={(run) => handleOpenTriageRun(run.id, run)}
+          onRunningCountChange={setRunningTriageCount}
         />
       ) : (
         <>
@@ -870,6 +942,23 @@ export function AuditPage() {
                                   {originBadge.actorLabel}
                                 </span>
                               )}
+                              {originBadge.triageRunId && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleOpenTriageRun(originBadge.triageRunId!);
+                                  }}
+                                  data-testid={`audit-triage-link-${item.id}`}
+                                  title={`查看自主排障轨迹 ${originBadge.triageRunId}`}
+                                  className="inline-flex max-w-full items-center gap-0.5 font-mono text-[10px] font-medium text-primary underline-offset-2 hover:underline dark:text-blue-400"
+                                >
+                                  <span className="truncate">
+                                    {originBadge.triageRunId}
+                                  </span>
+                                  <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                                </button>
+                              )}
                             </div>
                           ) : (
                             <span
@@ -1012,6 +1101,19 @@ export function AuditPage() {
                           {originBadge.actorLabel}
                         </span>
                       )}
+                      {originBadge?.triageRunId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenTriageRun(originBadge.triageRunId!)
+                          }
+                          data-testid={`audit-card-triage-link-${item.id}`}
+                          className="inline-flex items-center gap-1 rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary dark:text-blue-300"
+                        >
+                          <span>{originBadge.triageRunId}</span>
+                          <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                        </button>
+                      )}
                       {modified && (
                         <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
                           <GitCompareArrows className="h-3 w-3" />
@@ -1098,12 +1200,24 @@ export function AuditPage() {
         </>
       )}
 
-      {/* Execution Snapshot Slide-Over Drawer (shared by Commands & External Approvals tabs) */}
+      {/* Triage Run Detail Slide-Over Drawer (z-40, below ExecutionSnapshotDrawer z-50) */}
+      <TriageRunDrawer
+        triageId={activeTab === "triage" ? targetTriageRunId : null}
+        initialRun={selectedTriageRun}
+        nodesMap={nodesMap}
+        isChildDrawerOpen={Boolean(selectedItem)}
+        onClose={handleCloseTriageDrawer}
+        onOpenExecutionSnapshot={(exec) => handleOpenSnapshot(exec)}
+        onRunMutated={() => setRefreshTick((t) => t + 1)}
+      />
+
+      {/* Execution Snapshot Slide-Over Drawer (z-50, shared across Commands, External Approvals, and Triage) */}
       <ExecutionSnapshotDrawer
         executionId={selectedItem?.id ?? null}
         initialItem={selectedItem}
         nodesMap={nodesMap}
         onClose={handleCloseSnapshot}
+        onNavigateToTriageRun={(runId) => handleOpenTriageRun(runId)}
       />
     </div>
   );

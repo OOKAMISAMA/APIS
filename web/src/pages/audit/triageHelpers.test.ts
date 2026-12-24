@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  canCancelTriageRun,
+  canHandoffTriageRun,
+  formatCompactTokens,
+  getTriageOriginMeta,
+  getTriageStatusMeta,
+  getTriageTotalTokens,
+  resolveHandoffTargetUrl,
+  triageExecutionToCommandExecutionDTO,
+} from "./triageHelpers.ts";
+
+describe("triageHelpers — status gating, handoff URLs, token formatting, and snapshot mapping", () => {
+  it("enables Handoff strictly for completed and partial runs only", () => {
+    assert.equal(canHandoffTriageRun("completed"), true);
+    assert.equal(canHandoffTriageRun("partial"), true);
+    assert.equal(canHandoffTriageRun("running"), false);
+    assert.equal(canHandoffTriageRun("failed"), false);
+    assert.equal(canHandoffTriageRun("canceled"), false);
+    assert.equal(canHandoffTriageRun(undefined), false);
+  });
+
+  it("enables Cancel strictly for running triage runs only", () => {
+    assert.equal(canCancelTriageRun("running"), true);
+    assert.equal(canCancelTriageRun("completed"), false);
+    assert.equal(canCancelTriageRun("partial"), false);
+    assert.equal(canCancelTriageRun("failed"), false);
+    assert.equal(canCancelTriageRun("canceled"), false);
+  });
+
+  it("maps triage statuses and origins to four-color security semantics", () => {
+    assert.equal(getTriageStatusMeta("running").tone, "blue");
+    assert.equal(getTriageStatusMeta("running").pulse, true);
+    assert.equal(getTriageStatusMeta("completed").tone, "emerald");
+    assert.equal(getTriageStatusMeta("partial").tone, "amber");
+    assert.equal(getTriageStatusMeta("failed").tone, "rose");
+    assert.equal(getTriageStatusMeta("canceled").tone, "rose");
+
+    assert.equal(getTriageOriginMeta("web_subagent").shortLabel, "子代理");
+    assert.equal(getTriageOriginMeta("external_mcp_triage").shortLabel, "MCP 委托");
+    assert.equal(getTriageOriginMeta("external_rest_triage").shortLabel, "REST 委托");
+  });
+
+  it("resolves safe Workbench Handoff navigation URLs and formats token totals", () => {
+    assert.equal(
+      resolveHandoffTargetUrl({
+        session_id: "sess_handoff_1",
+        workbench_url: "/workbench?session=sess_handoff_1",
+      }),
+      "/workbench?session=sess_handoff_1"
+    );
+    // Rejects unexpected non-/workbench redirect URLs by falling back to session_id
+    assert.equal(
+      resolveHandoffTargetUrl({
+        session_id: "sess_handoff_2",
+        workbench_url: "https://evil.example/phish",
+      }),
+      "/workbench?session=sess_handoff_2"
+    );
+
+    assert.equal(
+      getTriageTotalTokens({
+        prompt_tokens: 1200,
+        completion_tokens: 350,
+        cached_tokens: 400,
+      }),
+      1550
+    );
+    assert.equal(formatCompactTokens(1550), "1.6k");
+    assert.equal(formatCompactTokens(420), "420");
+    assert.equal(formatCompactTokens(1_250_000), "1.25M");
+  });
+
+  it("converts triage_executions step rows cleanly for ExecutionSnapshotDrawer", () => {
+    const blockedDto = triageExecutionToCommandExecutionDTO(
+      {
+        id: "tex_blocked_1",
+        triage_run_id: "trg_01",
+        step_index: 2,
+        node_id: "node_1",
+        command: "systemctl restart nginx",
+        risk_level: "L2",
+        guard_rule: "L2_DEFAULT",
+        guard_reason: "只读子代理禁止执行 L2 变更",
+        status: "blocked",
+        output_text: "",
+        output_truncated: false,
+        duration_ms: 0,
+        created_at: "2026-12-24T01:00:00Z",
+      },
+      {
+        origin_kind: "external_mcp_triage",
+        actor_label: "dsh-wsl2",
+        parent_session_id: "",
+      }
+    );
+
+    assert.equal(blockedDto.id, "tex_blocked_1");
+    assert.equal(blockedDto.triage_run_id, "trg_01");
+    assert.equal(blockedDto.origin_kind, "external_mcp_triage");
+    assert.equal(blockedDto.actor_label, "dsh-wsl2");
+    assert.equal(blockedDto.trigger_type, "rejected");
+    assert.equal(blockedDto.approval_mode, "blocked");
+    assert.equal(blockedDto.reject_reason, "只读子代理禁止执行 L2 变更");
+  });
+});

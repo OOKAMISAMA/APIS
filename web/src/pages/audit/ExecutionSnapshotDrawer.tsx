@@ -46,6 +46,7 @@ import {
 import {
   getAuditOriginBadgeMeta,
   isExternalExecutionRecord,
+  isTriageExecutionRecord,
 } from "./externalApprovalHelpers";
 
 interface ExecutionSnapshotDrawerProps {
@@ -53,6 +54,7 @@ interface ExecutionSnapshotDrawerProps {
   initialItem: CommandExecutionDTO | null;
   nodesMap: Record<string, NodeDTO>;
   onClose: () => void;
+  onNavigateToTriageRun?: (triageRunId: string) => void;
 }
 
 export function ExecutionSnapshotDrawer({
@@ -60,6 +62,7 @@ export function ExecutionSnapshotDrawer({
   initialItem,
   nodesMap,
   onClose,
+  onNavigateToTriageRun,
 }: ExecutionSnapshotDrawerProps) {
   const navigate = useNavigate();
   const [detail, setDetail] = useState<CommandExecutionDTO | null>(initialItem);
@@ -204,6 +207,7 @@ export function ExecutionSnapshotDrawer({
   );
   const riskMeta = getRiskMeta(record?.risk_level ?? "L2");
   const triggerMeta = getTriggerMeta(record?.trigger_type);
+  const isTriage = isTriageExecutionRecord(record);
   const isExternal = isExternalExecutionRecord(record);
   const originBadge = getAuditOriginBadgeMeta(record);
   const outcomeMeta = record
@@ -247,6 +251,17 @@ export function ExecutionSnapshotDrawer({
     const target = `/workbench?session=${encodeURIComponent(record.session_id)}&exec=${encodeURIComponent(record.id)}`;
     onClose();
     navigate(target);
+  };
+
+  const handleJumpToTriageRun = () => {
+    const runId = record?.triage_run_id?.trim();
+    if (!runId) return;
+    onClose();
+    if (onNavigateToTriageRun) {
+      onNavigateToTriageRun(runId);
+    } else {
+      navigate(`/audit?tab=triage&run=${encodeURIComponent(runId)}`);
+    }
   };
 
   return (
@@ -406,6 +421,32 @@ export function ExecutionSnapshotDrawer({
                     </span>
                   </div>
                 </div>
+
+                {isTriage && record.triage_run_id && (
+                  <div
+                    data-testid="audit-drawer-triage-meta"
+                    className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3 text-xs"
+                  >
+                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                      <Cable className="h-3.5 w-3.5 shrink-0 text-primary" />
+                      <span>所属自主排障任务：</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleJumpToTriageRun}
+                      data-testid="audit-drawer-triage-link"
+                      className="inline-flex items-center gap-1 rounded border border-primary/40 bg-primary/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-primary transition-colors hover:bg-primary/20 dark:text-blue-300"
+                    >
+                      <span>{record.triage_run_id}</span>
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                    </button>
+                    {record.actor_label && (
+                      <span className="inline-flex items-center rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground">
+                        {record.actor_label}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {isExternal && (
                   <div
@@ -714,7 +755,17 @@ export function ExecutionSnapshotDrawer({
 
         {/* Footer */}
         <div className="flex flex-col gap-2 border-t border-border bg-card/95 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5">
-          {isExternal ? (
+          {isTriage && record?.triage_run_id ? (
+            <Button
+              type="button"
+              onClick={handleJumpToTriageRun}
+              data-testid="audit-jump-triage"
+              className="min-h-[44px] w-full gap-2 sm:w-auto md:min-h-[38px]"
+            >
+              <ExternalLink className="h-4 w-4" />
+              <span>查看自主排障轨迹 ({record.triage_run_id})</span>
+            </Button>
+          ) : isExternal ? (
             <div
               data-testid="audit-drawer-external-footer"
               className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground"

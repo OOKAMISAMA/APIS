@@ -16,14 +16,18 @@ import { SafeMarkdown } from "@/components/SafeMarkdown";
 import { cn } from "@/lib/utils";
 import type {
   ApprovalDecisionRequest,
+  CommandExecutionDTO,
   MessageAttachment,
   SessionRollupStateDTO,
+  TriageHandoffContextMeta,
 } from "@/lib/api";
 import type { LightboxImageItem } from "@/pages/workbench/components/ImageLightbox";
 import { ReasoningPanel } from "@/pages/workbench/components/ReasoningPanel";
 import { StepLimitCard } from "@/pages/workbench/components/StepLimitCard";
 import { ToolCallGroup } from "@/pages/workbench/components/ToolCallGroup";
+import { TriageHandoffCard } from "@/pages/workbench/components/TriageHandoffCard";
 import { computeImageBoxSize } from "@/pages/workbench/imageUpload";
+import { extractHandoffMetaFromMessage } from "@/pages/workbench/subagentToolCard";
 import type { ReasoningExpandedMap } from "@/pages/workbench/timelineHelpers";
 import type {
   ForceExpandTaskSignal,
@@ -61,6 +65,8 @@ interface ChatStreamProps {
     rejectReason?: string
   ) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void>;
+  onOpenExecutionSnapshot?: (exec: CommandExecutionDTO) => void;
+  onOpenEvidenceExecId?: (execId: string) => void;
   onContinueSteps: () => void;
   onSummarizeNow: () => void;
   onQuickPrompt: (prompt: string) => void;
@@ -222,6 +228,10 @@ interface ChatMessageBubbleProps {
   role: "user" | "assistant" | "system";
   content: string;
   attachments?: MessageAttachment[];
+  handoff?: TriageHandoffContextMeta | null;
+  toolCallsJson?: string;
+  nodeById?: Record<string, WorkbenchNode>;
+  onOpenEvidenceExecId?: (execId: string) => void;
   reasoningContent?: string;
   reasoningExpanded: boolean;
   onToggleReasoning?: (messageId: string) => void;
@@ -244,6 +254,10 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
     role,
     content,
     attachments,
+    handoff,
+    toolCallsJson,
+    nodeById,
+    onOpenEvidenceExecId,
     reasoningContent,
     reasoningExpanded,
     onToggleReasoning,
@@ -277,8 +291,22 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
       [attachments, localPreviewUrlByAttachmentId, onOpenLightbox]
     );
 
-    // System Scope-Change / Auto-mode Divider
+    // System Scope-Change / Auto-mode Divider or Verified Handoff Context Card
     if (role === "system") {
+      const verifiedHandoff = extractHandoffMetaFromMessage({
+        role: "system",
+        handoff,
+        tool_calls_json: toolCallsJson,
+      });
+      if (verifiedHandoff) {
+        return (
+          <TriageHandoffCard
+            handoff={verifiedHandoff}
+            nodeById={nodeById ?? {}}
+            onOpenEvidenceExecId={onOpenEvidenceExecId}
+          />
+        );
+      }
       return (
         <div
           data-testid="system-scope-divider"
@@ -451,6 +479,8 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   onSubmitApproval,
   onSubmitBatchL2,
   onCancelTask,
+  onOpenExecutionSnapshot,
+  onOpenEvidenceExecId,
   onContinueSteps,
   onSummarizeNow,
   onQuickPrompt,
@@ -513,6 +543,7 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   onSubmitApproval={onSubmitApproval}
                   onSubmitBatchL2={onSubmitBatchL2}
                   onCancelTask={onCancelTask}
+                  onOpenExecutionSnapshot={onOpenExecutionSnapshot}
                 />
               );
             }
@@ -581,6 +612,10 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   role={item.role}
                   content={item.content}
                   attachments={item.attachments}
+                  handoff={item.handoff}
+                  toolCallsJson={item.toolCallsJson}
+                  nodeById={nodeById}
+                  onOpenEvidenceExecId={onOpenEvidenceExecId}
                   reasoningContent={item.reasoningContent}
                   reasoningExpanded={Boolean(reasoningExpandedById[item.id])}
                   onToggleReasoning={onToggleReasoning}

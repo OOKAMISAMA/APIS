@@ -30,8 +30,13 @@ import {
   mergeNodeVersionMeta,
   type RealtimeNodeUpgradeState,
 } from "@/stores/sseUpgradeReducer";
+import {
+  applySubagentProgressEvent,
+  markSubagentProgressCanceled,
+  type RealtimeSubagentProgress,
+} from "@/stores/sseSubagentProgress";
 
-export type { RealtimeNodeUpgradeState };
+export type { RealtimeNodeUpgradeState, RealtimeSubagentProgress };
 
 export interface RealtimeNodeState {
   nodeId: string;
@@ -178,9 +183,36 @@ function summarizeEvent(envelope: APISSEEventEnvelope): {
             : `已加载运维技能: ${slug || "unknown"}`,
         };
       }
+      if (toolName === "spawn_readonly_subagent") {
+        const triageId = typeof raw.triage_id === "string" ? raw.triage_id : "";
+        const status = typeof raw.status === "string" ? raw.status : "";
+        return {
+          sessionId,
+          taskId: triageId || (typeof raw.tool_call_id === "string" ? raw.tool_call_id : undefined),
+          summary: `只读子代理结束 (${status || "completed"})${triageId ? ` · ${triageId}` : ""}`,
+        };
+      }
       return {
         sessionId,
         summary: `工具结果: ${toolName || "tool"}`,
+      };
+    }
+    case "subagent.progress": {
+      const triageId = typeof raw.triage_id === "string" ? raw.triage_id : "";
+      const status = typeof raw.status === "string" ? raw.status : "running";
+      const stepsUsed = typeof raw.steps_used === "number" ? raw.steps_used : 0;
+      const maxSteps = typeof raw.max_steps === "number" ? raw.max_steps : 0;
+      const execCount = typeof raw.exec_count === "number" ? raw.exec_count : 0;
+      return {
+        sessionId,
+        nodeId:
+          typeof raw.latest_node_id === "string"
+            ? raw.latest_node_id
+            : undefined,
+        taskId:
+          triageId ||
+          (typeof raw.tool_call_id === "string" ? raw.tool_call_id : undefined),
+        summary: `子代理排障进度 (${status}) · 第 ${stepsUsed}/${maxSteps || "?"} 步 · ${execCount} 条 L1 命令`,
       };
     }
     case "session_cache_updated":
@@ -258,12 +290,16 @@ export interface SSEState {
   upgradeEventSeq: number;
   // Tracked pending approvals (keyed by task_id)
   pendingApprovalsById: Record<string, PendingApprovalDTO>;
+  // Real-time subagent progress map for the active session (keyed by toolCallId || triageId)
+  subagentProgressByKey: Record<string, RealtimeSubagentProgress>;
   // Ring buffer of recent events for debugging & workbench consumption
   recentEvents: SSEEventRecord[];
 
   connect: (sessionId?: string | null) => void;
   switchSession: (sessionId: string | null) => void;
   disconnect: () => void;
+  clearSubagentProgress: () => void;
+  markSubagentCanceled: (identifier: string) => void;
   hydrateSummary: () => Promise<void>;
   syncExternalPendingApprovals: () => Promise<void>;
   handleEvent: (envelope: APISSEEventEnvelope) => void;
@@ -309,20 +345,47 @@ export const useSSEStore = create<SSEState>((set, get) => ({
   upgradesByNodeId: {},
   upgradeEventSeq: 0,
   pendingApprovalsById: {},
+  subagentProgressByKey: {},
   recentEvents: [],
 
   connect: (sessionId) => {
     const client = getOrCreateClient();
+    const prevSession = get().activeSessionId;
     const nextSession =
-      sessionId !== undefined ? sessionId : get().activeSessionId;
-    set({ activeSessionId: nextSession ?? null });
-    client.connect(nextSession ?? null);
+      sessionId !== undefined ? sessionId : prevSession;
+    const normalizedNext = nextSession ?? null;
+    set((state) => ({
+      activeSessionId: normalizedNext,
+      subagentProgressByKey:
+        prevSession !== normalizedNext ? {} : state.subagentProgressByKey,
+    }));
+    client.connect(normalizedNext);
   },
 
   switchSession: (sessionId) => {
     const client = getOrCreateClient();
-    set({ activeSessionId: sessionId });
-    client.switchSession(sessionId);
+    const normalizedNext = sessionId ?? null;
+    set((state) => ({
+      activeSessionId: normalizedNext,
+      subagentProgressByKey:
+        state.activeSessionId !== normalizedNext || normalizedNext === null
+          ? {}
+          : state.subagentProgressByKey,
+    }));
+    client.switchSession(normalizedNext);
+  },
+
+  clearSubagentProgress: () => {
+    set({ subagentProgressByKey: {} });
+  },
+
+  markSubagentCanceled: (identifier) => {
+    set((state) => ({
+      subagentProgressByKey: markSubagentProgressCanceled(
+        state.subagentProgressByKey,
+        identifier
+      ),
+    }));
   },
 
   disconnect: () => {
@@ -346,6 +409,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
       upgradesByNodeId: {},
       upgradeEventSeq: 0,
       pendingApprovalsById: {},
+      subagentProgressByKey: {},
       recentEvents: [],
     }));
   },
@@ -717,6 +781,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
       set((state) => {
         let pendingApprovalsById = state.pendingApprovalsById;
         let pendingApprovalsCount = state.pendingApprovalsCount;
+        let subagentProgressByKey = state.subagentProgressByKey;
 
         if (envelope.type === "approval_required") {
           const approval = aiPayload.approval;
@@ -741,11 +806,29 @@ export const useSSEStore = create<SSEState>((set, get) => ({
             pendingApprovalsById = nextMap;
           }
           pendingApprovalsCount = Math.max(0, pendingApprovalsCount - 1);
+        } else if (envelope.type === "subagent.progress") {
+          subagentProgressByKey = applySubagentProgressEvent(
+            state.subagentProgressByKey,
+            state.activeSessionId,
+            aiPayload,
+            envelope.receivedAt
+          );
+        } else if (
+          envelope.type === "tool_result" &&
+          aiPayload.tool_name === "spawn_readonly_subagent"
+        ) {
+          subagentProgressByKey = applySubagentProgressEvent(
+            state.subagentProgressByKey,
+            state.activeSessionId,
+            aiPayload,
+            envelope.receivedAt
+          );
         }
 
         return {
           pendingApprovalsById,
           pendingApprovalsCount,
+          subagentProgressByKey,
           recentEvents: [record, ...state.recentEvents].slice(
             0,
             MAX_RECENT_EVENTS

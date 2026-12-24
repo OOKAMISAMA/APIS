@@ -19,7 +19,7 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
-import type { ApprovalDecisionRequest } from "@/lib/api";
+import type { ApprovalDecisionRequest, CommandExecutionDTO } from "@/lib/api";
 import { getNodeColorCapsule } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { AnsiOutput, splitOutputLines } from "@/pages/workbench/ansi";
@@ -36,12 +36,15 @@ import {
   formatCardDuration,
 } from "@/pages/workbench/timing";
 import { SkillLoadCard } from "@/pages/workbench/components/SkillLoadCard";
+import { SubagentRunCard } from "@/pages/workbench/components/SubagentRunCard";
 import { isSkillLoadCard } from "@/pages/workbench/skillToolCard";
+import { isSubagentRunCard } from "@/pages/workbench/subagentToolCard";
 import type { ToolCardItem, WorkbenchNode } from "@/pages/workbench/types";
 
 interface ToolCallCardProps {
   card: ToolCardItem;
   node?: WorkbenchNode;
+  nodeById?: Record<string, WorkbenchNode>;
   highlighted?: boolean;
   highlightTone?: "primary" | "amber";
   forceExpandOutputNonce?: number;
@@ -50,6 +53,7 @@ interface ToolCallCardProps {
     decision: ApprovalDecisionRequest
   ) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void>;
+  onOpenExecutionSnapshot?: (exec: CommandExecutionDTO) => void;
 }
 
 const formatDuration = formatCardDuration;
@@ -61,6 +65,18 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = (props) => {
         card={props.card}
         highlighted={props.highlighted}
         highlightTone={props.highlightTone}
+      />
+    );
+  }
+  if (isSubagentRunCard(props.card)) {
+    return (
+      <SubagentRunCard
+        card={props.card}
+        nodeById={props.nodeById ?? (props.node ? { [props.node.nodeId]: props.node } : {})}
+        highlighted={props.highlighted}
+        highlightTone={props.highlightTone}
+        onCancelTask={props.onCancelTask}
+        onOpenExecutionSnapshot={props.onOpenExecutionSnapshot}
       />
     );
   }

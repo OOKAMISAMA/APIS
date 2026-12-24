@@ -181,6 +181,36 @@ describe("serviceTokenHelpers policy & TTL guardrails", () => {
       assert.deepEqual(res.payload.capabilities, ["nodes:read", "skills:read"]);
     }
   });
+
+  it("exposes triage:delegate unchecked by default with concurrency note and allows opt-in", () => {
+    const triageOpt = SERVICE_TOKEN_CAPABILITY_OPTIONS.find(
+      (opt) => opt.value === "triage:delegate"
+    );
+    assert.ok(triageOpt, "triage:delegate must be exposed in capability options");
+    assert.equal(triageOpt?.defaultChecked, false);
+    assert.ok((triageOpt?.description ?? "").includes("L1 只读"));
+    assert.ok((triageOpt?.description ?? "").includes("并发上限 2"));
+
+    // Default capabilities exclude triage:delegate
+    const initial = createInitialServiceTokenDraft();
+    assert.equal(initial.capabilities.includes("triage:delegate"), false);
+
+    // Explicitly opting into triage:delegate passes validation
+    const res = validateCreateServiceTokenForm({
+      ...initial,
+      name: "DSH Autonomous Triage",
+      actorLabel: "dsh-triage-agent",
+      nodeScopeIds: ["node_1", "node_2"],
+      capabilities: ["nodes:read", "triage:delegate"],
+    });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.deepEqual(res.payload.capabilities, [
+        "nodes:read",
+        "triage:delegate",
+      ]);
+    }
+  });
 });
 
 describe("serviceTokenHelpers DSH MCP JSON config generation", () => {

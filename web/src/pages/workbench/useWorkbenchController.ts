@@ -70,6 +70,15 @@ import {
   skillEventToToolCard,
 } from "@/pages/workbench/skillToolCard";
 import {
+  buildSubagentCardTaskId,
+  extractSubagentToolCardsFromMessages,
+  getSubagentCancelTargetId,
+  isSubagentRunCard,
+  normalizeSubagentLiveEvent,
+  SPAWN_READONLY_SUBAGENT_TOOL_NAME,
+  subagentModelToToolCard,
+} from "@/pages/workbench/subagentToolCard";
+import {
   approvalToToolCard,
   executionToToolCard,
   extractMetrics,
@@ -346,13 +355,17 @@ export function useWorkbenchController() {
       demoRef.current.messagesBySession[sid] ?? [],
       sid
     );
+    const subagentCards = extractSubagentToolCardsFromMessages(
+      demoRef.current.messagesBySession[sid] ?? [],
+      sid
+    );
     const execCards = (demoRef.current.executionsBySession[sid] ?? []).map(
       (exec) => executionToToolCard(exec)
     );
     const approvalCards = (demoRef.current.approvalsBySession[sid] ?? []).map(
       approvalToToolCard
     );
-    return [...skillCards, ...execCards, ...approvalCards];
+    return [...skillCards, ...subagentCards, ...execCards, ...approvalCards];
   });
   const toolCardsRef = useRef<ToolCardItem[]>(toolCards);
   toolCardsRef.current = toolCards;
@@ -642,7 +655,19 @@ export function useWorkbenchController() {
   const runningNodeIds = useMemo(() => {
     const set = new Set<string>();
     for (const card of toolCards) {
-      if (!isSkillLoadCard(card) && card.status === "running" && card.nodeId) {
+      if (isSkillLoadCard(card)) continue;
+      if (isSubagentRunCard(card)) {
+        if (card.subagentRun?.status === "running") {
+          for (const nid of card.subagentRun.nodeIds) {
+            if (nid) set.add(nid);
+          }
+          if (card.subagentRun.latestNodeId) {
+            set.add(card.subagentRun.latestNodeId);
+          }
+        }
+        continue;
+      }
+      if (card.status === "running" && card.nodeId) {
         set.add(card.nodeId);
       }
     }
@@ -695,7 +720,10 @@ export function useWorkbenchController() {
 
   // Pending approvals in current session
   const pendingApprovalCards = useMemo(
-    () => toolCards.filter((c) => !isSkillLoadCard(c) && c.status === "pending"),
+    () =>
+      toolCards.filter(
+        (c) => !isSkillLoadCard(c) && !isSubagentRunCard(c) && c.status === "pending"
+      ),
     [toolCards]
   );
 
@@ -778,13 +806,17 @@ export function useWorkbenchController() {
           ds.messagesBySession[sessionId] ?? [],
           sessionId
         );
+        const subagentCards = extractSubagentToolCardsFromMessages(
+          ds.messagesBySession[sessionId] ?? [],
+          sessionId
+        );
         const execCards = (ds.executionsBySession[sessionId] ?? []).map(
           (exec) => executionToToolCard(exec)
         );
         const approvalCards = (ds.approvalsBySession[sessionId] ?? []).map(
           approvalToToolCard
         );
-        setToolCards([...skillCards, ...execCards, ...approvalCards]);
+        setToolCards([...skillCards, ...subagentCards, ...execCards, ...approvalCards]);
         setAutoModeUntil(sess?.auto_mode_until ?? liveSess?.autoModeUntil ?? null);
         setStepLimit(
           ds.stepLimitBySession[sessionId] ?? {
@@ -840,6 +872,10 @@ export function useWorkbenchController() {
           loadedMessages,
           sessionId
         );
+        const subagentCards = extractSubagentToolCardsFromMessages(
+          loadedMessages,
+          sessionId
+        );
         const execCards = (detail.executions ?? []).map((exec) =>
           executionToToolCard(exec, anchorOptions)
         );
@@ -848,7 +884,12 @@ export function useWorkbenchController() {
           .filter((a) => !execTaskIds.has(a.task_id))
           .map(approvalToToolCard);
 
-        const loadedCards = [...skillCards, ...execCards, ...approvalCards];
+        const loadedCards = [
+          ...skillCards,
+          ...subagentCards,
+          ...execCards,
+          ...approvalCards,
+        ];
         setToolCards((prev) =>
           mergeLoadedToolCards(prev, loadedCards, sessionId, {
             requestStartedAtMs,
@@ -1518,20 +1559,114 @@ export function useWorkbenchController() {
           );
           break;
         }
-        case "tool_result": {
-          if (evt.tool_name !== LOAD_SKILL_TOOL_NAME) break;
-          const card = skillEventToToolCard(evt, activeSessionId);
-          if (!card) break;
-          sseTaskMutationTimeRef.current.set(card.taskId, Date.now());
+        case "subagent.progress": {
+          const now = Date.now();
+          const toolCallId = (evt.tool_call_id || "").trim();
+          const triageId = (evt.triage_id || "").trim();
+          if (!toolCallId && !triageId) break;
+          const cardTaskId = buildSubagentCardTaskId(toolCallId, triageId);
+          sseTaskMutationTimeRef.current.set(cardTaskId, now);
+          if (evt.status === "running") {
+            sseRunStateUpdatedAtRef.current = {
+              sessionId: activeSessionId,
+              at: now,
+            };
+            setIsRunning(true);
+          }
           setToolCards((prev) => {
-            const idx = prev.findIndex((c) => c.taskId === card.taskId);
+            const idx = prev.findIndex(
+              (c) =>
+                isSubagentRunCard(c) &&
+                (c.taskId === cardTaskId ||
+                  (toolCallId && c.subagentRun?.toolCallId === toolCallId) ||
+                  (triageId && c.subagentRun?.triageId === triageId))
+            );
+            const existingCard = idx >= 0 ? prev[idx] : undefined;
+            const model = normalizeSubagentLiveEvent(
+              evt,
+              existingCard?.subagentRun ?? null
+            );
+            if (!model) return prev;
+            const updatedCard = subagentModelToToolCard(model, {
+              sessionId: activeSessionId,
+              messageId: existingCard?.messageId ?? evt.message_id ?? null,
+              groupKey:
+                existingCard?.groupKey ||
+                evt.message_id ||
+                buildSubagentCardTaskId(model.toolCallId, model.triageId),
+              createdAt:
+                existingCard?.createdAt ||
+                evt.timestamp ||
+                new Date().toISOString(),
+              startedAtMs: existingCard?.startedAtMs ?? now,
+            });
             if (idx >= 0) {
               const next = [...prev];
-              next[idx] = card;
+              next[idx] = updatedCard;
               return next;
             }
-            return [...prev, card];
+            return [...prev, updatedCard];
           });
+          break;
+        }
+        case "tool_result": {
+          if (evt.tool_name === LOAD_SKILL_TOOL_NAME) {
+            const card = skillEventToToolCard(evt, activeSessionId);
+            if (!card) break;
+            sseTaskMutationTimeRef.current.set(card.taskId, Date.now());
+            setToolCards((prev) => {
+              const idx = prev.findIndex((c) => c.taskId === card.taskId);
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = card;
+                return next;
+              }
+              return [...prev, card];
+            });
+            break;
+          }
+          if (evt.tool_name === SPAWN_READONLY_SUBAGENT_TOOL_NAME) {
+            const now = Date.now();
+            const toolCallId = (evt.tool_call_id || "").trim();
+            const triageId = (evt.triage_id || "").trim();
+            const cardTaskId = buildSubagentCardTaskId(toolCallId, triageId);
+            sseTaskMutationTimeRef.current.set(cardTaskId, now);
+            setToolCards((prev) => {
+              const idx = prev.findIndex(
+                (c) =>
+                  isSubagentRunCard(c) &&
+                  (c.taskId === cardTaskId ||
+                    (toolCallId && c.subagentRun?.toolCallId === toolCallId) ||
+                    (triageId && c.subagentRun?.triageId === triageId))
+              );
+              const existingCard = idx >= 0 ? prev[idx] : undefined;
+              const model = normalizeSubagentLiveEvent(
+                evt,
+                existingCard?.subagentRun ?? null
+              );
+              if (!model) return prev;
+              const updatedCard = subagentModelToToolCard(model, {
+                sessionId: activeSessionId,
+                messageId: existingCard?.messageId ?? evt.message_id ?? null,
+                groupKey:
+                  existingCard?.groupKey ||
+                  evt.message_id ||
+                  buildSubagentCardTaskId(model.toolCallId, model.triageId),
+                createdAt:
+                  existingCard?.createdAt ||
+                  evt.timestamp ||
+                  new Date().toISOString(),
+                startedAtMs: existingCard?.startedAtMs,
+              });
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = updatedCard;
+                return next;
+              }
+              return [...prev, updatedCard];
+            });
+            break;
+          }
           break;
         }
         case "auto_mode_changed": {
@@ -2564,6 +2699,20 @@ export function useWorkbenchController() {
       prev.map((c) => {
         if (c.status !== "running") return c;
         sseTaskMutationTimeRef.current.set(c.taskId, now);
+        if (isSubagentRunCard(c) && c.subagentRun) {
+          const cancelId = getSubagentCancelTargetId(c);
+          if (cancelId) {
+            useSSEStore.getState().markSubagentCanceled(cancelId);
+          }
+          return {
+            ...applyCancelCardUpdate(c, "", now),
+            subagentRun: {
+              ...c.subagentRun,
+              status: "canceled",
+              error: c.subagentRun.error || "会话已紧急中止",
+            },
+          };
+        }
         return applyCancelCardUpdate(
           c,
           "[已收到紧急中止指令，进程组已终止]",
@@ -2612,19 +2761,56 @@ export function useWorkbenchController() {
     async (taskId: string) => {
       if (!activeSessionId) return;
       const now = Date.now();
-      sseTaskMutationTimeRef.current.set(taskId, now);
-      setToolCards((prev) =>
-        prev.map((c) =>
-          c.taskId === taskId
-            ? applyCancelCardUpdate(c, "[用户已手动中止该命令]", now)
-            : c
-        )
+      const matchedSubagent = toolCardsRef.current.find(
+        (c) =>
+          isSubagentRunCard(c) &&
+          (c.taskId === taskId ||
+            c.subagentRun?.triageId === taskId ||
+            c.subagentRun?.toolCallId === taskId ||
+            c.toolCallId === taskId)
       );
+      const apiTaskId = matchedSubagent
+        ? getSubagentCancelTargetId(matchedSubagent) || taskId
+        : taskId;
+
+      if (matchedSubagent) {
+        sseTaskMutationTimeRef.current.set(matchedSubagent.taskId, now);
+        useSSEStore.getState().markSubagentCanceled(apiTaskId);
+        setToolCards((prev) =>
+          prev.map((c) => {
+            if (c.taskId !== matchedSubagent.taskId || !c.subagentRun) return c;
+            return {
+              ...applyCancelCardUpdate(c, "", now),
+              subagentRun: {
+                ...c.subagentRun,
+                status: "canceled",
+                error: "子代理排障已被人工中止",
+              },
+            };
+          })
+        );
+      } else {
+        sseTaskMutationTimeRef.current.set(taskId, now);
+        setToolCards((prev) =>
+          prev.map((c) =>
+            c.taskId === taskId
+              ? applyCancelCardUpdate(c, "[用户已手动中止该命令]", now)
+              : c
+          )
+        );
+      }
+
       if (!isDemoMode) {
         try {
-          await api.sessions.cancelTask(activeSessionId, taskId);
+          await api.sessions.cancelTask(activeSessionId, apiTaskId);
         } catch (err) {
-          setError(err instanceof Error ? err.message : "中止单条命令失败");
+          setError(
+            err instanceof Error
+              ? err.message
+              : matchedSubagent
+                ? "中止子代理任务失败"
+                : "中止单条命令失败"
+          );
         }
       }
     },

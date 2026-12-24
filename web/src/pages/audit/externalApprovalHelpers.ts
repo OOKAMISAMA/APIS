@@ -17,17 +17,24 @@ import type {
   ExternalExecutionStatus,
 } from "@/lib/api";
 
-export type AuditTabKey = "commands" | "external-approvals" | "upgrades";
+export type AuditTabKey =
+  | "commands"
+  | "external-approvals"
+  | "triage"
+  | "upgrades";
 
 export interface ParsedAuditSearchParams {
   tab: AuditTabKey;
   approvalId: string | null;
+  triageRunId: string | null;
 }
 
 /**
  * Parses URL search params for AuditPage:
  * - `?tab=external-approvals&approval=<exec_id>` -> external-approvals + approvalId
  * - `?approval=<exec_id>` (without explicit tab) -> external-approvals + approvalId
+ * - `?tab=triage&run=<triage_id>` -> triage + triageRunId
+ * - `?run=<triage_id>` (without explicit tab) -> triage + triageRunId
  * - `?tab=upgrades` -> upgrades
  * - default / invalid -> commands
  */
@@ -41,21 +48,29 @@ export function parseAuditSearchParams(
 
   const rawTab = (sp.get("tab") ?? "").trim();
   const rawApproval = (sp.get("approval") ?? "").trim();
+  const rawRun = (sp.get("run") ?? "").trim();
   const approvalId = rawApproval || null;
+  const triageRunId = rawRun || null;
 
   if (rawTab === "external-approvals") {
-    return { tab: "external-approvals", approvalId };
+    return { tab: "external-approvals", approvalId, triageRunId: null };
+  }
+  if (rawTab === "triage") {
+    return { tab: "triage", approvalId: null, triageRunId };
   }
   if (rawTab === "upgrades") {
-    return { tab: "upgrades", approvalId: null };
+    return { tab: "upgrades", approvalId: null, triageRunId: null };
   }
   if (rawTab === "commands") {
-    return { tab: "commands", approvalId: null };
+    return { tab: "commands", approvalId: null, triageRunId: null };
+  }
+  if (!rawTab && triageRunId) {
+    return { tab: "triage", approvalId: null, triageRunId };
   }
   if (!rawTab && approvalId) {
-    return { tab: "external-approvals", approvalId };
+    return { tab: "external-approvals", approvalId, triageRunId: null };
   }
-  return { tab: "commands", approvalId: null };
+  return { tab: "commands", approvalId: null, triageRunId: null };
 }
 
 export const AUDIT_ORIGIN_OPTIONS: readonly {
@@ -65,6 +80,7 @@ export const AUDIT_ORIGIN_OPTIONS: readonly {
   { value: "all", label: "全部来源" },
   { value: "web", label: "Web 工作台" },
   { value: "external", label: "外部 MCP & API" },
+  { value: "triage", label: "子代理 / 委托排障 (triage)" },
 ] as const;
 
 /**
@@ -152,12 +168,30 @@ export type ExternalOriginRecordLike = Pick<
   | "tool_name"
   | "approval_mode"
   | "status"
+  | "triage_run_id"
 >;
+
+export function isTriageExecutionRecord(
+  record?: Partial<ExternalOriginRecordLike> | null
+): boolean {
+  if (!record) return false;
+  if (
+    record.origin_kind === "web_subagent" ||
+    record.origin_kind === "external_mcp_triage" ||
+    record.origin_kind === "external_rest_triage"
+  ) {
+    return true;
+  }
+  return Boolean(record.triage_run_id && record.triage_run_id.trim());
+}
 
 export function isExternalExecutionRecord(
   record?: Partial<ExternalOriginRecordLike> | null
 ): boolean {
   if (!record) return false;
+  if (isTriageExecutionRecord(record)) {
+    return false;
+  }
   if (
     record.origin_kind === "external_mcp" ||
     record.origin_kind === "external_rest"
@@ -176,27 +210,83 @@ export function isExternalExecutionRecord(
 export function getExternalOriginProtocolLabel(
   originKind?: string | null
 ): "MCP" | "REST" {
-  return originKind === "external_rest" ? "REST" : "MCP";
+  return originKind === "external_rest" || originKind === "external_rest_triage"
+    ? "REST"
+    : "MCP";
 }
 
 export interface AuditOriginBadgeMeta {
-  protocol: "MCP" | "REST";
+  protocol: "MCP" | "REST" | "SUBAGENT";
   label: string;
   tone: SemanticTone;
   style: SemanticToneStyle;
   actorLabel?: string;
   toolName?: string;
   approvalMode?: string;
+  triageRunId?: string;
+  isTriage?: boolean;
 }
 
 /**
- * Returns the semantic origin & approval-mode badge for external audit records,
- * or `null` for standard Web workbench sessions (which keep TriggerType badges).
+ * Returns the semantic origin & approval-mode badge for external & triage audit
+ * records, or `null` for standard Web workbench sessions (which keep TriggerType badges).
  */
 export function getAuditOriginBadgeMeta(
   record?: Partial<ExternalOriginRecordLike> | null
 ): AuditOriginBadgeMeta | null {
-  if (!record || !isExternalExecutionRecord(record)) {
+  if (!record) {
+    return null;
+  }
+
+  if (isTriageExecutionRecord(record)) {
+    const status = (record.status ?? "").toLowerCase().trim();
+    const isBlocked = status === "blocked" || record.approval_mode === "blocked";
+    const triageRunId = record.triage_run_id?.trim() || undefined;
+    const actorLabel = record.actor_label?.trim() || undefined;
+    const origin = (record.origin_kind ?? "").trim();
+
+    if (origin === "external_mcp_triage") {
+      return {
+        protocol: "MCP",
+        label: isBlocked ? "MCP 委托 · 策略阻断" : "MCP 委托 · L1 只读",
+        tone: isBlocked ? "rose" : "blue",
+        style: isBlocked ? SEMANTIC_STYLES.rose : SEMANTIC_STYLES.blue,
+        actorLabel,
+        toolName: record.tool_name?.trim() || undefined,
+        approvalMode: record.approval_mode?.trim() || undefined,
+        triageRunId,
+        isTriage: true,
+      };
+    }
+
+    if (origin === "external_rest_triage") {
+      return {
+        protocol: "REST",
+        label: isBlocked ? "REST 委托 · 策略阻断" : "REST 委托 · L1 只读",
+        tone: isBlocked ? "rose" : "blue",
+        style: isBlocked ? SEMANTIC_STYLES.rose : SEMANTIC_STYLES.blue,
+        actorLabel,
+        toolName: record.tool_name?.trim() || undefined,
+        approvalMode: record.approval_mode?.trim() || undefined,
+        triageRunId,
+        isTriage: true,
+      };
+    }
+
+    return {
+      protocol: "SUBAGENT",
+      label: isBlocked ? "子代理 · 策略阻断" : "子代理 · L1 只读",
+      tone: isBlocked ? "rose" : "emerald",
+      style: isBlocked ? SEMANTIC_STYLES.rose : SEMANTIC_STYLES.emerald,
+      actorLabel,
+      toolName: record.tool_name?.trim() || undefined,
+      approvalMode: record.approval_mode?.trim() || undefined,
+      triageRunId,
+      isTriage: true,
+    };
+  }
+
+  if (!isExternalExecutionRecord(record)) {
     return null;
   }
 

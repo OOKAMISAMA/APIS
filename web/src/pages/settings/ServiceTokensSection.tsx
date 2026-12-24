@@ -625,7 +625,9 @@ export function ServiceTokensSection() {
                               "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px]",
                               cap === "skills:read"
                                 ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                                : "border-border/80 bg-muted/40 text-muted-foreground"
+                                : cap === "triage:delegate"
+                                  ? "border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300"
+                                  : "border-border/80 bg-muted/40 text-muted-foreground"
                             )}
                           >
                             {cap}

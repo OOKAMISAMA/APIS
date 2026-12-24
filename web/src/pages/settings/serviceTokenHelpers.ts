@@ -60,6 +60,13 @@ export const SERVICE_TOKEN_CAPABILITY_OPTIONS: readonly ServiceTokenCapabilityMe
       description: "只读获取已启用的 Ops Skills 目录与排障 SOP 正文（不可修改）",
       defaultChecked: false,
     },
+    {
+      value: "triage:delegate",
+      label: "triage:delegate",
+      description:
+        "允许通过 MCP 发起 L1 只读多机自主排障，消耗主模型 Token，单 Token 并发上限 2",
+      defaultChecked: false,
+    },
   ] as const;
 
 export const DEFAULT_SERVICE_TOKEN_CAPABILITIES: ServiceTokenCapability[] = [
@@ -294,6 +301,7 @@ const ALLOWED_CAPABILITIES = new Set<ServiceTokenCapability>([
   "audit:read",
   "history:search",
   "skills:read",
+  "triage:delegate",
 ]);
 
 export function validateCreateServiceTokenForm(

@@ -7,11 +7,12 @@ import {
   Layers,
   XCircle,
 } from "lucide-react";
-import type { ApprovalDecisionRequest } from "@/lib/api";
+import type { ApprovalDecisionRequest, CommandExecutionDTO } from "@/lib/api";
 import { getNodeColorCapsule } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { ToolCallCard } from "@/pages/workbench/components/ToolCallCard";
 import { isSkillLoadCard } from "@/pages/workbench/skillToolCard";
+import { isSubagentRunCard } from "@/pages/workbench/subagentToolCard";
 import type {
   ForceExpandTaskSignal,
   ToolCardItem,
@@ -35,6 +36,7 @@ interface ToolCallGroupProps {
     rejectReason?: string
   ) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void>;
+  onOpenExecutionSnapshot?: (exec: CommandExecutionDTO) => void;
 }
 
 /**
@@ -54,6 +56,7 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
   onSubmitApproval,
   onSubmitBatchL2,
   onCancelTask,
+  onOpenExecutionSnapshot,
 }) => {
   const [batchBusy, setBatchBusy] = useState(false);
   const [expandedRowIds, setExpandedRowIds] = useState<Record<string, boolean>>(
@@ -84,8 +87,12 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
     () => cards.filter((c) => isSkillLoadCard(c)),
     [cards]
   );
+  const subagentCards = useMemo(
+    () => cards.filter((c) => isSubagentRunCard(c)),
+    [cards]
+  );
   const commandCards = useMemo(
-    () => cards.filter((c) => !isSkillLoadCard(c)),
+    () => cards.filter((c) => !isSkillLoadCard(c) && !isSubagentRunCard(c)),
     [cards]
   );
 
@@ -138,6 +145,27 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
               highlightTone={highlightedTaskTone}
               onSubmitApproval={onSubmitApproval}
               onCancelTask={onCancelTask}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* L1 Read-Only Subagent Cards (full-width expandable triage cards) */}
+      {subagentCards.length > 0 && (
+        <div
+          data-testid={`subagent-cards-group-${groupId}`}
+          className="min-w-0 space-y-2.5"
+        >
+          {subagentCards.map((card) => (
+            <ToolCallCard
+              key={card.taskId}
+              card={card}
+              nodeById={nodeById}
+              highlighted={highlightedTaskId === card.taskId}
+              highlightTone={highlightedTaskTone}
+              onSubmitApproval={onSubmitApproval}
+              onCancelTask={onCancelTask}
+              onOpenExecutionSnapshot={onOpenExecutionSnapshot}
             />
           ))}
         </div>

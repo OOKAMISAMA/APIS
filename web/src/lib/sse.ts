@@ -33,6 +33,7 @@ export const AI_SSE_EVENT_TYPES = [
   "session_affinity_changed",
   "session_rollup_completed",
   "session_title_updated",
+  "subagent.progress",
   "run_completed",
   "run_aborted",
   "run_error",
@@ -152,10 +153,32 @@ export interface SSEAIEventPayload {
   updated_at?: string;
   tool_call_id?: string;
   tool_name?: string;
+  triage_id?: string;
+  exec_count?: number;
+  latest_node_id?: string;
+  latest_command?: string;
+  summary_preview?: string;
   slug?: string;
   name?: string;
   already_loaded?: boolean;
   error?: string;
+}
+
+export interface SSESubagentProgressPayload {
+  session_id: string;
+  message_id?: string;
+  tool_call_id?: string;
+  tool_name?: string;
+  triage_id?: string;
+  status?: string;
+  steps_used?: number;
+  max_steps?: number;
+  exec_count?: number;
+  latest_node_id?: string;
+  latest_command?: string;
+  duration_ms?: number;
+  summary_preview?: string;
+  timestamp?: string;
 }
 
 export interface APISSEEventEnvelope<T = unknown> {
