@@ -166,6 +166,23 @@ function summarizeEvent(envelope: APISSEEventEnvelope): {
         taskId,
         summary: `命令完成 (exit=${String(raw.exit_code ?? "?")})`,
       };
+    case "tool_result": {
+      const toolName = typeof raw.tool_name === "string" ? raw.tool_name : "";
+      if (toolName === "load_skill") {
+        const slug = typeof raw.slug === "string" ? raw.slug : "";
+        const alreadyLoaded = Boolean(raw.already_loaded);
+        return {
+          sessionId,
+          summary: alreadyLoaded
+            ? `技能已在上下文: ${slug || "unknown"}`
+            : `已加载运维技能: ${slug || "unknown"}`,
+        };
+      }
+      return {
+        sessionId,
+        summary: `工具结果: ${toolName || "tool"}`,
+      };
+    }
     case "session_cache_updated":
       return {
         sessionId,

@@ -64,6 +64,12 @@ import {
   prepareImageForUpload,
 } from "@/pages/workbench/imageUpload";
 import {
+  extractSkillToolCardsFromMessages,
+  isSkillLoadCard,
+  LOAD_SKILL_TOOL_NAME,
+  skillEventToToolCard,
+} from "@/pages/workbench/skillToolCard";
+import {
   approvalToToolCard,
   executionToToolCard,
   extractMetrics,
@@ -336,13 +342,17 @@ export function useWorkbenchController() {
   const [toolCards, setToolCards] = useState<ToolCardItem[]>(() => {
     if (!demoRef.current || !initialDemoSessionId) return [];
     const sid = initialDemoSessionId;
+    const skillCards = extractSkillToolCardsFromMessages(
+      demoRef.current.messagesBySession[sid] ?? [],
+      sid
+    );
     const execCards = (demoRef.current.executionsBySession[sid] ?? []).map(
       (exec) => executionToToolCard(exec)
     );
     const approvalCards = (demoRef.current.approvalsBySession[sid] ?? []).map(
       approvalToToolCard
     );
-    return [...execCards, ...approvalCards];
+    return [...skillCards, ...execCards, ...approvalCards];
   });
   const toolCardsRef = useRef<ToolCardItem[]>(toolCards);
   toolCardsRef.current = toolCards;
@@ -632,7 +642,7 @@ export function useWorkbenchController() {
   const runningNodeIds = useMemo(() => {
     const set = new Set<string>();
     for (const card of toolCards) {
-      if (card.status === "running") {
+      if (!isSkillLoadCard(card) && card.status === "running" && card.nodeId) {
         set.add(card.nodeId);
       }
     }
@@ -685,7 +695,7 @@ export function useWorkbenchController() {
 
   // Pending approvals in current session
   const pendingApprovalCards = useMemo(
-    () => toolCards.filter((c) => c.status === "pending"),
+    () => toolCards.filter((c) => !isSkillLoadCard(c) && c.status === "pending"),
     [toolCards]
   );
 
@@ -764,13 +774,17 @@ export function useWorkbenchController() {
         setMessages(
           (ds.messagesBySession[sessionId] ?? []).map(normalizeWorkbenchMessage)
         );
+        const skillCards = extractSkillToolCardsFromMessages(
+          ds.messagesBySession[sessionId] ?? [],
+          sessionId
+        );
         const execCards = (ds.executionsBySession[sessionId] ?? []).map(
           (exec) => executionToToolCard(exec)
         );
         const approvalCards = (ds.approvalsBySession[sessionId] ?? []).map(
           approvalToToolCard
         );
-        setToolCards([...execCards, ...approvalCards]);
+        setToolCards([...skillCards, ...execCards, ...approvalCards]);
         setAutoModeUntil(sess?.auto_mode_until ?? liveSess?.autoModeUntil ?? null);
         setStepLimit(
           ds.stepLimitBySession[sessionId] ?? {
@@ -822,6 +836,10 @@ export function useWorkbenchController() {
             ? parsedServerTime
             : undefined,
         };
+        const skillCards = extractSkillToolCardsFromMessages(
+          loadedMessages,
+          sessionId
+        );
         const execCards = (detail.executions ?? []).map((exec) =>
           executionToToolCard(exec, anchorOptions)
         );
@@ -830,7 +848,7 @@ export function useWorkbenchController() {
           .filter((a) => !execTaskIds.has(a.task_id))
           .map(approvalToToolCard);
 
-        const loadedCards = [...execCards, ...approvalCards];
+        const loadedCards = [...skillCards, ...execCards, ...approvalCards];
         setToolCards((prev) =>
           mergeLoadedToolCards(prev, loadedCards, sessionId, {
             requestStartedAtMs,
@@ -1498,6 +1516,22 @@ export function useWorkbenchController() {
               return applyCommandDoneCardUpdate(card, evt, now);
             })
           );
+          break;
+        }
+        case "tool_result": {
+          if (evt.tool_name !== LOAD_SKILL_TOOL_NAME) break;
+          const card = skillEventToToolCard(evt, activeSessionId);
+          if (!card) break;
+          sseTaskMutationTimeRef.current.set(card.taskId, Date.now());
+          setToolCards((prev) => {
+            const idx = prev.findIndex((c) => c.taskId === card.taskId);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = card;
+              return next;
+            }
+            return [...prev, card];
+          });
           break;
         }
         case "auto_mode_changed": {

@@ -16,6 +16,7 @@ import type {
   TriggerType,
 } from "@/lib/api";
 import type { NodeAvailability, NodeColorToken, RiskLevel } from "@/lib/semantics";
+import type { SkillLoadCardModel } from "@/pages/workbench/skillToolCard";
 import {
   isTerminalToolCardStatus,
   mapExecutionStatus,
@@ -63,6 +64,8 @@ export interface ToolCardItem {
   id: string;
   taskId: string;
   toolCallId?: string;
+  toolName?: "execute_command" | "load_skill" | string;
+  skillLoad?: SkillLoadCardModel;
   sessionId: string;
   messageId?: string | null;
   groupKey: string;
@@ -190,6 +193,7 @@ export function executionToToolCard(
   return {
     id: exec.id,
     taskId: exec.id,
+    toolName: exec.tool_name || "execute_command",
     sessionId: exec.session_id,
     messageId: exec.message_id ?? null,
     groupKey: exec.message_id || `exec-${exec.id}`,
@@ -215,6 +219,7 @@ export function approvalToToolCard(approval: PendingApprovalDTO): ToolCardItem {
     id: `approval-${approval.task_id}`,
     taskId: approval.task_id,
     toolCallId: approval.tool_call_id,
+    toolName: "execute_command",
     sessionId: approval.session_id,
     messageId: approval.message_id || null,
     groupKey: approval.message_id || `pending-${approval.created_at.slice(0, 19)}`,

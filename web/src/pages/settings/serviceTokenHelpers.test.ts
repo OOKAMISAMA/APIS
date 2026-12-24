@@ -7,9 +7,11 @@ import {
   buildDSHMCPConfig,
   buildDSHMCPConfigJSON,
   createInitialServiceTokenDraft,
+  DEFAULT_SERVICE_TOKEN_CAPABILITIES,
   getServiceTokenTTLBounds,
   parseAndValidateCIDRInput,
   resolveMCPEndpointURL,
+  SERVICE_TOKEN_CAPABILITY_OPTIONS,
   validateCreateServiceTokenForm,
 } from "./serviceTokenHelpers.ts";
 
@@ -136,6 +138,48 @@ describe("serviceTokenHelpers policy & TTL guardrails", () => {
     // Deduplicates existing preset
     text = appendCIDRPreset(text, "127.0.0.1/32");
     assert.equal(text, "127.0.0.1/32, 100.64.0.0/10");
+  });
+
+  it("exposes skills:read unchecked by default, allows opt-in, and strictly blocks skills:write", () => {
+    const skillsOpt = SERVICE_TOKEN_CAPABILITY_OPTIONS.find(
+      (opt) => opt.value === "skills:read"
+    );
+    assert.ok(skillsOpt, "skills:read must be exposed in capability options");
+    assert.equal(skillsOpt?.defaultChecked, false);
+    assert.ok((skillsOpt?.description ?? "").includes("只读"));
+
+    // Must never expose skills:write
+    assert.equal(
+      SERVICE_TOKEN_CAPABILITY_OPTIONS.some(
+        (opt) => (opt.value as string) === "skills:write"
+      ),
+      false
+    );
+
+    // Default capabilities exclude skills:read
+    assert.deepEqual(DEFAULT_SERVICE_TOKEN_CAPABILITIES, [
+      "nodes:read",
+      "exec:propose",
+    ]);
+    const initial = createInitialServiceTokenDraft();
+    assert.equal(initial.capabilities.includes("skills:read"), false);
+
+    // Explicitly checking skills:read passes validation; forged skills:write is stripped
+    const res = validateCreateServiceTokenForm({
+      ...initial,
+      name: "DSH Skills Reader",
+      actorLabel: "dsh-skills-ro",
+      nodeScopeIds: ["node_1"],
+      capabilities: [
+        "nodes:read",
+        "skills:read",
+        "skills:write" as unknown as "skills:read",
+      ],
+    });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.deepEqual(res.payload.capabilities, ["nodes:read", "skills:read"]);
+    }
   });
 });
 

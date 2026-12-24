@@ -6,13 +6,21 @@ import {
   type CodexOAuthStartResponse,
   type CreateServiceTokenRequest,
   type CreateServiceTokenResponse,
+  type CreateSkillRequest,
+  type DeleteSkillResponse,
+  type ExportSkillResult,
   type FetchModelsRequest,
   type FetchModelsResponse,
+  type ImportSkillRequest,
+  type ListSkillsQuery,
   type LLMConnectionTestResult,
   type ProviderCatalogDTO,
   type RevokeServiceTokenResponse,
   type ServiceTokenListResponse,
+  type SkillDTO,
+  type SkillListResponse,
   type TestLLMConfigPayload,
+  type UpdateSkillRequest,
 } from "@/lib/api";
 import type { RiskLevel } from "@/lib/semantics";
 
@@ -25,9 +33,14 @@ export type {
   CreateLLMProviderRequest,
   CreateServiceTokenRequest,
   CreateServiceTokenResponse,
+  CreateSkillRequest,
+  DeleteSkillResponse,
+  ExportSkillResult,
   FetchModelsRequest,
   FetchModelsResponse,
+  ImportSkillRequest,
   L2ApprovalPolicy,
+  ListSkillsQuery,
   LLMProviderDTO,
   ModelSource,
   OAuthStatus,
@@ -44,9 +57,13 @@ export type {
   ServiceTokenListResponse,
   ServiceTokenMaxRiskLevel,
   ServiceTokenStatus,
+  SkillDTO,
+  SkillListResponse,
+  SkillSource,
   TestLLMConfigPayload,
   ThinkingLevel,
   UpdateLLMProviderRequest,
+  UpdateSkillRequest,
   WireAPI,
 } from "@/lib/api";
 
@@ -322,4 +339,59 @@ export function revokeServiceToken(
   id: string
 ): Promise<RevokeServiceTokenResponse> {
   return api.settings.revokeServiceToken(id);
+}
+
+// ============================================================================
+// Ops Skills Management Helpers (aligned with internal/server/api/skills.go)
+// ============================================================================
+
+export function listSkills(
+  query?: ListSkillsQuery,
+  signal?: AbortSignal
+): Promise<SkillListResponse> {
+  return api.skills.list(query, signal);
+}
+
+export function getSkill(id: string, signal?: AbortSignal): Promise<SkillDTO> {
+  return api.skills.get(id, signal);
+}
+
+export function createSkill(payload: CreateSkillRequest): Promise<SkillDTO> {
+  return api.skills.create(payload);
+}
+
+export function updateSkill(
+  id: string,
+  payload: UpdateSkillRequest
+): Promise<SkillDTO> {
+  return api.skills.update(id, payload);
+}
+
+export function setSkillEnabled(
+  id: string,
+  enabled: boolean
+): Promise<SkillDTO> {
+  return api.skills.setEnabled(id, enabled);
+}
+
+export function importSkillMarkdown(
+  payload: ImportSkillRequest
+): Promise<SkillDTO> {
+  return api.skills.importMarkdown(payload);
+}
+
+export function exportSkillMarkdown(
+  id: string,
+  fallbackSlug?: string,
+  signal?: AbortSignal
+): Promise<ExportSkillResult> {
+  return api.skills.exportMarkdown(id, fallbackSlug, signal);
+}
+
+export function resetBuiltinSkill(id: string): Promise<SkillDTO> {
+  return api.skills.resetBuiltin(id);
+}
+
+export function deleteSkill(id: string): Promise<DeleteSkillResponse> {
+  return api.skills.delete(id);
 }

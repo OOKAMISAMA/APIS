@@ -819,7 +819,72 @@ export type ServiceTokenCapability =
   | "nodes:read"
   | "exec:propose"
   | "audit:read"
-  | "history:search";
+  | "history:search"
+  | "skills:read";
+
+export type SkillSource = "builtin" | "custom" | "imported";
+
+export interface SkillDTO {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  tags: string[];
+  body_markdown: string;
+  source: SkillSource;
+  enabled: boolean;
+  content_sha256: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SkillListResponse {
+  items: SkillDTO[];
+  enabled_count: number;
+  max_enabled_count: number;
+  index_runes: number;
+  max_index_runes: number;
+}
+
+export interface ListSkillsQuery {
+  enabled?: boolean;
+  source?: SkillSource | "";
+  tag?: string;
+  q?: string;
+}
+
+export interface CreateSkillRequest {
+  slug: string;
+  name: string;
+  description: string;
+  tags?: string[];
+  body_markdown: string;
+  enabled?: boolean;
+}
+
+export interface UpdateSkillRequest {
+  slug?: string;
+  name: string;
+  description: string;
+  tags?: string[];
+  body_markdown: string;
+  enabled?: boolean;
+}
+
+export interface ImportSkillRequest {
+  markdown: string;
+  overwrite_slug?: boolean;
+}
+
+export interface DeleteSkillResponse {
+  ok: boolean;
+  id: string;
+}
+
+export interface ExportSkillResult {
+  filename: string;
+  content: string;
+}
 
 export type ServiceTokenStatus = "active" | "expired" | "revoked";
 
@@ -1832,6 +1897,137 @@ export const api = {
           body: {},
         }
       ),
+  },
+
+  skills: {
+    list: (query?: ListSkillsQuery, signal?: AbortSignal) =>
+      request<SkillListResponse>("/api/v1/skills", {
+        query: query as Record<string, string | number | boolean | undefined>,
+        signal,
+      }),
+
+    get: (id: string, signal?: AbortSignal) =>
+      request<SkillDTO>(`/api/v1/skills/${encodeURIComponent(id)}`, {
+        signal,
+      }),
+
+    create: (payload: CreateSkillRequest) =>
+      request<SkillDTO>("/api/v1/skills", {
+        method: "POST",
+        body: payload,
+      }),
+
+    update: (id: string, payload: UpdateSkillRequest) =>
+      request<SkillDTO>(`/api/v1/skills/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: payload,
+      }),
+
+    setEnabled: (id: string, enabled: boolean) =>
+      request<SkillDTO>(`/api/v1/skills/${encodeURIComponent(id)}/enabled`, {
+        method: "PATCH",
+        body: { enabled },
+      }),
+
+    importMarkdown: (payload: ImportSkillRequest) =>
+      request<SkillDTO>("/api/v1/skills/import", {
+        method: "POST",
+        body: payload,
+      }),
+
+    resetBuiltin: (id: string) =>
+      request<SkillDTO>(
+        `/api/v1/skills/${encodeURIComponent(id)}/reset-builtin`,
+        {
+          method: "POST",
+          body: {},
+        }
+      ),
+
+    delete: (id: string) =>
+      request<DeleteSkillResponse>(`/api/v1/skills/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+
+    exportMarkdown: async (
+      id: string,
+      fallbackSlug?: string,
+      signal?: AbortSignal
+    ): Promise<ExportSkillResult> => {
+      const headers: Record<string, string> = {
+        Accept: "text/markdown, application/json",
+      };
+      if (inMemoryAuthToken) {
+        headers["Authorization"] = `Bearer ${inMemoryAuthToken}`;
+      }
+
+      let response: Response;
+      try {
+        response = await fetch(
+          buildURL(`/api/v1/skills/${encodeURIComponent(id)}/export`),
+          {
+            method: "GET",
+            headers,
+            credentials: "include",
+            signal,
+          }
+        );
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          throw err;
+        }
+        throw new APIError("无法连接到 APIS 服务端，请检查服务是否已启动", 0, {
+          code: "network_error",
+          details: err,
+        });
+      }
+
+      if (!response.ok) {
+        const ct = response.headers.get("content-type") || "";
+        let parsed: Record<string, unknown> | null = null;
+        let rawText = "";
+        if (ct.includes("application/json")) {
+          try {
+            parsed = (await response.json()) as Record<string, unknown>;
+          } catch {
+            parsed = null;
+          }
+        } else {
+          try {
+            rawText = await response.text();
+          } catch {
+            rawText = "";
+          }
+        }
+        const message =
+          (typeof parsed?.message === "string" && parsed.message) ||
+          (typeof parsed?.error === "string" && parsed.error) ||
+          rawText.trim() ||
+          `导出失败 (${response.status})`;
+        const code =
+          typeof parsed?.code === "string"
+            ? parsed.code
+            : typeof parsed?.error === "string"
+              ? parsed.error
+              : undefined;
+
+        if (response.status === 401) {
+          setAuthToken(null);
+          unauthorizedHandler?.();
+        }
+        throw new APIError(message, response.status, {
+          code,
+          details: parsed ?? rawText,
+        });
+      }
+
+      const content = await response.text();
+      const disposition = response.headers.get("content-disposition") || "";
+      const filenameMatch = disposition.match(/filename="?([^";\r\n]+)"?/i);
+      const safeFallback = `${fallbackSlug || id}.md`;
+      const filename = filenameMatch?.[1]?.trim() || safeFallback;
+      return { filename, content };
+    },
   },
 };
 

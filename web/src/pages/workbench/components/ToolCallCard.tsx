@@ -35,6 +35,8 @@ import {
   computeCardElapsedMs,
   formatCardDuration,
 } from "@/pages/workbench/timing";
+import { SkillLoadCard } from "@/pages/workbench/components/SkillLoadCard";
+import { isSkillLoadCard } from "@/pages/workbench/skillToolCard";
 import type { ToolCardItem, WorkbenchNode } from "@/pages/workbench/types";
 
 interface ToolCallCardProps {
@@ -52,7 +54,20 @@ interface ToolCallCardProps {
 
 const formatDuration = formatCardDuration;
 
-export const ToolCallCard: React.FC<ToolCallCardProps> = ({
+export const ToolCallCard: React.FC<ToolCallCardProps> = (props) => {
+  if (isSkillLoadCard(props.card)) {
+    return (
+      <SkillLoadCard
+        card={props.card}
+        highlighted={props.highlighted}
+        highlightTone={props.highlightTone}
+      />
+    );
+  }
+  return <CommandToolCallCard {...props} />;
+};
+
+const CommandToolCallCard: React.FC<ToolCallCardProps> = ({
   card,
   node,
   highlighted = false,

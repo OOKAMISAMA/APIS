@@ -25,6 +25,7 @@ export const AI_SSE_EVENT_TYPES = [
   "command_start",
   "command_stream",
   "command_done",
+  "tool_result",
   "auto_mode_changed",
   "auto_mode_expired",
   "step_limit_reached",
@@ -149,6 +150,11 @@ export interface SSEAIEventPayload {
   title?: string;
   title_source?: SessionTitleSource;
   updated_at?: string;
+  tool_call_id?: string;
+  tool_name?: string;
+  slug?: string;
+  name?: string;
+  already_loaded?: boolean;
   error?: string;
 }
 

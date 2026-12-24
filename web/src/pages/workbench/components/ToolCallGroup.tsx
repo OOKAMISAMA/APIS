@@ -11,6 +11,7 @@ import type { ApprovalDecisionRequest } from "@/lib/api";
 import { getNodeColorCapsule } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { ToolCallCard } from "@/pages/workbench/components/ToolCallCard";
+import { isSkillLoadCard } from "@/pages/workbench/skillToolCard";
 import type {
   ForceExpandTaskSignal,
   ToolCardItem,
@@ -79,17 +80,28 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
     );
   }, [cards, forceExpandTask]);
 
-  const pendingL2Cards = useMemo(
-    () => cards.filter((c) => c.status === "pending" && c.riskLevel === "L2"),
+  const skillCards = useMemo(
+    () => cards.filter((c) => isSkillLoadCard(c)),
     [cards]
   );
-  const pendingL3Cards = useMemo(
-    () => cards.filter((c) => c.status === "pending" && c.riskLevel === "L3"),
+  const commandCards = useMemo(
+    () => cards.filter((c) => !isSkillLoadCard(c)),
     [cards]
   );
 
-  const isTwoColGrid = cards.length >= 2 && cards.length <= 3;
-  const isCompactList = cards.length >= 4;
+  const pendingL2Cards = useMemo(
+    () =>
+      commandCards.filter((c) => c.status === "pending" && c.riskLevel === "L2"),
+    [commandCards]
+  );
+  const pendingL3Cards = useMemo(
+    () =>
+      commandCards.filter((c) => c.status === "pending" && c.riskLevel === "L3"),
+    [commandCards]
+  );
+
+  const isTwoColGrid = commandCards.length >= 2 && commandCards.length <= 3;
+  const isCompactList = commandCards.length >= 4;
 
   const handleBatch = async (action: "approve" | "reject") => {
     if (pendingL2Cards.length === 0) return;
@@ -112,13 +124,32 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
       }
       className="min-w-0 space-y-2.5"
     >
-      {/* Concurrent Group Summary Header (for 2+ cards) */}
-      {cards.length >= 2 && (
+      {/* Lightweight Ops Skill Hydration Cards (rendered cleanly alongside or without shell commands) */}
+      {skillCards.length > 0 && (
+        <div
+          data-testid={`skill-cards-group-${groupId}`}
+          className="min-w-0 space-y-2"
+        >
+          {skillCards.map((card) => (
+            <ToolCallCard
+              key={card.taskId}
+              card={card}
+              highlighted={highlightedTaskId === card.taskId}
+              highlightTone={highlightedTaskTone}
+              onSubmitApproval={onSubmitApproval}
+              onCancelTask={onCancelTask}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Concurrent Group Summary Header (for 2+ command cards) */}
+      {commandCards.length >= 2 && (
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px] text-muted-foreground">
           <div className="flex items-center gap-1.5">
             <Layers className="h-3.5 w-3.5 text-blue-400" />
             <span className="font-medium text-foreground">
-              并发执行组 · {cards.length} 条命令
+              并发执行组 · {commandCards.length} 条命令
             </span>
           </div>
           {isCompactList && (
@@ -175,14 +206,14 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
       )}
 
       {/* Layout A & B: Single card OR 2~3 concurrent cards in 2-column grid */}
-      {!isCompactList && (
+      {commandCards.length > 0 && !isCompactList && (
         <div
           className={cn(
             "grid min-w-0 gap-3",
             isTwoColGrid ? "grid-cols-1 lg:grid-cols-2" : "grid-cols-1"
           )}
         >
-          {cards.map((card) => (
+          {commandCards.map((card) => (
             <div key={card.taskId} className="min-w-0">
               <ToolCallCard
                 card={card}
@@ -205,9 +236,9 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
       )}
 
       {/* Layout C: >= 4 cards compact collapsible list (pending/failed stay open) */}
-      {isCompactList && (
+      {commandCards.length > 0 && isCompactList && (
         <div className="min-w-0 space-y-2">
-          {cards.map((card) => {
+          {commandCards.map((card) => {
             const forceOpen = card.status === "pending";
             const isOpen = forceOpen || Boolean(expandedRowIds[card.taskId]);
             const node = nodeById[card.nodeId];

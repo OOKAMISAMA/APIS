@@ -195,6 +195,35 @@ describe("APISSEClient BUG-02 switchSession & resync_required", () => {
     client.close();
   });
 
+  it("registers and dispatches tool_result SSE event for load_skill", () => {
+    installMockEventSource();
+    assert.ok(
+      (ALL_SSE_EVENT_TYPES as readonly string[]).includes("tool_result"),
+      "tool_result must be registered in ALL_SSE_EVENT_TYPES"
+    );
+
+    const events: APISSEEventEnvelope[] = [];
+    const client = new APISSEClient({
+      endpoint: "/api/v1/events",
+      onEvent: (ev) => events.push(ev),
+    });
+    client.connect("sess_skill");
+    MockEventSource.instances[0].emitEvent("tool_result", {
+      session_id: "sess_skill",
+      message_id: "msg_a1",
+      tool_call_id: "call_1",
+      tool_name: "load_skill",
+      slug: "linux-high-load-oom",
+      name: "Linux 高负载与 OOM 排查",
+      already_loaded: false,
+      status: "loaded",
+      content: "# SOP",
+    });
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "tool_result");
+    client.close();
+  });
+
   it("advances lastEventId strictly monotonically and ignores older/smaller numeric IDs (R-10)", async () => {
     installMockEventSource();
     const client = new APISSEClient({

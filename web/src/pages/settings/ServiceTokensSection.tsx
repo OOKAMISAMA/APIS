@@ -612,14 +612,26 @@ export function ServiceTokensSection() {
 
                     {/* Capabilities & CIDRs */}
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {tok.capabilities.map((cap) => (
-                        <span
-                          key={cap}
-                          className="inline-flex items-center rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
-                        >
-                          {cap}
-                        </span>
-                      ))}
+                      {tok.capabilities.map((cap) => {
+                        const capMeta = SERVICE_TOKEN_CAPABILITY_OPTIONS.find(
+                          (item) => item.value === cap
+                        );
+                        return (
+                          <span
+                            key={cap}
+                            data-testid={`token-card-cap-${tok.id}-${cap}`}
+                            title={capMeta?.description}
+                            className={cn(
+                              "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px]",
+                              cap === "skills:read"
+                                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                : "border-border/80 bg-muted/40 text-muted-foreground"
+                            )}
+                          >
+                            {cap}
+                          </span>
+                        );
+                      })}
                       {tok.allowed_cidrs.length > 0 && (
                         <span className="inline-flex items-center rounded border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] text-blue-700 dark:text-blue-300">
                           CIDR: {tok.allowed_cidrs.join(", ")}
@@ -1231,6 +1243,26 @@ export function ServiceTokensSection() {
                   {createdSecret.token.actor_label}
                 </code>
               </p>
+              {createdSecret.token.capabilities.length > 0 && (
+                <div
+                  data-testid="created-token-capabilities"
+                  className="mt-2 flex flex-wrap items-center gap-1.5"
+                >
+                  {createdSecret.token.capabilities.map((cap) => (
+                    <span
+                      key={cap}
+                      className={cn(
+                        "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px]",
+                        cap === "skills:read"
+                          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-border/80 bg-muted/40 text-muted-foreground"
+                      )}
+                    >
+                      {cap}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5">

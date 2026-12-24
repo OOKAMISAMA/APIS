@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
+  BookOpen,
   Cable,
   Cpu,
   FileText,
@@ -20,6 +21,7 @@ import { AccountSecuritySection } from "./AccountSecuritySection";
 import { AgentIngressSection } from "./AgentIngressSection";
 import { GlobalContextSection } from "./GlobalContextSection";
 import { LLMSettingsSection } from "./LLMSettingsSection";
+import { OpsSkillsSection } from "./OpsSkillsSection";
 import { SecurityPolicySection } from "./SecurityPolicySection";
 import { ServiceTokensSection } from "./ServiceTokensSection";
 import { SystemVersionSection } from "./SystemVersionSection";
@@ -29,6 +31,7 @@ type SettingsTabKey =
   | "llm"
   | "security"
   | "context"
+  | "skills"
   | "agent"
   | "tokens"
   | "account"
@@ -61,6 +64,12 @@ const SETTINGS_TABS: SettingsNavItem[] = [
     icon: FileText,
   },
   {
+    key: "skills",
+    label: "运维技能库",
+    description: "按需加载的只读排障 SOP",
+    icon: BookOpen,
+  },
+  {
     key: "agent",
     label: "节点接入配置",
     description: "默认 Agent 接入域名与安装脚本基址",
@@ -91,6 +100,7 @@ function parseTabParam(raw: string | null): SettingsTabKey {
     raw === "llm" ||
     raw === "security" ||
     raw === "context" ||
+    raw === "skills" ||
     raw === "agent" ||
     raw === "tokens" ||
     raw === "account" ||
@@ -308,6 +318,8 @@ export function SettingsPage() {
                 }
               />
             ))}
+
+          {activeTab === "skills" && <OpsSkillsSection />}
 
           {activeTab === "agent" &&
             (loadingOverview && !overview ? (

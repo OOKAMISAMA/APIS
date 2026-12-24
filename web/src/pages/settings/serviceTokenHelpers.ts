@@ -54,6 +54,12 @@ export const SERVICE_TOKEN_CAPABILITY_OPTIONS: readonly ServiceTokenCapabilityMe
       description: "检索授权节点范围内的历史排障记录",
       defaultChecked: false,
     },
+    {
+      value: "skills:read",
+      label: "skills:read",
+      description: "只读获取已启用的 Ops Skills 目录与排障 SOP 正文（不可修改）",
+      defaultChecked: false,
+    },
   ] as const;
 
 export const DEFAULT_SERVICE_TOKEN_CAPABILITIES: ServiceTokenCapability[] = [
@@ -287,6 +293,7 @@ const ALLOWED_CAPABILITIES = new Set<ServiceTokenCapability>([
   "exec:propose",
   "audit:read",
   "history:search",
+  "skills:read",
 ]);
 
 export function validateCreateServiceTokenForm(
