@@ -123,10 +123,11 @@ func TestBuildAutoTitleInputSanitizesAndRedacts(t *testing.T) {
 
 func TestResolveAutoTitleRequestParams(t *testing.T) {
 	cases := []struct {
-		name      string
-		resolved  resolvedLLM
-		wantTok   int
-		wantLevel wire.ThinkingLevel
+		name       string
+		resolved   resolvedLLM
+		wantTok    int
+		wantLevel  wire.ThinkingLevel
+		wantBudget int
 	}{
 		{
 			name: "standard openai chat",
@@ -134,8 +135,9 @@ func TestResolveAutoTitleRequestParams(t *testing.T) {
 				modelID:  "gpt-4o-mini",
 				provider: &store.LLMProvider{ProviderType: store.ProviderTypeOpenAI, WireAPI: store.WireAPIOpenAIChat},
 			},
-			wantTok:   autoTitleMaxTokensStandard,
-			wantLevel: wire.ThinkingLevelOff,
+			wantTok:    autoTitleMaxTokensStandard,
+			wantLevel:  wire.ThinkingLevelOff,
+			wantBudget: 0,
 		},
 		{
 			name: "openai reasoning model",
@@ -143,8 +145,29 @@ func TestResolveAutoTitleRequestParams(t *testing.T) {
 				modelID:  "o3-mini",
 				provider: &store.LLMProvider{ProviderType: store.ProviderTypeOpenAI, WireAPI: store.WireAPIOpenAIResponses},
 			},
-			wantTok:   autoTitleMaxTokensReasoning,
-			wantLevel: wire.ThinkingLevelLow,
+			wantTok:    autoTitleMaxTokensReasoning,
+			wantLevel:  wire.ThinkingLevelLow,
+			wantBudget: 0,
+		},
+		{
+			name: "openai gpt-6 reasoning model",
+			resolved: resolvedLLM{
+				modelID:  "gpt-6-sol",
+				provider: &store.LLMProvider{ProviderType: store.ProviderTypeOpenAI, WireAPI: store.WireAPIOpenAIResponses},
+			},
+			wantTok:    autoTitleMaxTokensReasoning,
+			wantLevel:  wire.ThinkingLevelLow,
+			wantBudget: 0,
+		},
+		{
+			name: "codex uses low reasoning effort to avoid timeout",
+			resolved: resolvedLLM{
+				modelID:  "gpt-5.4",
+				provider: &store.LLMProvider{ProviderType: store.ProviderTypeCodex, WireAPI: store.WireAPIOpenAIResponses},
+			},
+			wantTok:    autoTitleMaxTokensReasoning,
+			wantLevel:  wire.ThinkingLevelLow,
+			wantBudget: 0,
 		},
 		{
 			name: "gemini 3 model uses minimal",
@@ -152,17 +175,30 @@ func TestResolveAutoTitleRequestParams(t *testing.T) {
 				modelID:  "gemini-3-flash-preview",
 				provider: &store.LLMProvider{ProviderType: store.ProviderTypeGemini, WireAPI: store.WireAPIGeminiGenerate},
 			},
-			wantTok:   autoTitleMaxTokensReasoning,
-			wantLevel: wire.ThinkingLevelMinimal,
+			wantTok:    autoTitleMaxTokensReasoning,
+			wantLevel:  wire.ThinkingLevelMinimal,
+			wantBudget: 0,
 		},
 		{
-			name: "gemini 2.5 pro uses low",
+			name: "gemini 2.5 pro caps thinking budget strictly below max tokens",
 			resolved: resolvedLLM{
 				modelID:  "gemini-2.5-pro",
 				provider: &store.LLMProvider{ProviderType: store.ProviderTypeGemini, WireAPI: store.WireAPIGeminiGenerate},
 			},
-			wantTok:   autoTitleMaxTokensReasoning,
-			wantLevel: wire.ThinkingLevelLow,
+			wantTok:    autoTitleMaxTokensReasoning,
+			wantLevel:  wire.ThinkingLevelLow,
+			wantBudget: autoTitleGemini25ProThinkingBudget,
+		},
+		{
+			name: "gemini 2.5 pro with tiny provider max_tokens keeps budget below cap",
+			resolved: resolvedLLM{
+				modelID:   "gemini-2.5-pro",
+				maxTokens: 64,
+				provider:  &store.LLMProvider{ProviderType: store.ProviderTypeGemini, WireAPI: store.WireAPIGeminiGenerate},
+			},
+			wantTok:    64,
+			wantLevel:  wire.ThinkingLevelLow,
+			wantBudget: 32,
 		},
 		{
 			name: "deepseek reasoner turns thinking off with headroom",
@@ -170,8 +206,19 @@ func TestResolveAutoTitleRequestParams(t *testing.T) {
 				modelID:  "deepseek-reasoner",
 				provider: &store.LLMProvider{ProviderType: store.ProviderTypeDeepSeek, WireAPI: store.WireAPIOpenAIChat},
 			},
-			wantTok:   autoTitleMaxTokensReasoning,
-			wantLevel: wire.ThinkingLevelOff,
+			wantTok:    autoTitleMaxTokensReasoning,
+			wantLevel:  wire.ThinkingLevelOff,
+			wantBudget: 0,
+		},
+		{
+			name: "qwen3 model gets reasoning token headroom",
+			resolved: resolvedLLM{
+				modelID:  "qwen3.5-plus",
+				provider: &store.LLMProvider{ProviderType: store.ProviderTypeOpenAI, WireAPI: store.WireAPIOpenAIChat},
+			},
+			wantTok:    autoTitleMaxTokensReasoning,
+			wantLevel:  wire.ThinkingLevelOff,
+			wantBudget: 0,
 		},
 		{
 			name: "respects lower provider max_tokens cap",
@@ -180,16 +227,73 @@ func TestResolveAutoTitleRequestParams(t *testing.T) {
 				maxTokens: 64,
 				provider:  &store.LLMProvider{ProviderType: store.ProviderTypeOpenAI, WireAPI: store.WireAPIOpenAIChat},
 			},
-			wantTok:   64,
-			wantLevel: wire.ThinkingLevelOff,
+			wantTok:    64,
+			wantLevel:  wire.ThinkingLevelOff,
+			wantBudget: 0,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotTok, gotLevel := resolveAutoTitleRequestParams(tc.resolved)
-			if gotTok != tc.wantTok || gotLevel != tc.wantLevel {
-				t.Fatalf("resolveAutoTitleRequestParams() = (%d, %q), want (%d, %q)", gotTok, gotLevel, tc.wantTok, tc.wantLevel)
+			gotTok, gotLevel, gotBudget := resolveAutoTitleRequestParams(tc.resolved)
+			if gotTok != tc.wantTok || gotLevel != tc.wantLevel || gotBudget != tc.wantBudget {
+				t.Fatalf("resolveAutoTitleRequestParams() = (%d, %q, %d), want (%d, %q, %d)",
+					gotTok, gotLevel, gotBudget, tc.wantTok, tc.wantLevel, tc.wantBudget)
+			}
+			if gotBudget > 0 && gotTok > 0 && gotBudget >= gotTok {
+				t.Fatalf("thinkingBudget (%d) must be strictly less than maxTokens (%d)", gotBudget, gotTok)
+			}
+		})
+	}
+}
+
+func TestBuildFallbackSessionTitle(t *testing.T) {
+	cases := []struct {
+		name       string
+		userText   string
+		imageCount int
+		want       string
+	}{
+		{
+			name:     "redacts secrets and strips ansi",
+			userText: "\x1b[31m排查 API 502\x1b[0m Bearer super-secret-token-123456",
+			want:     "排查 API 502 Bearer [REDACTED]",
+		},
+		{
+			name:     "truncates long request safely",
+			userText: "生产环境 Kubernetes 集群 Ingress Nginx 上游连接池耗尽导致大面积 502 错误排查",
+			want:     "生产环境 Kubernetes 集群 Ingress N",
+		},
+		{
+			name:       "image only fallback",
+			userText:   "   ",
+			imageCount: 2,
+			want:       "截图排障 (2 张图)",
+		},
+		{
+			name:     "rejects default placeholder",
+			userText: store.DefaultSessionTitle,
+			want:     "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := BuildFallbackSessionTitle(tc.userText, tc.imageCount)
+			if tc.name == "redacts secrets and strips ansi" {
+				if strings.Contains(got, "super-secret-token-123456") || strings.Contains(got, "\x1b[") {
+					t.Fatalf("BuildFallbackSessionTitle leaked secret or ANSI: %q", got)
+				}
+				if !strings.Contains(got, "排查 API 502") {
+					t.Fatalf("BuildFallbackSessionTitle lost core subject: %q", got)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Fatalf("BuildFallbackSessionTitle(%q, %d) = %q, want %q", tc.userText, tc.imageCount, got, tc.want)
+			}
+			if utf8.RuneCountInString(got) > autoTitleFallbackMaxRunes {
+				t.Fatalf("fallback title length %d exceeds %d: %q", utf8.RuneCountInString(got), autoTitleFallbackMaxRunes, got)
 			}
 		})
 	}
@@ -815,5 +919,348 @@ func TestAutoTitle_ImageOnlyAndMultimodalFirstTurn(t *testing.T) {
 				t.Fatalf("title prompt missing first assistant visual diagnosis summary: %s", gotPrompt)
 			}
 		})
+	}
+}
+
+func TestAutoTitle_TriggersOnSecondTurnAfterFirstTurnError(t *testing.T) {
+	ctx := context.Background()
+	var (
+		failMainTurn    atomic.Bool
+		titleCalls      atomic.Int32
+		titleEventReady = make(chan Event, 2)
+	)
+	failMainTurn.Store(true)
+
+	client := &titleTestUnifiedClient{
+		fn: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			if req.SystemPrompt == autoTitleSystemPrompt {
+				titleCalls.Add(1)
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "MySQL 慢查询排查"}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			}
+			if failMainTurn.Load() {
+				return nil, wire.NewAPIError(401, "authentication_error", "", "temporary auth failure")
+			}
+			return &wire.ChatResponse{
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "已开始分析 MySQL 慢查询日志。"}},
+				StopReason: wire.StopReasonStop,
+			}, nil
+		},
+	}
+
+	st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+		if ev.Type == EventSessionTitleUpdated {
+			titleEventReady <- ev
+		}
+	})
+
+	sessID := "sess_turn1_error_turn2_ok"
+	seedTitleSession(t, st, sessID, store.DefaultSessionTitle, store.SessionTitleSourceDefault)
+
+	// Turn 1 fails before any auto-title boundary is reached.
+	if _, err := orch.RunTurn(ctx, sessID, "帮我排查 db-01 MySQL 慢查询堆积问题", RunOptions{}); err == nil {
+		t.Fatalf("expected RunTurn 1 to fail")
+	}
+
+	// Turn 2 succeeds (history now has userCount == 2); session MUST still be auto-named!
+	failMainTurn.Store(false)
+	if _, err := orch.RunTurn(ctx, sessID, "再试一次", RunOptions{}); err != nil {
+		t.Fatalf("RunTurn 2 failed: %v", err)
+	}
+
+	select {
+	case ev := <-titleEventReady:
+		if ev.Title != "MySQL 慢查询排查" || ev.TitleSource != store.SessionTitleSourceAuto {
+			t.Fatalf("unexpected title event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for auto-title on turn 2 after turn 1 failure")
+	}
+	_ = orch.Close()
+
+	if titleCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 sidecar title call, got %d", titleCalls.Load())
+	}
+}
+
+func TestAutoTitle_RetriesAcrossTurnsAfterTransientSidecarFailure(t *testing.T) {
+	ctx := context.Background()
+	var (
+		titleCalls      atomic.Int32
+		titleEventReady = make(chan Event, 2)
+	)
+
+	client := &titleTestUnifiedClient{
+		fn: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			if req.SystemPrompt == autoTitleSystemPrompt {
+				n := titleCalls.Add(1)
+				if n == 1 {
+					// Simulate non-retryable empty output on turn 1.
+					return &wire.ChatResponse{
+						Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: ""}},
+						StopReason: wire.StopReasonStop,
+					}, nil
+				}
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "Redis 内存淘汰排查"}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			}
+			return &wire.ChatResponse{
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "正在检查 Redis 内存使用情况。"}},
+				StopReason: wire.StopReasonStop,
+			}, nil
+		},
+	}
+
+	st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+		if ev.Type == EventSessionTitleUpdated {
+			titleEventReady <- ev
+		}
+	})
+
+	sessID := "sess_retry_across_turns"
+	seedTitleSession(t, st, sessID, store.DefaultSessionTitle, store.SessionTitleSourceDefault)
+
+	// Turn 1: sidecar returns empty text -> keeps default title, does NOT permanently lock out.
+	if _, err := orch.RunTurn(ctx, sessID, "Redis 内存持续上涨触发淘汰，帮我定位大 key", RunOptions{}); err != nil {
+		t.Fatalf("RunTurn 1: %v", err)
+	}
+	// Wait for turn 1's background goroutine to finish.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		orch.mu.Lock()
+		_, busy := orch.titleInFlight[sessID]
+		attempts := orch.titleAttempts[sessID]
+		orch.mu.Unlock()
+		if !busy && attempts == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Turn 2: sidecar retries and succeeds!
+	if _, err := orch.RunTurn(ctx, sessID, "继续看看 mem_fragmentation_ratio", RunOptions{}); err != nil {
+		t.Fatalf("RunTurn 2: %v", err)
+	}
+
+	select {
+	case ev := <-titleEventReady:
+		if ev.Title != "Redis 内存淘汰排查" {
+			t.Fatalf("unexpected title: %q", ev.Title)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for retried auto-title on turn 2")
+	}
+
+	// Turn 3: already named, must not trigger again.
+	if _, err := orch.RunTurn(ctx, sessID, "还有其他建议吗", RunOptions{}); err != nil {
+		t.Fatalf("RunTurn 3: %v", err)
+	}
+	_ = orch.Close()
+
+	if titleCalls.Load() != 2 {
+		t.Fatalf("expected 2 sidecar calls total (1 failed + 1 succeeded), got %d", titleCalls.Load())
+	}
+}
+
+func TestAutoTitle_InFlightRetryOnRateLimitAndLengthTruncation(t *testing.T) {
+	t.Run("rate_limit_retry", func(t *testing.T) {
+		ctx := context.Background()
+		var (
+			sidecarCalls    atomic.Int32
+			titleEventReady = make(chan Event, 2)
+		)
+
+		client := &titleTestUnifiedClient{
+			fn: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if req.SystemPrompt == autoTitleSystemPrompt {
+					if sidecarCalls.Add(1) == 1 {
+						return nil, wire.NewAPIError(429, "rate_limit_error", "rate_limit", "too many requests")
+					}
+					return &wire.ChatResponse{
+						Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "磁盘 IO 飙高排查"}},
+						StopReason: wire.StopReasonStop,
+					}, nil
+				}
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "已开始检查 iostat"}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			},
+		}
+
+		st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+			if ev.Type == EventSessionTitleUpdated {
+				titleEventReady <- ev
+			}
+		})
+
+		sessID := "sess_inflight_429"
+		seedTitleSession(t, st, sessID, store.DefaultSessionTitle, store.SessionTitleSourceDefault)
+
+		if _, err := orch.RunTurn(ctx, sessID, "服务器磁盘 IO await 很高", RunOptions{}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+
+		select {
+		case ev := <-titleEventReady:
+			if ev.Title != "磁盘 IO 飙高排查" {
+				t.Fatalf("unexpected title: %q", ev.Title)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for auto-title after 429 retry")
+		}
+		_ = orch.Close()
+
+		if sidecarCalls.Load() != 2 {
+			t.Fatalf("expected 2 in-flight calls (1st 429 + 2nd ok), got %d", sidecarCalls.Load())
+		}
+	})
+
+	t.Run("length_truncation_bumps_max_tokens", func(t *testing.T) {
+		ctx := context.Background()
+		var (
+			mu              sync.Mutex
+			seenMaxTokens   []int
+			titleEventReady = make(chan Event, 2)
+		)
+
+		client := &titleTestUnifiedClient{
+			fn: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if req.SystemPrompt == autoTitleSystemPrompt {
+					mu.Lock()
+					seenMaxTokens = append(seenMaxTokens, req.MaxTokens)
+					callNum := len(seenMaxTokens)
+					mu.Unlock()
+					if callNum == 1 {
+						return &wire.ChatResponse{
+							Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeThinking, Thinking: "long reasoning exhausted budget"}},
+							StopReason: wire.StopReasonLength,
+						}, nil
+					}
+					return &wire.ChatResponse{
+						Blocks: []wire.ContentBlock{
+							{Type: wire.BlockTypeThinking, Thinking: "brief thought"},
+							{Type: wire.BlockTypeText, Text: "K8s Pod OOMKilled 排查"},
+						},
+						StopReason: wire.StopReasonStop,
+					}, nil
+				}
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "正在查看 pod events"}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			},
+		}
+
+		st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+			if ev.Type == EventSessionTitleUpdated {
+				titleEventReady <- ev
+			}
+		})
+
+		sessID := "sess_inflight_length"
+		seedTitleSession(t, st, sessID, store.DefaultSessionTitle, store.SessionTitleSourceDefault)
+
+		if _, err := orch.RunTurn(ctx, sessID, "业务容器频繁 OOMKilled 重启", RunOptions{}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+
+		select {
+		case ev := <-titleEventReady:
+			if ev.Title != "K8s Pod OOMKilled 排查" {
+				t.Fatalf("unexpected title: %q", ev.Title)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for auto-title after length retry")
+		}
+		_ = orch.Close()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seenMaxTokens) != 2 || seenMaxTokens[1] <= seenMaxTokens[0] {
+			t.Fatalf("expected maxTokens bump on length retry, got %v", seenMaxTokens)
+		}
+	})
+}
+
+func TestAutoTitle_DeterministicFallbackAfterExhaustedAttempts(t *testing.T) {
+	ctx := context.Background()
+	var (
+		sidecarCalls    atomic.Int32
+		titleEventReady = make(chan Event, 2)
+	)
+
+	client := &titleTestUnifiedClient{
+		fn: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			if req.SystemPrompt == autoTitleSystemPrompt {
+				sidecarCalls.Add(1)
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: ""}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			}
+			return &wire.ChatResponse{
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "已收到排查请求"}},
+				StopReason: wire.StopReasonStop,
+			}, nil
+		},
+	}
+
+	st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+		if ev.Type == EventSessionTitleUpdated {
+			titleEventReady <- ev
+		}
+	})
+
+	sessID := "sess_fallback_exhausted"
+	seedTitleSession(t, st, sessID, store.DefaultSessionTitle, store.SessionTitleSourceDefault)
+
+	waitIdle := func(wantAttempts int) {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			orch.mu.Lock()
+			_, busy := orch.titleInFlight[sessID]
+			attempts := orch.titleAttempts[sessID]
+			orch.mu.Unlock()
+			if !busy && attempts >= wantAttempts {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for auto-title attempt %d to settle", wantAttempts)
+	}
+
+	for turn := 1; turn <= autoTitleMaxAttempts; turn++ {
+		msg := "请帮我排查 Nginx 504 网关超时"
+		if turn > 1 {
+			msg = "继续排查"
+		}
+		if _, err := orch.RunTurn(ctx, sessID, msg, RunOptions{}); err != nil {
+			t.Fatalf("RunTurn %d: %v", turn, err)
+		}
+		waitIdle(turn)
+	}
+
+	select {
+	case ev := <-titleEventReady:
+		if ev.Title != "请帮我排查 Nginx 504 网关超时" || ev.TitleSource != store.SessionTitleSourceAuto {
+			t.Fatalf("unexpected fallback title event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected deterministic fallback title after %d exhausted LLM attempts", autoTitleMaxAttempts)
+	}
+
+	// A 4th turn must not invoke sidecar again.
+	if _, err := orch.RunTurn(ctx, sessID, "第四轮消息", RunOptions{}); err != nil {
+		t.Fatalf("RunTurn 4: %v", err)
+	}
+	_ = orch.Close()
+
+	if sidecarCalls.Load() != autoTitleMaxAttempts {
+		t.Fatalf("expected exactly %d sidecar attempts, got %d", autoTitleMaxAttempts, sidecarCalls.Load())
 	}
 }

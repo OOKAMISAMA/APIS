@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   applySessionTitleUpdate,
+  hasDefaultTitledSession,
+  mergeLoadedSessionListTitles,
   mergeLoadedSessionTitle,
   resolveTitleDraftSync,
   type SessionTitlePatchTarget,
@@ -151,5 +153,70 @@ describe("workbench sessionTitle helpers", () => {
     const mergedManual = mergeLoadedSessionTitle(sseAuto, manualLoaded);
     assert.equal(mergedManual.title, "人工重命名标题");
     assert.equal(mergedManual.titleSource, "manual");
+  });
+
+  it("merges loaded session lists without regressing newer SSE titles", () => {
+    const prev: SessionTitlePatchTarget[] = [
+      {
+        id: "sess_1",
+        title: "Nginx 502 故障排查",
+        titleSource: "auto",
+        updatedAt: "2026-12-15T10:00:12Z",
+      },
+      {
+        id: "sess_2",
+        title: "新排障会话",
+        titleSource: "default",
+        updatedAt: "2026-12-15T10:00:05Z",
+      },
+    ];
+    const loaded: SessionTitlePatchTarget[] = [
+      {
+        id: "sess_1",
+        title: "新排障会话",
+        titleSource: "default",
+        updatedAt: "2026-12-15T10:00:01Z",
+      },
+      {
+        id: "sess_2",
+        title: "Redis 连接池超时排查",
+        titleSource: "auto",
+        updatedAt: "2026-12-15T10:00:15Z",
+      },
+      {
+        id: "sess_3",
+        title: "新会话",
+        titleSource: "manual",
+        updatedAt: "2026-12-15T10:00:20Z",
+      },
+    ];
+
+    const merged = mergeLoadedSessionListTitles(prev, loaded);
+    assert.equal(merged[0].title, "Nginx 502 故障排查");
+    assert.equal(merged[0].titleSource, "auto");
+    assert.equal(merged[1].title, "Redis 连接池超时排查");
+    assert.equal(merged[1].titleSource, "auto");
+    assert.equal(merged[2].title, "新会话");
+  });
+
+  it("detects default-titled sessions for SSE reconnect resync", () => {
+    assert.equal(
+      hasDefaultTitledSession([
+        { title: "Nginx 502 排查", titleSource: "auto" },
+        { title: "人工命名", titleSource: "manual" },
+      ]),
+      false
+    );
+    assert.equal(
+      hasDefaultTitledSession([
+        { title: "Nginx 502 排查", titleSource: "auto" },
+        { title: "新排障会话", titleSource: "default" },
+      ]),
+      true
+    );
+    assert.equal(
+      hasDefaultTitledSession([{ title: "新排障会话" }]),
+      true
+    );
   });
 });

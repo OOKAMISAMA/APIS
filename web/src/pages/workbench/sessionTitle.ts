@@ -122,3 +122,42 @@ export function mergeLoadedSessionTitle<T extends SessionTitlePatchTarget>(
   return loaded;
 }
 
+/**
+ * Merges a freshly fetched session list with existing client-side session
+ * entries so an in-flight GET /sessions response never regresses a newer
+ * auto/manual title already delivered over SSE.
+ */
+export function mergeLoadedSessionListTitles<T extends SessionTitlePatchTarget>(
+  prev: readonly T[],
+  loaded: readonly T[]
+): T[] {
+  if (prev.length === 0 || loaded.length === 0) {
+    return [...loaded];
+  }
+  const prevById = new Map<string, T>();
+  for (const item of prev) {
+    prevById.set(item.id, item);
+  }
+  return loaded.map((item) => {
+    const existing = prevById.get(item.id);
+    return existing ? mergeLoadedSessionTitle(existing, item) : item;
+  });
+}
+
+const DEFAULT_SESSION_TITLE = "新排障会话";
+
+/**
+ * Reports whether any session in the sidebar still holds the default placeholder
+ * title, indicating an asynchronous auto-title update could have been missed
+ * across an SSE reconnect or session switch gap.
+ */
+export function hasDefaultTitledSession(
+  sessions: ReadonlyArray<Pick<SessionTitlePatchTarget, "title" | "titleSource">>
+): boolean {
+  return sessions.some(
+    (s) =>
+      s.titleSource === "default" ||
+      (!s.titleSource && s.title.trim() === DEFAULT_SESSION_TITLE)
+  );
+}
+

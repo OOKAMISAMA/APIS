@@ -361,7 +361,7 @@ type Orchestrator struct {
 	scopeLocks        map[string]*sync.RWMutex
 	stepStates     map[string]*sessionStepState
 	titleInFlight  map[string]struct{}
-	titleAttempted map[string]struct{}
+	titleAttempts  map[string]int
 	timerSeq       uint64
 	bgWG           sync.WaitGroup
 }
@@ -491,7 +491,7 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		scopeLocks:               make(map[string]*sync.RWMutex),
 		stepStates:               make(map[string]*sessionStepState),
 		titleInFlight:            make(map[string]struct{}),
-		titleAttempted:           make(map[string]struct{}),
+		titleAttempts:            make(map[string]int),
 	}
 
 	if cfg.Tools != nil {

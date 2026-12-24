@@ -57,6 +57,8 @@ import {
 } from "@/pages/workbench/timelineHelpers";
 import {
   applySessionTitleUpdate,
+  hasDefaultTitledSession,
+  mergeLoadedSessionListTitles,
   mergeLoadedSessionTitle,
 } from "@/pages/workbench/sessionTitle";
 import {
@@ -976,7 +978,11 @@ export function useWorkbenchController() {
   );
 
   const buildListQueryFromFilters = useCallback(
-    (filters: SessionListFilterState, offset: number): ListSessionsQuery => {
+    (
+      filters: SessionListFilterState,
+      offset: number,
+      limitOverride?: number
+    ): ListSessionsQuery => {
       const timeRange = resolveTimePresetRange(
         filters.timePreset,
         filters.customFrom,
@@ -988,7 +994,7 @@ export function useWorkbenchController() {
         from: timeRange.from,
         to: timeRange.to,
         has_pending_approvals: filters.onlyPendingApprovals ? true : undefined,
-        limit: SESSION_PAGE_SIZE,
+        limit: limitOverride ?? SESSION_PAGE_SIZE,
         offset,
       };
     },
@@ -998,11 +1004,17 @@ export function useWorkbenchController() {
   const fetchSessionsPage = useCallback(
     async (
       filters: SessionListFilterState,
-      options?: { offset?: number; append?: boolean }
+      options?: {
+        offset?: number;
+        append?: boolean;
+        silent?: boolean;
+        limit?: number;
+      }
     ) => {
       const append = Boolean(options?.append);
+      const silent = Boolean(options?.silent);
       const offset = options?.offset ?? (append ? sessionsRef.current.length : 0);
-      const query = buildListQueryFromFilters(filters, offset);
+      const query = buildListQueryFromFilters(filters, offset, options?.limit);
 
       if (isDemoMode && demoRef.current) {
         const res = filterDemoSessions(demoRef.current, query);
@@ -1017,9 +1029,10 @@ export function useWorkbenchController() {
           detachedActiveSessionRef.current = nextDetached;
           setDetachedActiveSession(nextDetached);
         }
-        setSessions((prev) =>
-          append ? mergeUniqueSessions(prev, normalized) : normalized
-        );
+        setSessions((prev) => {
+          const merged = mergeLoadedSessionListTitles(prev, normalized);
+          return append ? mergeUniqueSessions(prev, merged) : merged;
+        });
         setSessionsTotal(res.total ?? normalized.length);
         setSessionsHasMore(Boolean(res.has_more));
         return;
@@ -1030,10 +1043,12 @@ export function useWorkbenchController() {
       listAbortRef.current = controller;
       const seq = ++listSeqRef.current;
 
-      if (append) {
-        setSessionsLoadingMore(true);
-      } else {
-        setSessionsLoadingList(true);
+      if (!silent) {
+        if (append) {
+          setSessionsLoadingMore(true);
+        } else {
+          setSessionsLoadingList(true);
+        }
       }
 
       try {
@@ -1050,9 +1065,10 @@ export function useWorkbenchController() {
           detachedActiveSessionRef.current = nextDetached;
           setDetachedActiveSession(nextDetached);
         }
-        setSessions((prev) =>
-          append ? mergeUniqueSessions(prev, normalized) : normalized
-        );
+        setSessions((prev) => {
+          const merged = mergeLoadedSessionListTitles(prev, normalized);
+          return append ? mergeUniqueSessions(prev, merged) : merged;
+        });
         const total =
           typeof res.total === "number" ? res.total : normalized.length;
         setSessionsTotal(total);
@@ -1074,12 +1090,14 @@ export function useWorkbenchController() {
           return;
         }
         if (listSeqRef.current !== seq) return;
-        setError(err instanceof Error ? err.message : "加载排障会话列表失败");
+        if (!silent) {
+          setError(err instanceof Error ? err.message : "加载排障会话列表失败");
+        }
       } finally {
         if (listAbortRef.current === controller) {
           listAbortRef.current = null;
         }
-        if (listSeqRef.current === seq) {
+        if (!silent && listSeqRef.current === seq) {
           setSessionsLoadingList(false);
           setSessionsLoadingMore(false);
         }
@@ -1289,6 +1307,22 @@ export function useWorkbenchController() {
     lastResyncConnectedSeqRef.current = sseConnectedSeq;
     lastResyncGapSeqRef.current = sseResyncSeq;
 
+    const shouldRefreshSidebar =
+      resyncAdvanced ||
+      (connectedAdvanced && hasDefaultTitledSession(sessionsRef.current));
+    if (shouldRefreshSidebar) {
+      const resyncLimit = Math.min(
+        200,
+        Math.max(SESSION_PAGE_SIZE, sessionsRef.current.length)
+      );
+      void fetchSessionsPage(sessionFiltersRef.current, {
+        offset: 0,
+        append: false,
+        silent: true,
+        limit: resyncLimit,
+      });
+    }
+
     if (!activeSessionId) return;
     if (resyncAdvanced) {
       void loadSessionDetail(activeSessionId, {
@@ -1307,6 +1341,7 @@ export function useWorkbenchController() {
     }
   }, [
     activeSessionId,
+    fetchSessionsPage,
     isDemoMode,
     loadSessionDetail,
     loadedSessionId,
@@ -2261,8 +2296,7 @@ export function useWorkbenchController() {
               prev.map((s) =>
                 s.id === activeSessionId
                   ? {
-                      ...s,
-                      ...normalized,
+                      ...mergeLoadedSessionTitle(s, normalized),
                       nodeCount: s.nodeCount,
                       pendingApprovalsCount: s.pendingApprovalsCount,
                     }
