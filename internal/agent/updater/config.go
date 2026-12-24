@@ -291,6 +291,90 @@ func evaluateLinuxProbe(f linuxProbeFacts) protocol.SelfUpdateCapability {
 	return cap
 }
 
+// isSystemdServiceCgroupContent reports whether /proc/self/cgroup content places
+// the current process directly inside a dedicated systemd system .service cgroup
+// (supporting both cgroup v1 name=systemd on legacy systemd < v232 such as
+// CentOS/RHEL 7 systemd v219 and cgroup v2 unified hierarchy 0::).
+// Interactive user sessions (user.slice / *.scope) and host login/cron/runtime
+// services (sshd, cron, getty, docker, containerd) are excluded to avoid false
+// positives for manually backgrounded (nohup) processes reparented to PID 1.
+func isSystemdServiceCgroupContent(raw string) bool {
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		parts := strings.SplitN(trimmed, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		id := strings.TrimSpace(parts[0])
+		controllers := strings.TrimSpace(parts[1])
+		cgPath := strings.TrimSpace(parts[2])
+
+		isUnified := id == "0" && controllers == ""
+		isSystemdV1 := false
+		if !isUnified && controllers != "" {
+			for _, ctrl := range strings.Split(controllers, ",") {
+				if strings.TrimSpace(ctrl) == "name=systemd" {
+					isSystemdV1 = true
+					break
+				}
+			}
+		}
+		if !isUnified && !isSystemdV1 {
+			continue
+		}
+
+		var segments []string
+		for _, seg := range strings.Split(cgPath, "/") {
+			if seg != "" {
+				segments = append(segments, seg)
+			}
+		}
+		if len(segments) == 0 {
+			continue
+		}
+
+		inUserSlice := false
+		for _, seg := range segments {
+			if strings.EqualFold(seg, "user.slice") {
+				inUserSlice = true
+				break
+			}
+		}
+		if inUserSlice {
+			continue
+		}
+
+		unit := segments[len(segments)-1]
+		unitLower := strings.ToLower(unit)
+		if !strings.HasSuffix(unitLower, ".service") || len(unitLower) <= len(".service") {
+			continue
+		}
+		if isExcludedHostSessionService(unitLower) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isExcludedHostSessionService(unitLower string) bool {
+	switch unitLower {
+	case "sshd.service", "ssh.service", "dropbear.service",
+		"cron.service", "crond.service", "anacron.service", "atd.service",
+		"docker.service", "containerd.service", "podman.service", "crio.service":
+		return true
+	}
+	for _, prefix := range []string{"getty@", "serial-getty@", "console-getty@", "container-getty@", "autovt@"} {
+		if strings.HasPrefix(unitLower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // probeDirWritable tests whether dir exists and allows atomic file creation
 // and deletion by creating and immediately removing a hidden 0600 probe file.
 func probeDirWritable(dir string) bool {

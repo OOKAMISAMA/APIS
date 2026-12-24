@@ -178,6 +178,80 @@ func TestEvaluateLinuxProbe_AllSevenSteps(t *testing.T) {
 	}
 }
 
+func TestIsSystemdServiceCgroupContent(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{
+			name: "centos7_cgroup_v1_apis_agent_service",
+			raw: "11:perf_event:/\n" +
+				"10:pids:/system.slice/apis-agent.service\n" +
+				"1:name=systemd:/system.slice/apis-agent.service\n",
+			want: true,
+		},
+		{
+			name: "modern_cgroup_v2_apis_agent_service",
+			raw:  "0::/system.slice/apis-agent.service\n",
+			want: true,
+		},
+		{
+			name: "custom_slice_template_service",
+			raw:  "1:name=systemd:/ops.slice/apis-agent@prod.service\n",
+			want: true,
+		},
+		{
+			name: "interactive_ssh_or_nohup_user_scope_rejected",
+			raw:  "1:name=systemd:/user.slice/user-0.slice/session-42.scope\n",
+			want: false,
+		},
+		{
+			name: "user_slice_user_service_rejected",
+			raw:  "0::/user.slice/user-1000.slice/user@1000.service/apis-agent.service\n",
+			want: false,
+		},
+		{
+			name: "sshd_service_rejected",
+			raw:  "1:name=systemd:/system.slice/sshd.service\n",
+			want: false,
+		},
+		{
+			name: "crond_service_rejected",
+			raw:  "1:name=systemd:/system.slice/crond.service\n",
+			want: false,
+		},
+		{
+			name: "getty_service_rejected",
+			raw:  "1:name=systemd:/system.slice/getty@tty1.service\n",
+			want: false,
+		},
+		{
+			name: "docker_service_rejected",
+			raw:  "0::/system.slice/docker.service\n",
+			want: false,
+		},
+		{
+			name: "non_systemd_controller_only_rejected",
+			raw:  "2:cpu:/system.slice/apis-agent.service\n",
+			want: false,
+		},
+		{
+			name: "root_cgroup_rejected",
+			raw:  "1:name=systemd:/\n",
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isSystemdServiceCgroupContent(tc.raw); got != tc.want {
+				t.Fatalf("isSystemdServiceCgroupContent(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
 type fakeDownloader struct {
 	mu       sync.Mutex
 	calls    int

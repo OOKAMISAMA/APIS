@@ -70,6 +70,7 @@ type ServerConfig struct {
 	TrustProxyHeaders     bool
 	TrustedProxyCIDRs     []string
 	TrustedClientIPHeader string
+	AllowedOrigins        []string
 	LoginRateLimitMax              int
 	LoginRateLimitWindow           time.Duration
 	MaxPasswordVerifyConcurrency   int

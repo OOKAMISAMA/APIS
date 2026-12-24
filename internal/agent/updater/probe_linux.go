@@ -13,6 +13,7 @@ type linuxProbeDeps struct {
 	runtimeOS     string
 	getenv        func(string) string
 	getpid        func() int
+	getppid       func() int
 	executable    func() (string, error)
 	evalSymlinks  func(string) (string, error)
 	stat          func(string) (os.FileInfo, error)
@@ -28,6 +29,7 @@ func defaultLinuxProbeDeps(getenv func(string) string) linuxProbeDeps {
 		runtimeOS:     runtime.GOOS,
 		getenv:        getenv,
 		getpid:        os.Getpid,
+		getppid:       os.Getppid,
 		executable:    os.Executable,
 		evalSymlinks:  filepath.EvalSymlinks,
 		stat:          os.Stat,
@@ -62,7 +64,7 @@ func probeLinuxWithDeps(cfg ProbeConfig, deps linuxProbeDeps) ProbeResult {
 
 	hasSystemdDir := dirExistsWithStat(deps.stat, "/run/systemd/system")
 	isContainer := detectLinuxContainer(deps, hasSystemdDir)
-	hasSystemd := hasSystemdDir && strings.TrimSpace(deps.getenv("INVOCATION_ID")) != ""
+	hasSystemd := detectSystemdManaged(deps, hasSystemdDir)
 
 	disabled := cfg.Policy.IsLocallyDisabled(deps.getenv)
 	binWritable := false
@@ -91,6 +93,24 @@ func probeLinuxWithDeps(cfg ProbeConfig, deps linuxProbeDeps) ProbeResult {
 		BinDir:     binDir,
 		StateDir:   stateDir,
 	}
+}
+
+func detectSystemdManaged(deps linuxProbeDeps, hasSystemdDir bool) bool {
+	if !hasSystemdDir {
+		return false
+	}
+	if deps.getenv != nil && strings.TrimSpace(deps.getenv("INVOCATION_ID")) != "" {
+		return true
+	}
+	// Legacy systemd (< v232, e.g. CentOS/RHEL 7 systemd v219) does not inject
+	// INVOCATION_ID. Fall back to verifying that the process is directly spawned
+	// by PID 1 inside a dedicated systemd system .service cgroup.
+	if deps.getppid != nil && deps.getppid() == 1 && deps.readFile != nil {
+		if raw, err := deps.readFile("/proc/self/cgroup"); err == nil {
+			return isSystemdServiceCgroupContent(string(raw))
+		}
+	}
+	return false
 }
 
 func detectLinuxContainer(deps linuxProbeDeps, hasSystemdDir bool) bool {

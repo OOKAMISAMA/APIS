@@ -419,6 +419,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		TrustProxyHeaders:     parseBoolEnv("APIS_TRUST_PROXY_HEADERS", false),
 		TrustedProxyCIDRs:     parseCSVEnv("APIS_TRUSTED_PROXY_CIDRS"),
 		TrustedClientIPHeader: strings.TrimSpace(os.Getenv("APIS_CLIENT_IP_HEADER")),
+		AllowedOrigins:        parseCSVEnv("APIS_ALLOWED_ORIGINS"),
 		HeartbeatPollInterval: hbPollInterval,
 	})
 	if err != nil {

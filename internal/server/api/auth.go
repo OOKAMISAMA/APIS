@@ -308,6 +308,7 @@ type authManager struct {
 	trustProxy       bool
 	trustedProxies   []netip.Prefix
 	clientIPHeader   string
+	allowedOrigins   []string
 	nowFn            func() time.Time
 	limiter          *loginRateLimiter
 	argon2Sem        chan struct{}
@@ -363,6 +364,33 @@ func normalizePrefix(p netip.Prefix) netip.Prefix {
 	return p.Masked()
 }
 
+func parseAllowedOrigins(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	origins := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		norm := store.NormalizeBaseURLOrigin(trimmed)
+		if norm == "" {
+			return nil, fmt.Errorf("invalid allowed origin %q: %w", trimmed, ErrInvalidRequest)
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		origins = append(origins, norm)
+	}
+	if len(origins) == 0 {
+		return nil, nil
+	}
+	return origins, nil
+}
+
 func newAuthManager(st store.Store, cfg ServerConfig, nowFn func() time.Time) (*authManager, error) {
 	secret, err := resolveJWTSecret(cfg)
 	if err != nil {
@@ -384,6 +412,11 @@ func newAuthManager(st store.Store, cfg ServerConfig, nowFn func() time.Time) (*
 		}
 	}
 
+	allowedOrigins, err := parseAllowedOrigins(cfg.AllowedOrigins)
+	if err != nil {
+		return nil, err
+	}
+
 	clientIPHeader := strings.TrimSpace(cfg.TrustedClientIPHeader)
 	if clientIPHeader != "" {
 		clientIPHeader = http.CanonicalHeaderKey(clientIPHeader)
@@ -402,6 +435,7 @@ func newAuthManager(st store.Store, cfg ServerConfig, nowFn func() time.Time) (*
 		trustProxy:       cfg.TrustProxyHeaders,
 		trustedProxies:   trustedProxies,
 		clientIPHeader:   clientIPHeader,
+		allowedOrigins:   allowedOrigins,
 		nowFn:            nowFn,
 		limiter:          newLoginRateLimiter(cfg.LoginRateLimitMax, cfg.LoginRateLimitWindow),
 		argon2Sem:        make(chan struct{}, argon2Conc),
@@ -1026,9 +1060,31 @@ func (a *authManager) verifySameOriginMutation(r *http.Request) error {
 	return a.verifyCookieMutationCSRF(r)
 }
 
-func (a *authManager) allowedMutationOrigins(r *http.Request) []string {
+func (a *authManager) isRequestFromTrustedProxy(r *http.Request) bool {
 	peerAddr, peerValid := parseClientAddr(r.RemoteAddr)
-	trustedProxy := a.trustProxy && peerValid && a.isTrustedProxy(peerAddr)
+	return a.trustProxy && peerValid && a.isTrustedProxy(peerAddr)
+}
+
+func isLoopbackHost(rawHost string) bool {
+	host := strings.TrimSpace(rawHost)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.ToLower(strings.TrimRight(host, "."))
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+func (a *authManager) allowedMutationOrigins(r *http.Request) []string {
+	trustedProxy := a.isRequestFromTrustedProxy(r)
 
 	scheme := "http"
 	if r.TLS != nil {
@@ -1039,6 +1095,11 @@ func (a *authManager) allowedMutationOrigins(r *http.Request) []string {
 		} else if a.cookieSecure {
 			scheme = "https"
 		}
+	} else if a.cookieSecure {
+		// APIS_COOKIE_SECURE=true is a static server-side declaration that cookies are
+		// served over HTTPS (e.g. behind a TLS reverse proxy without proxy-header trust).
+		// Untrusted X-Forwarded-* headers remain ignored; only r.Host over https is used.
+		scheme = "https"
 	}
 
 	var hosts []string
@@ -1077,9 +1138,31 @@ func (a *authManager) allowedMutationOrigins(r *http.Request) []string {
 		}
 	}
 
-	origins := make([]string, 0, len(hosts))
+	origins := make([]string, 0, len(hosts)+len(a.allowedOrigins)+1)
+	seenOrigins := make(map[string]struct{}, len(hosts)+len(a.allowedOrigins)+1)
+	addOrigin := func(raw string) {
+		norm := store.NormalizeBaseURLOrigin(raw)
+		if norm == "" {
+			return
+		}
+		if _, dup := seenOrigins[norm]; dup {
+			return
+		}
+		seenOrigins[norm] = struct{}{}
+		origins = append(origins, raw)
+	}
+
 	for _, h := range hosts {
-		origins = append(origins, scheme+"://"+h)
+		addOrigin(scheme + "://" + h)
+		// Browsers treat loopback (localhost / 127.0.0.1 / ::1) as a Secure Context over
+		// plain HTTP and still send Secure cookies; allow http:// for loopback r.Host
+		// when cookieSecure=true without TLS so default docker-compose local access works.
+		if r.TLS == nil && !trustedProxy && a.cookieSecure && scheme == "https" && isLoopbackHost(h) {
+			addOrigin("http://" + h)
+		}
+	}
+	for _, allowed := range a.allowedOrigins {
+		addOrigin(allowed)
 	}
 	return origins
 }
@@ -1210,6 +1293,10 @@ func (a *authManager) writeMutationCSRFError(w http.ResponseWriter, r *http.Requ
 		"host", r.Host,
 		"origin", r.Header.Get("Origin"),
 		"sec_fetch_site", r.Header.Get("Sec-Fetch-Site"),
+		"remote_addr", r.RemoteAddr,
+		"trusted_proxy", a.isRequestFromTrustedProxy(r),
+		"cookie_secure", a.cookieSecure,
+		"allowed_origins", a.allowedMutationOrigins(r),
 		"client_ip", a.clientIP(r),
 		"err", err,
 	)

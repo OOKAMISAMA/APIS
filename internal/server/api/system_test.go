@@ -290,15 +290,16 @@ func TestSecurityRegression_F12_UnauthVersionFingerprintAndOriginCSRF(t *testing
 
 func TestVerifySameOriginMutation_ReverseProxyMatrix(t *testing.T) {
 	cases := []struct {
-		name         string
-		trustProxy   bool
-		trustedCIDRs []string
-		cookieSecure bool
-		useTLS       bool
-		remoteAddr   string
-		host         string
-		headers      map[string]string
-		wantCode     int
+		name           string
+		trustProxy     bool
+		trustedCIDRs   []string
+		allowedOrigins []string
+		cookieSecure   bool
+		useTLS         bool
+		remoteAddr     string
+		host           string
+		headers        map[string]string
+		wantCode       int
 	}{
 		{
 			name:         "direct HTTP localhost same-origin",
@@ -453,6 +454,102 @@ func TestVerifySameOriginMutation_ReverseProxyMatrix(t *testing.T) {
 			},
 			wantCode: http.StatusForbidden,
 		},
+		{
+			name:         "cookieSecure=true without trustProxy allows HTTPS same-origin behind reverse proxy",
+			trustProxy:   false,
+			cookieSecure: true,
+			remoteAddr:   "172.20.0.2:50000",
+			host:         "apis.example.com",
+			headers: map[string]string{
+				"Origin":         "https://apis.example.com",
+				"Sec-Fetch-Site": "same-origin",
+			},
+			wantCode: http.StatusOK,
+		},
+		{
+			name:         "cookieSecure=true with trustProxy enabled but empty CIDRs still allows HTTPS same-origin r.Host",
+			trustProxy:   true,
+			trustedCIDRs: []string{},
+			cookieSecure: true,
+			remoteAddr:   "172.20.0.2:50000",
+			host:         "apis.example.com",
+			headers: map[string]string{
+				"Origin":         "https://apis.example.com",
+				"Sec-Fetch-Site": "same-origin",
+			},
+			wantCode: http.StatusOK,
+		},
+		{
+			name:         "cookieSecure=true without trustProxy blocks HTTP downgrade on non-loopback host",
+			trustProxy:   false,
+			cookieSecure: true,
+			remoteAddr:   "172.20.0.2:50000",
+			host:         "apis.example.com",
+			headers: map[string]string{
+				"Origin": "http://apis.example.com",
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:         "cookieSecure=true without trustProxy blocks cross-origin HTTPS",
+			trustProxy:   false,
+			cookieSecure: true,
+			remoteAddr:   "172.20.0.2:50000",
+			host:         "apis.example.com",
+			headers: map[string]string{
+				"Origin": "https://evil.example",
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:         "cookieSecure=true without trustProxy still ignores untrusted X-Forwarded-Host",
+			trustProxy:   false,
+			cookieSecure: true,
+			remoteAddr:   "172.20.0.2:50000",
+			host:         "apis.example.com",
+			headers: map[string]string{
+				"X-Forwarded-Host": "spoofed.example.com",
+				"Origin":           "https://spoofed.example.com",
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:         "cookieSecure=true without trustProxy allows HTTP loopback localhost",
+			trustProxy:   false,
+			cookieSecure: true,
+			remoteAddr:   "127.0.0.1:50000",
+			host:         "localhost:8080",
+			headers: map[string]string{
+				"Origin":         "http://localhost:8080",
+				"Sec-Fetch-Site": "same-origin",
+			},
+			wantCode: http.StatusOK,
+		},
+		{
+			name:           "explicit AllowedOrigins allows non-standard port behind proxy stripping port",
+			trustProxy:     false,
+			cookieSecure:   true,
+			allowedOrigins: []string{"https://apis.example.com:8443"},
+			remoteAddr:     "172.20.0.2:50000",
+			host:           "apis.example.com",
+			headers: map[string]string{
+				"Origin":         "https://apis.example.com:8443",
+				"Sec-Fetch-Site": "same-origin",
+			},
+			wantCode: http.StatusOK,
+		},
+		{
+			name:           "explicit AllowedOrigins still rejects unlisted origin",
+			trustProxy:     false,
+			cookieSecure:   true,
+			allowedOrigins: []string{"https://apis.example.com:8443"},
+			remoteAddr:     "172.20.0.2:50000",
+			host:           "apis.example.com",
+			headers: map[string]string{
+				"Origin": "https://other.example.com:8443",
+			},
+			wantCode: http.StatusForbidden,
+		},
 	}
 
 	for _, tc := range cases {
@@ -464,6 +561,7 @@ func TestVerifySameOriginMutation_ReverseProxyMatrix(t *testing.T) {
 				} else if tc.trustProxy && tc.name != "trustProxy enabled without CIDRs fails closed and ignores X-Forwarded-Proto" {
 					cfg.TrustedProxyCIDRs = []string{"127.0.0.1/32", "172.18.0.2/32", "10.0.0.5/32", "172.19.0.4/32"}
 				}
+				cfg.AllowedOrigins = tc.allowedOrigins
 				cfg.CookieSecure = tc.cookieSecure
 			})
 

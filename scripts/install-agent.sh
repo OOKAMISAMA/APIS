@@ -706,15 +706,32 @@ verify_sha256sums_signature() {
     return 0
   fi
 
-  command -v openssl >/dev/null 2>&1 \
-    || die "openssl (>= 1.1.1 with Ed25519 support) is required to verify SHA256SUMS.sig (or pass --skip-sig-verify for unsigned local/dev builds)"
+  openssl_bin=""
+  if command -v openssl >/dev/null 2>&1 && openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
+    openssl_bin="openssl"
+  elif command -v openssl11 >/dev/null 2>&1 && openssl11 pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
+    openssl_bin="openssl11"
+    log "Detected legacy default openssl; using openssl11 for Ed25519 signature verification."
+  else
+    if command -v openssl >/dev/null 2>&1; then
+      ossl_ver="$(openssl version 2>/dev/null || echo unknown)"
+      die "installed openssl (${ossl_ver}) does not support Ed25519 (-rawin requires OpenSSL >= 1.1.1); install openssl11 (e.g. 'yum install -y epel-release && yum install -y openssl11' on CentOS/RHEL 7) or pass --skip-sig-verify when installing over trusted HTTPS"
+    fi
+    die "openssl (>= 1.1.1 with Ed25519 support) is required to verify SHA256SUMS.sig (or pass --skip-sig-verify for unsigned local/dev builds)"
+  fi
 
   pub_pem="${TMP_DIR}/release-signing.pub.pem"
   sig_bin="${TMP_DIR}/SHA256SUMS.sig.bin"
   prepare_signing_pubkey_pem "$pub_pem"
 
-  if ! tr -d '\r\n' < "$sig_b64_file" | openssl base64 -d -A > "$sig_bin" 2>/dev/null; then
-    die "failed to Base64-decode SHA256SUMS.sig"
+  if [ "$openssl_bin" = "openssl" ]; then
+    if ! tr -d '\r\n' < "$sig_b64_file" | openssl base64 -d -A > "$sig_bin" 2>/dev/null; then
+      die "failed to Base64-decode SHA256SUMS.sig"
+    fi
+  else
+    if ! tr -d '\r\n' < "$sig_b64_file" | "$openssl_bin" base64 -d -A > "$sig_bin" 2>/dev/null; then
+      die "failed to Base64-decode SHA256SUMS.sig"
+    fi
   fi
 
   sig_len="$(wc -c < "$sig_bin" | tr -d '[:space:]')"
@@ -723,9 +740,16 @@ verify_sha256sums_signature() {
   fi
 
   verify_err_file="${TMP_DIR}/openssl-verify.err"
-  if ! openssl pkeyutl -verify -rawin -pubin -inkey "$pub_pem" -sigfile "$sig_bin" -in "$sums_file" >/dev/null 2>"$verify_err_file"; then
-    verify_err="$(tr '\r\n' '  ' < "$verify_err_file" 2>/dev/null || true)"
-    die "SHA256SUMS.sig Ed25519 signature verification FAILED! Refusing to install binary (${verify_err})"
+  if [ "$openssl_bin" = "openssl" ]; then
+    if ! openssl pkeyutl -verify -rawin -pubin -inkey "$pub_pem" -sigfile "$sig_bin" -in "$sums_file" >/dev/null 2>"$verify_err_file"; then
+      verify_err="$(tr '\r\n' '  ' < "$verify_err_file" 2>/dev/null || true)"
+      die "SHA256SUMS.sig Ed25519 signature verification FAILED! Refusing to install binary (${verify_err})"
+    fi
+  else
+    if ! "$openssl_bin" pkeyutl -verify -rawin -pubin -inkey "$pub_pem" -sigfile "$sig_bin" -in "$sums_file" >/dev/null 2>"$verify_err_file"; then
+      verify_err="$(tr '\r\n' '  ' < "$verify_err_file" 2>/dev/null || true)"
+      die "SHA256SUMS.sig Ed25519 signature verification FAILED! Refusing to install binary (${verify_err})"
+    fi
   fi
 
   log "SHA256SUMS.sig Ed25519 signature verified."
