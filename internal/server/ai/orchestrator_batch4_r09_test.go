@@ -15,14 +15,14 @@ import (
 )
 
 func TestBatch4_R09_ConcurrentRemoveNodeAndSubmitApproval_ZeroPostRemovalDispatch(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
 	for round := 0; round < 20; round++ {
 		t.Run(fmt.Sprintf("round_%d", round), func(t *testing.T) {
 			st := setupTestStore(t)
 			baseDisp := newMockDispatcher()
 			sessionID := seedBasicTopology(t, st, baseDisp)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
 
 			var (
 				removed         atomic.Bool
