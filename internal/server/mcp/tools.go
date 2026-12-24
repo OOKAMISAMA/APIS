@@ -20,6 +20,8 @@ const (
 	ToolNameGetExecStatus = "apis_get_exec_status"
 	ToolNameCancelExec    = "apis_cancel_exec"
 	ToolNameSearchHistory = "apis_search_history"
+	ToolNameListSkills    = "apis_list_skills"
+	ToolNameGetSkill      = "apis_get_skill"
 )
 
 var allToolDefinitions = []ToolDefinition{
@@ -139,6 +141,21 @@ var allToolDefinitions = []ToolDefinition{
 		},
 	},
 	{
+		Name:        ToolNameGetSkill,
+		Description: "Fetch the full Markdown SOP body and metadata of an enabled Ops Skill by slug. Disabled or non-existent slugs uniformly return SKILL_NOT_FOUND.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"slug": map[string]any{
+					"type":        "string",
+					"description": "Unique lowercase kebab-case slug of an enabled Ops Skill.",
+				},
+			},
+			"required":             []string{"slug"},
+			"additionalProperties": false,
+		},
+	},
+	{
 		Name:        ToolNameListNodes,
 		Description: "List managed nodes within the current service token's node_scope_ids along with live status, OS/Arch, tags, metrics, agent version, and last heartbeat.",
 		InputSchema: map[string]any{
@@ -148,6 +165,24 @@ var allToolDefinitions = []ToolDefinition{
 					"type":        "string",
 					"enum":        []string{"all", "online", "offline"},
 					"description": "Optional availability filter (default: all).",
+				},
+			},
+			"additionalProperties": false,
+		},
+	},
+	{
+		Name:        ToolNameListSkills,
+		Description: "List enabled Ops Skills metadata (slug, name, description, tags, updated_at) without Markdown bodies. Supports optional tag and query filtering.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"tag": map[string]any{
+					"type":        "string",
+					"description": "Optional case-insensitive exact tag filter.",
+				},
+				"query": map[string]any{
+					"type":        "string",
+					"description": "Optional case-insensitive substring filter over slug, name, description, and tags.",
 				},
 			},
 			"additionalProperties": false,
@@ -192,6 +227,7 @@ func VisibleToolsForToken(tok *store.ServiceToken) []ToolDefinition {
 	hasExecPropose := tok.HasCapability(store.ServiceTokenCapExecPropose)
 	hasAuditRead := tok.HasCapability(store.ServiceTokenCapAuditRead)
 	hasHistorySearch := tok.HasCapability(store.ServiceTokenCapHistorySearch)
+	hasSkillsRead := tok.HasCapability(store.ServiceTokenCapSkillsRead)
 	allowMutate := hasExecPropose && tok.MaxRiskLevel == store.RiskLevelL2
 
 	out := make([]ToolDefinition, 0, len(allToolDefinitions))
@@ -215,6 +251,10 @@ func VisibleToolsForToken(tok *store.ServiceToken) []ToolDefinition {
 			}
 		case ToolNameSearchHistory:
 			if !hasHistorySearch {
+				continue
+			}
+		case ToolNameListSkills, ToolNameGetSkill:
+			if !hasSkillsRead {
 				continue
 			}
 		default:
@@ -243,6 +283,10 @@ type cancelExecArgs struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+type getSkillArgs struct {
+	Slug string `json:"slug"`
+}
+
 func isKnownToolName(name string) bool {
 	switch name {
 	case ToolNameListNodes,
@@ -250,7 +294,9 @@ func isKnownToolName(name string) bool {
 		ToolNameExecMutate,
 		ToolNameGetExecStatus,
 		ToolNameCancelExec,
-		ToolNameSearchHistory:
+		ToolNameSearchHistory,
+		ToolNameListSkills,
+		ToolNameGetSkill:
 		return true
 	default:
 		return false
@@ -333,6 +379,22 @@ func (h *Handler) invokeTool(
 			return nil, true, derr
 		}
 		res, serr := h.service.SearchHistory(ctx, tok, args)
+		return res, false, serr
+
+	case ToolNameListSkills:
+		var args ListSkillsInput
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.ListSkills(ctx, tok, args)
+		return res, false, serr
+
+	case ToolNameGetSkill:
+		var args getSkillArgs
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.GetSkill(ctx, tok, args.Slug)
 		return res, false, serr
 
 	default:

@@ -13,6 +13,7 @@ import (
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
+	"github.com/OOKAMISAMA/APIS/internal/server/skills"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
@@ -21,6 +22,8 @@ const (
 	maxSearchHistoryLimit     = 20
 	maxSearchQueryRunes       = 200
 	maxSearchQueryTerms       = 8
+	maxSkillFilterTagRunes    = 64
+	maxSkillFilterQueryRunes  = 200
 	searchScanPageSize        = 50
 	maxSearchScanPages        = 5
 	defaultCancelReason       = "canceled_by_caller"
@@ -203,6 +206,40 @@ type SearchHistoryResult struct {
 	Items         []SearchHistoryGroup `json:"items"`
 	TotalSessions int                  `json:"total_sessions"`
 	TotalHits     int                  `json:"total_hits"`
+}
+
+// ListSkillsInput carries optional filtering parameters for apis_list_skills
+// and GET /api/v1/external/skills.
+type ListSkillsInput struct {
+	Tag   string `json:"tag,omitempty"`
+	Query string `json:"query,omitempty"`
+}
+
+// ExternalSkillSummaryDTO is the metadata-only view returned by apis_list_skills
+// and GET /api/v1/external/skills (omits body_markdown to conserve Agent tokens).
+type ExternalSkillSummaryDTO struct {
+	Slug        string    `json:"slug"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	Tags        []string  `json:"tags"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// ListSkillsResult is returned by apis_list_skills and GET /api/v1/external/skills.
+type ListSkillsResult struct {
+	Skills []ExternalSkillSummaryDTO `json:"skills"`
+}
+
+// ExternalSkillDetailDTO is returned by apis_get_skill and GET /api/v1/external/skills/{slug}
+// strictly for enabled Ops Skills.
+type ExternalSkillDetailDTO struct {
+	Slug          string    `json:"slug"`
+	Name          string    `json:"name"`
+	Description   string    `json:"description"`
+	Tags          []string  `json:"tags"`
+	BodyMarkdown  string    `json:"body_markdown"`
+	ContentSHA256 string    `json:"content_sha256"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // ServiceConfig configures the shared headless external execution service.
@@ -819,6 +856,142 @@ func (s *Service) SearchHistory(
 		Items:         filteredGroups,
 		TotalSessions: len(filteredGroups),
 		TotalHits:     totalFilteredHits,
+	}, nil
+}
+
+// ListSkills implements apis_list_skills and GET /api/v1/external/skills.
+// It returns only metadata of enabled Ops Skills (omitting body_markdown)
+// in deterministic slug ASCII ascending order.
+func (s *Service) ListSkills(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	in ListSkillsInput,
+) (*ListSkillsResult, error) {
+	if err := requireTokenCapability(tok, store.ServiceTokenCapSkillsRead); err != nil {
+		return nil, err
+	}
+
+	if strings.ContainsRune(in.Tag, '\x00') || strings.ContainsRune(in.Query, '\x00') {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "tag and query must not contain NUL bytes",
+		}
+	}
+	tag := strings.TrimSpace(in.Tag)
+	if utf8.RuneCountInString(tag) > maxSkillFilterTagRunes {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    fmt.Sprintf("tag exceeds %d characters", maxSkillFilterTagRunes),
+		}
+	}
+	query := strings.TrimSpace(in.Query)
+	if utf8.RuneCountInString(query) > maxSkillFilterQueryRunes {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    fmt.Sprintf("query exceeds %d characters", maxSkillFilterQueryRunes),
+		}
+	}
+
+	recs, err := s.store.Skills().List(ctx, store.SkillFilter{
+		EnabledOnly: true,
+		Tag:         tag,
+		Query:       query,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list enabled ops skills: %w", err)
+	}
+
+	items := make([]ExternalSkillSummaryDTO, 0, len(recs))
+	for _, rec := range recs {
+		if rec == nil || !rec.Enabled {
+			continue
+		}
+		tags := rec.Tags
+		if tags == nil {
+			tags = []string{}
+		}
+		items = append(items, ExternalSkillSummaryDTO{
+			Slug:        rec.Slug,
+			Name:        rec.Name,
+			Description: rec.Description,
+			Tags:        tags,
+			UpdatedAt:   rec.UpdatedAt,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].Slug < items[j].Slug
+	})
+	return &ListSkillsResult{Skills: items}, nil
+}
+
+// GetSkill implements apis_get_skill and GET /api/v1/external/skills/{slug}.
+// Disabled and non-existent slugs uniformly return SKILL_NOT_FOUND (HTTP 404)
+// to prevent enumeration of disabled skills.
+func (s *Service) GetSkill(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	slug string,
+) (*ExternalSkillDetailDTO, error) {
+	if err := requireTokenCapability(tok, store.ServiceTokenCapSkillsRead); err != nil {
+		return nil, err
+	}
+
+	if strings.ContainsRune(slug, '\x00') {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "slug must not contain NUL bytes",
+		}
+	}
+	cleanSlug := strings.TrimSpace(slug)
+	if cleanSlug == "" {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "slug is required",
+		}
+	}
+
+	notFoundErr := func(cause error) *ServiceError {
+		return &ServiceError{
+			HTTPStatus: http.StatusNotFound,
+			Code:       CodeSkillNotFound,
+			Message:    "ops skill not found",
+			Hint:       "Call apis_list_skills to list currently enabled Ops Skills.",
+			Err:        cause,
+		}
+	}
+
+	if err := skills.ValidateSlug(cleanSlug); err != nil {
+		return nil, notFoundErr(err)
+	}
+
+	rec, err := s.store.Skills().GetBySlug(ctx, cleanSlug)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, notFoundErr(err)
+		}
+		return nil, fmt.Errorf("get ops skill %q: %w", cleanSlug, err)
+	}
+	if rec == nil || !rec.Enabled {
+		return nil, notFoundErr(store.ErrNotFound)
+	}
+
+	tags := rec.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	return &ExternalSkillDetailDTO{
+		Slug:          rec.Slug,
+		Name:          rec.Name,
+		Description:   rec.Description,
+		Tags:          tags,
+		BodyMarkdown:  rec.BodyMarkdown,
+		ContentSHA256: rec.ContentSHA256,
+		UpdatedAt:     rec.UpdatedAt,
 	}, nil
 }
 

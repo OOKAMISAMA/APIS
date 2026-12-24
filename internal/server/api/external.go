@@ -205,6 +205,46 @@ func (s *Server) handleExternalSearchHistory(w http.ResponseWriter, r *http.Requ
 	writeAPIJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleExternalListSkills(w http.ResponseWriter, r *http.Request) {
+	tok, ok := ServiceTokenFromContext(r.Context())
+	if !ok {
+		writeAPIErrorCode(w, http.StatusUnauthorized, errCodeServiceTokenRequired, "service token authentication is required")
+		return
+	}
+
+	q := r.URL.Query()
+	rawQuery := strings.TrimSpace(q.Get("q"))
+	if rawQuery == "" {
+		rawQuery = strings.TrimSpace(q.Get("query"))
+	}
+
+	res, err := s.externalSvc.ListSkills(r.Context(), tok, mcp.ListSkillsInput{
+		Tag:   strings.TrimSpace(q.Get("tag")),
+		Query: rawQuery,
+	})
+	if err != nil {
+		writeExternalServiceError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleExternalGetSkill(w http.ResponseWriter, r *http.Request) {
+	tok, ok := ServiceTokenFromContext(r.Context())
+	if !ok {
+		writeAPIErrorCode(w, http.StatusUnauthorized, errCodeServiceTokenRequired, "service token authentication is required")
+		return
+	}
+
+	slug := strings.TrimSpace(r.PathValue("slug"))
+	res, err := s.externalSvc.GetSkill(r.Context(), tok, slug)
+	if err != nil {
+		writeExternalServiceError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, res)
+}
+
 func decodeExternalJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
 	if r.Body == nil {
 		if allowEmpty {

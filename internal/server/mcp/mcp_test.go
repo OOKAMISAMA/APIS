@@ -24,7 +24,7 @@ func TestVisibleToolsForTokenPruningAndASCIISort(t *testing.T) {
 			want: []string{},
 		},
 		{
-			name: "full L2 token",
+			name: "full L2 token without skills:read hides skill tools",
 			tok: &store.ServiceToken{
 				MaxRiskLevel:     store.RiskLevelL2,
 				CapabilitiesJSON: `["history:search","nodes:read","exec:propose","audit:read"]`,
@@ -36,6 +36,34 @@ func TestVisibleToolsForTokenPruningAndASCIISort(t *testing.T) {
 				ToolNameGetExecStatus,
 				ToolNameListNodes,
 				ToolNameSearchHistory,
+			},
+		},
+		{
+			name: "full L2 token with skills:read exposes all 8 tools in ASCII order",
+			tok: &store.ServiceToken{
+				MaxRiskLevel:     store.RiskLevelL2,
+				CapabilitiesJSON: `["history:search","nodes:read","exec:propose","audit:read","skills:read"]`,
+			},
+			want: []string{
+				ToolNameCancelExec,
+				ToolNameExecMutate,
+				ToolNameExecReadonly,
+				ToolNameGetExecStatus,
+				ToolNameGetSkill,
+				ToolNameListNodes,
+				ToolNameListSkills,
+				ToolNameSearchHistory,
+			},
+		},
+		{
+			name: "skills:read only exposes apis_get_skill and apis_list_skills",
+			tok: &store.ServiceToken{
+				MaxRiskLevel:     store.RiskLevelL1,
+				CapabilitiesJSON: `["skills:read"]`,
+			},
+			want: []string{
+				ToolNameGetSkill,
+				ToolNameListSkills,
 			},
 		},
 		{
@@ -176,5 +204,142 @@ func TestMCPHandlerProtocolEdgeCases(t *testing.T) {
 	var rpcTrailing JSONRPCResponse
 	if err := json.Unmarshal(recTrailing.Body.Bytes(), &rpcTrailing); err != nil || rpcTrailing.Error == nil || rpcTrailing.Error.Code != ErrCodeParseError {
 		t.Fatalf("trailing JSON resp = %s, want -32700", recTrailing.Body.String())
+	}
+}
+
+func TestMCPSkillsToolsVisibilityAndEnforcement(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	// Enable one builtin skill; leave the remaining 4 disabled.
+	enabledBuiltin, err := st.Skills().GetBySlug(ctx, "linux-high-load-oom")
+	if err != nil {
+		t.Fatalf("GetBySlug builtin: %v", err)
+	}
+	if err := st.Skills().SetEnabled(ctx, enabledBuiltin.ID, true, enabledBuiltin.UpdatedAt); err != nil {
+		t.Fatalf("SetEnabled builtin: %v", err)
+	}
+
+	svc, err := NewService(ServiceConfig{Store: st})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var activeTok *store.ServiceToken
+	h, err := NewHandler(svc, func(context.Context) (*store.ServiceToken, bool) {
+		return activeTok, activeTok != nil
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	call := func(body string) JSONRPCResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HTTP status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp JSONRPCResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal jsonrpc: %v", err)
+		}
+		return resp
+	}
+
+	// 1. Token without skills:read cannot call apis_list_skills or apis_get_skill.
+	activeTok = &store.ServiceToken{
+		ID:               "st_no_skills",
+		MaxRiskLevel:     store.RiskLevelL1,
+		CapabilitiesJSON: `["nodes:read"]`,
+	}
+	for _, reqBody := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apis_list_skills","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apis_get_skill","arguments":{"slug":"linux-high-load-oom"}}}`,
+	} {
+		resp := call(reqBody)
+		if resp.Error != nil {
+			t.Fatalf("expected tool-level error result, got rpc error: %+v", resp.Error)
+		}
+		rawResult, _ := json.Marshal(resp.Result)
+		var callRes CallToolResult
+		if err := json.Unmarshal(rawResult, &callRes); err != nil {
+			t.Fatalf("decode CallToolResult: %v", err)
+		}
+		if !callRes.IsError {
+			t.Fatalf("expected IsError=true, got %+v", callRes)
+		}
+		rawErr, _ := json.Marshal(callRes.StructuredContent)
+		var payload ToolErrorPayload
+		if err := json.Unmarshal(rawErr, &payload); err != nil {
+			t.Fatalf("decode ToolErrorPayload: %v", err)
+		}
+		if payload.ErrorCode != CodeCapabilityForbidden {
+			t.Fatalf("error_code = %q, want %q", payload.ErrorCode, CodeCapabilityForbidden)
+		}
+	}
+
+	// 2. Token with skills:read lists only enabled skills without body_markdown.
+	activeTok = &store.ServiceToken{
+		ID:               "st_with_skills",
+		MaxRiskLevel:     store.RiskLevelL1,
+		CapabilitiesJSON: `["skills:read"]`,
+	}
+	listResp := call(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"apis_list_skills","arguments":{"tag":"oom"}}}`)
+	rawList, _ := json.Marshal(listResp.Result)
+	if bytes.Contains(rawList, []byte("body_markdown")) {
+		t.Fatalf("apis_list_skills leaked body_markdown: %s", string(rawList))
+	}
+	var listCallRes CallToolResult
+	if err := json.Unmarshal(rawList, &listCallRes); err != nil || listCallRes.IsError {
+		t.Fatalf("apis_list_skills failed: %+v, err=%v", listCallRes, err)
+	}
+	rawSC, _ := json.Marshal(listCallRes.StructuredContent)
+	var listData ListSkillsResult
+	if err := json.Unmarshal(rawSC, &listData); err != nil {
+		t.Fatalf("decode ListSkillsResult: %v", err)
+	}
+	if len(listData.Skills) != 1 || listData.Skills[0].Slug != "linux-high-load-oom" {
+		t.Fatalf("listData.Skills = %+v, want only linux-high-load-oom", listData.Skills)
+	}
+
+	// 3. Enabled skill returns detail; disabled and non-existent return identical SKILL_NOT_FOUND.
+	getEnabledResp := call(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"apis_get_skill","arguments":{"slug":"linux-high-load-oom"}}}`)
+	rawGetEnabled, _ := json.Marshal(getEnabledResp.Result)
+	var getEnabledRes CallToolResult
+	if err := json.Unmarshal(rawGetEnabled, &getEnabledRes); err != nil || getEnabledRes.IsError {
+		t.Fatalf("apis_get_skill enabled failed: %+v", getEnabledRes)
+	}
+	rawDetail, _ := json.Marshal(getEnabledRes.StructuredContent)
+	var detail ExternalSkillDetailDTO
+	if err := json.Unmarshal(rawDetail, &detail); err != nil {
+		t.Fatalf("decode ExternalSkillDetailDTO: %v", err)
+	}
+	if detail.Slug != "linux-high-load-oom" || detail.BodyMarkdown == "" || detail.ContentSHA256 == "" {
+		t.Fatalf("unexpected detail: %+v", detail)
+	}
+
+	disabledResp := call(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"apis_get_skill","arguments":{"slug":"docker-container-triage"}}}`)
+	missingResp := call(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"apis_get_skill","arguments":{"slug":"non-existent-skill"}}}`)
+	rawDisabled, _ := json.Marshal(disabledResp.Result)
+	rawMissing, _ := json.Marshal(missingResp.Result)
+	if !bytes.Equal(rawDisabled, rawMissing) {
+		t.Fatalf("disabled vs non-existent responses differ (enumeration risk):\ndisabled=%s\nmissing =%s", rawDisabled, rawMissing)
+	}
+	var nfRes CallToolResult
+	if err := json.Unmarshal(rawDisabled, &nfRes); err != nil || !nfRes.IsError {
+		t.Fatalf("expected IsError=true for disabled skill: %+v", nfRes)
+	}
+	rawNFErr, _ := json.Marshal(nfRes.StructuredContent)
+	var nfPayload ToolErrorPayload
+	_ = json.Unmarshal(rawNFErr, &nfPayload)
+	if nfPayload.ErrorCode != CodeSkillNotFound {
+		t.Fatalf("error_code = %q, want %q", nfPayload.ErrorCode, CodeSkillNotFound)
 	}
 }

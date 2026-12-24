@@ -835,6 +835,7 @@ const (
 	ServiceTokenCapExecPropose   = "exec:propose"
 	ServiceTokenCapAuditRead     = "audit:read"
 	ServiceTokenCapHistorySearch = "history:search"
+	ServiceTokenCapSkillsRead    = "skills:read"
 )
 
 // IsValidServiceTokenCapability reports whether cap is in the strict allowlist of
@@ -844,7 +845,8 @@ func IsValidServiceTokenCapability(cap string) bool {
 	case ServiceTokenCapNodesRead,
 		ServiceTokenCapExecPropose,
 		ServiceTokenCapAuditRead,
-		ServiceTokenCapHistorySearch:
+		ServiceTokenCapHistorySearch,
+		ServiceTokenCapSkillsRead:
 		return true
 	default:
 		return false

@@ -2172,11 +2172,12 @@ func TestSecurityH02R1_PreMigrationLegacyUnbindAndDeleteFailClosed(t *testing.T)
 		t.Fatalf("enable foreign_keys: %v", err)
 	}
 	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS ops_skills`,
 		`DROP TRIGGER IF EXISTS trg_session_nodes_history_ai`,
 		`DROP TRIGGER IF EXISTS trg_cmd_exec_history_ai`,
 		`DROP TABLE IF EXISTS session_node_history`,
 		`ALTER TABLE sessions DROP COLUMN node_history_complete`,
-		`DELETE FROM schema_migrations WHERE version = 14`,
+		`DELETE FROM schema_migrations WHERE version >= 14`,
 	} {
 		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
 			_ = rawDB.Close()

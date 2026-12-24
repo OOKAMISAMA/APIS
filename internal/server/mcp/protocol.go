@@ -31,6 +31,7 @@ const (
 	CodeCapabilityForbidden        = "CAPABILITY_FORBIDDEN"
 	CodeIdempotencyConflict        = "IDEMPOTENCY_CONFLICT"
 	CodeNotFound                   = "NOT_FOUND"
+	CodeSkillNotFound              = "SKILL_NOT_FOUND"
 	CodeConflict                   = "CONFLICT"
 	CodeInvalidRequest             = "INVALID_REQUEST"
 	CodeServiceTokenRevoked        = "SERVICE_TOKEN_REVOKED"

@@ -158,6 +158,10 @@ type Server struct {
 	// lastHeartbeats tracks last published heartbeat timestamp per node for Hub polling.
 	hbMu           sync.Mutex
 	lastHeartbeats map[string]time.Time
+
+	// skillsMu serializes read-modify-write Ops Skill mutations (update/import/reset/toggle/delete)
+	// so concurrent admin actions never lose an enabled toggle or overwrite races.
+	skillsMu sync.Mutex
 }
 
 // NewServer constructs a fully wired APIS HTTP API & SSE server.
@@ -687,6 +691,17 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/settings/llm-providers/{id}/oauth/refresh", s.handleRefreshLLMProviderOAuth)
 	mux.HandleFunc("DELETE /api/v1/settings/llm-providers/{id}/oauth", s.handleRevokeLLMProviderOAuth)
 
+	// 7b. Ops Skills library (Web Admin Domain)
+	mux.HandleFunc("GET /api/v1/skills", s.handleListSkills)
+	mux.HandleFunc("POST /api/v1/skills", s.handleCreateSkill)
+	mux.HandleFunc("POST /api/v1/skills/import", s.handleImportSkill)
+	mux.HandleFunc("GET /api/v1/skills/{id}", s.handleGetSkill)
+	mux.HandleFunc("PUT /api/v1/skills/{id}", s.handleUpdateSkill)
+	mux.HandleFunc("PATCH /api/v1/skills/{id}/enabled", s.handleSetSkillEnabled)
+	mux.HandleFunc("GET /api/v1/skills/{id}/export", s.handleExportSkill)
+	mux.HandleFunc("POST /api/v1/skills/{id}/reset-builtin", s.handleResetBuiltinSkill)
+	mux.HandleFunc("DELETE /api/v1/skills/{id}", s.handleDeleteSkill)
+
 	// 8. Unified SSE event stream
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 
@@ -700,6 +715,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/external/executions/{id}", s.handleExternalGetExecStatus)
 	mux.HandleFunc("POST /api/v1/external/executions/{id}/cancel", s.handleExternalCancelExec)
 	mux.HandleFunc("GET /api/v1/external/search", s.handleExternalSearchHistory)
+	mux.HandleFunc("GET /api/v1/external/skills", s.handleExternalListSkills)
+	mux.HandleFunc("GET /api/v1/external/skills/{slug}", s.handleExternalGetSkill)
 }
 
 // AuthMiddleware wraps h with APIS route-domain isolation:
