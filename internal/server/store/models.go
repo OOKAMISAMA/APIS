@@ -822,20 +822,23 @@ type AgentUpgradeFilter struct {
 	Offset  int
 }
 
-// Resource ID prefixes for Phase 1 external service tokens and executions.
+// Resource ID prefixes for external service tokens, executions, and triage records.
 const (
 	ServiceTokenIDPrefix      = "st_"
 	ExternalExecutionIDPrefix = "ext_"
+	TriageRunIDPrefix         = "trg_"
+	TriageExecutionIDPrefix   = "tex_"
 )
 
 // Well-known capabilities permitted on Agent Service Tokens.
 // Privileged administrative capabilities (e.g. exec:approve, settings:write) are strictly disallowed.
 const (
-	ServiceTokenCapNodesRead     = "nodes:read"
-	ServiceTokenCapExecPropose   = "exec:propose"
-	ServiceTokenCapAuditRead     = "audit:read"
-	ServiceTokenCapHistorySearch = "history:search"
-	ServiceTokenCapSkillsRead    = "skills:read"
+	ServiceTokenCapNodesRead      = "nodes:read"
+	ServiceTokenCapExecPropose    = "exec:propose"
+	ServiceTokenCapAuditRead      = "audit:read"
+	ServiceTokenCapHistorySearch  = "history:search"
+	ServiceTokenCapSkillsRead     = "skills:read"
+	ServiceTokenCapTriageDelegate = "triage:delegate"
 )
 
 // IsValidServiceTokenCapability reports whether cap is in the strict allowlist of
@@ -846,7 +849,8 @@ func IsValidServiceTokenCapability(cap string) bool {
 		ServiceTokenCapExecPropose,
 		ServiceTokenCapAuditRead,
 		ServiceTokenCapHistorySearch,
-		ServiceTokenCapSkillsRead:
+		ServiceTokenCapSkillsRead,
+		ServiceTokenCapTriageDelegate:
 		return true
 	default:
 		return false
@@ -1186,4 +1190,244 @@ type SkillImportParams struct {
 	Skill         skills.Skill
 	OverwriteSlug bool
 	Now           time.Time
+}
+
+// TriageOriginKind identifies the ingress surface that initiated an autonomous L1 triage run.
+type TriageOriginKind string
+
+const (
+	TriageOriginWebSubagent  TriageOriginKind = "web_subagent"
+	TriageOriginExternalMCP  TriageOriginKind = "external_mcp_triage"
+	TriageOriginExternalREST TriageOriginKind = "external_rest_triage"
+)
+
+// IsValid reports whether o is one of the recognized TriageOriginKind values.
+func (o TriageOriginKind) IsValid() bool {
+	switch o {
+	case TriageOriginWebSubagent, TriageOriginExternalMCP, TriageOriginExternalREST:
+		return true
+	default:
+		return false
+	}
+}
+
+// TriageRunStatus represents the 5-state lifecycle of a triage_runs record.
+type TriageRunStatus string
+
+const (
+	TriageRunStatusRunning   TriageRunStatus = "running"
+	TriageRunStatusCompleted TriageRunStatus = "completed"
+	TriageRunStatusPartial   TriageRunStatus = "partial"
+	TriageRunStatusFailed    TriageRunStatus = "failed"
+	TriageRunStatusCanceled  TriageRunStatus = "canceled"
+)
+
+// IsValid reports whether s is one of the 5 supported TriageRunStatus values.
+func (s TriageRunStatus) IsValid() bool {
+	switch s {
+	case TriageRunStatusRunning,
+		TriageRunStatusCompleted,
+		TriageRunStatusPartial,
+		TriageRunStatusFailed,
+		TriageRunStatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminal reports whether s is an irreversible terminal triage run status.
+func (s TriageRunStatus) IsTerminal() bool {
+	switch s {
+	case TriageRunStatusCompleted,
+		TriageRunStatusPartial,
+		TriageRunStatusFailed,
+		TriageRunStatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+// TriageExecutionStatus represents the 5-state lifecycle of a triage_executions record.
+type TriageExecutionStatus string
+
+const (
+	TriageExecStatusBlocked   TriageExecutionStatus = "blocked"
+	TriageExecStatusRunning   TriageExecutionStatus = "running"
+	TriageExecStatusCompleted TriageExecutionStatus = "completed"
+	TriageExecStatusFailed    TriageExecutionStatus = "failed"
+	TriageExecStatusCanceled  TriageExecutionStatus = "canceled"
+)
+
+// IsValid reports whether s is one of the 5 supported TriageExecutionStatus values.
+func (s TriageExecutionStatus) IsValid() bool {
+	switch s {
+	case TriageExecStatusBlocked,
+		TriageExecStatusRunning,
+		TriageExecStatusCompleted,
+		TriageExecStatusFailed,
+		TriageExecStatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminal reports whether s is a terminal triage execution state.
+func (s TriageExecutionStatus) IsTerminal() bool {
+	switch s {
+	case TriageExecStatusBlocked,
+		TriageExecStatusCompleted,
+		TriageExecStatusFailed,
+		TriageExecStatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+// TriageRun maps to the `triage_runs` table (autonomous L1 subagent and delegated triage runs).
+type TriageRun struct {
+	ID                   string
+	OriginKind           TriageOriginKind
+	ParentSessionID      *string
+	ParentToolCallID     string
+	ServiceTokenID       *string
+	ActorLabel           string
+	IdempotencyKey       string
+	NodeIDsJSON          string
+	SkillSlugsJSON       string
+	Objective            string
+	Status               TriageRunStatus
+	StepsUsed            int
+	MaxSteps             int
+	ProviderID           string
+	ModelID              string
+	PromptTokens         int
+	CompletionTokens     int
+	CachedTokens         int
+	SummaryMarkdown      string
+	SuggestedActionsJSON string
+	ErrorMessage         string
+	HandoffSessionID     string
+	DurationMS           int64
+	StartedAt            time.Time
+	FinishedAt           *time.Time
+	CreatedAt            time.Time
+}
+
+// NodeIDs decodes NodeIDsJSON into a slice of node IDs.
+func (r *TriageRun) NodeIDs() []string {
+	if r == nil {
+		return []string{}
+	}
+	return decodeStringSliceJSON(r.NodeIDsJSON)
+}
+
+// SkillSlugs decodes SkillSlugsJSON into a slice of preloaded Ops Skill slugs.
+func (r *TriageRun) SkillSlugs() []string {
+	if r == nil {
+		return []string{}
+	}
+	return decodeStringSliceJSON(r.SkillSlugsJSON)
+}
+
+// TriageRunFilter specifies optional filtering and pagination for TriageRepository.ListRuns.
+type TriageRunFilter struct {
+	OriginKind      TriageOriginKind
+	Status          TriageRunStatus
+	Statuses        []TriageRunStatus
+	ParentSessionID string
+	ServiceTokenID  string
+	NodeID          string
+	Query           string
+	From            *time.Time
+	To              *time.Time
+	Limit           int
+	Offset          int
+}
+
+// TriageRunProgressUpdate carries incremental progress updates persisted while a
+// triage run is still in the running state.
+type TriageRunProgressUpdate struct {
+	StepsUsed        int
+	PromptTokens     int
+	CompletionTokens int
+	CachedTokens     int
+	ProviderID       string
+	ModelID          string
+}
+
+// TriageRunFinishParams carries the terminal payload atomically persisted by
+// TriageRepository.FinishRun (CAS running -> terminal).
+type TriageRunFinishParams struct {
+	Status               TriageRunStatus
+	StepsUsed            int
+	PromptTokens         int
+	CompletionTokens     int
+	CachedTokens         int
+	ProviderID           string
+	ModelID              string
+	SummaryMarkdown      string
+	SuggestedActionsJSON string
+	ErrorMessage         string
+	DurationMS           int64
+	FinishedAt           time.Time
+}
+
+// TriageExecution maps to the `triage_executions` table with parent run provenance
+// projected via SQL JOIN on triage_runs to avoid N+1 lookups in audit views.
+type TriageExecution struct {
+	ID              string
+	TriageRunID     string
+	StepIndex       int
+	NodeID          string
+	Command         string
+	CommandSHA256   string
+	RiskLevel       RiskLevel
+	GuardRule       string
+	GuardReason     string
+	Status          TriageExecutionStatus
+	ExitCode        *int
+	OutputText      string
+	OutputTruncated bool
+	DurationMS      int64
+	StartedAt       *time.Time
+	FinishedAt      *time.Time
+	CreatedAt       time.Time
+
+	// Projected from parent triage_runs row by GetExecutionByID, ListExecutionsByRun,
+	// and ListExecutionsForAudit.
+	OriginKind      TriageOriginKind
+	ActorLabel      string
+	ParentSessionID *string
+	ServiceTokenID  *string
+}
+
+// TriageExecutionAuditFilter aligns with AuditFilter for unified multi-table audit queries.
+type TriageExecutionAuditFilter struct {
+	SessionID      string
+	TriageRunID    string
+	ServiceTokenID string
+	OriginKind     TriageOriginKind
+	NodeID         string
+	RiskLevel      RiskLevel
+	Status         TriageExecutionStatus
+	CommandQuery   string
+	From           *time.Time
+	To             *time.Time
+	Limit          int
+	Offset         int
+}
+
+// TriageExecutionFinishParams carries terminal output persisted by
+// TriageRepository.FinishExecution (CAS running -> terminal).
+type TriageExecutionFinishParams struct {
+	Status          TriageExecutionStatus
+	ExitCode        *int
+	OutputText      string
+	OutputTruncated bool
+	DurationMS      int64
+	FinishedAt      time.Time
 }

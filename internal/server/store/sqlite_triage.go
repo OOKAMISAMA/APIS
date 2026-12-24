@@ -1,0 +1,837 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+type sqliteTriageRepo struct {
+	store *SQLiteStore
+}
+
+var _ TriageRepository = (*sqliteTriageRepo)(nil)
+
+const triageRunSelectColumns = `
+	id, origin_kind, parent_session_id, parent_tool_call_id,
+	service_token_id, actor_label, idempotency_key,
+	node_ids_json, skill_slugs_json, objective, status,
+	steps_used, max_steps, provider_id, model_id,
+	prompt_tokens, completion_tokens, cached_tokens,
+	summary_markdown, suggested_actions_json, error_message,
+	handoff_session_id, duration_ms, started_at, finished_at, created_at`
+
+const triageExecJoinedSelectColumns = `
+	e.id, e.triage_run_id, e.step_index, e.node_id, e.command, e.command_sha256,
+	e.risk_level, e.guard_rule, e.guard_reason, e.status, e.exit_code,
+	e.output_text, e.output_truncated, e.duration_ms,
+	e.started_at, e.finished_at, e.created_at,
+	r.origin_kind, r.actor_label, r.parent_session_id, r.service_token_id`
+
+func scanTriageRun(scanner rowScanner) (*TriageRun, error) {
+	var (
+		run             TriageRun
+		originKind      string
+		parentSessionID sql.NullString
+		serviceTokenID  sql.NullString
+		status          string
+		startedAt       int64
+		finishedAt      sql.NullInt64
+		createdAt       int64
+	)
+	if err := scanner.Scan(
+		&run.ID,
+		&originKind,
+		&parentSessionID,
+		&run.ParentToolCallID,
+		&serviceTokenID,
+		&run.ActorLabel,
+		&run.IdempotencyKey,
+		&run.NodeIDsJSON,
+		&run.SkillSlugsJSON,
+		&run.Objective,
+		&status,
+		&run.StepsUsed,
+		&run.MaxSteps,
+		&run.ProviderID,
+		&run.ModelID,
+		&run.PromptTokens,
+		&run.CompletionTokens,
+		&run.CachedTokens,
+		&run.SummaryMarkdown,
+		&run.SuggestedActionsJSON,
+		&run.ErrorMessage,
+		&run.HandoffSessionID,
+		&run.DurationMS,
+		&startedAt,
+		&finishedAt,
+		&createdAt,
+	); err != nil {
+		return nil, err
+	}
+	run.OriginKind = TriageOriginKind(originKind)
+	run.ParentSessionID = nullableStringFromSQL(parentSessionID)
+	run.ServiceTokenID = nullableStringFromSQL(serviceTokenID)
+	run.Status = TriageRunStatus(status)
+	run.StartedAt = time.UnixMilli(startedAt).UTC()
+	run.FinishedAt = nullableTimeFromSQL(finishedAt)
+	run.CreatedAt = time.UnixMilli(createdAt).UTC()
+	return &run, nil
+}
+
+func scanTriageExecution(scanner rowScanner) (*TriageExecution, error) {
+	var (
+		exec            TriageExecution
+		riskLevel       string
+		status          string
+		exitCode        sql.NullInt64
+		outputTruncated int
+		startedAt       sql.NullInt64
+		finishedAt      sql.NullInt64
+		createdAt       int64
+		originKind      string
+		parentSessionID sql.NullString
+		serviceTokenID  sql.NullString
+	)
+	if err := scanner.Scan(
+		&exec.ID,
+		&exec.TriageRunID,
+		&exec.StepIndex,
+		&exec.NodeID,
+		&exec.Command,
+		&exec.CommandSHA256,
+		&riskLevel,
+		&exec.GuardRule,
+		&exec.GuardReason,
+		&status,
+		&exitCode,
+		&exec.OutputText,
+		&outputTruncated,
+		&exec.DurationMS,
+		&startedAt,
+		&finishedAt,
+		&createdAt,
+		&originKind,
+		&exec.ActorLabel,
+		&parentSessionID,
+		&serviceTokenID,
+	); err != nil {
+		return nil, err
+	}
+	exec.RiskLevel = RiskLevel(riskLevel)
+	exec.Status = TriageExecutionStatus(status)
+	exec.ExitCode = nullableIntFromSQL(exitCode)
+	exec.OutputTruncated = outputTruncated != 0
+	exec.StartedAt = nullableTimeFromSQL(startedAt)
+	exec.FinishedAt = nullableTimeFromSQL(finishedAt)
+	exec.CreatedAt = time.UnixMilli(createdAt).UTC()
+	exec.OriginKind = TriageOriginKind(originKind)
+	exec.ParentSessionID = nullableStringFromSQL(parentSessionID)
+	exec.ServiceTokenID = nullableStringFromSQL(serviceTokenID)
+	return &exec, nil
+}
+
+func isTriageIdempotencyConflictErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") &&
+		(strings.Contains(msg, "triage_runs.service_token_id") || strings.Contains(msg, "idx_triage_runs_idempotency"))
+}
+
+func normalizeJSONArrayString(raw string, fallback string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback, true
+	}
+	if !strings.HasPrefix(trimmed, "[") || !json.Valid([]byte(trimmed)) {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func (r *sqliteTriageRepo) CreateRun(ctx context.Context, run *TriageRun) error {
+	if run == nil ||
+		strings.TrimSpace(run.ID) == "" ||
+		!run.OriginKind.IsValid() ||
+		strings.TrimSpace(run.Objective) == "" ||
+		run.MaxSteps <= 0 ||
+		!run.Status.IsValid() {
+		return fmt.Errorf("create triage run: %w", ErrInvalidInput)
+	}
+
+	nodeIDsJSON, ok := normalizeJSONArrayString(run.NodeIDsJSON, "")
+	if !ok || nodeIDsJSON == "" {
+		return fmt.Errorf("create triage run: invalid node_ids_json: %w", ErrInvalidInput)
+	}
+	skillSlugsJSON, ok := normalizeJSONArrayString(run.SkillSlugsJSON, "[]")
+	if !ok {
+		return fmt.Errorf("create triage run: invalid skill_slugs_json: %w", ErrInvalidInput)
+	}
+	suggestedJSON, ok := normalizeJSONArrayString(run.SuggestedActionsJSON, "[]")
+	if !ok {
+		return fmt.Errorf("create triage run: invalid suggested_actions_json: %w", ErrInvalidInput)
+	}
+
+	nowMS := timeOrNowMillis(run.CreatedAt)
+	startedMS := nowMS
+	if !run.StartedAt.IsZero() {
+		startedMS = run.StartedAt.UTC().UnixMilli()
+	}
+
+	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO triage_runs (
+				id, origin_kind, parent_session_id, parent_tool_call_id,
+				service_token_id, actor_label, idempotency_key,
+				node_ids_json, skill_slugs_json, objective, status,
+				steps_used, max_steps, provider_id, model_id,
+				prompt_tokens, completion_tokens, cached_tokens,
+				summary_markdown, suggested_actions_json, error_message,
+				handoff_session_id, duration_ms, started_at, finished_at, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			run.ID,
+			string(run.OriginKind),
+			nullableStringToSQL(run.ParentSessionID),
+			run.ParentToolCallID,
+			nullableStringToSQL(run.ServiceTokenID),
+			run.ActorLabel,
+			run.IdempotencyKey,
+			nodeIDsJSON,
+			skillSlugsJSON,
+			run.Objective,
+			string(run.Status),
+			run.StepsUsed,
+			run.MaxSteps,
+			run.ProviderID,
+			run.ModelID,
+			run.PromptTokens,
+			run.CompletionTokens,
+			run.CachedTokens,
+			run.SummaryMarkdown,
+			suggestedJSON,
+			run.ErrorMessage,
+			run.HandoffSessionID,
+			run.DurationMS,
+			startedMS,
+			nullableTimeToSQL(run.FinishedAt),
+			nowMS,
+		)
+		if err != nil {
+			if isTriageIdempotencyConflictErr(err) {
+				return fmt.Errorf("create triage run idempotency conflict: %w: %w (%v)", ErrIdempotencyKeyExists, ErrAlreadyExists, err)
+			}
+			return mapSQLiteErr("create triage run", err)
+		}
+		return nil
+	})
+}
+
+func (r *sqliteTriageRepo) GetRunByID(ctx context.Context, id string) (*TriageRun, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("get triage run by id: %w", ErrInvalidInput)
+	}
+	row := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT `+triageRunSelectColumns+` FROM triage_runs WHERE id = ?`,
+		id,
+	)
+	run, err := scanTriageRun(row)
+	if err != nil {
+		return nil, mapSQLiteErr("get triage run by id", err)
+	}
+	return run, nil
+}
+
+func (r *sqliteTriageRepo) GetRunByIdempotencyKey(ctx context.Context, serviceTokenID, idempotencyKey string) (*TriageRun, error) {
+	serviceTokenID = strings.TrimSpace(serviceTokenID)
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	if serviceTokenID == "" || idempotencyKey == "" {
+		return nil, fmt.Errorf("get triage run by idempotency key: %w", ErrInvalidInput)
+	}
+	row := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT `+triageRunSelectColumns+`
+		 FROM triage_runs
+		 WHERE service_token_id = ? AND idempotency_key = ?`,
+		serviceTokenID,
+		idempotencyKey,
+	)
+	run, err := scanTriageRun(row)
+	if err != nil {
+		return nil, mapSQLiteErr("get triage run by idempotency key", err)
+	}
+	return run, nil
+}
+
+func (r *sqliteTriageRepo) ListRuns(ctx context.Context, filter TriageRunFilter) ([]*TriageRun, int, error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	if filter.OriginKind != "" {
+		clauses = append(clauses, "origin_kind = ?")
+		args = append(args, string(filter.OriginKind))
+	}
+	if filter.Status != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, string(filter.Status))
+	}
+	if len(filter.Statuses) > 0 {
+		placeholders := make([]string, len(filter.Statuses))
+		for i, st := range filter.Statuses {
+			placeholders[i] = "?"
+			args = append(args, string(st))
+		}
+		clauses = append(clauses, "status IN ("+strings.Join(placeholders, ",")+")")
+	}
+	if v := strings.TrimSpace(filter.ParentSessionID); v != "" {
+		clauses = append(clauses, "parent_session_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.ServiceTokenID); v != "" {
+		clauses = append(clauses, "service_token_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.NodeID); v != "" {
+		clauses = append(clauses, "EXISTS (SELECT 1 FROM json_each(triage_runs.node_ids_json) WHERE json_each.value = ?)")
+		args = append(args, v)
+	}
+	if q := strings.TrimSpace(filter.Query); q != "" {
+		like := EscapeLikePattern(q)
+		clauses = append(clauses, `(objective LIKE ? ESCAPE '\' OR summary_markdown LIKE ? ESCAPE '\' OR actor_label LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like, like)
+	}
+	if filter.From != nil {
+		clauses = append(clauses, "created_at >= ?")
+		args = append(args, filter.From.UTC().UnixMilli())
+	}
+	if filter.To != nil {
+		clauses = append(clauses, "created_at <= ?")
+		args = append(args, filter.To.UTC().UnixMilli())
+	}
+
+	whereSQL := ""
+	if len(clauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(clauses, " AND ")
+	}
+
+	var total int
+	if err := r.store.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM triage_runs`+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count triage runs: %w", err)
+	}
+	if total == 0 {
+		return []*TriageRun{}, 0, nil
+	}
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	querySQL := `SELECT ` + triageRunSelectColumns + ` FROM triage_runs` + whereSQL + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any(nil), args...), limit, offset)
+
+	rows, err := r.store.db.QueryContext(ctx, querySQL, queryArgs...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list triage runs: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]*TriageRun, 0, minInt(limit, total))
+	for rows.Next() {
+		run, scanErr := scanTriageRun(rows)
+		if scanErr != nil {
+			return nil, 0, fmt.Errorf("scan triage run: %w", scanErr)
+		}
+		result = append(result, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate triage runs: %w", err)
+	}
+	return result, total, nil
+}
+
+func (r *sqliteTriageRepo) UpdateRunProgress(ctx context.Context, id string, update TriageRunProgressUpdate) error {
+	id = strings.TrimSpace(id)
+	if id == "" || update.StepsUsed < 0 || update.PromptTokens < 0 || update.CompletionTokens < 0 || update.CachedTokens < 0 {
+		return fmt.Errorf("update triage run progress: %w", ErrInvalidInput)
+	}
+
+	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE triage_runs
+			 SET steps_used = ?,
+			     prompt_tokens = ?,
+			     completion_tokens = ?,
+			     cached_tokens = ?,
+			     provider_id = CASE WHEN ? != '' THEN ? ELSE provider_id END,
+			     model_id = CASE WHEN ? != '' THEN ? ELSE model_id END
+			 WHERE id = ? AND status = 'running'`,
+			update.StepsUsed,
+			update.PromptTokens,
+			update.CompletionTokens,
+			update.CachedTokens,
+			strings.TrimSpace(update.ProviderID),
+			strings.TrimSpace(update.ProviderID),
+			strings.TrimSpace(update.ModelID),
+			strings.TrimSpace(update.ModelID),
+			id,
+		)
+		if err != nil {
+			return mapSQLiteErr("update triage run progress", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("update triage run progress rows affected: %w", err)
+		}
+		if affected == 0 {
+			var curStatus string
+			if scanErr := tx.QueryRowContext(ctx, `SELECT status FROM triage_runs WHERE id = ?`, id).Scan(&curStatus); scanErr != nil {
+				return mapSQLiteErr("update triage run progress", scanErr)
+			}
+			return fmt.Errorf("update triage run %q progress (status=%s): %w", id, curStatus, ErrConflict)
+		}
+		return nil
+	})
+}
+
+func (r *sqliteTriageRepo) FinishRun(ctx context.Context, id string, params TriageRunFinishParams) (*TriageRun, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || !params.Status.IsTerminal() {
+		return nil, fmt.Errorf("finish triage run: %w", ErrInvalidInput)
+	}
+
+	suggestedJSON, ok := normalizeJSONArrayString(params.SuggestedActionsJSON, "[]")
+	if !ok {
+		return nil, fmt.Errorf("finish triage run: invalid suggested_actions_json: %w", ErrInvalidInput)
+	}
+	finishedMS := timeOrNowMillis(params.FinishedAt)
+	durationMS := params.DurationMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+
+	var updated *TriageRun
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE triage_runs
+			 SET status = ?,
+			     steps_used = CASE WHEN ? > steps_used THEN ? ELSE steps_used END,
+			     prompt_tokens = CASE WHEN ? > prompt_tokens THEN ? ELSE prompt_tokens END,
+			     completion_tokens = CASE WHEN ? > completion_tokens THEN ? ELSE completion_tokens END,
+			     cached_tokens = CASE WHEN ? > cached_tokens THEN ? ELSE cached_tokens END,
+			     provider_id = CASE WHEN ? != '' THEN ? ELSE provider_id END,
+			     model_id = CASE WHEN ? != '' THEN ? ELSE model_id END,
+			     summary_markdown = ?,
+			     suggested_actions_json = ?,
+			     error_message = ?,
+			     duration_ms = CASE WHEN ? > 0 THEN ? ELSE MAX(0, ? - started_at) END,
+			     finished_at = ?
+			 WHERE id = ? AND status = 'running'`,
+			string(params.Status),
+			params.StepsUsed,
+			params.StepsUsed,
+			params.PromptTokens,
+			params.PromptTokens,
+			params.CompletionTokens,
+			params.CompletionTokens,
+			params.CachedTokens,
+			params.CachedTokens,
+			strings.TrimSpace(params.ProviderID),
+			strings.TrimSpace(params.ProviderID),
+			strings.TrimSpace(params.ModelID),
+			strings.TrimSpace(params.ModelID),
+			params.SummaryMarkdown,
+			suggestedJSON,
+			strings.TrimSpace(params.ErrorMessage),
+			durationMS,
+			durationMS,
+			finishedMS,
+			finishedMS,
+			id,
+		)
+		if err != nil {
+			return mapSQLiteErr("finish triage run", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("finish triage run rows affected: %w", err)
+		}
+		if affected == 0 {
+			var curStatus string
+			if scanErr := tx.QueryRowContext(ctx, `SELECT status FROM triage_runs WHERE id = ?`, id).Scan(&curStatus); scanErr != nil {
+				return mapSQLiteErr("finish triage run", scanErr)
+			}
+			return fmt.Errorf("finish triage run %q (status=%s): %w", id, curStatus, ErrConflict)
+		}
+
+		row := tx.QueryRowContext(
+			ctx,
+			`SELECT `+triageRunSelectColumns+` FROM triage_runs WHERE id = ?`,
+			id,
+		)
+		run, scanErr := scanTriageRun(row)
+		if scanErr != nil {
+			return mapSQLiteErr("reload finished triage run", scanErr)
+		}
+		updated = run
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func (r *sqliteTriageRepo) SetHandoffSessionID(ctx context.Context, id, handoffSessionID string) error {
+	id = strings.TrimSpace(id)
+	handoffSessionID = strings.TrimSpace(handoffSessionID)
+	if id == "" || handoffSessionID == "" {
+		return fmt.Errorf("set triage handoff session id: %w", ErrInvalidInput)
+	}
+
+	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE triage_runs SET handoff_session_id = ? WHERE id = ?`,
+			handoffSessionID,
+			id,
+		)
+		if err != nil {
+			return mapSQLiteErr("set triage handoff session id", err)
+		}
+		return ensureRowsAffected(res, "set triage handoff session id")
+	})
+}
+
+func (r *sqliteTriageRepo) MarkOrphanedRunningAsFailed(ctx context.Context, reason string, now time.Time) (int64, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "server_restarted"
+	}
+	nowMS := timeOrNowMillis(now)
+
+	var affectedRuns int64
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE triage_executions
+			 SET status = 'failed',
+			     finished_at = COALESCE(finished_at, ?),
+			     duration_ms = CASE
+			         WHEN duration_ms > 0 THEN duration_ms
+			         ELSE MAX(0, ? - COALESCE(started_at, created_at))
+			     END
+			 WHERE status = 'running'`,
+			nowMS,
+			nowMS,
+		); err != nil {
+			return fmt.Errorf("mark orphaned running triage executions failed: %w", err)
+		}
+
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE triage_runs
+			 SET status = 'failed',
+			     error_message = CASE WHEN error_message = '' THEN ? ELSE error_message END,
+			     finished_at = COALESCE(finished_at, ?),
+			     duration_ms = CASE
+			         WHEN duration_ms > 0 THEN duration_ms
+			         ELSE MAX(0, ? - started_at)
+			     END
+			 WHERE status = 'running'`,
+			reason,
+			nowMS,
+			nowMS,
+		)
+		if err != nil {
+			return fmt.Errorf("mark orphaned running triage runs failed: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("mark orphaned running triage runs rows affected: %w", err)
+		}
+		affectedRuns = affected
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return affectedRuns, nil
+}
+
+func (r *sqliteTriageRepo) CreateExecution(ctx context.Context, exec *TriageExecution) error {
+	if exec == nil ||
+		strings.TrimSpace(exec.ID) == "" ||
+		strings.TrimSpace(exec.TriageRunID) == "" ||
+		exec.StepIndex < 0 ||
+		strings.TrimSpace(exec.NodeID) == "" ||
+		exec.Command == "" ||
+		strings.TrimSpace(exec.CommandSHA256) == "" ||
+		(exec.RiskLevel != RiskLevelL1 && exec.RiskLevel != RiskLevelL2 && exec.RiskLevel != RiskLevelL3) ||
+		!exec.Status.IsValid() {
+		return fmt.Errorf("create triage execution: %w", ErrInvalidInput)
+	}
+
+	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO triage_executions (
+				id, triage_run_id, step_index, node_id, command, command_sha256,
+				risk_level, guard_rule, guard_reason, status, exit_code,
+				output_text, output_truncated, duration_ms, started_at, finished_at, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			exec.ID,
+			exec.TriageRunID,
+			exec.StepIndex,
+			exec.NodeID,
+			exec.Command,
+			exec.CommandSHA256,
+			string(exec.RiskLevel),
+			exec.GuardRule,
+			exec.GuardReason,
+			string(exec.Status),
+			nullableIntToSQL(exec.ExitCode),
+			exec.OutputText,
+			boolToSQL(exec.OutputTruncated),
+			exec.DurationMS,
+			nullableTimeToSQL(exec.StartedAt),
+			nullableTimeToSQL(exec.FinishedAt),
+			timeOrNowMillis(exec.CreatedAt),
+		)
+		if err != nil {
+			return mapSQLiteErr("create triage execution", err)
+		}
+		return nil
+	})
+}
+
+func (r *sqliteTriageRepo) GetExecutionByID(ctx context.Context, id string) (*TriageExecution, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("get triage execution by id: %w", ErrInvalidInput)
+	}
+	row := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT `+triageExecJoinedSelectColumns+`
+		 FROM triage_executions e
+		 INNER JOIN triage_runs r ON r.id = e.triage_run_id
+		 WHERE e.id = ?`,
+		id,
+	)
+	exec, err := scanTriageExecution(row)
+	if err != nil {
+		return nil, mapSQLiteErr("get triage execution by id", err)
+	}
+	return exec, nil
+}
+
+func (r *sqliteTriageRepo) ListExecutionsByRun(ctx context.Context, triageRunID string) ([]*TriageExecution, error) {
+	triageRunID = strings.TrimSpace(triageRunID)
+	if triageRunID == "" {
+		return nil, fmt.Errorf("list triage executions by run: %w", ErrInvalidInput)
+	}
+	rows, err := r.store.db.QueryContext(
+		ctx,
+		`SELECT `+triageExecJoinedSelectColumns+`
+		 FROM triage_executions e
+		 INNER JOIN triage_runs r ON r.id = e.triage_run_id
+		 WHERE e.triage_run_id = ?
+		 ORDER BY e.step_index ASC, e.created_at ASC, e.id ASC`,
+		triageRunID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list triage executions by run: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]*TriageExecution, 0)
+	for rows.Next() {
+		exec, scanErr := scanTriageExecution(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan triage execution: %w", scanErr)
+		}
+		result = append(result, exec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate triage executions by run: %w", err)
+	}
+	return result, nil
+}
+
+func (r *sqliteTriageRepo) ListExecutionsForAudit(ctx context.Context, filter TriageExecutionAuditFilter) ([]*TriageExecution, error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	if v := strings.TrimSpace(filter.SessionID); v != "" {
+		clauses = append(clauses, "r.parent_session_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.TriageRunID); v != "" {
+		clauses = append(clauses, "e.triage_run_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.ServiceTokenID); v != "" {
+		clauses = append(clauses, "r.service_token_id = ?")
+		args = append(args, v)
+	}
+	if filter.OriginKind != "" {
+		clauses = append(clauses, "r.origin_kind = ?")
+		args = append(args, string(filter.OriginKind))
+	}
+	if v := strings.TrimSpace(filter.NodeID); v != "" {
+		clauses = append(clauses, "e.node_id = ?")
+		args = append(args, v)
+	}
+	if filter.RiskLevel != "" {
+		clauses = append(clauses, "e.risk_level = ?")
+		args = append(args, string(filter.RiskLevel))
+	}
+	if filter.Status != "" {
+		clauses = append(clauses, "e.status = ?")
+		args = append(args, string(filter.Status))
+	}
+	if q := strings.TrimSpace(filter.CommandQuery); q != "" {
+		clauses = append(clauses, `e.command LIKE ? ESCAPE '\'`)
+		args = append(args, EscapeLikePattern(q))
+	}
+	if filter.From != nil {
+		clauses = append(clauses, "e.created_at >= ?")
+		args = append(args, filter.From.UTC().UnixMilli())
+	}
+	if filter.To != nil {
+		clauses = append(clauses, "e.created_at <= ?")
+		args = append(args, filter.To.UTC().UnixMilli())
+	}
+
+	query := `SELECT ` + triageExecJoinedSelectColumns + `
+		FROM triage_executions e
+		INNER JOIN triage_runs r ON r.id = e.triage_run_id`
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY e.created_at DESC, e.id DESC"
+
+	if filter.Limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, filter.Limit)
+		if filter.Offset > 0 {
+			query += " OFFSET ?"
+			args = append(args, filter.Offset)
+		}
+	} else if filter.Offset > 0 {
+		query += " LIMIT -1 OFFSET ?"
+		args = append(args, filter.Offset)
+	}
+
+	rows, err := r.store.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list triage executions for audit: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]*TriageExecution, 0)
+	for rows.Next() {
+		exec, scanErr := scanTriageExecution(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan triage execution for audit: %w", scanErr)
+		}
+		result = append(result, exec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate triage executions for audit: %w", err)
+	}
+	return result, nil
+}
+
+func (r *sqliteTriageRepo) FinishExecution(ctx context.Context, id string, params TriageExecutionFinishParams) (*TriageExecution, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("finish triage execution: %w", ErrInvalidInput)
+	}
+	switch params.Status {
+	case TriageExecStatusCompleted, TriageExecStatusFailed, TriageExecStatusCanceled:
+	default:
+		return nil, fmt.Errorf("finish triage execution: invalid terminal status %q: %w", params.Status, ErrInvalidInput)
+	}
+
+	finishedMS := timeOrNowMillis(params.FinishedAt)
+	durationMS := params.DurationMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+
+	var updated *TriageExecution
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE triage_executions
+			 SET status = ?,
+			     exit_code = ?,
+			     output_text = ?,
+			     output_truncated = ?,
+			     duration_ms = CASE WHEN ? > 0 THEN ? ELSE MAX(0, ? - COALESCE(started_at, created_at)) END,
+			     finished_at = ?
+			 WHERE id = ? AND status = 'running'`,
+			string(params.Status),
+			nullableIntToSQL(params.ExitCode),
+			params.OutputText,
+			boolToSQL(params.OutputTruncated),
+			durationMS,
+			durationMS,
+			finishedMS,
+			finishedMS,
+			id,
+		)
+		if err != nil {
+			return mapSQLiteErr("finish triage execution", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("finish triage execution rows affected: %w", err)
+		}
+		if affected == 0 {
+			var curStatus string
+			if scanErr := tx.QueryRowContext(ctx, `SELECT status FROM triage_executions WHERE id = ?`, id).Scan(&curStatus); scanErr != nil {
+				return mapSQLiteErr("finish triage execution", scanErr)
+			}
+			return fmt.Errorf("finish triage execution %q (status=%s): %w", id, curStatus, ErrConflict)
+		}
+
+		row := tx.QueryRowContext(
+			ctx,
+			`SELECT `+triageExecJoinedSelectColumns+`
+			 FROM triage_executions e
+			 INNER JOIN triage_runs r ON r.id = e.triage_run_id
+			 WHERE e.id = ?`,
+			id,
+		)
+		exec, scanErr := scanTriageExecution(row)
+		if scanErr != nil {
+			return mapSQLiteErr("reload finished triage execution", scanErr)
+		}
+		updated = exec
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}

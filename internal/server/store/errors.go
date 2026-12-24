@@ -7,8 +7,9 @@ import (
 )
 
 var (
-	ErrNotFound            = errors.New("store: record not found")
-	ErrAlreadyExists       = errors.New("store: record already exists")
+	ErrNotFound             = errors.New("store: record not found")
+	ErrAlreadyExists        = errors.New("store: record already exists")
+	ErrIdempotencyKeyExists = errors.New("store: idempotency key already exists")
 	ErrInvalidInput        = errors.New("store: invalid input")
 	ErrInvalidKey          = errors.New("store: master key must be 32 bytes for AES-256-GCM")
 	ErrInvalidCiphertext   = errors.New("store: invalid or corrupted ciphertext")

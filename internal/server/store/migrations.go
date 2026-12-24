@@ -595,6 +595,80 @@ var schemaMigrations = []migration{
 		},
 		afterFn: seedBuiltinSkillsTx,
 	},
+	{
+		version: 16,
+		name:    "016_triage_runs_and_executions",
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS triage_runs (
+				id                     TEXT PRIMARY KEY,
+				origin_kind            TEXT NOT NULL CHECK (origin_kind IN (
+				                           'web_subagent', 'external_mcp_triage', 'external_rest_triage'
+				                       )),
+				parent_session_id      TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+				parent_tool_call_id    TEXT NOT NULL DEFAULT '',
+				service_token_id       TEXT REFERENCES service_tokens(id),
+				actor_label            TEXT NOT NULL DEFAULT '',
+				idempotency_key        TEXT NOT NULL DEFAULT '',
+				node_ids_json          TEXT NOT NULL,
+				skill_slugs_json       TEXT NOT NULL DEFAULT '[]',
+				objective              TEXT NOT NULL,
+				status                 TEXT NOT NULL CHECK (status IN (
+				                           'running', 'completed', 'partial', 'failed', 'canceled'
+				                       )),
+				steps_used             INTEGER NOT NULL DEFAULT 0,
+				max_steps              INTEGER NOT NULL,
+				provider_id            TEXT NOT NULL DEFAULT '',
+				model_id               TEXT NOT NULL DEFAULT '',
+				prompt_tokens          INTEGER NOT NULL DEFAULT 0,
+				completion_tokens      INTEGER NOT NULL DEFAULT 0,
+				cached_tokens          INTEGER NOT NULL DEFAULT 0,
+				summary_markdown       TEXT NOT NULL DEFAULT '',
+				suggested_actions_json TEXT NOT NULL DEFAULT '[]',
+				error_message          TEXT NOT NULL DEFAULT '',
+				handoff_session_id     TEXT NOT NULL DEFAULT '',
+				duration_ms            INTEGER NOT NULL DEFAULT 0,
+				started_at             INTEGER NOT NULL,
+				finished_at            INTEGER,
+				created_at             INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_triage_runs_status_created
+				ON triage_runs(status, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_triage_runs_session_created
+				ON triage_runs(parent_session_id, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_triage_runs_token_created
+				ON triage_runs(service_token_id, created_at DESC);`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_triage_runs_idempotency
+				ON triage_runs(service_token_id, idempotency_key)
+				WHERE service_token_id IS NOT NULL AND idempotency_key != '';`,
+			`CREATE TABLE IF NOT EXISTS triage_executions (
+				id               TEXT PRIMARY KEY,
+				triage_run_id    TEXT NOT NULL REFERENCES triage_runs(id) ON DELETE CASCADE,
+				step_index       INTEGER NOT NULL,
+				node_id          TEXT NOT NULL,
+				command          TEXT NOT NULL,
+				command_sha256   TEXT NOT NULL,
+				risk_level       TEXT NOT NULL CHECK (risk_level IN ('L1', 'L2', 'L3')),
+				guard_rule       TEXT NOT NULL DEFAULT '',
+				guard_reason     TEXT NOT NULL DEFAULT '',
+				status           TEXT NOT NULL CHECK (status IN (
+				                     'blocked', 'running', 'completed', 'failed', 'canceled'
+				                 )),
+				exit_code        INTEGER,
+				output_text      TEXT NOT NULL DEFAULT '',
+				output_truncated INTEGER NOT NULL DEFAULT 0 CHECK (output_truncated IN (0, 1)),
+				duration_ms      INTEGER NOT NULL DEFAULT 0,
+				started_at       INTEGER,
+				finished_at      INTEGER,
+				created_at       INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_triage_exec_run_step
+				ON triage_executions(triage_run_id, step_index ASC, created_at ASC);`,
+			`CREATE INDEX IF NOT EXISTS idx_triage_exec_node_created
+				ON triage_executions(node_id, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_triage_exec_created
+				ON triage_executions(created_at DESC);`,
+		},
+	},
 }
 
 func seedBuiltinSkillsTx(ctx context.Context, tx *sql.Tx) error {

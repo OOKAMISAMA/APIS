@@ -19,6 +19,7 @@ type Store interface {
 	ServiceTokens() ServiceTokenRepository
 	ExternalExecutions() ExternalExecutionRepository
 	Skills() SkillRepository
+	Triage() TriageRepository
 	Close() error
 }
 
@@ -191,4 +192,23 @@ type SkillRepository interface {
 	SetEnabled(ctx context.Context, id string, enabled bool, updatedAt time.Time) error
 	CountEnabled(ctx context.Context) (int, error)
 	Delete(ctx context.Context, id string) error
+}
+
+// TriageRepository manages autonomous L1 triage runs and their inner read-only
+// command execution snapshots with atomic CAS state transitions.
+type TriageRepository interface {
+	CreateRun(ctx context.Context, run *TriageRun) error
+	GetRunByID(ctx context.Context, id string) (*TriageRun, error)
+	GetRunByIdempotencyKey(ctx context.Context, serviceTokenID, idempotencyKey string) (*TriageRun, error)
+	ListRuns(ctx context.Context, filter TriageRunFilter) ([]*TriageRun, int, error)
+	UpdateRunProgress(ctx context.Context, id string, update TriageRunProgressUpdate) error
+	FinishRun(ctx context.Context, id string, params TriageRunFinishParams) (*TriageRun, error)
+	SetHandoffSessionID(ctx context.Context, id, handoffSessionID string) error
+	MarkOrphanedRunningAsFailed(ctx context.Context, reason string, now time.Time) (int64, error)
+
+	CreateExecution(ctx context.Context, exec *TriageExecution) error
+	GetExecutionByID(ctx context.Context, id string) (*TriageExecution, error)
+	ListExecutionsByRun(ctx context.Context, triageRunID string) ([]*TriageExecution, error)
+	ListExecutionsForAudit(ctx context.Context, filter TriageExecutionAuditFilter) ([]*TriageExecution, error)
+	FinishExecution(ctx context.Context, id string, params TriageExecutionFinishParams) (*TriageExecution, error)
 }
