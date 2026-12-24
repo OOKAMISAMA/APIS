@@ -40,6 +40,7 @@
 | [design-version-and-agent-upgrade.md](./designs/design-version-and-agent-upgrade.md) | 中央端版本显示与远程控制 Agent 自更新工程设计 |
 | [design-session-history-search.md](./designs/design-session-history-search.md) | 历史会话全文查询与深度链接导航设计 |
 | [design-headless-kernel-mcp.md](./designs/design-headless-kernel-mcp.md) | Phase 1（v1.8.0）无头执行内核、Agent Service Token 与 MCP 网关设计 |
+| [design-phase2a-ops-skills.md](./designs/design-phase2a-ops-skills.md) | Phase 2A（v1.8.5）Ops Skills 渐进式披露体系与 MCP 知识共享设计（含红队审计修订注记） |
 
 ---
 
@@ -52,9 +53,10 @@
 | [APIS-安全加固零信任红队复核报告.md](./audits/APIS-安全加固零信任红队复核报告.md) | 零信任加固红队初审与二轮闭环复核终版报告 |
 | [APIS-外部独立审计报告.md](./audits/APIS-外部独立审计报告.md) | `v1.6.0` → `v1.7.0` 六轮外部独立安全审计最终闭环归档版 |
 | [phase1-v1.8.0/security-audit-phase1-v1.8.0-r4.md](./audits/phase1-v1.8.0/security-audit-phase1-v1.8.0-r4.md) | Phase 1（`v1.8.0`）独立零信任安全终审签发报告（R4；过程稿 [R1](./audits/phase1-v1.8.0/security-audit-phase1-v1.8.0.md) / [R2](./audits/phase1-v1.8.0/security-audit-phase1-v1.8.0-r2.md) / [R3](./audits/phase1-v1.8.0/security-audit-phase1-v1.8.0-r3.md) 同目录归档） |
+| [phase2a-v1.8.5/security-audit-phase2-v1.8.5.md](./audits/phase2a-v1.8.5/security-audit-phase2-v1.8.5.md) | Phase 2A（`v1.8.5`）发版前红队审计报告（所有阻断与改进项 `H-01`、`M-01..M-03`、`L-01`、`L-03..L-06` 已于 `eb1f994` 全部闭环修复） |
 
 ---
 
 ## 4. 版本发布记录（`releases/`）
 
-- [v1.8.0](./releases/v1.8.0.md) · [v1.7.0](./releases/v1.7.0.md) · [v1.6.0](./releases/v1.6.0.md) · [v1.5.0](./releases/v1.5.0.md) · [v1.4.0](./releases/v1.4.0.md) · [v1.3.4](./releases/v1.3.4.md) · [v1.3.3](./releases/v1.3.3.md) · [v1.3.2](./releases/v1.3.2.md) · [v1.3.1](./releases/v1.3.1.md) · [v1.3.0](./releases/v1.3.0.md) · [v1.2.1](./releases/v1.2.1.md) · [v1.2.0](./releases/v1.2.0.md)
+- [v1.8.5](./releases/v1.8.5.md) · [v1.8.0](./releases/v1.8.0.md) · [v1.7.0](./releases/v1.7.0.md) · [v1.6.0](./releases/v1.6.0.md) · [v1.5.0](./releases/v1.5.0.md) · [v1.4.0](./releases/v1.4.0.md) · [v1.3.4](./releases/v1.3.4.md) · [v1.3.3](./releases/v1.3.3.md) · [v1.3.2](./releases/v1.3.2.md) · [v1.3.1](./releases/v1.3.1.md) · [v1.3.0](./releases/v1.3.0.md) · [v1.2.1](./releases/v1.2.1.md) · [v1.2.0](./releases/v1.2.0.md)
