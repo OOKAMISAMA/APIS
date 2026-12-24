@@ -22,6 +22,11 @@ const (
 	// exposed to sessions with enabled Ops Skills (Phase 2A Section 5.2).
 	LoadSkillToolName = "load_skill"
 
+	// SpawnReadonlySubagentToolName is the built-in L1 read-only autonomous
+	// triage subagent tool exposed to Workbench sessions when a SubagentRunner
+	// is configured (Phase 2B Section 5.1).
+	SpawnReadonlySubagentToolName = "spawn_readonly_subagent"
+
 	// DefaultMaxToolSteps bounds consecutive automatic ReAct tool-calling turns
 	// before pausing for user confirmation (PRD Section 3.4 / Section 5).
 	DefaultMaxToolSteps = 15
@@ -319,6 +324,7 @@ const (
 	EventSessionAffinityChanged EventType = "session_affinity_changed"
 	EventSessionRollupCompleted EventType = "session_rollup_completed"
 	EventSessionTitleUpdated    EventType = "session_title_updated"
+	EventSubagentProgress       EventType = "subagent.progress"
 )
 
 // Event represents a structured real-time update emitted by the Orchestrator.
@@ -361,6 +367,11 @@ type Event struct {
 	UpdatedAt               *time.Time               `json:"updated_at,omitempty"`
 	ToolCallID              string                   `json:"tool_call_id,omitempty"`
 	ToolName                string                   `json:"tool_name,omitempty"`
+	TriageID                string                   `json:"triage_id,omitempty"`
+	ExecCount               int                      `json:"exec_count,omitempty"`
+	LatestNodeID            string                   `json:"latest_node_id,omitempty"`
+	LatestCommand           string                   `json:"latest_command,omitempty"`
+	SummaryPreview          string                   `json:"summary_preview,omitempty"`
 	Slug                    string                   `json:"slug,omitempty"`
 	Name                    string                   `json:"name,omitempty"`
 	AlreadyLoaded           bool                     `json:"already_loaded,omitempty"`
@@ -368,12 +379,26 @@ type Event struct {
 }
 
 type toolMessageMeta struct {
-	ToolCallID         string `json:"tool_call_id"`
-	Name               string `json:"name,omitempty"`
-	SkillSlug          string `json:"skill_slug,omitempty"`
-	SkillName          string `json:"skill_name,omitempty"`
-	SkillContentSHA256 string `json:"skill_content_sha256,omitempty"`
-	AlreadyLoaded      bool   `json:"already_loaded,omitempty"`
+	ToolCallID         string                    `json:"tool_call_id"`
+	Name               string                    `json:"name,omitempty"`
+	ToolName           string                    `json:"tool_name,omitempty"`
+	SkillSlug          string                    `json:"skill_slug,omitempty"`
+	SkillName          string                    `json:"skill_name,omitempty"`
+	SkillContentSHA256 string                    `json:"skill_content_sha256,omitempty"`
+	AlreadyLoaded      bool                      `json:"already_loaded,omitempty"`
+	TriageID           string                    `json:"triage_id,omitempty"`
+	Status             string                    `json:"status,omitempty"`
+	Objective          string                    `json:"objective,omitempty"`
+	NodeIDs            []string                  `json:"node_ids,omitempty"`
+	SkillSlugs         []string                  `json:"skill_slugs,omitempty"`
+	StepsUsed          int                       `json:"steps_used,omitempty"`
+	MaxSteps           int                       `json:"max_steps,omitempty"`
+	ExecCount          int                       `json:"exec_count,omitempty"`
+	EvidenceExecIDs    []string                  `json:"evidence_exec_ids,omitempty"`
+	SuggestedActions   []SubagentSuggestedAction `json:"suggested_actions,omitempty"`
+	TokenUsage         *SubagentTokenUsage       `json:"token_usage,omitempty"`
+	DurationMS         int64                     `json:"duration_ms,omitempty"`
+	Error              string                    `json:"error,omitempty"`
 }
 
 func marshalToolMessageMeta(toolCallID, name string) string {
@@ -398,6 +423,34 @@ func marshalSkillToolMessageMeta(toolCallID, name string, meta *skillToolMeta) s
 		SkillName:          meta.Name,
 		SkillContentSHA256: meta.ContentSHA256,
 		AlreadyLoaded:      meta.AlreadyLoaded,
+	})
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func marshalSubagentToolMessageMeta(toolCallID, name string, meta *subagentToolMeta) string {
+	if meta == nil {
+		return marshalToolMessageMeta(toolCallID, name)
+	}
+	raw, err := json.Marshal(toolMessageMeta{
+		ToolCallID:       toolCallID,
+		Name:             name,
+		ToolName:         name,
+		TriageID:         meta.TriageID,
+		Status:           meta.Status,
+		Objective:        meta.Objective,
+		NodeIDs:          meta.NodeIDs,
+		SkillSlugs:       meta.SkillSlugs,
+		StepsUsed:        meta.StepsUsed,
+		MaxSteps:         meta.MaxSteps,
+		ExecCount:        meta.ExecCount,
+		EvidenceExecIDs:  meta.EvidenceExecIDs,
+		SuggestedActions: meta.SuggestedActions,
+		TokenUsage:       meta.TokenUsage,
+		DurationMS:       meta.DurationMS,
+		Error:            meta.Error,
 	})
 	if err != nil {
 		return "{}"

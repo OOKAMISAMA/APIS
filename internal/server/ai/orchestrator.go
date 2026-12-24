@@ -44,6 +44,7 @@ type OrchestratorConfig struct {
 	Dispatcher                  CommandDispatcher
 	Guard                       guard.Evaluator
 	Tools                       *ToolRegistry
+	SubagentRunner              SubagentRunner
 	LLMClient                   LLMClient
 	UnifiedLLMClient            wire.LLMClient
 	ClientFactory               LLMClientFactory
@@ -67,12 +68,19 @@ type OrchestratorConfig struct {
 	Logger                      *slog.Logger
 }
 
+type activeSubagentHandle struct {
+	toolCallID string
+	triageID   string
+	cancel     context.CancelFunc
+}
+
 type activeSessionRun struct {
 	sessionID string
 	cancel    context.CancelFunc
 
 	mu                sync.Mutex
 	tasks             map[string]string // taskID -> nodeID
+	subagents         map[string]*activeSubagentHandle // toolCallID -> handle
 	roundLoadedSkills map[string]struct{}
 	warmingSnap       *warmingSnapshot
 	approvalWaiters   int
@@ -206,6 +214,76 @@ func (r *activeSessionRun) snapshotTasks() map[string]string {
 	return cp
 }
 
+func (r *activeSessionRun) addSubagent(toolCallID string, cancel context.CancelFunc) {
+	if r == nil || toolCallID == "" || cancel == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.subagents == nil {
+		r.subagents = make(map[string]*activeSubagentHandle)
+	}
+	r.subagents[toolCallID] = &activeSubagentHandle{
+		toolCallID: toolCallID,
+		cancel:     cancel,
+	}
+	r.mu.Unlock()
+}
+
+func (r *activeSessionRun) setSubagentTriageID(toolCallID, triageID string) {
+	if r == nil || toolCallID == "" || triageID == "" {
+		return
+	}
+	r.mu.Lock()
+	if h, ok := r.subagents[toolCallID]; ok && h != nil {
+		h.triageID = triageID
+	}
+	r.mu.Unlock()
+}
+
+func (r *activeSessionRun) removeSubagent(toolCallID string) {
+	if r == nil || toolCallID == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.subagents, toolCallID)
+	r.mu.Unlock()
+}
+
+func (r *activeSessionRun) snapshotSubagentCancels() []context.CancelFunc {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.subagents) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(r.subagents))
+	for _, h := range r.subagents {
+		if h != nil && h.cancel != nil {
+			cancels = append(cancels, h.cancel)
+		}
+	}
+	return cancels
+}
+
+func (r *activeSessionRun) findSubagentCancel(taskOrTriageID string) (context.CancelFunc, bool) {
+	if r == nil || taskOrTriageID == "" {
+		return nil, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if h, ok := r.subagents[taskOrTriageID]; ok && h != nil && h.cancel != nil {
+		return h.cancel, true
+	}
+	for _, h := range r.subagents {
+		if h != nil && h.triageID != "" && h.triageID == taskOrTriageID && h.cancel != nil {
+			return h.cancel, true
+		}
+	}
+	return nil, false
+}
+
 type approvalOutcome struct {
 	decision     ApprovalDecision
 	reeval       *guard.Result
@@ -241,6 +319,7 @@ type Orchestrator struct {
 	dispatcher               CommandDispatcher
 	guard                    guard.Evaluator
 	tools                    *ToolRegistry
+	subagentRunner           SubagentRunner
 	defaultClient            LLMClient
 	defaultUnifiedClient     wire.LLMClient
 	clientFactory            LLMClientFactory
@@ -382,6 +461,7 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		maxAttachmentsPerMessage: maxAttPerMsg,
 		dispatcher:               cfg.Dispatcher,
 		guard:                    cfg.Guard,
+		subagentRunner:           cfg.SubagentRunner,
 		defaultClient:            cfg.LLMClient,
 		defaultUnifiedClient:     cfg.UnifiedLLMClient,
 		clientFactory:            cfg.ClientFactory,
@@ -417,10 +497,14 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 	if cfg.Tools != nil {
 		orch.tools = cfg.Tools
 	} else {
-		reg, regErr := NewToolRegistry(
+		defaultTools := []Tool{
 			newExecuteCommandTool(orch),
 			newLoadSkillTool(orch),
-		)
+		}
+		if cfg.SubagentRunner != nil {
+			defaultTools = append(defaultTools, newSubagentTool(orch))
+		}
+		reg, regErr := NewToolRegistry(defaultTools...)
 		if regErr != nil {
 			baseCancel()
 			return nil, fmt.Errorf("new orchestrator: init default tool registry: %w", regErr)
@@ -466,6 +550,9 @@ func (o *Orchestrator) Close() error {
 	}
 	for _, r := range runs {
 		r.cancel()
+		for _, subCancel := range r.snapshotSubagentCancels() {
+			subCancel()
+		}
 		tasks := r.snapshotTasks()
 		for taskID, nodeID := range tasks {
 			cancelCtx, cancel := context.WithTimeout(context.Background(), cancelCommandTimeout)
@@ -1106,6 +1193,9 @@ func (o *Orchestrator) AbortSession(ctx context.Context, sessionID string) error
 	}
 
 	run.cancel()
+	for _, subCancel := range run.snapshotSubagentCancels() {
+		subCancel()
+	}
 	tasks := run.snapshotTasks()
 	var firstErr error
 	for taskID, nodeID := range tasks {
@@ -1121,7 +1211,8 @@ func (o *Orchestrator) AbortSession(ctx context.Context, sessionID string) error
 	return nil
 }
 
-// CancelTask dispatches EXEC_CANCEL for a single running task in sessionID.
+// CancelTask dispatches EXEC_CANCEL for a single running command task or cancels
+// a single in-flight subagent (by tool_call_id or triage_id) in sessionID.
 func (o *Orchestrator) CancelTask(ctx context.Context, sessionID, taskID string) error {
 	if ctx == nil {
 		return fmt.Errorf("cancel task: nil context: %w", ErrInvalidConfig)
@@ -1140,11 +1231,14 @@ func (o *Orchestrator) CancelTask(ctx context.Context, sessionID, taskID string)
 	}
 
 	tasks := run.snapshotTasks()
-	nodeID, running := tasks[taskID]
-	if !running {
-		return fmt.Errorf("cancel task %q: %w", taskID, hub.ErrTaskNotFound)
+	if nodeID, running := tasks[taskID]; running {
+		return o.dispatcher.CancelCommand(ctx, nodeID, taskID)
 	}
-	return o.dispatcher.CancelCommand(ctx, nodeID, taskID)
+	if subCancel, found := run.findSubagentCancel(taskID); found {
+		subCancel()
+		return nil
+	}
+	return fmt.Errorf("cancel task %q: %w", taskID, hub.ErrTaskNotFound)
 }
 
 func (o *Orchestrator) getAutoModeLock(sessionID string) *sync.Mutex {
@@ -1507,6 +1601,43 @@ func (o *Orchestrator) isNodeInSessionScope(ctx context.Context, sessionID, node
 	return false, nil
 }
 
+// makeSubagentScopeChecker returns a live hot scope verification callback for
+// sessionID. It synchronizes against concurrent scope mutations and global node
+// deletions without holding scopeMembershipMu or activeSessionRun.mu across DB
+// or Hub I/O.
+func (o *Orchestrator) makeSubagentScopeChecker(sessionID string) SubagentScopeChecker {
+	sessionID = strings.TrimSpace(sessionID)
+	return func(checkCtx context.Context, nodeID string) error {
+		nodeID = strings.TrimSpace(nodeID)
+		if sessionID == "" || nodeID == "" {
+			return fmt.Errorf("subagent scope check: empty session_id or node_id: %w", ErrNodeRemovedFromScope)
+		}
+		if checkCtx == nil {
+			checkCtx = o.baseCtx
+		}
+		if err := checkCtx.Err(); err != nil {
+			return err
+		}
+
+		// Zero-I/O barrier ensuring any in-flight global node deletion has
+		// committed before we inspect live session bindings.
+		o.scopeMembershipMu.RLock()
+		o.scopeMembershipMu.RUnlock()
+
+		scopeMu := o.getSessionScopeLock(sessionID)
+		scopeMu.RLock()
+		inScope, err := o.isNodeInSessionScope(checkCtx, sessionID, nodeID)
+		scopeMu.RUnlock()
+		if err != nil {
+			return fmt.Errorf("subagent scope check session %q node %q: %w", sessionID, nodeID, err)
+		}
+		if !inScope {
+			return fmt.Errorf("subagent scope check session %q node %q: %w", sessionID, nodeID, ErrNodeRemovedFromScope)
+		}
+		return nil
+	}
+}
+
 // SubmitApproval delivers a human decision (approve, modify, or reject) for a
 // pending L2/L3 command. Modified commands are re-evaluated by Guard; L3 commands
 // always require ConfirmHighRisk=true. Live session node scope is re-verified
@@ -1644,14 +1775,18 @@ func (o *Orchestrator) SubmitBatchApproval(
 }
 
 type toolExecOutcome struct {
-	text      string
-	isError   bool
-	skillMeta *skillToolMeta
+	text         string
+	isError      bool
+	skillMeta    *skillToolMeta
+	subagentMeta *subagentToolMeta
 }
 
-func sessionToolFilter(skillsToolEnabled bool) func(string) bool {
+func sessionToolFilter(skillsToolEnabled, subagentToolEnabled bool) func(string) bool {
 	return func(name string) bool {
 		if name == LoadSkillToolName && !skillsToolEnabled {
+			return false
+		}
+		if name == SpawnReadonlySubagentToolName && !subagentToolEnabled {
 			return false
 		}
 		return true
@@ -1765,7 +1900,8 @@ func (o *Orchestrator) runLoop(
 		msgs = o.transformMessagesForResolvedWithVision(msgs, resolved, supportsVision)
 
 		sessMeta := ParsePromptSnapshotMeta(sessNow.PromptSnapshotMetaJSON)
-		toolFilter := sessionToolFilter(sessMeta.SkillsToolEnabled)
+		subagentAllowed := sessMeta.SubagentToolEnabled && o.subagentRunner != nil
+		toolFilter := sessionToolFilter(sessMeta.SkillsToolEnabled, subagentAllowed)
 
 		baseReq := wire.ChatRequest{
 			SessionID:      sessionID,
@@ -2021,7 +2157,7 @@ func (o *Orchestrator) runLoop(
 					return
 				}
 				defer func() { <-sem }()
-				results[idx] = o.executeSingleToolCall(runCtx, run, sessionID, assistantMsg.ID, call, scopedNodes, toolFilter, sink)
+				results[idx] = o.executeSingleToolCall(runCtx, run, sessionID, assistantMsg.ID, call, scopedNodes, resolved, toolFilter, sink)
 			}(i, tc)
 		}
 		wg.Wait()
@@ -2064,6 +2200,8 @@ func (o *Orchestrator) runLoop(
 			toolCallsMeta := marshalToolMessageMeta(tc.ID, tc.Function.Name)
 			if results[i].skillMeta != nil {
 				toolCallsMeta = marshalSkillToolMessageMeta(tc.ID, tc.Function.Name, results[i].skillMeta)
+			} else if results[i].subagentMeta != nil {
+				toolCallsMeta = marshalSubagentToolMessageMeta(tc.ID, tc.Function.Name, results[i].subagentMeta)
 			}
 			toolMsg := &store.Message{
 				ID:            newID("msg"),
@@ -2105,6 +2243,7 @@ func (o *Orchestrator) executeSingleToolCall(
 	assistantMsgID string,
 	tc ToolCall,
 	scopedNodes map[string]*store.Node,
+	resolved resolvedLLM,
 	toolFilter func(string) bool,
 	sink func(Event),
 ) toolExecOutcome {
@@ -2132,10 +2271,11 @@ func (o *Orchestrator) executeSingleToolCall(
 		ScopedNodes:    scopedNodes,
 		EventSink:      sink,
 		run:            run,
+		resolved:       resolved,
 	})
 	if err != nil {
 		if outcome.Text != "" {
-			return toolExecOutcome{text: outcome.Text, isError: true}
+			return toolExecOutcome{text: outcome.Text, isError: true, subagentMeta: outcome.subagentMeta}
 		}
 		return toolExecOutcome{
 			text:    fmt.Sprintf("错误: 工具 %q 执行失败: %v", tc.Function.Name, err),
@@ -2143,9 +2283,10 @@ func (o *Orchestrator) executeSingleToolCall(
 		}
 	}
 	return toolExecOutcome{
-		text:      outcome.Text,
-		isError:   outcome.IsError,
-		skillMeta: outcome.skillMeta,
+		text:         outcome.Text,
+		isError:      outcome.IsError,
+		skillMeta:    outcome.skillMeta,
+		subagentMeta: outcome.subagentMeta,
 	}
 }
 
@@ -2755,6 +2896,7 @@ func (o *Orchestrator) acquireSessionRun(ctx context.Context, sessionID string) 
 		sessionID: sessionID,
 		cancel:    cancel,
 		tasks:     make(map[string]string),
+		subagents: make(map[string]*activeSubagentHandle),
 	}
 
 	o.mu.Lock()
@@ -2774,6 +2916,9 @@ func (o *Orchestrator) acquireSessionRun(ctx context.Context, sessionID string) 
 
 func (o *Orchestrator) releaseSessionRun(sessionID string, run *activeSessionRun) {
 	run.cancel()
+	for _, subCancel := range run.snapshotSubagentCancels() {
+		subCancel()
+	}
 	run.stopAllWarmers()
 	o.mu.Lock()
 	if cur, ok := o.activeRuns[sessionID]; ok && cur == run {
@@ -3037,8 +3182,9 @@ func (o *Orchestrator) preparePromptState(ctx context.Context, sessionID string)
 
 	// Lazy freeze on first inference (also handles legacy pre-003 sessions seamlessly).
 	if strings.TrimSpace(sess.SystemPromptSnapshot) == "" {
-		staticPrompt := BuildStaticSystemPromptWithSkills(globalCtx, nodeCtxs, skillsIdx)
-		meta := BuildPromptSnapshotMetaWithSkills(globalCtx, nodeCtxs, skillsIdx)
+		subagentEnabled := o.subagentRunner != nil
+		staticPrompt := BuildStaticSystemPromptWithOptions(globalCtx, nodeCtxs, skillsIdx, subagentEnabled)
+		meta := BuildPromptSnapshotMetaWithOptions(globalCtx, nodeCtxs, skillsIdx, subagentEnabled)
 		if err := o.store.Sessions().FreezePromptSnapshot(ctx, sessionID, staticPrompt, MarshalPromptSnapshotMeta(meta), now); err != nil {
 			return fmt.Errorf("freeze prompt snapshot %q: %w", sessionID, err)
 		}
@@ -3163,7 +3309,7 @@ func (o *Orchestrator) buildPromptMessages(
 		if err != nil {
 			return "", nil, "", nil, nil, err
 		}
-		sysPrompt = BuildStaticSystemPromptWithSkills(globalCtx, nodeCtxs, skillsIdx)
+		sysPrompt = BuildStaticSystemPromptWithOptions(globalCtx, nodeCtxs, skillsIdx, o.subagentRunner != nil)
 	}
 
 	history, err := o.store.Messages().ListBySession(ctx, sessionID)

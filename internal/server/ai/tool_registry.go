@@ -25,6 +25,10 @@ type ToolCallContext struct {
 	// run holds the orchestrator-internal session run handle (used by native tools
 	// such as execute_command for approval-scoped cache warming and task tracking).
 	run *activeSessionRun
+
+	// resolved carries the parent turn's already-resolved primary LLM client and
+	// model metadata so spawn_readonly_subagent strictly reuses the parent model.
+	resolved resolvedLLM
 }
 
 type skillToolMeta struct {
@@ -34,13 +38,30 @@ type skillToolMeta struct {
 	AlreadyLoaded bool
 }
 
+type subagentToolMeta struct {
+	TriageID         string
+	Status           string
+	Objective        string
+	NodeIDs          []string
+	SkillSlugs       []string
+	StepsUsed        int
+	MaxSteps         int
+	ExecCount        int
+	EvidenceExecIDs  []string
+	SuggestedActions []SubagentSuggestedAction
+	TokenUsage       *SubagentTokenUsage
+	DurationMS       int64
+	Error            string
+}
+
 // ToolExecutionOutcome holds the textual tool result returned to the LLM and
 // whether the tool call ended in an error state.
 type ToolExecutionOutcome struct {
 	Text    string
 	IsError bool
 
-	skillMeta *skillToolMeta
+	skillMeta    *skillToolMeta
+	subagentMeta *subagentToolMeta
 }
 
 // Tool defines a pluggable LLM tool registered with ToolRegistry.

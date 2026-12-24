@@ -957,8 +957,9 @@ func (o *Orchestrator) executeRollupWithCutSelector(
 	if err != nil {
 		return nil, fmt.Errorf("rollup load enabled skills: %w", err)
 	}
-	newSnapshot := BuildStaticSystemPromptWithSkills(globalCtx, nodeCtxs, skillsIdx)
-	newMeta := BuildPromptSnapshotMetaWithSkills(globalCtx, nodeCtxs, skillsIdx)
+	subagentEnabled := o.subagentRunner != nil
+	newSnapshot := BuildStaticSystemPromptWithOptions(globalCtx, nodeCtxs, skillsIdx, subagentEnabled)
+	newMeta := BuildPromptSnapshotMetaWithOptions(globalCtx, nodeCtxs, skillsIdx, subagentEnabled)
 	if len(kept) > 0 && kept[len(kept)-1] != nil {
 		newMeta.RollupCutoffMessageID = kept[len(kept)-1].ID
 	}

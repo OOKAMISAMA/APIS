@@ -133,12 +133,12 @@ func isSkillTagNameContinue(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-// matchOpsSkillTagStart checks whether body[start:] begins with an opening or
-// closing <ops_skill / </ops_skill tag (arbitrary ASCII case, arbitrary
-// Unicode whitespace between '<', optional '/', and "ops_skill", and any
-// trailing attributes/whitespace/closing '>').
-func matchOpsSkillTagStart(body string, start int) bool {
-	if start >= len(body) || body[start] != '<' {
+// matchTagStart checks whether body[start:] begins with an opening or closing
+// `<tagName` / `</tagName` tag (arbitrary ASCII case, arbitrary Unicode
+// whitespace between '<', optional '/', and lowerTagName, and a non-identifier
+// boundary after the tag name) using direct original-string byte offsets.
+func matchTagStart(body string, start int, lowerTagName string) bool {
+	if start >= len(body) || body[start] != '<' || lowerTagName == "" {
 		return false
 	}
 	j := start + 1
@@ -159,30 +159,39 @@ func matchOpsSkillTagStart(body string, start int) bool {
 			j += size
 		}
 	}
-	const tagName = "ops_skill"
-	if !asciiEqualFoldPrefix(body[j:], tagName) {
+	if !asciiEqualFoldPrefix(body[j:], lowerTagName) {
 		return false
 	}
-	after := j + len(tagName)
+	after := j + len(lowerTagName)
 	if after < len(body) && isSkillTagNameContinue(body[after]) {
 		return false
 	}
 	return true
 }
 
-func sanitizeSkillBodyTagBreakout(body string) string {
-	// Neutralize any case-, whitespace-, or attribute-variant opening/closing
-	// <ops_skill / </ops_skill tag directly on original body byte indices.
-	// NEVER index body using offsets from strings.ToLower(body), because Unicode
-	// case folding can change UTF-8 byte lengths (e.g. U+023A 2->3 bytes, U+212A 3->1 bytes).
-	if !strings.ContainsRune(body, '<') {
+// matchOpsSkillTagStart checks whether body[start:] begins with an opening or
+// closing <ops_skill / </ops_skill tag.
+func matchOpsSkillTagStart(body string, start int) bool {
+	return matchTagStart(body, start, "ops_skill")
+}
+
+// SanitizeTagBreakout neutralizes any case-, Unicode-whitespace-, or
+// attribute-variant opening or closing `<tagName` / `</tagName` tag directly
+// on the original string's UTF-8 byte indices.
+//
+// It NEVER indexes body using offsets from strings.ToLower(body), because
+// Unicode case folding can change UTF-8 byte lengths (e.g. U+023A 2->3 bytes,
+// U+212A 3->1 bytes, U+0130 2->3 bytes).
+func SanitizeTagBreakout(body, tagName string) string {
+	lowerTag := strings.ToLower(strings.TrimSpace(tagName))
+	if lowerTag == "" || !strings.ContainsRune(body, '<') {
 		return body
 	}
 	var b strings.Builder
 	last := 0
 	i := 0
 	for i < len(body) {
-		if body[i] != '<' || !matchOpsSkillTagStart(body, i) {
+		if body[i] != '<' || !matchTagStart(body, i, lowerTag) {
 			i++
 			continue
 		}
@@ -225,6 +234,10 @@ func sanitizeSkillBodyTagBreakout(body string) string {
 		b.WriteString(body[last:])
 	}
 	return b.String()
+}
+
+func sanitizeSkillBodyTagBreakout(body string) string {
+	return SanitizeTagBreakout(body, "ops_skill")
 }
 
 // formatIsolatedSkillBody wraps a skill's Markdown body in the mandatory

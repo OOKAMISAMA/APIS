@@ -46,6 +46,7 @@ type PromptSnapshotMeta struct {
 	KnownNodes            map[string]string `json:"known_nodes"` // node_id -> sha256(static node card)
 	SkillsIndexHash       string            `json:"skills_index_hash,omitempty"`
 	SkillsToolEnabled     bool              `json:"skills_tool_enabled,omitempty"`
+	SubagentToolEnabled   bool              `json:"subagent_tool_enabled,omitempty"`
 	RollupCutoffMessageID string            `json:"rollup_cutoff_message_id,omitempty"`
 }
 
@@ -124,6 +125,23 @@ func BuildPromptSnapshotMetaWithSkills(globalContext string, nodes []NodeContext
 	if skillsIndex != "" {
 		meta.SkillsIndexHash = skills.IndexHash(skillsIndex)
 		meta.SkillsToolEnabled = true
+	}
+	return meta
+}
+
+// BuildPromptSnapshotMetaWithOptions computes the baseline snapshot metadata for
+// (globalContext, nodes, skillsIndex, subagentEnabled). When subagentEnabled is
+// false, the output is 100% identical to BuildPromptSnapshotMetaWithSkills and
+// omits subagent_tool_enabled so v1.8.5 JSON remains byte-identical.
+func BuildPromptSnapshotMetaWithOptions(
+	globalContext string,
+	nodes []NodeContextInfo,
+	skillsIndex string,
+	subagentEnabled bool,
+) PromptSnapshotMeta {
+	meta := BuildPromptSnapshotMetaWithSkills(globalContext, nodes, skillsIndex)
+	if subagentEnabled {
+		meta.SubagentToolEnabled = true
 	}
 	return meta
 }
@@ -374,6 +392,28 @@ func BuildStaticSystemPromptWithSkills(globalContext string, nodes []NodeContext
 	}
 
 	return b.String()
+}
+
+// BuildStaticSystemPromptWithOptions constructs the byte-stable L0 frozen System
+// Prompt with optional Tier 0 Ops Skills catalog and optional read-only subagent
+// usage guidance. When subagentEnabled is false, the output is 100% byte-identical
+// to BuildStaticSystemPromptWithSkills (and v1.8.5 / v1.8.0 goldens).
+func BuildStaticSystemPromptWithOptions(
+	globalContext string,
+	nodes []NodeContextInfo,
+	skillsIndex string,
+	subagentEnabled bool,
+) string {
+	base := BuildStaticSystemPromptWithSkills(globalContext, nodes, skillsIndex)
+	if !subagentEnabled {
+		return base
+	}
+	return base + `
+
+## 只读排障子代理 (Read-Only Subagent)
+当需要跨多台节点并行收集大量日志、做初步排障取证或避免海量原始输出撑爆主对话上下文时，可调用 spawn_readonly_subagent 工具将只读取证下沉给独立子代理执行：
+- 子代理严格锁定在 L1 只读权限（绝不执行任何 L2/L3 变更操作，不受临时自动模式影响），仅限访问当前会话作用域内的节点（单次 1..5 台，可选预加载 0..3 个已启用 Ops Skills）。
+- 子代理完成后会返回包裹在 <subagent_report> 中的精炼诊断摘要、可追溯证据 exec_id 及只读建议操作；后续如需执行变更修复，仍须由主会话通过 execute_command 发起审批。`
 }
 
 // BuildSystemPrompt is an alias for BuildStaticSystemPrompt retained for caller compatibility.
