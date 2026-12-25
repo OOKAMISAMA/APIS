@@ -1504,6 +1504,19 @@ type TriageHandoffResult struct {
 	MissingNodeIDs []string
 }
 
+// OrphanedCronBreakEvent summarizes a cron triage job whose consecutive failure
+// counter (and optional circuit breaker pause state) was updated during startup
+// orphan cleanup (L-06).
+type OrphanedCronBreakEvent struct {
+	JobID               string
+	JobName             string
+	LastRunID           string
+	ConsecutiveFailures int
+	CircuitBroken       bool
+	NodeIDs             []string
+	Objective           string
+}
+
 // NotificationChannelType identifies one of the 5 built-in SDK-free notification channel templates.
 type NotificationChannelType string
 

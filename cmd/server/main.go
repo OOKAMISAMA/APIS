@@ -17,6 +17,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -125,10 +126,32 @@ func main() {
 	}
 }
 
-func run(logger *slog.Logger, opts serverRunOptions) error {
+func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 	serverStartedAt := time.Now().UTC()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	const (
+		httpShutdownBudget   = 8 * time.Second
+		cronShutdownBudget   = 8 * time.Second
+		notifyShutdownBudget = 8 * time.Second
+	)
+
+	var hooks shutdownHooks
+	budgets := shutdownBudgets{
+		HTTP:   httpShutdownBudget,
+		Cron:   cronShutdownBudget,
+		Notify: notifyShutdownBudget,
+	}
+	defer func() {
+		if shutErr := executeOrderedShutdown(logger, hooks, budgets); shutErr != nil {
+			if retErr == nil {
+				retErr = shutErr
+			} else {
+				retErr = errors.Join(retErr, shutErr)
+			}
+		}
+	}()
 
 	if opts.DBPath != ":memory:" && !strings.HasPrefix(opts.DBPath, "file:") {
 		if dir := filepath.Dir(opts.DBPath); dir != "" && dir != "." {
@@ -174,11 +197,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("open sqlite store: %w", err)
 	}
-	defer func() {
-		if cerr := st.Close(); cerr != nil {
-			logger.Warn("close sqlite store failed", "err", cerr)
-		}
-	}()
+	hooks.StoreClose = st.Close
 
 	if recovered, rerr := st.CommandExecutions().MarkStaleRunningInterrupted(ctx, time.Now().UTC()); rerr != nil {
 		logger.Warn("recover stale running command executions failed", "err", rerr)
@@ -186,14 +205,26 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		logger.Info("recovered stale running command executions on startup", "count", recovered)
 	}
 
-	if recoveredTriage, terr := st.Triage().MarkOrphanedRunningAsFailed(ctx, "server_restarted", time.Now().UTC()); terr != nil {
+	var orphanedCronEvents []store.OrphanedCronBreakEvent
+	if recoveredTriage, cronEvents, terr := st.Triage().MarkOrphanedRunningAsFailedDetailed(
+		ctx,
+		"server_restarted",
+		time.Now().UTC(),
+		cron.DefaultCircuitBreakerThreshold,
+	); terr != nil {
 		logger.Warn("recover orphaned running triage runs failed", "err", terr)
-	} else if recoveredTriage > 0 {
-		logger.Info("recovered orphaned running triage runs on startup", "count", recoveredTriage)
+	} else {
+		orphanedCronEvents = cronEvents
+		if recoveredTriage > 0 {
+			logger.Info("recovered orphaned running triage runs on startup",
+				"count", recoveredTriage,
+				"affected_cron_jobs", len(cronEvents),
+			)
+		}
 	}
 
 	broker := api.NewSSEBroker()
-	defer broker.Close()
+	hooks.BrokerClose = broker.Close
 
 	allowLegacyUpgradeSigV1 := parseBoolEnv("APIS_ALLOW_LEGACY_UPGRADE_SIG_V1", true)
 	logger.Info("agent upgrade signature policy ready",
@@ -229,11 +260,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("init agent hub: %w", err)
 	}
-	defer func() {
-		if cerr := h.Close(); cerr != nil {
-			logger.Warn("close agent hub failed", "err", cerr)
-		}
-	}()
+	hooks.HubClose = h.Close
 
 	notifyDispatcher, err := notify.NewDispatcher(notify.DispatcherConfig{
 		Store:           st,
@@ -244,23 +271,19 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("init notification dispatcher: %w", err)
 	}
-	// Run with a dedicated shutdown lifecycle controlled strictly by Shutdown()
-	// so in-flight triage/execbus shutdown steps can still enqueue before Dispatcher
-	// drains and exits ahead of Hub and SQLiteStore (H-03 independent 8s budget).
-	const (
-		httpShutdownBudget   = 8 * time.Second
-		cronShutdownBudget   = 8 * time.Second
-		notifyShutdownBudget = 8 * time.Second
-	)
+	// Run with a dedicated shutdown lifecycle controlled strictly by
+	// executeOrderedShutdown so in-flight triage/execbus shutdown steps can still
+	// enqueue before Dispatcher drains and exits ahead of Hub and SQLiteStore.
 	notifyDispatcher.Start(context.Background())
-	defer func() {
+	hooks.StopNodeNotifyHook = func() {
 		onNodeStatusNotify.Store(nil)
-		shutCtx, cancel := context.WithTimeout(context.Background(), notifyShutdownBudget)
-		defer cancel()
-		if cerr := notifyDispatcher.Shutdown(shutCtx); cerr != nil {
-			logger.Warn("shutdown notification dispatcher failed", "err", cerr)
-		}
-	}()
+	}
+	hooks.NotifyShutdown = notifyDispatcher.Shutdown
+
+	// L-06: Emit circuit-breaker pause alerts for any cron jobs tripped during
+	// startup orphan cleanup now that notifyDispatcher is live.
+	emitOrphanedCronCircuitBreakerAlerts(ctx, st, notifyDispatcher, baseURLResolver, orphanedCronEvents, logger)
+
 	nodeNotifyFn := api.NewNodeStatusNotifyHandler(st, notifyDispatcher)
 	onNodeStatusNotify.Store(&nodeNotifyFn)
 
@@ -270,7 +293,10 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("init llm transport pool: %w", err)
 	}
-	defer llmTransportPool.Close()
+	hooks.TransportPoolClose = func() error {
+		llmTransportPool.Close()
+		return nil
+	}
 
 	codexOAuthMgr, err := oauth.NewCodexOAuthManager(
 		ctx,
@@ -312,11 +338,9 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		}
 		attDir = tmpDir
 		ownedTmpAttDir = tmpDir
-		defer func() {
-			if rmErr := os.RemoveAll(ownedTmpAttDir); rmErr != nil {
-				logger.Warn("cleanup temp attachments dir failed", "dir", ownedTmpAttDir, "err", rmErr)
-			}
-		}()
+		hooks.CleanupTempAttDir = func() error {
+			return os.RemoveAll(ownedTmpAttDir)
+		}
 	}
 	attStore, err := attachments.NewLocalStore(attDir)
 	if err != nil {
@@ -344,11 +368,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("init autonomous triage engine: %w", err)
 	}
-	defer func() {
-		if cerr := triageEngine.Close(); cerr != nil {
-			logger.Warn("close autonomous triage engine failed", "err", cerr)
-		}
-	}()
+	hooks.TriageEngineClose = triageEngine.Close
 
 	orch, err := ai.NewOrchestrator(ai.OrchestratorConfig{
 		Store:                    st,
@@ -365,11 +385,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("init ai orchestrator: %w", err)
 	}
-	defer func() {
-		if cerr := orch.Close(); cerr != nil {
-			logger.Warn("close ai orchestrator failed", "err", cerr)
-		}
-	}()
+	hooks.OrchestratorClose = orch.Close
 
 	hbPollInterval := 5 * time.Second
 	if raw := strings.TrimSpace(os.Getenv("APIS_HEARTBEAT_POLL_INTERVAL")); raw != "" {
@@ -404,7 +420,10 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("init github release syncer: %w", err)
 	}
-	defer releaseSyncer.Close()
+	hooks.ReleaseSyncerClose = func() error {
+		releaseSyncer.Close()
+		return nil
+	}
 
 	relSnap := releaseCatalog.Current()
 	logger.Info("agent release catalog initialized",
@@ -429,11 +448,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("init agent upgrade manager: %w", err)
 	}
-	defer func() {
-		if cerr := upgradeMgr.Close(); cerr != nil {
-			logger.Warn("close agent upgrade manager failed", "err", cerr)
-		}
-	}()
+	hooks.UpgradeMgrClose = upgradeMgr.Close
 	h.SetUpgradeCallbacks(upgradeMgr.HubCallbacks())
 
 	execBus, err := execbus.New(execbus.Config{
@@ -447,11 +462,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("init external execution bus: %w", err)
 	}
-	defer func() {
-		if cerr := execBus.Close(); cerr != nil {
-			logger.Warn("close external execution bus failed", "err", cerr)
-		}
-	}()
+	hooks.ExecBusClose = execBus.Close
 	if expired, rerr := execBus.ReapOnce(ctx); rerr != nil {
 		logger.Warn("initial external approval reap failed", "err", rerr)
 	} else if expired > 0 {
@@ -471,13 +482,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		return fmt.Errorf("init cron triage scheduler: %w", err)
 	}
 	cronScheduler.Start(context.Background())
-	defer func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), cronShutdownBudget)
-		defer cancel()
-		if cerr := cronScheduler.Shutdown(shutCtx); cerr != nil {
-			logger.Warn("shutdown cron triage scheduler failed", "err", cerr)
-		}
-	}()
+	hooks.CronShutdown = cronScheduler.Shutdown
 
 	apiSrv, err := api.NewServer(api.ServerConfig{
 		Store:            st,
@@ -513,11 +518,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("init api server: %w", err)
 	}
-	defer func() {
-		if cerr := apiSrv.Close(); cerr != nil {
-			logger.Warn("close api server failed", "err", cerr)
-		}
-	}()
+	hooks.APIServerClose = apiSrv.Close
 
 	mux := http.NewServeMux()
 	apiSrv.RegisterRoutes(mux)
@@ -546,6 +547,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	hooks.HTTPServer = httpSrv.Shutdown
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -559,23 +561,230 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	select {
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining connections")
-		// H-03: Give HTTP, Cron, and Notify (in defer) separate bounded budgets
-		// so a slow HTTP drain never starves Cron or Notify drainage ahead of SQLite close.
-		httpCtx, httpCancel := context.WithTimeout(context.Background(), httpShutdownBudget)
-		if serr := httpSrv.Shutdown(httpCtx); serr != nil {
-			logger.Warn("http server graceful shutdown error", "err", serr)
-		}
-		httpCancel()
-
-		cronCtx, cronCancel := context.WithTimeout(context.Background(), cronShutdownBudget)
-		if cerr := cronScheduler.Shutdown(cronCtx); cerr != nil {
-			logger.Warn("cron scheduler graceful shutdown error", "err", cerr)
-		}
-		cronCancel()
 		return nil
 	case serr := <-errCh:
 		return serr
 	}
+}
+
+type shutdownHooks struct {
+	HTTPServer         func(ctx context.Context) error
+	CronShutdown       func(ctx context.Context) error
+	APIServerClose     func() error
+	ExecBusClose       func() error
+	UpgradeMgrClose    func() error
+	ReleaseSyncerClose func() error
+	OrchestratorClose  func() error
+	TriageEngineClose  func() error
+	CleanupTempAttDir  func() error
+	TransportPoolClose func() error
+	StopNodeNotifyHook func()
+	NotifyShutdown     func(ctx context.Context) error
+	HubClose           func() error
+	BrokerClose        func()
+	StoreClose         func() error
+}
+
+type shutdownBudgets struct {
+	HTTP   time.Duration
+	Cron   time.Duration
+	Notify time.Duration
+}
+
+// executeOrderedShutdown tears down server subsystems in strict dependency order:
+// HTTP -> Cron -> apiSrv/execBus/upgradeMgr/releaseSyncer/orch/triage -> Notify -> Hub/Broker -> SQLiteStore.
+// H-03 invariant: StoreClose is ONLY invoked when neither CronShutdown nor
+// NotifyShutdown returns ErrShutdownIncomplete (confirming 100% of background
+// write goroutines have exited). If any writer remains active, StoreClose is
+// skipped and a non-nil error is returned so the process exits non-zero without
+// triggering a `database is closed` race.
+func executeOrderedShutdown(logger *slog.Logger, hooks shutdownHooks, budgets shutdownBudgets) error {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if budgets.HTTP <= 0 {
+		budgets.HTTP = 8 * time.Second
+	}
+	if budgets.Cron <= 0 {
+		budgets.Cron = 8 * time.Second
+	}
+	if budgets.Notify <= 0 {
+		budgets.Notify = 8 * time.Second
+	}
+
+	var incompleteErrs []error
+
+	if hooks.HTTPServer != nil {
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), budgets.HTTP)
+		if serr := hooks.HTTPServer(httpCtx); serr != nil {
+			logger.Warn("http server graceful shutdown error", "err", serr)
+		}
+		httpCancel()
+	}
+
+	if hooks.CronShutdown != nil {
+		cronCtx, cronCancel := context.WithTimeout(context.Background(), budgets.Cron)
+		if cerr := hooks.CronShutdown(cronCtx); cerr != nil {
+			if errors.Is(cerr, cron.ErrShutdownIncomplete) {
+				logger.Error("cron triage scheduler shutdown incomplete; background writer still active", "err", cerr)
+				incompleteErrs = append(incompleteErrs, cerr)
+			} else {
+				logger.Warn("cron triage scheduler graceful shutdown error", "err", cerr)
+			}
+		}
+		cronCancel()
+	}
+
+	closeStep := func(name string, fn func() error) {
+		if fn == nil {
+			return
+		}
+		if err := fn(); err != nil {
+			logger.Warn("close "+name+" failed", "err", err)
+		}
+	}
+
+	closeStep("api server", hooks.APIServerClose)
+	closeStep("external execution bus", hooks.ExecBusClose)
+	closeStep("agent upgrade manager", hooks.UpgradeMgrClose)
+	closeStep("github release syncer", hooks.ReleaseSyncerClose)
+	closeStep("ai orchestrator", hooks.OrchestratorClose)
+	closeStep("autonomous triage engine", hooks.TriageEngineClose)
+	closeStep("temp attachments dir", hooks.CleanupTempAttDir)
+	closeStep("llm transport pool", hooks.TransportPoolClose)
+
+	if hooks.StopNodeNotifyHook != nil {
+		hooks.StopNodeNotifyHook()
+	}
+
+	if hooks.NotifyShutdown != nil {
+		notifyCtx, notifyCancel := context.WithTimeout(context.Background(), budgets.Notify)
+		if nerr := hooks.NotifyShutdown(notifyCtx); nerr != nil {
+			if errors.Is(nerr, notify.ErrShutdownIncomplete) {
+				logger.Error("notification dispatcher shutdown incomplete; background writer still active", "err", nerr)
+				incompleteErrs = append(incompleteErrs, nerr)
+			} else {
+				logger.Warn("notification dispatcher graceful shutdown error", "err", nerr)
+			}
+		}
+		notifyCancel()
+	}
+
+	closeStep("agent hub", hooks.HubClose)
+	if hooks.BrokerClose != nil {
+		hooks.BrokerClose()
+	}
+
+	if len(incompleteErrs) > 0 {
+		combined := errors.Join(incompleteErrs...)
+		logger.Error("skipping sqlite store close because background writers did not exit cleanly",
+			"incomplete_components", len(incompleteErrs),
+			"err", combined,
+		)
+		return fmt.Errorf("ordered shutdown incomplete (sqlite store close skipped): %w", combined)
+	}
+
+	closeStep("sqlite store", hooks.StoreClose)
+	return nil
+}
+
+// emitOrphanedCronCircuitBreakerAlerts enqueues cron_triage.alert notifications
+// for every cron job whose consecutive failure threshold was tripped during
+// startup orphan recovery (L-06).
+func emitOrphanedCronCircuitBreakerAlerts(
+	ctx context.Context,
+	st store.Store,
+	dispatcher *notify.Dispatcher,
+	baseURLResolver func(context.Context) string,
+	events []store.OrphanedCronBreakEvent,
+	logger *slog.Logger,
+) int {
+	if dispatcher == nil || len(events) == 0 {
+		return 0
+	}
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
+	emitted := 0
+	for _, ev := range events {
+		if !ev.CircuitBroken {
+			continue
+		}
+
+		nodeNames := resolveOrphanedNodeNames(ctx, st, ev.NodeIDs)
+		triageURL := buildTrustedTriageURL(ctx, baseURLResolver, ev.LastRunID)
+		queued := dispatcher.EmitCronTriageAlert(ctx, notify.CronTriageAlertPayload{
+			TriageID:             ev.LastRunID,
+			CronJobID:            ev.JobID,
+			CronJobName:          ev.JobName,
+			Severity:             string(store.TriageSeverityCritical),
+			NodeNames:            nodeNames,
+			SummaryPreview:       fmt.Sprintf("定时巡检任务「%s」在服务端重启孤儿清理后已连续失败 %d 次（最近错误：server_restarted），已触发熔断自动暂停，请排查环境或模型配置后手动重新启用。", ev.JobName, ev.ConsecutiveFailures),
+			TriageURL:            triageURL,
+			CircuitBreakerPaused: true,
+			Reason:               cron.LastErrorCircuitBreakerPaused,
+		})
+		if queued {
+			emitted++
+		}
+		logger.Warn("startup orphan cleanup tripped cron triage circuit breaker",
+			"job_id", ev.JobID,
+			"job_name", ev.JobName,
+			"last_run_id", ev.LastRunID,
+			"consecutive_failures", ev.ConsecutiveFailures,
+			"alert_queued", queued,
+		)
+	}
+	return emitted
+}
+
+func resolveOrphanedNodeNames(ctx context.Context, st store.Store, nodeIDs []string) []string {
+	if len(nodeIDs) == 0 {
+		return nil
+	}
+	byID := make(map[string]string, len(nodeIDs))
+	if st != nil && st.Nodes() != nil {
+		if nodes, err := st.Nodes().ListByIDs(ctx, nodeIDs); err == nil {
+			for _, n := range nodes {
+				if n == nil {
+					continue
+				}
+				name := strings.TrimSpace(n.Name)
+				if name == "" {
+					name = n.ID
+				}
+				byID[n.ID] = name
+			}
+		}
+	}
+	out := make([]string, 0, len(nodeIDs))
+	for _, id := range nodeIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if name, ok := byID[id]; ok {
+			out = append(out, name)
+		} else {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func buildTrustedTriageURL(ctx context.Context, baseURLResolver func(context.Context) string, triageID string) string {
+	triageID = strings.TrimSpace(triageID)
+	if triageID == "" {
+		return ""
+	}
+	rel := "/audit?tab=triage&run=" + url.QueryEscape(triageID)
+	if baseURLResolver != nil {
+		if base := strings.TrimRight(strings.TrimSpace(baseURLResolver(ctx)), "/"); base != "" {
+			return base + rel
+		}
+	}
+	return rel
 }
 
 func resolveWebFS(webDir string) (fs.FS, string, error) {

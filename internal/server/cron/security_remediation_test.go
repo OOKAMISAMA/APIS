@@ -2,15 +2,20 @@ package cron
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
+	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
+	"github.com/OOKAMISAMA/APIS/internal/server/triage"
 )
 
 // TestH02_AtomicConfigAndRunStatePreventLostUpdates verifies H-02:
@@ -410,4 +415,336 @@ func TestH03_ConcurrentMultiInFlightShutdown(t *testing.T) {
 	if err := h.store.Close(); err != nil {
 		t.Fatalf("store.Close after Shutdown failed: %v", err)
 	}
+}
+
+type spyCronStore struct {
+	store.Store
+	cronRepo *spyCronRepo
+}
+
+func (s *spyCronStore) CronJobs() store.CronJobRepository {
+	return s.cronRepo
+}
+
+type spyCronRepo struct {
+	store.CronJobRepository
+	mu             sync.Mutex
+	persistErrs    []error
+	enteredCancel  chan struct{}
+	enteredOnce    sync.Once
+	ignoreCtxGate  <-chan struct{}
+}
+
+func (r *spyCronRepo) RecordRunCanceled(ctx context.Context, id, runID string, runAt time.Time) error {
+	if r.enteredCancel != nil {
+		r.enteredOnce.Do(func() { close(r.enteredCancel) })
+	}
+	if r.ignoreCtxGate != nil {
+		<-r.ignoreCtxGate
+		return errors.New("mock cron store released after gate")
+	}
+	err := r.CronJobRepository.RecordRunCanceled(ctx, id, runID, runAt)
+	if err != nil {
+		r.mu.Lock()
+		r.persistErrs = append(r.persistErrs, err)
+		r.mu.Unlock()
+	}
+	return err
+}
+
+func (r *spyCronRepo) hasDatabaseClosedError() (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, err := range r.persistErrs {
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "database is closed") {
+			return true, err
+		}
+	}
+	return false, nil
+}
+
+// TestH03_Round2_CronWALWriteLockInterruptsPersistAndExitsBeforeClose verifies
+// that when an in-flight cron run is canceled during Shutdown and its final
+// RecordRunCanceled DB write blocks on a SQLite WAL write lock, Phase 2
+// persistCancel() interrupts the blocked write and confirms all goroutines exit
+// BEFORE Shutdown returns, so st.Close() succeeds with 0 "database is closed" errors.
+func TestH03_Round2_CronWALWriteLockInterruptsPersistAndExitsBeforeClose(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "cron_h03_wal.db")
+	st, err := store.OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite(%q): %v", dbPath, err)
+	}
+	var stClosed atomic.Bool
+	t.Cleanup(func() {
+		if !stClosed.Load() {
+			_ = st.Close()
+		}
+	})
+
+	now := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+	if err := st.LLMProviders().Create(ctx, &store.LLMProvider{
+		ID:           "llm_cron_wal",
+		Name:         "Test LLM",
+		ProviderType: store.ProviderTypeOpenAI,
+		WireAPI:      store.WireAPIOpenAIChat,
+		AuthType:     store.AuthTypeNone,
+		BaseURL:      "http://127.0.0.1:9999/v1",
+		ModelID:      "gpt-test",
+		Temperature:  0.1,
+		MaxToolSteps: 10,
+		IsDefault:    true,
+	}); err != nil {
+		t.Fatalf("create provider: %v", err)
+	}
+	if err := st.Nodes().Create(ctx, &store.Node{
+		ID:         "node_wal_1",
+		Name:       "web-wal-01",
+		Status:     store.NodeStatusOnline,
+		SecretHash: store.HashNodeSecret("sec-wal-1"),
+		CreatedAt:  now,
+	}); err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+
+	enteredLLM := make(chan struct{})
+	var enterOnce sync.Once
+	llm := &scriptedLLM{
+		handler: func(ctx context.Context, callIdx int, req wire.ChatRequest) (*wire.ChatResponse, error) {
+			enterOnce.Do(func() { close(enteredLLM) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	disp := newMockDispatcher()
+	disp.nodeStates["node_wal_1"] = hub.NodeState{NodeID: "node_wal_1", Status: store.NodeStatusOnline}
+
+	spyRepo := &spyCronRepo{
+		CronJobRepository: st.CronJobs(),
+		enteredCancel:     make(chan struct{}),
+	}
+	wrappedStore := &spyCronStore{Store: st, cronRepo: spyRepo}
+
+	eng, err := triage.NewEngine(triage.Config{
+		Store:           wrappedStore,
+		Dispatcher:      disp,
+		Guard:           guard.NewDefault(),
+		ProviderFactory: &staticProviderFactory{client: llm},
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("triage.NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	sched, err := NewScheduler(Config{
+		Store:      wrappedStore,
+		Engine:     eng,
+		NodeStates: disp,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	sched.shutdownForceWait = defaultShutdownForceWait
+
+	seedCronJob(t, st, &store.CronTriageJob{
+		ID:          "crn_wal_h03",
+		Name:        "WAL Lock Cron",
+		NodeIDsJSON: `["node_wal_1"]`,
+		Enabled:     true,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	})
+
+	if _, err := sched.TriggerAsync(ctx, "crn_wal_h03"); err != nil {
+		t.Fatalf("TriggerAsync: %v", err)
+	}
+	select {
+	case <-enteredLLM:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cron job to enter LLM")
+	}
+
+	// Acquire WAL BEGIN IMMEDIATE write lock on a separate connection so both
+	// triage FinishRun/CancelRun and RecordRunCanceled block on SQLite write lock.
+	lockDB, err := sql.Open("sqlite", filepath.ToSlash(dbPath)+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open lockDB: %v", err)
+	}
+	defer func() { _ = lockDB.Close() }()
+	lockConn, err := lockDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("lockDB.Conn: %v", err)
+	}
+	if _, err := lockConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		_ = lockConn.Close()
+		t.Fatalf("lockConn BEGIN IMMEDIATE: %v", err)
+	}
+	lockReleased := false
+	releaseLock := func() {
+		if lockReleased {
+			return
+		}
+		lockReleased = true
+		_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+		_ = lockConn.Close()
+	}
+	defer releaseLock()
+
+	shutStart := time.Now()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	shutErr := sched.Shutdown(shutCtx)
+	elapsed := time.Since(shutStart)
+
+	if !errors.Is(shutErr, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on WAL-locked Cron Shutdown, got %v", shutErr)
+	}
+	if errors.Is(shutErr, ErrShutdownIncomplete) {
+		t.Fatalf("Phase 2 persistCancel() MUST interrupt SQLite WAL write lock cleanly; got ErrShutdownIncomplete: %v", shutErr)
+	}
+	if elapsed >= 12*time.Second {
+		t.Fatalf("expected Phase 2 shutdown to unwind cleanly after SQLite busy_timeout, took %v", elapsed)
+	}
+	if sched.Status().InFlightCount != 0 {
+		t.Fatalf("H-03 VIOLATION: expected 0 in-flight cron jobs after Shutdown returned, got %d", sched.Status().InFlightCount)
+	}
+
+	releaseLock()
+	stClosed.Store(true)
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close after Cron Shutdown failed: %v", err)
+	}
+	if hasClosed, dbErr := spyRepo.hasDatabaseClosedError(); hasClosed {
+		t.Fatalf("H-03 VIOLATION: captured database is closed error in cron: %v", dbErr)
+	}
+}
+
+// TestH03_Round2_CronGatedMockStoreIgnoringCancelReturnsErrShutdownIncomplete
+// verifies that when a custom store ignores ctx cancellation in RecordRunCanceled,
+// Scheduler.Shutdown returns ErrShutdownIncomplete so main.go skips st.Close().
+func TestH03_Round2_CronGatedMockStoreIgnoringCancelReturnsErrShutdownIncomplete(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+
+	now := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+	if err := st.LLMProviders().Create(ctx, &store.LLMProvider{
+		ID:           "llm_cron_gate",
+		Name:         "Test LLM",
+		ProviderType: store.ProviderTypeOpenAI,
+		WireAPI:      store.WireAPIOpenAIChat,
+		AuthType:     store.AuthTypeNone,
+		BaseURL:      "http://127.0.0.1:9999/v1",
+		ModelID:      "gpt-test",
+		Temperature:  0.1,
+		MaxToolSteps: 10,
+		IsDefault:    true,
+	}); err != nil {
+		t.Fatalf("create provider: %v", err)
+	}
+	if err := st.Nodes().Create(ctx, &store.Node{
+		ID:         "node_gate_1",
+		Name:       "web-gate-01",
+		Status:     store.NodeStatusOnline,
+		SecretHash: store.HashNodeSecret("sec-gate-1"),
+		CreatedAt:  now,
+	}); err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+
+	enteredLLM := make(chan struct{})
+	var enterOnce sync.Once
+	llm := &scriptedLLM{
+		handler: func(ctx context.Context, callIdx int, req wire.ChatRequest) (*wire.ChatResponse, error) {
+			enterOnce.Do(func() { close(enteredLLM) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	disp := newMockDispatcher()
+	disp.nodeStates["node_gate_1"] = hub.NodeState{NodeID: "node_gate_1", Status: store.NodeStatusOnline}
+
+	releaseGate := make(chan struct{})
+	spyRepo := &spyCronRepo{
+		CronJobRepository: st.CronJobs(),
+		enteredCancel:     make(chan struct{}),
+		ignoreCtxGate:     releaseGate,
+	}
+	wrappedStore := &spyCronStore{Store: st, cronRepo: spyRepo}
+
+	eng, err := triage.NewEngine(triage.Config{
+		Store:           wrappedStore,
+		Dispatcher:      disp,
+		Guard:           guard.NewDefault(),
+		ProviderFactory: &staticProviderFactory{client: llm},
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("triage.NewEngine: %v", err)
+	}
+
+	sched, err := NewScheduler(Config{
+		Store:      wrappedStore,
+		Engine:     eng,
+		NodeStates: disp,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	sched.shutdownForceWait = 120 * time.Millisecond
+
+	t.Cleanup(func() {
+		select {
+		case <-releaseGate:
+		default:
+			close(releaseGate)
+		}
+		_ = sched.Shutdown(context.Background())
+		_ = eng.Close()
+		_ = st.Close()
+	})
+
+	seedCronJob(t, st, &store.CronTriageJob{
+		ID:          "crn_gate_h03",
+		Name:        "Gated Cron",
+		NodeIDsJSON: `["node_gate_1"]`,
+		Enabled:     true,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	})
+
+	if _, err := sched.TriggerAsync(ctx, "crn_gate_h03"); err != nil {
+		t.Fatalf("TriggerAsync: %v", err)
+	}
+	select {
+	case <-enteredLLM:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cron job to enter LLM")
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	shutErr := sched.Shutdown(shutCtx)
+
+	select {
+	case <-spyRepo.enteredCancel:
+	default:
+		t.Fatal("expected executeJob to enter gated RecordRunCanceled")
+	}
+	if !errors.Is(shutErr, ErrShutdownIncomplete) {
+		t.Fatalf("expected ErrShutdownIncomplete when cron store ignores ctx cancel, got %v", shutErr)
+	}
+	if !errors.Is(shutErr, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded wrapped alongside ErrShutdownIncomplete, got %v", shutErr)
+	}
+
+	// Release gate so cleanup shuts down cleanly without leaking goroutines.
+	close(releaseGate)
 }

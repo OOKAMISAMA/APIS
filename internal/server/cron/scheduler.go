@@ -51,14 +51,18 @@ const (
 
 	cancelRunTimeout = 5 * time.Second
 	persistTimeout   = 5 * time.Second
+	// Must exceed SQLite PRAGMA busy_timeout (5000ms) + CancelRun unwind so a
+	// WAL-locked write finishes cleanly after persistCancel() before returning.
+	defaultShutdownForceWait = 12 * time.Second
 )
 
 // Exported sentinel errors returned by Scheduler operations.
 var (
-	ErrInvalidConfig   = errors.New("cron: invalid scheduler configuration")
-	ErrSchedulerClosed = errors.New("cron: scheduler closed")
-	ErrJobNotFound     = errors.New("cron: cron triage job not found")
-	ErrJobNoValidNodes = errors.New("cron: job has no valid target nodes")
+	ErrInvalidConfig      = errors.New("cron: invalid scheduler configuration")
+	ErrSchedulerClosed    = errors.New("cron: scheduler closed")
+	ErrJobNotFound        = errors.New("cron: cron triage job not found")
+	ErrJobNoValidNodes    = errors.New("cron: job has no valid target nodes")
+	ErrShutdownIncomplete = errors.New("cron: shutdown incomplete; background goroutines still active")
 )
 
 // Notifier consumes cron_triage.alert events non-blockingly.
@@ -162,8 +166,12 @@ type Scheduler struct {
 	nowFn                func() time.Time
 	logger               *slog.Logger
 
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
+	baseCtx       context.Context
+	baseCancel    context.CancelFunc
+	persistCtx    context.Context
+	persistCancel context.CancelFunc
+
+	shutdownForceWait time.Duration
 
 	stateMu    sync.Mutex
 	started    bool
@@ -216,6 +224,7 @@ func NewScheduler(cfg Config) (*Scheduler, error) {
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
+	persistCtx, persistCancel := context.WithCancel(context.Background())
 
 	s := &Scheduler{
 		store:                cfg.Store,
@@ -233,6 +242,9 @@ func NewScheduler(cfg Config) (*Scheduler, error) {
 		logger:               logger,
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
+		persistCtx:           persistCtx,
+		persistCancel:        persistCancel,
+		shutdownForceWait:    defaultShutdownForceWait,
 		inFlight:             make(map[string]*runningJob),
 		fencedJobs:           make(map[string]int),
 	}
@@ -299,9 +311,22 @@ func (s *Scheduler) FenceJob(jobID string) func() {
 	}
 }
 
+func (s *Scheduler) newPersistContext() (context.Context, context.CancelFunc) {
+	base := s.persistCtx
+	if base == nil {
+		base = context.Background()
+	}
+	return context.WithTimeout(base, persistTimeout)
+}
+
 // Shutdown stops the scheduler loop, concurrently cancels all in-flight cron
 // triage runs bounded by ctx without holding any lock across I/O, and waits for
-// all goroutines to exit cleanly or until ctx expires. Safe to call multiple times.
+// all goroutines to exit cleanly. If ctx expires while any goroutine is still
+// blocked in final DB state persistence (e.g., SQLite WAL write lock), Shutdown
+// cancels persistCtx to interrupt the blocked DB write and confirms all
+// goroutines have exited. Only if a goroutine still refuses to exit (e.g., a
+// store ignoring context cancellation) does Shutdown return ErrShutdownIncomplete.
+// Safe to call multiple times.
 func (s *Scheduler) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -348,11 +373,47 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 		close(done)
 	}()
 
+	// Phase 1: Wait for natural completion within caller's ctx budget.
 	select {
 	case <-done:
+		if s.persistCancel != nil {
+			s.persistCancel()
+		}
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+	}
+
+	// Phase 2: Force-cancel persistCtx to interrupt any goroutine blocked on
+	// SQLite WAL write lock during final state write-back and confirm exit.
+	drainErr := ctx.Err()
+	if s.persistCancel != nil {
+		s.persistCancel()
+	}
+
+	s.mu.Lock()
+	for _, rj := range s.inFlight {
+		rj.cancel()
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-done:
+		return fmt.Errorf("cron scheduler shutdown timed out (blocked persistence interrupted cleanly): %w", drainErr)
+	default:
+	}
+
+	forceWait := s.shutdownForceWait
+	if forceWait <= 0 {
+		forceWait = defaultShutdownForceWait
+	}
+	forceTimer := time.NewTimer(forceWait)
+	defer forceTimer.Stop()
+
+	select {
+	case <-done:
+		return fmt.Errorf("cron scheduler shutdown timed out (blocked persistence interrupted cleanly): %w", drainErr)
+	case <-forceTimer.C:
+		return fmt.Errorf("cron scheduler goroutines still active after force cancel (%s): %w: %w", forceWait, ErrShutdownIncomplete, drainErr)
 	}
 }
 
@@ -787,7 +848,7 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronTriageJob, rj
 	}
 	if len(validNodes) == 0 {
 		now := s.now()
-		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+		pCtx, pCancel := s.newPersistContext()
 		_ = s.store.CronJobs().DisableJobWithError(pCtx, job.ID, RunStatusDisabledNoNodes, LastErrorAllNodesDeleted, now)
 		pCancel()
 		return &TriggerResult{
@@ -853,7 +914,7 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronTriageJob, rj
 			sev = store.TriageSeverityWarning
 		}
 		now := s.now()
-		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+		pCtx, pCancel := s.newPersistContext()
 		updateErr := s.store.CronJobs().RecordRunCompleted(pCtx, job.ID, runRes.TriageID, string(runRes.Status), string(sev), now, nil)
 		pCancel()
 		if updateErr != nil && !errors.Is(updateErr, store.ErrNotFound) {
@@ -1021,7 +1082,7 @@ func (s *Scheduler) handleAllOfflineShortCircuit(
 		CreatedAt:            now,
 	}
 
-	pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+	pCtx, pCancel := s.newPersistContext()
 	createErr := s.store.Triage().CreateRun(pCtx, runRec)
 	pCancel()
 	if createErr != nil {
@@ -1030,7 +1091,7 @@ func (s *Scheduler) handleAllOfflineShortCircuit(
 
 	// All-offline short-circuit is a valid completed critical finding, NOT a model
 	// failure: atomically reset consecutive_failures to 0 via RecordRunCompleted.
-	uCtx, uCancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+	uCtx, uCancel := s.newPersistContext()
 	updateErr := s.store.CronJobs().RecordRunCompleted(uCtx, job.ID, triageID, RunStatusCompleted, string(store.TriageSeverityCritical), finishedAt, nil)
 	uCancel()
 	if updateErr != nil && !errors.Is(updateErr, store.ErrNotFound) {
@@ -1079,14 +1140,14 @@ func (s *Scheduler) filterEnabledSkillSlugs(ctx context.Context, slugs []string)
 }
 
 func (s *Scheduler) recordSkippedBusy(job *store.CronTriageJob, now time.Time) {
-	pCtx, pCancel := context.WithTimeout(context.Background(), persistTimeout)
+	pCtx, pCancel := s.newPersistContext()
 	defer pCancel()
 	// H-02: Field-level atomic skip update — never touches consecutive_failures/last_run_id/last_severity/last_error.
 	_ = s.store.CronJobs().RecordSkippedRun(pCtx, job.ID, RunStatusSkippedBusy, nil, now)
 }
 
 func (s *Scheduler) recordCanceled(job *store.CronTriageJob, triageID string, now time.Time) {
-	pCtx, pCancel := context.WithTimeout(context.Background(), persistTimeout)
+	pCtx, pCancel := s.newPersistContext()
 	defer pCancel()
 	// H-02: Field-level atomic cancel update — never touches consecutive_failures or enabled.
 	_ = s.store.CronJobs().RecordRunCanceled(pCtx, job.ID, triageID, now)
@@ -1094,7 +1155,7 @@ func (s *Scheduler) recordCanceled(job *store.CronTriageJob, triageID string, no
 
 func (s *Scheduler) handleJobFailure(job *store.CronTriageJob, triageID string, nodeNames []string, errMsg string) *TriggerResult {
 	now := s.now()
-	pCtx, pCancel := context.WithTimeout(context.Background(), persistTimeout)
+	pCtx, pCancel := s.newPersistContext()
 	defer pCancel()
 
 	// H-02: Single atomic SQL transaction increments consecutive_failures and trips
@@ -1163,7 +1224,7 @@ func (s *Scheduler) maybeAutoHandoff(
 				)
 			}
 		}()
-		hCtx, hCancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+		hCtx, hCancel := s.newPersistContext()
 		defer hCancel()
 		sessionID, err = s.autoHandoff(hCtx, triageID)
 	}()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -13,6 +14,21 @@ import (
 
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
+
+const (
+	defaultPersistTimeout     = 5 * time.Second
+	defaultShutdownAbortGrace = 2 * time.Second
+	// Must exceed SQLite PRAGMA busy_timeout (5000ms) because SQLite's C busy
+	// handler sleeps up to busy_timeout before returning to honor sqlite3_interrupt.
+	defaultShutdownForceWait = 6 * time.Second
+)
+
+// ErrShutdownIncomplete is returned by Shutdown when background worker
+// goroutines could not be confirmed exited even after force-canceling both
+// worker and persistence contexts (for example, a custom store that ignores
+// context cancellation). Callers MUST NOT close the backing SQLite store when
+// Shutdown returns ErrShutdownIncomplete.
+var ErrShutdownIncomplete = errors.New("notify: shutdown incomplete; background worker still active")
 
 // DispatcherConfig configures an asynchronous notification Dispatcher.
 type DispatcherConfig struct {
@@ -51,14 +67,18 @@ type Dispatcher struct {
 	nowFn              func() time.Time
 	logger             *slog.Logger
 
-	stateMu     sync.Mutex
-	started     bool
-	stopped     bool
-	queueClosed bool
-	cancelFn    context.CancelFunc
-	wg          sync.WaitGroup
+	stateMu       sync.Mutex
+	started       bool
+	stopped       bool
+	queueClosed   bool
+	cancelFn      context.CancelFunc
+	workerDone    chan struct{}
+	persistCtx    context.Context
+	persistCancel context.CancelFunc
+	wg            sync.WaitGroup
 
 	shutdownAbortGrace time.Duration
+	shutdownForceWait  time.Duration
 
 	debounceMu  sync.Mutex
 	debounceMap map[debounceKey]time.Time
@@ -106,6 +126,8 @@ func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
 		logger = slog.Default()
 	}
 
+	persistCtx, persistCancel := context.WithCancel(context.Background())
+
 	return &Dispatcher{
 		store:              cfg.Store,
 		encryptor:          cfg.Encryptor,
@@ -118,7 +140,10 @@ func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
 		baseURLResolver:    cfg.BaseURLResolver,
 		nowFn:              nowFn,
 		logger:             logger,
-		shutdownAbortGrace: 2 * time.Second,
+		persistCtx:         persistCtx,
+		persistCancel:      persistCancel,
+		shutdownAbortGrace: defaultShutdownAbortGrace,
+		shutdownForceWait:  defaultShutdownForceWait,
 		debounceMap:        make(map[debounceKey]time.Time),
 	}, nil
 }
@@ -126,26 +151,36 @@ func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
 // Start launches the background notification worker goroutine. Calling Start more
 // than once on the same Dispatcher is a safe no-op.
 func (d *Dispatcher) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	d.stateMu.Lock()
 	defer d.stateMu.Unlock()
 	if d.started || d.stopped {
 		return
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	d.cancelFn = cancel
+	d.workerDone = done
 	d.started = true
 	d.wg.Add(1)
-	go d.runWorker(workerCtx)
+	go d.runWorker(workerCtx, done)
 }
 
-// Shutdown performs a two-phase bounded drain (H-03):
-//  1. Atomically stops accepting new events (stopped=true) and closes d.queue
-//     WITHOUT canceling the worker context so runWorker consumes all remaining
-//     queued events and persists their audit rows cleanly.
-//  2. Only if ctx expires before the queue drains does Shutdown cancel the
-//     worker context to abort slow in-flight HTTP deliveries, then waits a
-//     bounded grace window for the worker goroutine to exit cleanly before
-//     returning an error so callers do not close SQLite prematurely.
+// Shutdown performs a strict three-phase bounded shutdown (H-03):
+//  1. Phase 1 (bounded drain): atomically marks stopped=true and closes d.queue
+//     WITHOUT canceling workerCtx so runWorker consumes all remaining queued
+//     events and persists their audit rows cleanly.
+//  2. Phase 2 (abort slow HTTP + short persist grace): if ctx expires before
+//     workerDone closes, calls workerCancel() to abort in-flight HTTP/backoff
+//     and waits shutdownAbortGrace (2s) so an in-progress persistDelivery can
+//     finish committing.
+//  3. Phase 3 (force-cancel blocked DB writes + exit confirmation): if
+//     workerDone is still open after grace (e.g. blocked on a SQLite WAL write
+//     lock), calls persistCancel() to interrupt blocked DB operations and waits
+//     for workerDone to close. Only when an external store completely ignores
+//     context cancellation does Shutdown return ErrShutdownIncomplete.
 //
 // Safe to call multiple times or even if Start was never invoked.
 func (d *Dispatcher) Shutdown(ctx context.Context) error {
@@ -159,41 +194,85 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 		close(d.queue)
 		d.queueClosed = true
 	}
-	cancel := d.cancelFn
+	workerCancel := d.cancelFn
+	persistCancel := d.persistCancel
+	workerDone := d.workerDone
 	d.stateMu.Unlock()
 
-	done := make(chan struct{})
-	go func() {
-		d.wg.Wait()
-		close(done)
-	}()
+	if workerDone == nil {
+		if persistCancel != nil {
+			persistCancel()
+		}
+		return nil
+	}
+
+	// Fast path if worker already exited.
+	select {
+	case <-workerDone:
+		if persistCancel != nil {
+			persistCancel()
+		}
+		return nil
+	default:
+	}
 
 	// Phase 1: Wait for natural drain of all queued events.
 	select {
-	case <-done:
+	case <-workerDone:
+		if persistCancel != nil {
+			persistCancel()
+		}
 		return nil
 	case <-ctx.Done():
 	}
 
 	// Phase 2: Drain budget exhausted; abort slow in-flight HTTP/backoff and
-	// wait a short finalization window so worker exits before SQLite closes.
+	// wait a short grace window so an in-progress persistDelivery can commit.
 	drainErr := ctx.Err()
-	if cancel != nil {
-		cancel()
+	if workerCancel != nil {
+		workerCancel()
 	}
 
 	grace := d.shutdownAbortGrace
 	if grace <= 0 {
-		grace = 2 * time.Second
+		grace = defaultShutdownAbortGrace
 	}
 	graceTimer := time.NewTimer(grace)
-	defer graceTimer.Stop()
-
 	select {
-	case <-done:
+	case <-workerDone:
+		graceTimer.Stop()
+		if persistCancel != nil {
+			persistCancel()
+		}
 		return fmt.Errorf("notify dispatcher drain timed out (in-flight aborted cleanly): %w", drainErr)
 	case <-graceTimer.C:
-		return fmt.Errorf("notify dispatcher drain timed out and worker did not exit within %s: %w", grace, drainErr)
+	}
+
+	// Phase 3: Grace exhausted (e.g., persistDelivery blocked on SQLite WAL
+	// write lock); forcibly cancel persistCtx to interrupt blocked DB writes
+	// and confirm worker exit before returning.
+	if persistCancel != nil {
+		persistCancel()
+	}
+
+	select {
+	case <-workerDone:
+		return fmt.Errorf("notify dispatcher drain timed out (blocked persistence interrupted cleanly): %w", drainErr)
+	default:
+	}
+
+	forceWait := d.shutdownForceWait
+	if forceWait <= 0 {
+		forceWait = defaultShutdownForceWait
+	}
+	forceTimer := time.NewTimer(forceWait)
+	defer forceTimer.Stop()
+
+	select {
+	case <-workerDone:
+		return fmt.Errorf("notify dispatcher drain timed out (blocked persistence interrupted cleanly): %w", drainErr)
+	case <-forceTimer.C:
+		return fmt.Errorf("notify dispatcher worker still active after force cancel (%s): %w: %w", forceWait, ErrShutdownIncomplete, drainErr)
 	}
 }
 
@@ -399,7 +478,8 @@ func (d *Dispatcher) RunDeliveryGC(ctx context.Context) (int64, error) {
 	return deleted, err
 }
 
-func (d *Dispatcher) runWorker(ctx context.Context) {
+func (d *Dispatcher) runWorker(ctx context.Context, done chan struct{}) {
+	defer close(done)
 	defer d.wg.Done()
 	defer func() {
 		if r := recover(); r != nil {
@@ -617,13 +697,17 @@ func (d *Dispatcher) decryptChannelSecrets(ch *store.NotificationChannel) (strin
 }
 
 func (d *Dispatcher) persistDelivery(
-	ctx context.Context,
+	_ context.Context,
 	ch *store.NotificationChannel,
 	ev Event,
 	res *DeliveryResult,
 	createdAt time.Time,
 ) error {
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	baseCtx := d.persistCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	persistCtx, cancel := context.WithTimeout(baseCtx, defaultPersistTimeout)
 	defer cancel()
 	return d.store.Notifications().RecordDeliveryResult(persistCtx, &store.NotificationDelivery{
 		ID:           res.DeliveryID,

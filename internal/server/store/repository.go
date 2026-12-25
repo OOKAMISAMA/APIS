@@ -210,6 +210,7 @@ type TriageRepository interface {
 	SetHandoffSessionID(ctx context.Context, id, handoffSessionID string) error
 	HandoffRun(ctx context.Context, params TriageHandoffParams) (*TriageHandoffResult, error)
 	MarkOrphanedRunningAsFailed(ctx context.Context, reason string, now time.Time) (int64, error)
+	MarkOrphanedRunningAsFailedDetailed(ctx context.Context, reason string, now time.Time, circuitBreakerThreshold int) (int64, []OrphanedCronBreakEvent, error)
 	PruneHealthyCronRuns(ctx context.Context, olderThan time.Time, maxKeepPerJob int) (int64, error)
 
 	CreateExecution(ctx context.Context, exec *TriageExecution) error

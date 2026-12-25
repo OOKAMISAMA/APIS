@@ -526,3 +526,160 @@ func TestTriageRepository_ExecutionsAuditJoinAndOrphanCleanup(t *testing.T) {
 		t.Fatalf("completed execution should remain completed, got %+v err=%v", afterDoneExec, err)
 	}
 }
+
+// TestL06_MarkOrphanedRunningAsFailedDetailed_AdvancesCronFailuresAndCircuitBreaker
+// verifies L-06:
+//   - An orphaned running cron_triage run increments consecutive_failures (0 -> 1),
+//     sets last_run_id, last_run_status="failed", last_run_at, and last_error="server_restarted".
+//   - When consecutive_failures is already 4 and an orphaned running run is recovered
+//     with threshold=5, the transaction atomically advances consecutive_failures=5,
+//     disables the job (enabled=false, next_run_at=NULL, last_error="circuit_breaker_paused"),
+//     and returns CircuitBroken=true in OrphanedCronBreakEvent.
+//   - Non-cron orphaned runs do not emit cron break events and are still marked failed.
+func TestL06_MarkOrphanedRunningAsFailedDetailed_AdvancesCronFailuresAndCircuitBreaker(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenSQLite(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	nextRun := now.Add(15 * time.Minute)
+
+	// Job A: 0 prior failures -> 1 orphaned running run -> 1 failure, still enabled.
+	if err := st.CronJobs().Create(ctx, &CronTriageJob{
+		ID:                  "crn_l06_single",
+		Name:                "Cron Single Orphan",
+		CronExpr:            "*/15 * * * *",
+		Timezone:            "UTC",
+		NodeIDsJSON:         `["node_a"]`,
+		SkillSlugsJSON:      `[]`,
+		Objective:           "Check disk health",
+		MaxSteps:            6,
+		TimeoutSec:          120,
+		NotifyMinSeverity:   CronNotifyMinWarning,
+		Enabled:             true,
+		ConsecutiveFailures: 0,
+		NextRunAt:           &nextRun,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}); err != nil {
+		t.Fatalf("Create job A: %v", err)
+	}
+
+	// Job B: 4 prior failures -> 1 orphaned running run -> 5 failures, circuit broken & disabled.
+	if err := st.CronJobs().Create(ctx, &CronTriageJob{
+		ID:                  "crn_l06_break",
+		Name:                "Cron Breaker Orphan",
+		CronExpr:            "*/15 * * * *",
+		Timezone:            "UTC",
+		NodeIDsJSON:         `["node_b","node_c"]`,
+		SkillSlugsJSON:      `[]`,
+		Objective:           "Check memory pressure",
+		MaxSteps:            6,
+		TimeoutSec:          120,
+		NotifyMinSeverity:   CronNotifyMinWarning,
+		Enabled:             true,
+		ConsecutiveFailures: 4,
+		LastError:           "previous_llm_timeout",
+		NextRunAt:           &nextRun,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}); err != nil {
+		t.Fatalf("Create job B: %v", err)
+	}
+
+	// Seed orphaned running cron_triage runs for Job A and Job B, plus 1 web_subagent orphan.
+	if err := st.Triage().CreateRun(ctx, &TriageRun{
+		ID:          "trg_orphan_a",
+		OriginKind:  TriageOriginCron,
+		ActorLabel:  "cron:Cron Single Orphan",
+		CronJobID:   "crn_l06_single",
+		NodeIDsJSON: `["node_a"]`,
+		Objective:   "Check disk health",
+		Status:      TriageRunStatusRunning,
+		MaxSteps:    6,
+		StartedAt:   now,
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("CreateRun trg_orphan_a: %v", err)
+	}
+	if err := st.Triage().CreateRun(ctx, &TriageRun{
+		ID:          "trg_orphan_b",
+		OriginKind:  TriageOriginCron,
+		ActorLabel:  "cron:Cron Breaker Orphan",
+		CronJobID:   "crn_l06_break",
+		NodeIDsJSON: `["node_b","node_c"]`,
+		Objective:   "Check memory pressure",
+		Status:      TriageRunStatusRunning,
+		MaxSteps:    6,
+		StartedAt:   now.Add(time.Second),
+		CreatedAt:   now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("CreateRun trg_orphan_b: %v", err)
+	}
+	if err := st.Triage().CreateRun(ctx, &TriageRun{
+		ID:          "trg_orphan_web",
+		OriginKind:  TriageOriginWebSubagent,
+		NodeIDsJSON: `["node_a"]`,
+		Objective:   "Manual subagent check",
+		Status:      TriageRunStatusRunning,
+		MaxSteps:    6,
+		StartedAt:   now.Add(2 * time.Second),
+		CreatedAt:   now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("CreateRun trg_orphan_web: %v", err)
+	}
+
+	cleanupAt := now.Add(10 * time.Second)
+	affected, events, err := st.Triage().MarkOrphanedRunningAsFailedDetailed(ctx, "server_restarted", cleanupAt, 5)
+	if err != nil {
+		t.Fatalf("MarkOrphanedRunningAsFailedDetailed: %v", err)
+	}
+	if affected != 3 {
+		t.Fatalf("affected = %d, want 3", affected)
+	}
+	if len(events) != 2 {
+		t.Fatalf("len(events) = %d, want 2: %+v", len(events), events)
+	}
+
+	// Verify Job A (0 -> 1, not broken).
+	evA := events[0]
+	if evA.JobID != "crn_l06_single" || evA.JobName != "Cron Single Orphan" ||
+		evA.LastRunID != "trg_orphan_a" || evA.ConsecutiveFailures != 1 || evA.CircuitBroken {
+		t.Fatalf("unexpected event A: %+v", evA)
+	}
+	jobA, err := st.CronJobs().GetByID(ctx, "crn_l06_single")
+	if err != nil {
+		t.Fatalf("GetByID job A: %v", err)
+	}
+	if !jobA.Enabled || jobA.ConsecutiveFailures != 1 || jobA.LastRunID != "trg_orphan_a" ||
+		jobA.LastRunStatus != "failed" || jobA.LastError != "server_restarted" ||
+		jobA.LastRunAt == nil || !jobA.LastRunAt.Equal(cleanupAt) {
+		t.Fatalf("unexpected persisted job A: %+v", jobA)
+	}
+
+	// Verify Job B (4 -> 5, circuit broken & disabled).
+	evB := events[1]
+	if evB.JobID != "crn_l06_break" || evB.JobName != "Cron Breaker Orphan" ||
+		evB.LastRunID != "trg_orphan_b" || evB.ConsecutiveFailures != 5 || !evB.CircuitBroken ||
+		len(evB.NodeIDs) != 2 || evB.Objective != "Check memory pressure" {
+		t.Fatalf("unexpected event B: %+v", evB)
+	}
+	jobB, err := st.CronJobs().GetByID(ctx, "crn_l06_break")
+	if err != nil {
+		t.Fatalf("GetByID job B: %v", err)
+	}
+	if jobB.Enabled || jobB.ConsecutiveFailures != 5 || jobB.LastRunID != "trg_orphan_b" ||
+		jobB.LastRunStatus != "failed" || jobB.LastError != "circuit_breaker_paused" ||
+		jobB.NextRunAt != nil || jobB.LastRunAt == nil || !jobB.LastRunAt.Equal(cleanupAt) {
+		t.Fatalf("unexpected persisted job B: %+v", jobB)
+	}
+
+	// Idempotent second call must affect 0 rows and return 0 events.
+	affected2, events2, err := st.Triage().MarkOrphanedRunningAsFailedDetailed(ctx, "server_restarted", cleanupAt.Add(time.Second), 5)
+	if err != nil || affected2 != 0 || len(events2) != 0 {
+		t.Fatalf("second cleanup = (%d, %+v, %v), want (0, empty, nil)", affected2, events2, err)
+	}
+}

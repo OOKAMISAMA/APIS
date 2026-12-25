@@ -444,4 +444,20 @@ CREATE INDEX IF NOT EXISTS idx_cron_jobs_enabled_next ON cron_triage_jobs(enable
 6. **前端竞态守卫、卸载永久 latch 与 `<768px` 44px 触控底线（M-04 / M-05）**：
    * `web/src/pages/audit/triageHelpers.ts`：`createLatestRequestGuard` 新增永久 `dispose()` latch 与 `resolveDrawerActiveDetail` 首帧防护；`NotificationChannelsSection.tsx`、`CronJobsTab.tsx`、`TriageRunDrawer.tsx` 补齐卸载 `dispose()`、mutation `cancelAll()` + mounted 校验 + 防双击重入锁、`onRunMutated` 守卫与复制 timer 守卫；全量将 Phase 3A 的 `sm:min-h-0`/`sm:min-h-[34px]` 对齐至 `md:` 断点并补齐节点行、关闭按钮、`AuditPage.tsx` 跳转链接与 `SafeMarkdown.tsx` 复制按钮在 `<768px` 下的 `44px` 热区。
 
+### 11.8 DSH 二轮红队复审最终收口记录（`H-03` / `M-05` / `L-06`）
+
+针对 `docs/security-audit-phase3a-v1.10.0_2.md`（基线 `HEAD = ff9dc692994ab02272fdc2726e39ac9fd6268b03`）二轮复审仅剩的 3 项未闭合发现，完成精准微补丁收口与双端回归固化（零修改已 CLOSED 的 16 项逻辑及全部禁改路径）：
+
+1. **H-03 彻底闭合（三阶段停机强取消持久化 + 严禁活跃写协程存活时关闭 SQLite）**：
+   * `internal/server/notify/dispatcher.go`：导出哨兵错误 `ErrShutdownIncomplete`；新增与 `workerCtx` 解耦的 `persistCtx` / `persistCancel`（派生自 `context.Background()`），`persistDelivery` 改用 `context.WithTimeout(d.persistCtx, defaultPersistTimeout)` 取代不可被停机强中断的裸 `context.WithoutCancel`；`Shutdown(ctx)` 升级为严格三阶段——Phase 1（关队列有界排空）、Phase 2（超时调用 `workerCancel()` 中止慢 HTTP/backoff 并给予 `2s` 优雅落库窗口）、Phase 3（调用 `persistCancel()` 强中断阻塞 DB 写并等待超过 SQLite `busy_timeout=5s` 的确认窗口直到 `workerDone` 关闭，仅当外部自定义 Store 彻底无视 `ctx` 取消导致 worker 仍存活时返回包装 `ErrShutdownIncomplete` 的错误）。
+   * `internal/server/cron/scheduler.go`：导出哨兵错误 `ErrShutdownIncomplete`，同步引入可被停机强中断的 `persistCtx` / `persistCancel` 覆盖所有停机末期 DB 状态写回；`Shutdown(ctx)` 在 `ctx` 到期并并发 `CancelRun` 后调用 `persistCancel()` 中断阻塞持久化并等待全部协程彻底退出，仅当有协程拒绝退出时返回 `ErrShutdownIncomplete`。
+   * `cmd/server/main.go`：消除重复 `cronScheduler.Shutdown` defer，统一由 `executeOrderedShutdown` 严格按 `HTTP → Cron → apiSrv/execBus/upgradeMgr/releaseSyncer/orch/triage → Notify → Hub/Broker → SQLiteStore` 顺序关闭；**强不变量守卫 `st.Close()`**——仅当 `CronShutdown` 与 `NotifyShutdown` 均未返回 `ErrShutdownIncomplete`（100% 确认后台写协程已退出）时才执行 `st.Close()`；若任一组件返回 `ErrShutdownIncomplete`，记录 `logger.Error`、**跳过 `st.Close()`** 并令 `run()` 返回非零错误退出进程，彻底根绝 `database is closed` 竞态。
+   * 固化 DSH 同款双探针回归测试（`internal/server/notify/security_remediation_test.go`、`internal/server/cron/security_remediation_test.go`、`cmd/server/phase3a_h03_l06_test.go`）：覆盖「慢 HTTP + 外部 SQLite 连接持有 WAL `BEGIN IMMEDIATE` 写锁」断言 `workerAlive == false` 且 `st.Close()` 0 次 `database is closed`，以及「门控 Mock Store 无视 ctx 取消」断言返回 `ErrShutdownIncomplete` 且 `executeOrderedShutdown` 跳过 `st.Close()`。
+2. **M-05 彻底闭合（Phase 3A 改动 `.tsx` 文件清零 `sm:min-h`）**：
+   * 移除 `web/src/pages/audit/TriageRunsTab.tsx`「查看全部任务」按钮的 `sm:min-h-0`（修正为 `min-h-[44px] gap-1 border-blue-500/40 text-xs md:min-h-[28px]`），同步清零 `web/src/pages/settings/ServiceTokensSection.tsx`（4 处）与 `web/src/pages/workbench/components/TriageHandoffCard.tsx`（2 处）存量 `sm:min-h`，全部对齐至 `md:` 断点，确保 640–767px 视口全量保持 `>= 44px` 触控热区且 Phase 3A 改动 `.tsx` 检索 `sm:min-h` 为 **0 命中**。
+3. **L-06 彻底闭合（启动孤儿清理原子推进 Cron 连续失败与熔断告警）**：
+   * `internal/server/store/models.go`、`repository.go`、`sqlite_triage.go`：新增 `OrphanedCronBreakEvent` 与 `MarkOrphanedRunningAsFailedDetailed(ctx, reason, now, circuitBreakerThreshold)`（原 `MarkOrphanedRunningAsFailed` 委托调用保持零破坏兼容）；在单次 `WithTx` 事务内先查询 `status = 'running' AND origin_kind = 'cron_triage' AND cron_job_id != ''` 孤儿运行（按 `created_at ASC`），标记孤儿 `triage_executions` 与 `triage_runs` 为 `failed` 后，对涉及的每个 `cron_job_id` 原子递增 `consecutive_failures`、回写 `last_run_id` / `last_run_status = 'failed'` / `last_run_at` / `last_error`，并在达到阈值（5）时原子置 `enabled = 0, next_run_at = NULL, last_error = 'circuit_breaker_paused'` 并返回 `CircuitBroken = true`。
+   * `cmd/server/main.go`：启动时调用 `MarkOrphanedRunningAsFailedDetailed(ctx, "server_restarted", now, cron.DefaultCircuitBreakerThreshold)`，并在 `notifyDispatcher` 启动后通过 `emitOrphanedCronCircuitBreakerAlerts` 对全部 `CircuitBroken == true` 的任务异步派发 `cron_triage.alert` 熔断暂停通知（附带受信 Origin 构造的 `triage_url`）。
+   * 固化 `store` 事务单测与 `cmd/server` 端到端集成测试，验证 0→1 记失、4→5 原子熔断禁用及 `cron_triage.alert` 真实派发落库。
+
 

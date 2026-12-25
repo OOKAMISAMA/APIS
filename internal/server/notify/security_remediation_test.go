@@ -2,11 +2,13 @@ package notify
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -376,4 +378,306 @@ func TestH03_TwoPhaseBoundedDrainAndTimeoutAbort(t *testing.T) {
 		}
 		wg.Wait()
 	})
+}
+
+type spyNotifyStore struct {
+	store.Store
+	notifyRepo *spyNotifyRepo
+}
+
+func (s *spyNotifyStore) Notifications() store.NotificationRepository {
+	return s.notifyRepo
+}
+
+type spyNotifyRepo struct {
+	store.NotificationRepository
+	mu              sync.Mutex
+	persistErrs     []error
+	enteredPersist  chan struct{}
+	enteredOnce     sync.Once
+	ignoreCtxGate   <-chan struct{}
+	onRecordAttempt func()
+}
+
+func (r *spyNotifyRepo) RecordDeliveryResult(ctx context.Context, delivery *store.NotificationDelivery) error {
+	if r.onRecordAttempt != nil {
+		r.onRecordAttempt()
+	}
+	if r.enteredPersist != nil {
+		r.enteredOnce.Do(func() { close(r.enteredPersist) })
+	}
+	if r.ignoreCtxGate != nil {
+		// Deliberately ignore ctx.Done() to simulate an external custom store
+		// that refuses to unwind on context cancellation.
+		<-r.ignoreCtxGate
+		return errors.New("mock store released after gate")
+	}
+	err := r.NotificationRepository.RecordDeliveryResult(ctx, delivery)
+	if err != nil {
+		r.mu.Lock()
+		r.persistErrs = append(r.persistErrs, err)
+		r.mu.Unlock()
+	}
+	return err
+}
+
+func (r *spyNotifyRepo) hasDatabaseClosedError() (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, err := range r.persistErrs {
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "database is closed") {
+			return true, err
+		}
+	}
+	return false, nil
+}
+
+// TestH03_Round2_SlowHTTPWithSQLiteWALWriteLockInterruptsPersistAndExitsBeforeClose
+// reproduces DSH Round-2 Probe 1: slow HTTP upstream + external SQLite connection
+// holding a WAL BEGIN IMMEDIATE write lock. Phase 3 persistCancel() MUST interrupt
+// the blocked DB write and confirm workerAlive == false BEFORE Shutdown returns,
+// allowing st.Close() to succeed with 0 "database is closed" errors.
+func TestH03_Round2_SlowHTTPWithSQLiteWALWriteLockInterruptsPersistAndExitsBeforeClose(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "notify_h03_wal.db")
+	st, err := store.OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite(%q): %v", dbPath, err)
+	}
+	var stClosed atomic.Bool
+	t.Cleanup(func() {
+		if !stClosed.Load() {
+			_ = st.Close()
+		}
+	})
+
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 11)
+	}
+	enc, err := store.NewEncryptor(key)
+	if err != nil {
+		t.Fatalf("NewEncryptor: %v", err)
+	}
+
+	reqStarted := make(chan struct{})
+	releaseSrv := make(chan struct{})
+	var startOnce sync.Once
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startOnce.Do(func() { close(reqStarted) })
+		select {
+		case <-r.Context().Done():
+		case <-releaseSrv:
+		}
+	}))
+	defer func() {
+		close(releaseSrv)
+		stalledSrv.Close()
+	}()
+
+	createEncryptedChannel(t, st, enc, "nch_wal_h03", "WAL Lock Channel", store.NotificationChannelGenericWebhook,
+		stalledSrv.URL+"/hook", "", `{}`, `["cron_triage.alert"]`, "127.0.0.0/8", 300)
+
+	spyRepo := &spyNotifyRepo{
+		NotificationRepository: st.Notifications(),
+		enteredPersist:         make(chan struct{}),
+	}
+	wrappedStore := &spyNotifyStore{Store: st, notifyRepo: spyRepo}
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		Store:       wrappedStore,
+		Encryptor:   enc,
+		Sender:      NewSender(),
+		RetryDelays: []time.Duration{5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	// Keep production defaults (shutdownAbortGrace=2s, shutdownForceWait=6s) to
+	// match DSH Round-2 Probe 1 verbatim.
+	disp.Start(context.Background())
+
+	if !disp.EmitCronTriageAlert(ctx, CronTriageAlertPayload{
+		TriageID:    "trg_wal_h03",
+		CronJobID:   "crn_wal_h03",
+		CronJobName: "WAL Lock Job",
+		Severity:    "critical",
+	}) {
+		t.Fatal("EmitCronTriageAlert returned false")
+	}
+
+	select {
+	case <-reqStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stalled HTTP upstream to receive request")
+	}
+
+	// Open a separate SQLite connection and hold an exclusive WAL write lock (BEGIN IMMEDIATE).
+	lockDB, err := sql.Open("sqlite", filepath.ToSlash(dbPath)+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open lockDB: %v", err)
+	}
+	defer func() { _ = lockDB.Close() }()
+
+	lockConn, err := lockDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("lockDB.Conn: %v", err)
+	}
+	if _, err := lockConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		_ = lockConn.Close()
+		t.Fatalf("lockConn BEGIN IMMEDIATE: %v", err)
+	}
+	lockReleased := false
+	releaseLock := func() {
+		if lockReleased {
+			return
+		}
+		lockReleased = true
+		_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+		_ = lockConn.Close()
+	}
+	defer releaseLock()
+
+	shutStart := time.Now()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	shutErr := disp.Shutdown(shutCtx)
+	elapsed := time.Since(shutStart)
+
+	if !errors.Is(shutErr, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on WAL-locked Shutdown, got %v", shutErr)
+	}
+	if errors.Is(shutErr, ErrShutdownIncomplete) {
+		t.Fatalf("Phase 3 persistCancel() MUST interrupt SQLite WAL write lock cleanly; got ErrShutdownIncomplete: %v", shutErr)
+	}
+	// Must have entered persistDelivery and interrupted it well before SQLite's 5s busy_timeout.
+	select {
+	case <-spyRepo.enteredPersist:
+	default:
+		t.Fatal("expected worker to enter persistDelivery after HTTP abort")
+	}
+	if elapsed >= 7*time.Second {
+		t.Fatalf("expected Phase 3 shutdown to complete promptly once SQLite busy_timeout unwinds, took %v", elapsed)
+	}
+
+	// Strong H-03 invariant: workerAlive MUST be false BEFORE Shutdown returns.
+	select {
+	case <-disp.workerDone:
+	default:
+		t.Fatalf("H-03 VIOLATION: workerAlive == true after Shutdown returned (%v)", shutErr)
+	}
+
+	// Closing SQLite immediately while lock is still held (and after) must succeed cleanly
+	// with zero "database is closed" errors observed by persistDelivery.
+	releaseLock()
+	stClosed.Store(true)
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close after Phase 3 Shutdown failed: %v", err)
+	}
+	if hasClosed, dbErr := spyRepo.hasDatabaseClosedError(); hasClosed {
+		t.Fatalf("H-03 VIOLATION: captured database is closed error: %v", dbErr)
+	}
+}
+
+// TestH03_Round2_GatedMockStoreIgnoringCancelReturnsErrShutdownIncomplete
+// reproduces DSH Round-2 Probe 2: when a custom store completely ignores
+// context cancellation during persistDelivery, Shutdown MUST return an error
+// wrapping ErrShutdownIncomplete so callers skip st.Close().
+func TestH03_Round2_GatedMockStoreIgnoringCancelReturnsErrShutdownIncomplete(t *testing.T) {
+	ctx := context.Background()
+	st, enc := newTestStoreAndEncryptor(t)
+
+	reqStarted := make(chan struct{})
+	releaseSrv := make(chan struct{})
+	var startOnce sync.Once
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startOnce.Do(func() { close(reqStarted) })
+		select {
+		case <-r.Context().Done():
+		case <-releaseSrv:
+		}
+	}))
+	defer func() {
+		close(releaseSrv)
+		stalledSrv.Close()
+	}()
+
+	createEncryptedChannel(t, st, enc, "nch_gate_h03", "Gated Channel", store.NotificationChannelGenericWebhook,
+		stalledSrv.URL+"/hook", "", `{}`, `["cron_triage.alert"]`, "127.0.0.0/8", 300)
+
+	releaseGate := make(chan struct{})
+	spyRepo := &spyNotifyRepo{
+		NotificationRepository: st.Notifications(),
+		enteredPersist:         make(chan struct{}),
+		ignoreCtxGate:          releaseGate,
+	}
+	wrappedStore := &spyNotifyStore{Store: st, notifyRepo: spyRepo}
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		Store:       wrappedStore,
+		Encryptor:   enc,
+		Sender:      NewSender(),
+		RetryDelays: []time.Duration{5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	disp.shutdownAbortGrace = 80 * time.Millisecond
+	disp.shutdownForceWait = 120 * time.Millisecond
+	disp.Start(context.Background())
+
+	// Release gate and wait for worker exit BEFORE t.Cleanup closes st (no goroutine leak).
+	t.Cleanup(func() {
+		select {
+		case <-releaseGate:
+		default:
+			close(releaseGate)
+		}
+		select {
+		case <-disp.workerDone:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	disp.EmitCronTriageAlert(ctx, CronTriageAlertPayload{
+		TriageID:    "trg_gate_h03",
+		CronJobID:   "crn_gate_h03",
+		CronJobName: "Gated Job",
+		Severity:    "critical",
+	})
+	select {
+	case <-reqStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stalled HTTP request")
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	shutErr := disp.Shutdown(shutCtx)
+
+	select {
+	case <-spyRepo.enteredPersist:
+	default:
+		t.Fatal("expected worker to enter gated persistDelivery")
+	}
+	if !errors.Is(shutErr, ErrShutdownIncomplete) {
+		t.Fatalf("expected ErrShutdownIncomplete when store ignores ctx cancel, got %v", shutErr)
+	}
+	if !errors.Is(shutErr, context.DeadlineExceeded) {
+		t.Fatalf("expected original DeadlineExceeded wrapped alongside ErrShutdownIncomplete, got %v", shutErr)
+	}
+
+	// Verify worker is indeed still alive until gate is released, then exits cleanly.
+	select {
+	case <-disp.workerDone:
+		t.Fatal("expected workerDone to remain open while gated mock store is blocked")
+	default:
+	}
+
+	close(releaseGate)
+	select {
+	case <-disp.workerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not exit after releasing mock store gate")
+	}
 }

@@ -1195,7 +1195,7 @@ export function ServiceTokensSection() {
                   variant="outline"
                   disabled={submitting}
                   onClick={() => setCreateOpen(false)}
-                  className="min-h-[44px] sm:min-h-[38px]"
+                  className="min-h-[44px] md:min-h-[38px]"
                 >
                   取消
                 </Button>
@@ -1203,7 +1203,7 @@ export function ServiceTokensSection() {
                   type="submit"
                   disabled={submitting || nodes.length === 0}
                   data-testid="token-form-submit"
-                  className="min-h-[44px] gap-1.5 sm:min-h-[38px]"
+                  className="min-h-[44px] gap-1.5 md:min-h-[38px]"
                 >
                   {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
                   <span>签发服务令牌</span>
@@ -1446,7 +1446,7 @@ export function ServiceTokensSection() {
                 variant="outline"
                 disabled={revoking}
                 onClick={() => setRevokeTarget(null)}
-                className="min-h-[44px] sm:min-h-[36px]"
+                className="min-h-[44px] md:min-h-[36px]"
               >
                 取消
               </Button>
@@ -1456,7 +1456,7 @@ export function ServiceTokensSection() {
                 disabled={revoking}
                 onClick={() => void handleConfirmRevoke()}
                 data-testid="revoke-token-confirm-btn"
-                className="min-h-[44px] gap-1.5 sm:min-h-[36px]"
+                className="min-h-[44px] gap-1.5 md:min-h-[36px]"
               >
                 {revoking && <Loader2 className="h-4 w-4 animate-spin" />}
                 <span>确认吊销</span>

@@ -866,14 +866,68 @@ func (r *sqliteTriageRepo) HandoffRun(ctx context.Context, params TriageHandoffP
 }
 
 func (r *sqliteTriageRepo) MarkOrphanedRunningAsFailed(ctx context.Context, reason string, now time.Time) (int64, error) {
+	affected, _, err := r.MarkOrphanedRunningAsFailedDetailed(ctx, reason, now, 5)
+	return affected, err
+}
+
+func (r *sqliteTriageRepo) MarkOrphanedRunningAsFailedDetailed(
+	ctx context.Context,
+	reason string,
+	now time.Time,
+	circuitBreakerThreshold int,
+) (int64, []OrphanedCronBreakEvent, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "server_restarted"
 	}
+	if circuitBreakerThreshold <= 0 {
+		circuitBreakerThreshold = 5
+	}
 	nowMS := timeOrNowMillis(now)
 
-	var affectedRuns int64
+	var (
+		affectedRuns int64
+		events       []OrphanedCronBreakEvent
+	)
 	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// L-06: Capture orphaned running cron_triage runs in chronological order
+		// before marking them failed so their parent cron_triage_jobs advance
+		// consecutive_failures and trip circuit breaker atomically in the same tx.
+		type orphanCronRun struct {
+			runID       string
+			cronJobID   string
+			nodeIDsJSON string
+			objective   string
+		}
+		rows, err := tx.QueryContext(
+			ctx,
+			`SELECT id, cron_job_id, node_ids_json, objective
+			 FROM triage_runs
+			 WHERE status = 'running'
+			   AND origin_kind = 'cron_triage'
+			   AND cron_job_id != ''
+			 ORDER BY created_at ASC, id ASC`,
+		)
+		if err != nil {
+			return fmt.Errorf("query orphaned running cron triage runs: %w", err)
+		}
+		var orphanCronRuns []orphanCronRun
+		for rows.Next() {
+			var item orphanCronRun
+			if scanErr := rows.Scan(&item.runID, &item.cronJobID, &item.nodeIDsJSON, &item.objective); scanErr != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan orphaned running cron triage run: %w", scanErr)
+			}
+			orphanCronRuns = append(orphanCronRuns, item)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate orphaned running cron triage runs: %w", rowsErr)
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return fmt.Errorf("close orphaned running cron triage runs: %w", closeErr)
+		}
+
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE triage_executions
@@ -913,12 +967,139 @@ func (r *sqliteTriageRepo) MarkOrphanedRunningAsFailed(ctx context.Context, reas
 			return fmt.Errorf("mark orphaned running triage runs rows affected: %w", err)
 		}
 		affectedRuns = affected
+
+		if len(orphanCronRuns) == 0 {
+			return nil
+		}
+
+		type jobAgg struct {
+			jobID       string
+			count       int
+			lastRunID   string
+			nodeIDsJSON string
+			objective   string
+		}
+		aggOrder := make([]string, 0, len(orphanCronRuns))
+		aggByJob := make(map[string]*jobAgg, len(orphanCronRuns))
+		for _, item := range orphanCronRuns {
+			jid := strings.TrimSpace(item.cronJobID)
+			if jid == "" {
+				continue
+			}
+			agg, ok := aggByJob[jid]
+			if !ok {
+				agg = &jobAgg{jobID: jid}
+				aggByJob[jid] = agg
+				aggOrder = append(aggOrder, jid)
+			}
+			agg.count++
+			agg.lastRunID = item.runID
+			agg.nodeIDsJSON = item.nodeIDsJSON
+			agg.objective = item.objective
+		}
+
+		events = make([]OrphanedCronBreakEvent, 0, len(aggOrder))
+		for _, jid := range aggOrder {
+			agg := aggByJob[jid]
+			var (
+				jobName        string
+				jobNodeIDsJSON string
+				jobObjective   string
+				wasEnabled     int
+				curFailures    int
+			)
+			scanErr := tx.QueryRowContext(
+				ctx,
+				`SELECT name, node_ids_json, objective, enabled, consecutive_failures
+				 FROM cron_triage_jobs
+				 WHERE id = ?`,
+				jid,
+			).Scan(&jobName, &jobNodeIDsJSON, &jobObjective, &wasEnabled, &curFailures)
+			if scanErr != nil {
+				if scanErr == sql.ErrNoRows {
+					continue
+				}
+				return fmt.Errorf("load cron job %q during orphan cleanup: %w", jid, scanErr)
+			}
+
+			newFailures := curFailures + agg.count
+			tripped := wasEnabled != 0 && newFailures >= circuitBreakerThreshold
+			persistedErr := reason
+			if tripped {
+				persistedErr = "circuit_breaker_paused"
+			}
+
+			if tripped {
+				if _, err := tx.ExecContext(
+					ctx,
+					`UPDATE cron_triage_jobs
+					 SET consecutive_failures = ?,
+					     last_run_id = ?,
+					     last_run_status = 'failed',
+					     last_severity = '',
+					     last_error = ?,
+					     last_run_at = ?,
+					     enabled = 0,
+					     next_run_at = NULL,
+					     updated_at = ?
+					 WHERE id = ?`,
+					newFailures,
+					agg.lastRunID,
+					persistedErr,
+					nowMS,
+					nowMS,
+					jid,
+				); err != nil {
+					return fmt.Errorf("trip circuit breaker on orphaned cron job %q: %w", jid, err)
+				}
+			} else {
+				if _, err := tx.ExecContext(
+					ctx,
+					`UPDATE cron_triage_jobs
+					 SET consecutive_failures = ?,
+					     last_run_id = ?,
+					     last_run_status = 'failed',
+					     last_severity = '',
+					     last_error = ?,
+					     last_run_at = ?,
+					     updated_at = ?
+					 WHERE id = ?`,
+					newFailures,
+					agg.lastRunID,
+					persistedErr,
+					nowMS,
+					nowMS,
+					jid,
+				); err != nil {
+					return fmt.Errorf("update orphaned cron job %q failure count: %w", jid, err)
+				}
+			}
+
+			nodeIDs := decodeStringSliceJSON(jobNodeIDsJSON)
+			if len(nodeIDs) == 0 {
+				nodeIDs = decodeStringSliceJSON(agg.nodeIDsJSON)
+			}
+			obj := strings.TrimSpace(jobObjective)
+			if obj == "" {
+				obj = strings.TrimSpace(agg.objective)
+			}
+			events = append(events, OrphanedCronBreakEvent{
+				JobID:               jid,
+				JobName:             jobName,
+				LastRunID:           agg.lastRunID,
+				ConsecutiveFailures: newFailures,
+				CircuitBroken:       tripped,
+				NodeIDs:             nodeIDs,
+				Objective:           obj,
+			})
+		}
+
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return affectedRuns, nil
+	return affectedRuns, events, nil
 }
 
 // PruneHealthyCronRuns removes aged or over-quota healthy cron_triage runs

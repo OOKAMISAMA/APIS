@@ -276,7 +276,7 @@ export function TriageRunsTab({
                   setPage(0);
                 }}
                 data-testid="triage-clear-cron-filter"
-                className="min-h-[44px] gap-1 border-blue-500/40 text-xs sm:min-h-0 md:min-h-[28px]"
+                className="min-h-[44px] gap-1 border-blue-500/40 text-xs md:min-h-[28px]"
               >
                 <X className="h-3.5 w-3.5" />
                 <span>查看全部任务</span>
