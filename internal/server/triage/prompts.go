@@ -274,6 +274,38 @@ func BuildSubagentSystemPrompt(
 	return b.String()
 }
 
+// BuildSubagentSystemPromptForOrigin constructs the System Prompt for a triage
+// run while preserving byte-for-byte identity with BuildSubagentSystemPrompt
+// for web_subagent and external_* origins. When origin == OriginCronTriage, it
+// appends strict severity classification output instructions.
+func BuildSubagentSystemPromptForOrigin(
+	origin OriginKind,
+	globalContext string,
+	nodes []ai.NodeContextInfo,
+	preloadedSkills []*store.Skill,
+	remainingEnabledSkills []skills.Skill,
+) string {
+	base := BuildSubagentSystemPrompt(globalContext, nodes, preloadedSkills, remainingEnabledSkills)
+	if origin != OriginCronTriage {
+		return base
+	}
+	return base + `
+
+## 定时只读巡检严重度输出要求 (Cron Triage Severity)
+本次任务由定时只读巡检调度器触发。你必须在最终回复末尾的 JSON 代码块中显式提供 ` + "`severity`" + ` 字段（严格限定为 ` + "`\"healthy\"`" + `、` + "`\"warning\"`" + ` 或 ` + "`\"critical\"`" + ` 之一）：
+- ` + "`\"healthy\"`" + `：所有目标节点核心指标与巡检项均处于正常基线，无需人工介入；
+- ` + "`\"warning\"`" + `：存在潜在隐患、资源偏高、非致命告警或部分取证受限，建议人工关注；
+- ` + "`\"critical\"`" + `：存在严重故障、关键服务宕机、磁盘/内存濒临耗尽、核心链路异常或节点不可达，需立即介入。
+
+JSON 输出示例：
+` + "```json" + `
+{
+  "severity": "healthy",
+  "suggested_actions": []
+}
+` + "```"
+}
+
 // BuildWrapUpPrompt returns the final user-role instruction used when the run
 // hits its step ceiling or remaining-time threshold (< 10s) and triggers a
 // tool-free graceful wrap-up call.
@@ -284,9 +316,39 @@ func BuildWrapUpPrompt(reason string) string {
 	)
 }
 
+// BuildWrapUpPromptForOrigin returns the wrap-up instruction tailored to origin.
+// Non-cron origins remain byte-for-byte identical to BuildWrapUpPrompt.
+func BuildWrapUpPromptForOrigin(origin OriginKind, reason string) string {
+	if origin != OriginCronTriage {
+		return BuildWrapUpPrompt(reason)
+	}
+	return fmt.Sprintf(
+		"[系统收尾指令：%s。当前已禁止继续调用任何工具。请立即基于前面已采集的全部 L1 取证结果，给出精炼的阶段性巡检结论摘要（标注已验证证据 exec_id 与尚未确认的疑点），并在末尾 JSON 代码块中明确给出 severity（healthy | warning | critical）及按需列出只读 suggested_actions 建议操作清单。]",
+		reason,
+	)
+}
+
 type structuredReportEnvelope struct {
+	Severity         string            `json:"severity"`
 	SummaryMarkdown  string            `json:"summary_markdown"`
 	SuggestedActions []SuggestedAction `json:"suggested_actions"`
+}
+
+// ParseCronSeverity parses a raw severity string with Fail-Safe semantics for
+// cron_triage runs: only exact "healthy", "warning", or "critical" (case- and
+// whitespace-insensitive) are accepted; missing or invalid values ALWAYS degrade
+// conservatively to SeverityWarning (never silently downgraded to healthy).
+func ParseCronSeverity(raw string) Severity {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(SeverityHealthy):
+		return SeverityHealthy
+	case string(SeverityWarning):
+		return SeverityWarning
+	case string(SeverityCritical):
+		return SeverityCritical
+	default:
+		return SeverityWarning
+	}
 }
 
 // ExtractStructuredReport extracts optional structured suggested_actions from
@@ -294,22 +356,50 @@ type structuredReportEnvelope struct {
 // Markdown narrative and enforcing UTF-8 safe 8 KiB summary truncation and
 // suggested action bounds.
 func ExtractStructuredReport(raw string) (string, []SuggestedAction) {
+	summary, actions, _ := extractStructuredReportInternal(raw, false)
+	return summary, actions
+}
+
+// ExtractStructuredReportWithSeverity extracts structured findings and severity
+// from a final LLM response. For OriginCronTriage, missing or invalid severity
+// values conservatively Fail-Safe to SeverityWarning (never healthy). For
+// non-cron origins, SeverityNone is returned to preserve legacy behavior.
+func ExtractStructuredReportWithSeverity(raw string, origin OriginKind) (string, []SuggestedAction, Severity) {
+	if origin != OriginCronTriage {
+		summary, actions := ExtractStructuredReport(raw)
+		return summary, actions, SeverityNone
+	}
+	summary, actions, rawSeverity := extractStructuredReportInternal(raw, true)
+	return summary, actions, ParseCronSeverity(rawSeverity)
+}
+
+func extractStructuredReportInternal(raw string, acceptSeverity bool) (string, []SuggestedAction, string) {
 	trimmed := strings.TrimSpace(skills.NormalizeLineEndings(raw))
 	if trimmed == "" {
-		return "", []SuggestedAction{}
+		return "", []SuggestedAction{}, ""
 	}
 
-	// Case 1: Entire response is a single JSON object containing summary_markdown / suggested_actions.
+	isEnvelopeMatch := func(env structuredReportEnvelope) bool {
+		if strings.TrimSpace(env.SummaryMarkdown) != "" || len(env.SuggestedActions) > 0 {
+			return true
+		}
+		return acceptSeverity && strings.TrimSpace(env.Severity) != ""
+	}
+
+	// Case 1: Entire response is a single JSON object containing summary_markdown / suggested_actions / severity.
 	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
 		var env structuredReportEnvelope
-		if err := json.Unmarshal([]byte(trimmed), &env); err == nil &&
-			(strings.TrimSpace(env.SummaryMarkdown) != "" || len(env.SuggestedActions) > 0) {
+		if err := json.Unmarshal([]byte(trimmed), &env); err == nil && isEnvelopeMatch(env) {
 			summary := strings.TrimSpace(env.SummaryMarkdown)
 			if summary == "" {
-				summary = "已完成只读取证，详见建议操作清单。"
+				if len(env.SuggestedActions) > 0 {
+					summary = "已完成只读取证，详见建议操作清单。"
+				} else {
+					summary = "已完成定时只读巡检。"
+				}
 			}
 			summary, _ = ai.TruncateUTF8(summary, MaxSummaryBytes)
-			return summary, sanitizeSuggestedActions(env.SuggestedActions)
+			return summary, sanitizeSuggestedActions(env.SuggestedActions), env.Severity
 		}
 	}
 
@@ -344,8 +434,7 @@ func ExtractStructuredReport(raw string) (string, []SuggestedAction) {
 
 		candidate := strings.TrimSpace(trimmed[bodyStart:bodyEnd])
 		var env structuredReportEnvelope
-		if strings.HasPrefix(candidate, "{") && json.Unmarshal([]byte(candidate), &env) == nil &&
-			(len(env.SuggestedActions) > 0 || strings.TrimSpace(env.SummaryMarkdown) != "") {
+		if strings.HasPrefix(candidate, "{") && json.Unmarshal([]byte(candidate), &env) == nil && isEnvelopeMatch(env) {
 			bestStart = fenceStart
 			bestEnd = blockEnd
 			bestEnv = env
@@ -359,14 +448,18 @@ func ExtractStructuredReport(raw string) (string, []SuggestedAction) {
 			narrative = strings.TrimSpace(bestEnv.SummaryMarkdown)
 		}
 		if narrative == "" {
-			narrative = "已完成只读取证，详见建议操作清单。"
+			if len(bestEnv.SuggestedActions) > 0 {
+				narrative = "已完成只读取证，详见建议操作清单。"
+			} else {
+				narrative = "已完成定时只读巡检。"
+			}
 		}
 		narrative, _ = ai.TruncateUTF8(narrative, MaxSummaryBytes)
-		return narrative, sanitizeSuggestedActions(bestEnv.SuggestedActions)
+		return narrative, sanitizeSuggestedActions(bestEnv.SuggestedActions), bestEnv.Severity
 	}
 
 	summary, _ := ai.TruncateUTF8(trimmed, MaxSummaryBytes)
-	return summary, []SuggestedAction{}
+	return summary, []SuggestedAction{}, ""
 }
 
 func findJSONFenceStart(s string, from int) int {

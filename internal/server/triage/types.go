@@ -17,6 +17,7 @@ import (
 type (
 	OriginKind        = store.TriageOriginKind
 	RunStatus         = store.TriageRunStatus
+	Severity          = store.TriageSeverity
 	CommandDispatcher = ai.CommandDispatcher
 	DispatchedTask    = ai.DispatchedTask
 )
@@ -29,11 +30,17 @@ func NewHubDispatcher(h *hub.Hub) CommandDispatcher {
 	return ai.NewHubDispatcher(h)
 }
 
-// Re-exported origin and status constants for caller convenience.
+// Re-exported origin, severity, and status constants for caller convenience.
 const (
 	OriginWebSubagent  OriginKind = store.TriageOriginWebSubagent
 	OriginExternalMCP  OriginKind = store.TriageOriginExternalMCP
 	OriginExternalREST OriginKind = store.TriageOriginExternalREST
+	OriginCronTriage   OriginKind = store.TriageOriginCron
+
+	SeverityNone     Severity = store.TriageSeverityNone
+	SeverityHealthy  Severity = store.TriageSeverityHealthy
+	SeverityWarning  Severity = store.TriageSeverityWarning
+	SeverityCritical Severity = store.TriageSeverityCritical
 
 	StatusRunning   RunStatus = store.TriageRunStatusRunning
 	StatusCompleted RunStatus = store.TriageRunStatusCompleted
@@ -57,6 +64,8 @@ const (
 	MaxConcurrentPerSession = 3
 	MaxConcurrentPerToken   = 2
 	MaxConcurrentGlobal     = 4
+	DefaultMaxCronRuns      = 1
+	CronReserveGlobalMargin = 1
 
 	DefaultWebMaxSteps      = 6
 	MinWebMaxSteps          = 1
@@ -64,9 +73,13 @@ const (
 	DefaultExternalMaxSteps = 8
 	MinExternalMaxSteps     = 1
 	MaxExternalMaxSteps     = 12
+	DefaultCronMaxSteps     = 6
+	MinCronMaxSteps         = 1
+	MaxCronMaxSteps         = 10
 
 	DefaultWebTimeoutSec      = 90
 	DefaultExternalTimeoutSec = 120
+	DefaultCronTimeoutSec     = 120
 	MinTimeoutSec             = 15
 	MaxTimeoutSec             = 180
 
@@ -107,6 +120,7 @@ var (
 	ErrInvalidRequest           = errors.New("triage: invalid request")
 	ErrEngineClosed             = errors.New("triage: engine closed")
 	ErrConcurrencyLimitExceeded = errors.New("triage: concurrency limit exceeded")
+	ErrCronConcurrencyDeferred  = errors.New("triage: cron concurrency slot deferred")
 	ErrScopeForbidden           = errors.New("triage: target node is outside active scope")
 	ErrNodeFenced               = errors.New("triage: target node is fenced for deletion")
 	ErrNoDefaultLLMProvider     = errors.New("triage: no default LLM provider configured")
@@ -178,6 +192,7 @@ type RunRequest struct {
 	ParentSessionID  string
 	ParentToolCallID string
 	ServiceTokenID   string
+	CronJobID        string
 	ActorLabel       string
 	IdempotencyKey   string
 	NodeIDs          []string
@@ -196,6 +211,7 @@ type RunRequest struct {
 type RunResult struct {
 	TriageID         string            `json:"triage_id"`
 	Status           RunStatus         `json:"status"`
+	Severity         Severity          `json:"severity,omitempty"`
 	StepsUsed        int               `json:"steps_used"`
 	MaxSteps         int               `json:"max_steps"`
 	ExecCount        int               `json:"exec_count"`

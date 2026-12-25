@@ -388,6 +388,7 @@ type normalizedRequest struct {
 	parentSessionID  string
 	parentToolCallID string
 	serviceTokenID   string
+	cronJobID        string
 	actorLabel       string
 	idempotencyKey   string
 	nodeIDs          []string
@@ -474,7 +475,8 @@ func validateAndNormalizeRequest(req RunRequest) (*normalizedRequest, error) {
 
 	// Validate max_steps and timeout_sec by origin.
 	var maxSteps, timeoutSec int
-	if req.Origin == OriginWebSubagent {
+	switch req.Origin {
+	case OriginWebSubagent:
 		if req.MaxSteps == 0 {
 			maxSteps = DefaultWebMaxSteps
 		} else if req.MaxSteps < MinWebMaxSteps || req.MaxSteps > MaxWebMaxSteps {
@@ -489,7 +491,22 @@ func validateAndNormalizeRequest(req RunRequest) (*normalizedRequest, error) {
 		} else {
 			timeoutSec = req.TimeoutSec
 		}
-	} else {
+	case OriginCronTriage:
+		if req.MaxSteps == 0 {
+			maxSteps = DefaultCronMaxSteps
+		} else if req.MaxSteps < MinCronMaxSteps || req.MaxSteps > MaxCronMaxSteps {
+			return nil, fmt.Errorf("max_steps for cron_triage must be %d..%d: %w", MinCronMaxSteps, MaxCronMaxSteps, ErrInvalidRequest)
+		} else {
+			maxSteps = req.MaxSteps
+		}
+		if req.TimeoutSec == 0 {
+			timeoutSec = DefaultCronTimeoutSec
+		} else if req.TimeoutSec < MinTimeoutSec || req.TimeoutSec > MaxTimeoutSec {
+			return nil, fmt.Errorf("timeout_sec must be %d..%d: %w", MinTimeoutSec, MaxTimeoutSec, ErrInvalidRequest)
+		} else {
+			timeoutSec = req.TimeoutSec
+		}
+	default:
 		if req.MaxSteps == 0 {
 			maxSteps = DefaultExternalMaxSteps
 		} else if req.MaxSteps < MinExternalMaxSteps || req.MaxSteps > MaxExternalMaxSteps {
@@ -511,6 +528,7 @@ func validateAndNormalizeRequest(req RunRequest) (*normalizedRequest, error) {
 		parentSessionID:  strings.TrimSpace(req.ParentSessionID),
 		parentToolCallID: strings.TrimSpace(req.ParentToolCallID),
 		serviceTokenID:   strings.TrimSpace(req.ServiceTokenID),
+		cronJobID:        strings.TrimSpace(req.CronJobID),
 		actorLabel:       strings.TrimSpace(req.ActorLabel),
 		idempotencyKey:   idemKey,
 		nodeIDs:          nodeIDs,
@@ -747,13 +765,23 @@ func (e *Engine) prepareRun(
 	}
 
 	// Non-blocking atomic concurrency slot acquisition (single short lock).
-	releaseSlot, err := e.limiter.TryAcquire(SlotKey{
-		SessionID:      norm.parentSessionID,
-		ServiceTokenID: norm.serviceTokenID,
-	})
-	if err != nil {
-		leaderErr = err
-		return nil, err
+	// Cron triage runs strictly use TryAcquireCron so interactive/DSH triage
+	// always retains dedicated emergency headroom (globalUsed < 3 && cronUsed < 1).
+	var (
+		releaseSlot func()
+		slotErr     error
+	)
+	if norm.origin == OriginCronTriage {
+		releaseSlot, slotErr = e.limiter.TryAcquireCron()
+	} else {
+		releaseSlot, slotErr = e.limiter.TryAcquire(SlotKey{
+			SessionID:      norm.parentSessionID,
+			ServiceTokenID: norm.serviceTokenID,
+		})
+	}
+	if slotErr != nil {
+		leaderErr = slotErr
+		return nil, slotErr
 	}
 
 	// M-02: Install unified panic-safe cleanup guard IMMEDIATELY after acquiring
@@ -875,6 +903,7 @@ func (e *Engine) prepareRun(
 		ServiceTokenID:       serviceTokenPtr,
 		ActorLabel:           norm.actorLabel,
 		IdempotencyKey:       norm.idempotencyKey,
+		CronJobID:            norm.cronJobID,
 		NodeIDsJSON:          string(nodeIDsRaw),
 		SkillSlugsJSON:       string(skillSlugsRaw),
 		Objective:            norm.objective,
@@ -1407,7 +1436,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		}()
 	}
 
-	finalize := func(status RunStatus, summary string, actions []SuggestedAction, errMsg string) *RunResult {
+	finalize := func(status RunStatus, summary string, actions []SuggestedAction, severity Severity, errMsg string) *RunResult {
 		summary, _ = ai.TruncateUTF8(strings.TrimSpace(summary), MaxSummaryBytes)
 		actions = sanitizeSuggestedActions(actions)
 		actionsRaw, err := json.Marshal(actions)
@@ -1415,6 +1444,20 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 			actionsRaw = []byte("[]")
 		}
 		errMsg = sanitizeErrorMessage(errMsg)
+
+		// Enforce Fail-Safe severity invariant for completed/partial cron_triage runs:
+		// missing or invalid severity conservatively degrades to warning (never healthy).
+		if norm.origin == OriginCronTriage {
+			if status == StatusCompleted || status == StatusPartial {
+				if !severity.IsNonEmptyValid() {
+					severity = SeverityWarning
+				}
+			} else {
+				severity = SeverityNone
+			}
+		} else {
+			severity = SeverityNone
+		}
 
 		finishedAt := e.now()
 		durationMS := clampNonNegativeMS(finishedAt.Sub(prep.startedAt).Milliseconds())
@@ -1432,6 +1475,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(parentCancelCtx), persistResultTimeout)
 		persisted, finishErr := e.store.Triage().FinishRun(persistCtx, active.runID, store.TriageRunFinishParams{
 			Status:               status,
+			Severity:             severity,
 			StepsUsed:            curSteps,
 			PromptTokens:         curUsage.PromptTokens,
 			CompletionTokens:     curUsage.CompletionTokens,
@@ -1449,6 +1493,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		res := &RunResult{
 			TriageID:         active.runID,
 			Status:           status,
+			Severity:         severity,
 			StepsUsed:        curSteps,
 			MaxSteps:         norm.maxSteps,
 			ExecCount:        curExecCount,
@@ -1467,6 +1512,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 				reloadCtx, reloadCancel := context.WithTimeout(context.WithoutCancel(parentCancelCtx), persistResultTimeout)
 				if cur, getErr := e.store.Triage().GetRunByID(reloadCtx, active.runID); getErr == nil {
 					res.Status = cur.Status
+					res.Severity = cur.Severity
 					if cur.ErrorMessage != "" {
 						res.ErrorMessage = cur.ErrorMessage
 					}
@@ -1480,6 +1526,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 			}
 		} else if persisted != nil {
 			res.Status = persisted.Status
+			res.Severity = persisted.Severity
 			res.DurationMS = persisted.DurationMS
 		}
 
@@ -1498,10 +1545,10 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 			for taskID, nodeID := range active.snapshotTasks() {
 				_, _ = e.cancelRemoteTask(context.Background(), nodeID, taskID)
 			}
-			finalRes = finalize(StatusFailed, "", nil, fmt.Sprintf("internal panic recovered: %v", r))
+			finalRes = finalize(StatusFailed, "", nil, SeverityNone, fmt.Sprintf("internal panic recovered: %v", r))
 		}
 		if finalRes == nil {
-			finalRes = finalize(StatusFailed, "", nil, "triage run terminated without result")
+			finalRes = finalize(StatusFailed, "", nil, SeverityNone, "triage run terminated without result")
 		}
 		active.setFinalResult(finalRes)
 		runCancel()
@@ -1515,7 +1562,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 	// or invoking the LLM, guaranteeing 0 LLM calls and 0 dispatches if CancelRun
 	// arrived during the prepareRun/CreateRun window.
 	if parentCancelCtx.Err() != nil || runCtx.Err() != nil {
-		return finalize(StatusCanceled, "", nil, "canceled")
+		return finalize(StatusCanceled, "", nil, SeverityNone, "canceled")
 	}
 
 	// Watch parentCancelCtx so external cancellation kills all in-flight remote PGIDs promptly.
@@ -1536,7 +1583,8 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		<-cancelWatchDone
 	}()
 
-	systemPrompt := BuildSubagentSystemPrompt(
+	systemPrompt := BuildSubagentSystemPromptForOrigin(
+		norm.origin,
 		prep.globalContext,
 		prep.targetNodes,
 		prep.preloadedSkills,
@@ -1563,7 +1611,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		wrapMsgs := append(append([]wire.UnifiedMessage(nil), messages...), wire.UnifiedMessage{
 			Role: wire.RoleUser,
 			Blocks: []wire.ContentBlock{
-				{Type: wire.BlockTypeText, Text: BuildWrapUpPrompt(reason)},
+				{Type: wire.BlockTypeText, Text: BuildWrapUpPromptForOrigin(norm.origin, reason)},
 			},
 		})
 		resp, err := prep.model.client.StreamChat(wrapCtx, wire.ChatRequest{
@@ -1576,10 +1624,10 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		}, nil)
 		if err != nil {
 			if parentCancelCtx.Err() != nil {
-				return finalize(StatusCanceled, "", nil, "canceled during graceful wrap-up")
+				return finalize(StatusCanceled, "", nil, SeverityNone, "canceled during graceful wrap-up")
 			}
 			fallback := fmt.Sprintf("达到排障预算上限（%s），收尾摘要调用失败，已保留 %d 条只读取证记录供人工查看。", reason, getExecCount())
-			return finalize(StatusPartial, fallback, nil, sanitizeErrorMessage(err.Error()))
+			return finalize(StatusPartial, fallback, nil, SeverityNone, sanitizeErrorMessage(err.Error()))
 		}
 		if resp != nil && resp.Usage != nil {
 			stateMu.Lock()
@@ -1588,11 +1636,11 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 			usage.CachedTokens += resp.Usage.CacheReadTokens
 			stateMu.Unlock()
 		}
-		summary, actions := ExtractStructuredReport(extractAssistantText(resp))
+		summary, actions, sev := ExtractStructuredReportWithSeverity(extractAssistantText(resp), norm.origin)
 		if summary == "" {
 			summary = fmt.Sprintf("达到排障预算上限（%s），已完成阶段性只读取证。", reason)
 		}
-		return finalize(StatusPartial, summary, actions, "")
+		return finalize(StatusPartial, summary, actions, sev, "")
 	}
 
 	for {
@@ -1601,9 +1649,9 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 			fErr := fatalTokenErr
 			stateMu.Unlock()
 			if fErr != nil {
-				return finalize(StatusFailed, "", nil, fErr.Error())
+				return finalize(StatusFailed, "", nil, SeverityNone, fErr.Error())
 			}
-			return finalize(StatusCanceled, "", nil, "canceled")
+			return finalize(StatusCanceled, "", nil, SeverityNone, "canceled")
 		}
 
 		remaining := deadline.Sub(e.now())
@@ -1615,14 +1663,14 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 			if getExecCount() > 0 {
 				return runWrapUp(fmt.Sprintf("已达到最大推理步数上限 %d/%d", curSteps, norm.maxSteps))
 			}
-			return finalize(StatusFailed, "", nil, "step_limit_reached_without_evidence")
+			return finalize(StatusFailed, "", nil, SeverityNone, "step_limit_reached_without_evidence")
 		}
 		if remaining < e.wrapUpRemainingThreshold {
 			if getExecCount() > 0 {
 				return runWrapUp("剩余排障总超时不足 10 秒")
 			}
 			if remaining <= 0 {
-				return finalize(StatusFailed, "", nil, "triage timed out before collecting evidence")
+				return finalize(StatusFailed, "", nil, SeverityNone, "triage timed out before collecting evidence")
 			}
 		}
 
@@ -1640,17 +1688,17 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 				fErr := fatalTokenErr
 				stateMu.Unlock()
 				if fErr != nil {
-					return finalize(StatusFailed, "", nil, fErr.Error())
+					return finalize(StatusFailed, "", nil, SeverityNone, fErr.Error())
 				}
-				return finalize(StatusCanceled, "", nil, "canceled")
+				return finalize(StatusCanceled, "", nil, SeverityNone, "canceled")
 			}
 			if errors.Is(err, context.DeadlineExceeded) || runCtx.Err() == context.DeadlineExceeded {
 				if getExecCount() > 0 {
 					return runWrapUp("达到排障总超时上限")
 				}
-				return finalize(StatusFailed, "", nil, "triage timed out")
+				return finalize(StatusFailed, "", nil, SeverityNone, "triage timed out")
 			}
-			return finalize(StatusFailed, "", nil, err.Error())
+			return finalize(StatusFailed, "", nil, SeverityNone, err.Error())
 		}
 
 		stateMu.Lock()
@@ -1677,11 +1725,11 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 
 		toolCalls := extractToolCalls(resp)
 		if len(toolCalls) == 0 {
-			summary, actions := ExtractStructuredReport(extractAssistantText(resp))
+			summary, actions, sev := ExtractStructuredReportWithSeverity(extractAssistantText(resp), norm.origin)
 			if summary == "" && len(snapshotEvidence()) > 0 {
 				summary = "已完成只读取证，详见证据索引。"
 			}
-			return finalize(StatusCompleted, summary, actions, "")
+			return finalize(StatusCompleted, summary, actions, sev, "")
 		}
 
 		if len(toolCalls) > MaxToolCallsPerTurn {
@@ -1823,10 +1871,10 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		fErr := fatalTokenErr
 		stateMu.Unlock()
 		if fErr != nil {
-			return finalize(StatusFailed, "", nil, fErr.Error())
+			return finalize(StatusFailed, "", nil, SeverityNone, fErr.Error())
 		}
 		if parentCancelCtx.Err() != nil {
-			return finalize(StatusCanceled, "", nil, "canceled")
+			return finalize(StatusCanceled, "", nil, SeverityNone, "canceled")
 		}
 	}
 }
@@ -2385,6 +2433,7 @@ func (e *Engine) runRecordToResult(ctx context.Context, run *store.TriageRun) *R
 	return &RunResult{
 		TriageID:         run.ID,
 		Status:           run.Status,
+		Severity:         run.Severity,
 		StepsUsed:        run.StepsUsed,
 		MaxSteps:         run.MaxSteps,
 		ExecCount:        len(execs),
