@@ -5,7 +5,7 @@
 | 项目代号 | APIS |
 | 目标版本 | v1.10.0（Phase 3A：Webhook 事件通知总线 \+ Cron 定时只读巡检 \+ MCP 巡检只读洞察） |
 | 前置基线 | APIS v1.9.0（提交 14ecc2392515534fb8de5bf21eadcae8ddcc8ade，Schema Migration 016\_triage\_runs\_and\_executions） |
-| 建议仓库落盘路径 | docs/design-phase3a-notify-cron.md |
+| 建议仓库落盘路径 | docs/designs/design-phase3a-notify-cron.md |
 | 更新日期 | 2026-12-25 |
 | 适用范围 | internal/server/notify/、internal/server/cron/、internal/server/store/、internal/server/triage/、internal/server/mcp/、internal/server/api/、cmd/server/、web/src/ |
 
@@ -352,112 +352,48 @@ CREATE INDEX IF NOT EXISTS idx_cron_jobs_enabled_next ON cron_triage_jobs(enable
 * 会话分叉（Session Fork）：POST /api/v1/sessions/{id}/fork 单事务复制 L0 冻结快照、消息前缀与有效节点 Scope，严禁复制或篡改 command\_executions 审计账本。  
 * 工作台诊断抽屉：复用既有 cache\_stats\_json、command\_executions.duration\_ms 与 triage\_runs 统计，零额外写库开销。
 
-## 11. 与 v1.9.0 代码基线对齐注记
+# **11\. 与 v1.9.0 代码基线对齐及三轮红队审计修订注记**
 
-本节基于仓库真实 v1.9.0 代码基线（代码签发提交 `14ecc2392515534fb8de5bf21eadcae8ddcc8ade`；当前本地 `HEAD` 为 `b4732b190901ab2b8d08c7d6219f32974e6ad9c0`，其上仅追加 `11be02f`、`b4732b1` 两个纯 `docs/` 文档与发版说明提交，Go/TypeScript 业务代码与 `14ecc239` 完全一致）逐项核对符号、结构体字段与接线钩子，明确 Phase 3A Lane 1～4 的唯一实现映射口径，不改变第 1～10 节任何业务与安全语义。
+本节记录 Phase 3A（v1.10.0）在落地前与 v1.9.0（标签提交 6050f46cc4ea588f82a3481f90d169ae0da77ed1，代码基线 14ecc2392515534fb8de5bf21eadcae8ddcc8ade）真实代码基线核对产生的符号与接口映射，以及发版前三轮 DSH 独立红队审计最终确认的 19/19 发现项与 P3A-01～P3A-08（8/8）全量闭合修订。最终签发标的为 main 分支提交 3ef8a063b0a3432c5a6604fffed1af91cdd8c114（三轮终审结论：PASS，Critical 0 / High 0 / Medium 0 / Low 0，OPEN \= 0）。凡与第 1～10 节原始描述存在细微口径或加固收紧之处，以本节最终锁定口径为准。
 
-### 11.1 SQLite Migration 017 与存储层（`internal/server/store/`）
+# **11.1 与 v1.9.0 代码基线符号对齐**
 
-* **迁移基线确认**：`internal/server/store/migrations.go` 当前最新迁移确认为 `version: 16`、`name: "016_triage_runs_and_executions"`。
-* **`migration` 结构与 `Migrate` 单连接开关实现口径**：
-  * 现有 `migration` 结构体包含 `version int`、`name string`、`stmts []string`、`afterFn func(ctx context.Context, tx *sql.Tx) error`，新增 `disableForeignKeys bool`。
-  * `OpenSQLite`（`sqlite.go`）将连接池固定为 `db.SetMaxOpenConns(1)`、`db.SetMaxIdleConns(1)`，且默认已执行 `PRAGMA journal_mode=WAL` 与 `PRAGMA foreign_keys=ON`。
-  * 现有 `(*SQLiteStore).Migrate` 通过 `s.WithTx` 执行迁移，而 `WithTx` 直接调用 `s.db.BeginTx` 无法在事务内变更 `PRAGMA foreign_keys`。因此当 `m.disableForeignKeys == true` 时，`Migrate` 必须走独立单连接分支（不复用 `s.WithTx`）：
-    1. `conn, err := s.db.Conn(ctx)` 并 `defer conn.Close()`；
-    2. 在事务外执行 `conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF;")`；
-    3. 立即注册 `defer` 使用 `context.WithoutCancel(ctx)`（配短超时）强制在 `conn` 上执行 `PRAGMA foreign_keys = ON;`，并将恢复失败错误合并至返回值（由于 `MaxOpenConns(1)`，严禁遗留 `foreign_keys=OFF` 状态回到连接池）；
-    4. 在同一 `conn` 上 `tx, err := conn.BeginTx(ctx, nil)`，顺序执行 `m.stmts` 与 `m.afterFn`；
-    5. 提交前在事务内执行 `tx.QueryContext(ctx, "PRAGMA foreign_key_check;")`，读到任意违例行立即 `tx.Rollback()` 并报错；
-    6. 写入 `schema_migrations` 记录后 `tx.Commit()`。
-* **Store 常量与符号对齐**：
-  * 规范 5.2 节所述 `store.Models` 实际位于 `internal/server/store/models.go`（包名 `store`），沿用既有前缀风格（`ServiceTokenIDPrefix = "st_"`、`ExternalExecutionIDPrefix = "ext_"`、`TriageRunIDPrefix = "trg_"`、`TriageExecutionIDPrefix = "tex_"`、`SkillIDPrefix = "skill_"`）新增 `NotificationChannelIDPrefix = "nch_"`、`NotificationDeliveryIDPrefix = "ndl_"`、`CronJobIDPrefix = "crn_"`。
-  * 新增 `ServiceTokenCapCronRead = "cron:read"` 并仅加入 `IsValidServiceTokenCapability` 允许白名单，不加入默认创建能力集。
-  * 新增 `TriageOriginCron TriageOriginKind = "cron_triage"`（同步更新 `TriageOriginKind.IsValid()`）与 `TriageSeverity` 枚举（`""` / `"healthy"` / `"warning"` / `"critical"`），并同步扩展 `TriageRun`、`TriageRunFilter`、`TriageRunFinishParams` 与 `sqlite_triage.go`（`triageRunSelectColumns`、`CreateRun`、`FinishRun`、`ListRuns`）。
-* **节点删除事务联动**：`internal/server/store/sqlite_repos.go` 中 `(*sqliteNodeRepo).Delete` 已在同一 `WithTx` 事务内串行执行 `DELETE FROM nodes`、`removeNodeFromServiceTokenScopesTx` 与取消 `pending_approval` 的 `external_executions`；Lane 1 直接在该事务内追加 `pruneNodeFromCronTriageJobsTx`（清理 `cron_triage_jobs.node_ids_json`，若启用中任务剩余节点为空则自动置 `enabled = 0`、`last_error = "all_nodes_deleted"`）。
+* SQLite Migration 017 外键安全通道（internal/server/store/migrations.go）：紧接 version: 16（016\_triage\_runs\_and\_executions）落地 version: 17（017\_notifications\_and\_cron\_triage）。因 OpenSQLite 固定 MaxOpenConns(1) / MaxIdleConns(1)，新增 applyMigrationWithoutForeignKeys 单连接通道：先 defer conn.Close()，事务外执行 PRAGMA foreign\_keys \= OFF;，随即 defer 使用 context.WithoutCancel(ctx) \+ 5s 短超时强制恢复 PRAGMA foreign\_keys \= ON;（LIFO 确保归还连接前外键必恢复），事务内完成 12 步表重建与 PRAGMA foreign\_key\_check; 0 违例校验后提交。(\*sqliteNodeRepo).Delete 既有 WithTx 内同步追加 pruneNodeFromCronTriageJobsTx。  
+* netguard 与 3xx 重定向对齐：PolicyStrict 下零值 ProviderType 会强制 HTTPS，通知出站采用 PolicyStrict \+ ProviderType: store.ProviderTypeOpenAI \+ RequireHTTPS: false \+ Allowlist \+ DisableRedirects；因 DisableRedirects 返回 http.ErrUseLastResponse 使 http.Client.Do 返回 (resp, nil)，sender.go 对 300 \<= resp.StatusCode \< 400 显式判为 SSRF 重定向拦截失败且 0 重试。  
+* Hub 与 execbus 事件挂钩点：hub.Config.OnNodeStatus 在释锁后回调，消费侧先过滤 ev.OldStatus \== ev.NewStatus 避免元数据变更引发 online \-\> online 误报；execbus.Config 保留 OnApprovalChanged 不变，新增专用可选钩子 OnApprovalPending(ctx, \*store.ExternalExecution) 在 ProposeExternal 落库释锁后以 cloneExternalExecution \+ recover() 精准触发 external\_approval.pending。  
+* Triage 符号与防循环依赖：槽位控制器实际类型为 triage.ConcurrencyLimiter（全服务上限 triage.MaxConcurrentGlobal \= 4），由 Engine.prepareRun 在 OriginCronTriage 路径统一调用 TryAcquireCron()（单一真相源）；保留 BuildSubagentSystemPrompt / ExtractStructuredReport 既有签名零破坏兼容，新增 ForOrigin / WithSeverity 扩展函数；抽离纯内存 triage.NewHandoffPayloadBuilder 供 Web 手动 Handoff 与 Cron Critical 自动 Handoff 共用，彻底消除 cron \-\> api 循环依赖。  
+* MCP 前置校验与深链：(\*Handler).invokeTool 严格按 isKnownToolName \-\> requireToolCapability \-\> decodeToolArgs 执行并返回 mcp.CodeCapabilityForbidden；通知与巡检深链统一复用 api.NewTrustedBaseURLResolver（deriveExternalBaseURL 受信 Origin 归一化规则），严禁读取不可信 Host 头。
 
-### 11.2 出站 SSRF 防护与加密器（`internal/server/ai/netguard/` & `internal/server/store/crypto.go`）
+# **11.2 一轮红队审计闭环（19 项发现中的核心安全与并发加固）**
 
-* **已核对 `netguard` 导出符号**：`netguard.PolicyStrict`、`netguard.Allowlist`、`netguard.ParseAllowedPrivateHosts` / `ParseAllowedPrivateHostsCSV`、`netguard.ClientOptions`、`netguard.SafeRoundTripper`、`netguard.NewSafeRoundTripper`、`netguard.NewSafeHTTPClient`、`netguard.DisableRedirects` 均已就绪。
-* **关键策略差异对齐（`ProviderType` 与 HTTPS 校验）**：
-  * 在 `netguard/policy.go` 中，`Validator.ValidateTargetURL` 调用的 `requiresHTTPSByPolicy` 对非 `isLocalCapableProvider()` 的 provider（包括零值 `ProviderType == ""`）在 `PolicyStrict` 下会强制要求 HTTPS（除非 `allowlist.MatchesHostPort(host, port)` 直接命中 URL 字面主机）。若用户仅在 `allowed_private_cidrs` 填写内网 CIDR（如 `10.0.0.0/8`）而 Webhook 目标为内网域名 `http://bark.internal/push`，传空 `ProviderType` 会在 DNS 解析之前就被误判 `ErrHTTPSRequired`。
-  * 核实 `policy.go` 与 `client.go` 全链路：当 `ClientOptions{Policy: netguard.PolicyStrict, ProviderType: store.ProviderTypeOpenAI, Allowlist: parsedAllowlist, RequireHTTPS: false, Timeout: 10 * time.Second}` 时：
-    * `ValidateTargetURL` 仅按显式 `RequireHTTPS` 判定协议，允许公网/内网 `http` 与 `https` 进入 DNS 解析；
-    * `ValidateResolvedIP` 在 `case PolicyStrict:` 下**完全不豁免私网**（仅允许显式命中 `Allowlist` 的内网目标，Layer 1 IMDS/link-local/unspecified/multicast/reserved 与元数据主机名/非规范数字 IP 始终永久硬阻断）；
-    * 代理路径本地 DNS 解析失败时，因 `Policy == PolicyStrict` 同样保持 fail-closed。
-  * 规范 3.4 节示例中的 `AllowedPrivateHosts: parsedCIDRs` 对应 `ClientOptions.AllowedPrivateHosts []string`（若已预解析为 `*netguard.Allowlist` 则传 `ClientOptions.Allowlist`，其优先级高于 `AllowedPrivateHosts`）；Webhook 渠道配置接口应额外使用 `netip.ParsePrefix` 严格限制 `allowed_private_cidrs` 仅接受合法 CIDR 项。
-* **3xx 禁止重定向返回值语义**：`netguard.NewSafeHTTPClient` 已挂载 `CheckRedirect: netguard.DisableRedirects`，而 `DisableRedirects` 返回 `http.ErrUseLastResponse`——Go `http.Client.Do` 会返回 `(resp, nil)` 且 `resp.StatusCode` 为 `3xx`。因此 `internal/server/notify/sender.go` 在收到 `resp.StatusCode >= 300 && resp.StatusCode < 400` 时**必须显式判定为重定向拦截失败且不重试**（并关闭响应体）。
-* **凭据加密器对齐**：`internal/server/store/crypto.go` 的 `*store.Encryptor` 提供 `Encrypt(plaintext string) (string, error)` 与 `Decrypt(encoded string) (string, error)`（AES-256-GCM，密文带 `v1:` 前缀），已在 `cmd/server/main.go` 与 `api.ServerConfig.Encryptor` 注入，通知模块直接复用即可。
+* 脱敏防无限递归与短密钥脱敏（C-01 / L-02）：notify/redact.go 中 MaskURL 在 url.Parse 失败或 u.Host \== "" 直接返回固定占位符 "\[REDACTED\_INVALID\_URL\]"，彻底切断 MaskURL \<-\> RedactText 互递归（消除 stack overflow 整进程崩溃风险）；敏感 query 键无论值长度一律脱敏，显式 secret 不再对 \< 3 字节静默跳过；POST/PUT /api/v1/notifications/channels 强制非空 signing\_secret 最小长度 8 字节。  
+* IPv6/过渡前缀硬拦截与禁用隐式代理（H-01 / M-01 / L-01 / M-02 / L-07）：  
+  * internal/server/ai/netguard/policy.go 的 Layer 1 hardBlockedPrefixes 新增 GCP IPv6 元数据（fd20:ce::254/128）、OCI IPv6 元数据（fd00:c1::a9fe:a9fe/128）、NAT64（64:ff9b::/96、64:ff9b:1::/48）、6to4（2002::/16）、Teredo（2001::/32）及非 ::1 的 IPv4-compatible IPv6（::/96），在无白名单与 fd00::/8 白名单下均 100% 返回 ErrBlockedIP。  
+  * notify/sender.go 显式设置 ProxyFunc 返回 (nil, nil)，禁用隐式 HTTP\_PROXY/HTTPS\_PROXY 代理，阻断代理路径 DNS 重绑定 TOCTOU。  
+  * allowed\_private\_cidrs 严格拒绝 0.0.0.0/0、::/0 与公网段（仅允许合法私网/回环/CGNAT/ULA 且掩码满足约束）；debounce\_sec 省略默认 300，显式传入严格校验 60..3600（拒绝 0）；PUT 修改 channel\_type 强制要求新非空 target 且未提供新 secret 时清空旧 secret。  
+* Cron 原子状态机、删除围栏与严重度门禁（H-02 / M-06 / M-07 / L-04 / L-05 / L-08）：  
+  * store.CronJobs().Update 改造为纯配置更新，不回写 enabled / consecutive\_failures / last\_error / last\_run\_\*（仅 cron\_expr/timezone 变化重算 next\_run\_at，node\_ids\_json 变化清理陈旧 last\_run\_\*）；新增字段级原子方法 AdvanceNextRun、RecordSkippedRun、RecordRunCompleted、RecordRunFailureAndMaybeBreak、RecordRunCanceled、DisableJobWithError。  
+  * SetEnabled 仅在 SQL 检测到 enabled 由 0 \-\> 1 跃迁时清零失败计数（重复 PATCH enabled=true 不清零）；Scheduler 新增 FenceJob(id)，DELETE 严格按 FenceJob \-\> CancelJob \-\> Delete \-\> unfence 执行并配合 tryStartJob 二次校验，封堵 Tick/TriggerAsync TOCTOU。  
+  * triage/prompts.go 改用严格 json.NewDecoder token 扫描拒绝重复键（如双 severity）与非精确小写 "severity"；OriginCronTriage 在 completed 且成功 L1 命令数为 0 时 Fail-Safe 降级 warning；引擎与 MCP 双重过滤越界 suggested\_actions\[\].node\_id。  
+  * schedule.go 按 Vixie 语义判定以 \* 开头的 DOM/DOW 通配，最小间隔校验扩大至连续 60 次触发并显式探测年内 DST 回拨日；运行时重解析失败自动禁用并发送 cron\_triage.alert；TriggerAsync 等待超时未绑定 triage\_id 时返回 202 \+ status: "queued"。  
+* MCP Scope 元数据隔离与 SQL 级过滤（M-03 / L-03）：ListCronJobs 核验 LastRunID 对应 run 的 node\_ids 严格属于 token.node\_scope\_ids，否则清零外部 DTO 中的 last\_run\_\*；ListCronRuns 下推 SQLite json\_each 子集 SQL 过滤，消除 500 条内存扫描截断与耗时差异。  
+* 前端异步竞态防覆写（M-04）：createLatestRequestGuard 新增永久 dispose() / isDisposed() latch；所有 mutation 补齐 mounted 检查、防双击锁及成功后先调用 cancelAll() 使在途旧 GET 失效；TriageRunDrawer 新增 resolveDrawerActiveDetail 消除 A-\>B 首帧脏数据，将 onRunMutated 移入守卫通过后，复制定时器绑定当前 run 上下文。
 
-### 11.3 Hub 状态钩子与 execbus 审批挂钩点（`internal/server/hub/` & `internal/server/execbus/`）
+# **11.3 二轮复审收口与三轮终审闭环（H-03 / M-05 / L-06）**
 
-* **Hub 节点状态钩子对齐**：
-  * `hub.Config.OnNodeStatus func(hub.NodeStatusEvent)` 已在 `cmd/server/main.go` 接线；`Hub.emitStatusEvents` 严格在释放 `h.mu` 与 `h.statusPersistMu` 后回调，符合锁外异步纪律。
-  * **防元数据变更误报**：`hub.go` 的 `activateAuthenticatedNode` 在 `oldStatus != store.NodeStatusOnline || metaChanged` 时均会发射 `NodeStatusEvent`（即使 `OldStatus == NewStatus == online`）。通知侧消费 `NodeStatusEvent` 时**必须先过滤 `ev.OldStatus == ev.NewStatus`**，再按状态迁移规则（`online -> offline` / `relay_lost` 及可选恢复）执行防抖与非阻塞入队。
-* **execbus 审批挂钩点对齐**：
-  * `execbus.Config` 现有钩子为 `OnApprovalChanged func(ctx context.Context, execID string)`，它在 `ProposeExternal`（进入 `pending_approval`）、`ApproveExternal`、`RejectExternal`、`CancelExternal` 四个状态变迁处均会触发（目前由 `api.NewExternalApprovalChangeHandler` 用于刷新 SSE 待审批计数）。
-  * 为精准在 `apis_oob` 初次进入 `pending_approval` 时触发一次 `external_approval.pending` 通知且避免二次查库竞态，推荐在 `execbus.Config` 保留 `OnApprovalChanged` 零改动的前提下，新增可选钩子 `OnApprovalPending func(ctx context.Context, exec *store.ExternalExecution)`，在 `ProposeExternal` 落库成功且释放全部锁后传入 `cloneExternalExecution(execRec)` 触发非阻塞通知入队。
+* 三阶段停机强不变量与 SQLite 关闭门控（H-03）：  
+  * notify.Dispatcher 与 cron.Scheduler 均导出 ErrShutdownIncomplete 并引入与 workerCtx 解耦、可被停机强中断的 persistCtx/persistCancel（取代不可被停机强取消的裸 context.WithoutCancel）。  
+  * Shutdown 升级为三阶段：Phase 1 停收并有界排空队列/任务 \-\> Phase 2 中止慢 HTTP / 并发 CancelRun 并给予优雅落库窗口 \-\> Phase 3 调用 persistCancel() 强中断阻塞在 SQLite WAL 写锁中的持久化并等待退出确认（覆盖 SQLite busy\_timeout=5s）。仅当外部 Store 彻底无视 ctx 取消导致协程仍存活时返回 ErrShutdownIncomplete。  
+  * cmd/server/main.go 统一经 executeOrderedShutdown 按 HTTP \-\> Cron \-\> apiSrv/execBus/upgradeMgr/releaseSyncer/orch/triage \-\> Notify \-\> Hub/Broker \-\> SQLiteStore 顺序关闭；一旦 Cron 或 Notify 返回 ErrShutdownIncomplete，记录 logger.Error、跳过 st.Close() 并返回非零错误退出进程（os.Exit(1)），彻底消灭 database is closed 竞态。  
+* 移动端 \<768px 44px 触控底线清零（M-05）：移除 TriageRunsTab.tsx「查看全部任务」按钮的 sm:min-h-0 并同步清零 ServiceTokensSection.tsx（4 处）与 TriageHandoffCard.tsx（2 处）的存量 sm:min-h，Phase 3A 改动全部 9 个 .tsx 文件 sm:min-h 为 0 命中，Chromium 无头实测 640px 与 767px 视口均为 44px、768px 起进入 md: 断点。  
+* 启动孤儿清理推进熔断与告警闭环（L-06）：新增 TriageRepository.MarkOrphanedRunningAsFailedDetailed，在单次 WithTx 事务内原子标记孤儿执行/运行失败并推进所属 cron\_triage\_jobs.consecutive\_failures；满 5 次原子置 enabled=0、next\_run\_at=NULL、last\_error='circuit\_breaker\_paused'，cmd/server/main.go 在 notifyDispatcher 启动后经 emitOrphanedCronCircuitBreakerAlerts 真实派发含受信 Origin triage\_url 的 cron\_triage.alert。同时 executeJob panic 恢复路径已路由至 handleJobFailure 计入连续失败。
 
-### 11.4 自主排障内核符号与接口对齐（`internal/server/triage/`）
+# **11.4 三轮终审门禁实测留痕（HEAD \= 3ef8a063b0a3432c5a6604fffed1af91cdd8c114）**
 
-| 规范描述符号 | v1.9.0 真实代码符号与路径 | Phase 3A 对齐实施说明 |
-| :---- | :---- | :---- |
-| `triage.Limiter` | `triage.ConcurrencyLimiter`（`internal/server/triage/limiter.go`，由 `(*Engine).Limiter()` 暴露） | 扩展 `*ConcurrencyLimiter` 增加 `cron` 计数、`maxCron`（默认 `DefaultMaxCronRuns = 1`）、`cronReserveGlobalMargin`（默认 `CronReserveGlobalMargin = 1`）及 `TryAcquireCron() (func(), error)`；`LimiterSnapshot` 同步增加 `Cron int` |
-| `MaxGlobalRuns = 4` | `triage.MaxConcurrentGlobal = 4`（`internal/server/triage/types.go`） | 保持既有常量名 `MaxConcurrentGlobal = 4` 不改名；`TryAcquireCron` 要求 `l.global < l.maxGlobal - l.cronReserveGlobalMargin`（默认 `< 3`）且 `l.cron < l.maxCron`（默认 `< 1`），否则返回新增哨兵 `ErrCronConcurrencyDeferred` |
-| `OriginCronTriage` | `triage.OriginKind` 为 `store.TriageOriginKind` 别名（`types.go`） | 在 `store/models.go` 新增 `TriageOriginCron = "cron_triage"`，在 `triage/types.go` 重导出 `OriginCronTriage = store.TriageOriginCron` |
-| `triage.Engine` 入口 | `(*Engine).Run(ctx, RunRequest) (*RunResult, error)` 与 `(*Engine).Delegate(ctx, RunRequest, waitMS)`（无 `StartAsync`） | `RunRequest` 新增 `CronJobID string`；`RunResult` 新增 `Severity store.TriageSeverity`；`validateAndNormalizeRequest` 与 `prepareRun` 针对 `OriginCronTriage` 路由至 `TryAcquireCron()` 并执行 `max_steps`（1..10 默认 6）与 `timeout_sec`（15..180 默认 120）预算校验；`cron.Scheduler` 在受控执行协程内调用 `Engine.Run` |
-| `prompts.go` 提示与解析 | `BuildSubagentSystemPrompt(globalContext, nodes, preloadedSkills, remainingEnabledSkills)`；`ExtractStructuredReport(raw) (string, []SuggestedAction)` | 为保持既有单测 100% 兼容，不破坏旧函数签名；新增 `BuildSubagentSystemPromptForOrigin(origin, ...)`（仅 `OriginCronTriage` 追加 `severity` 输出约束，其余 origin 字节级一致）与 `ExtractStructuredReportWithSeverity(raw) (string, []SuggestedAction, store.TriageSeverity)`，并在 `OriginCronTriage` 缺失/非法 `severity` 时强制 Fail-Safe 降级为 `warning` |
-| Critical 自动 Handoff | `store.Triage().HandoffRun(ctx, store.TriageHandoffParams{...})`（payload 构造目前位于 `api/triages.go`） | 为保持单向包依赖（禁止 `cron -> api` 循环引用），通过 `cron.Config` 注入只读回调（如 `AutoHandoff func(ctx context.Context, triageRunID string) (string, error)`）或将 `TriageHandoffBuildPayload` 纯内存构造函数抽至 `triage` 包供 `api` 与 `cron` 共享 |
-
-### 11.5 MCP 能力前置、深链 URL 与路由域隔离对齐（`internal/server/mcp/` & `internal/server/api/`）
-
-* **MCP 能力校验前置确认**：
-  * `internal/server/mcp/tools.go` 已存在 `requireToolCapability(tok *store.ServiceToken, toolName string) error`、`VisibleToolsForToken`、`isKnownToolName` 与 `(*Handler).invokeTool`；`internal/server/mcp/protocol.go` 已定义 `mcp.CodeCapabilityForbidden = "CAPABILITY_FORBIDDEN"`。
-  * `(*Handler).invokeTool` 已严格按 `isKnownToolName -> requireToolCapability -> decodeToolArgs -> service.*` 顺序执行；新增 `ToolNameListCronJobs = "apis_list_cron_jobs"` 与 `ToolNameListCronRuns = "apis_list_cron_runs"` 时在 `requireToolCapability` 中要求 `cron:read || audit:read`（与 `apis_get_exec_status` / `apis_get_triage_status` 模式一致），并复用 `VisibleToolsForToken` 既有 ASCII 升序排序输出。
-* **可信深链 URL 统一构造**：
-  * `mcp.Service`（`service.go`）已提供 `BuildApprovalURL(ctx, execID)`（`/audit?tab=external-approvals&approval=<id>`）与 `BuildTriageURL(ctx, triageID)`（`/audit?tab=triage&run=<id>`），其 `ApprovalBaseURL` 回调由 `api.(*Server).deriveExternalBaseURL(ctx)` 注入（严格归一化受信 Origin，绝不读取不可信请求 `Host` 头）。
-  * `notify.Dispatcher` 与 `cron.Scheduler` 构造 `approval_url`、`triage_url`、`handoff_url`（`/workbench?session=<id>`）与 `nodes_url`（`/nodes`）时，应注入同一受信 `BaseURLResolver func(ctx context.Context) string`，保持全平台深链口径与安全基线一致。
-* **路由域物理隔离确认**：
-  * `internal/server/api/auth_service_token.go` 的 `isExternalAgentAPIPath` 仅将 `/api/v1/mcp`、`/api/v1/mcp/*` 与 `/api/v1/external/*` 划入 External Agent 域。
-  * 新增的 `/api/v1/notifications/*` 与 `/api/v1/cron-jobs/*` 自动归属 Web Admin 域（携带 `apis_st_` 自动拦截返回 `403 SERVICE_TOKEN_FORBIDDEN_ON_ADMIN_ROUTE`）；新增的 `/api/v1/external/cron-jobs` 与 `/api/v1/external/cron-runs` 自动归属 External Agent 域（携带 Web Cookie/JWT 自动拦截返回 `403 WEB_SESSION_FORBIDDEN_ON_EXTERNAL_ROUTE`）。
-* **前端挂载点确认**：`web/src/pages/settings/SettingsPage.tsx`（含 `OpsSkillsSection.tsx`、`ServiceTokensSection.tsx`）与 `web/src/pages/audit/AuditPage.tsx`、`TriageRunsTab.tsx`、`TriageRunDrawer.tsx` 均与第 7 节路径完全一致。
-
-### 11.7 DSH 一轮红队审计整改记录（`C-01`、`H-01`～`H-03`、`M-01`～`M-07`、`L-01`～`L-08`）
-
-针对 `docs/security-audit-phase3a-v1.10.0.md`（基线 `HEAD = 62d2531fcf5dac9c6072f87e984e33ce3d555671`）一审全部阻断项与测试抖动，完成一次性彻底整改并将全部对抗探针固化为仓库自动化回归测试：
-
-1. **脱敏无环化与短密钥保护（C-01 / L-02）**：
-   * `internal/server/notify/redact.go`：`MaskURL` 在 `url.Parse` 失败或空主机时直接返回固定占位符 `"[REDACTED_INVALID_URL]"`，彻底切断 `MaskURL ↔ RedactText` 互递归环路；`collectURLSecrets` 与 `reQuerySecret` 对全部敏感 query 参数（`token`/`access_token`/`secret`/`sign`/`signature`/`sig`/`key`/`api_key`/`apikey`/`password`/`auth`）无论值长度一律脱敏；`expandSecretCandidates` 不再对显式传入的 `< 3` 字节 secret 静默跳过；通知渠道 `POST`/`PUT` 强制校验非空 `secret` 最小长度 8 字节。
-2. **IPv6 元数据与过渡前缀硬拦截 + 禁用隐式系统代理（H-01 / M-01 / L-01 / M-02 / L-07）**：
-   * `internal/server/ai/netguard/policy.go`：Layer 1 永久硬拦截新增 GCP IPv6 元数据（`fd20:ce::254/128`）、OCI IPv6 元数据（`fd00:c1::a9fe:a9fe/128`）、NAT64（`64:ff9b::/96`、`64:ff9b:1::/48`）、6to4（`2002::/16`）、Teredo（`2001::/32`）及非 `::1` 的 IPv4-compatible IPv6（`::/96`）。
-   * `internal/server/notify/sender.go`：构造 `netguard.ClientOptions` 显式设置 `ProxyFunc: func(*http.Request) (*url.URL, error) { return nil, nil }`，禁用隐式 `HTTP_PROXY`/`HTTPS_PROXY` 代理，强制走 IP 锁定直连防 DNS 重绑定 TOCTOU。
-   * `internal/server/notify/types.go` & `internal/server/api/notifications.go`：`allowed_private_cidrs` 严格限定 IPv4 `>= /8` 私网/回环/CGNAT 与 IPv6 `>= /8` ULA/回环段，拒绝 `0.0.0.0/0`、`::/0` 与公网段；`debounce_sec` 缺省默认 `300`，显式传入严格校验 `60..3600`（拒绝 `0`）；`PUT` 修改 `channel_type` 时必须提供新非空 `target` 且未提供新 `secret` 时显式清空旧 `secret`。
-3. **Cron 状态字段级原子写、删除围栏、严重度严格门禁与调度语义（H-02 / M-06 / M-07 / L-04 / L-05 / L-06 / L-08）**：
-   * `internal/server/store/sqlite_cron.go` & `repository.go`：`Update` 改造为纯配置更新（不回写 `enabled`、`consecutive_failures`、`last_error`、`last_run_*`；仅 `cron_expr`/`timezone` 变化时重算 `next_run_at`，仅 `node_ids_json` 变化时清理陈旧 `last_run_*`）；新增字段级原子方法 `AdvanceNextRun`、`RecordSkippedRun`、`RecordRunCompleted`、`RecordRunFailureAndMaybeBreak`、`RecordRunCanceled`、`DisableJobWithError`；`SetEnabled` 仅在 SQL 检测到 `enabled = 0 -> 1` 跃迁时清零失败计数。
-   * `internal/server/cron/scheduler.go` & `api/cron.go`：新增 `FenceJob(id)`，删除严格执行 `FenceJob -> CancelJob -> Delete -> unfence`，`tryStartJob` 校验围栏并复核 DB 任务存在性与启用态；`executeJob` 捕获的 panic 路由至 `handleJobFailure` 计入连续失败与熔断；运行时表达式重解析失败自动禁用并发送 `cron_triage.alert`；`TriggerAsync` 未能在等待窗口内绑定 `triage_id` 时明确返回 `202` + `status: "queued"`。
-   * `internal/server/cron/schedule.go`：DOM/DOW 通配按 Vixie Cron 语义判定以 `*` 开头（修正 `0 0 1 * */1`）；最小间隔校验扩大至连续 60 次触发并显式探测目标时区年内 DST 回拨跳变日。
-   * `internal/server/triage/prompts.go` & `engine.go`：结构化报告改用严格 `json.NewDecoder` token 扫描，拒绝重复键及非精确小写 `"severity"` 键；`OriginCronTriage` 在 `completed` 且成功 L1 命令数为 `0` 时强制 Fail-Safe 降级为 `warning`；在 `triage/engine.go` 与 `mcp/service.go` 双重过滤 `node_id` 越界的 `suggested_actions`。
-4. **两阶段有界停机排空与测试去抖动（H-03 & `notify_test.go:627`）**：
-   * `internal/server/notify/dispatcher.go`：`Emit` 持 `stateMu` 校验 `stopped` 并执行非阻塞发送消除竞态；`Shutdown(ctx)` 执行两阶段排空（先关队列等待 `runWorker` 消费完剩余队列，仅在 `ctx` 到期时才 `workerCancel()` 中止在途慢 HTTP 并等待收尾窗口退出）。
-   * `internal/server/cron/scheduler.go` & `cmd/server/main.go`：`Cron.Shutdown` 并发取消全部在途任务并受传入 `ctx` 约束；`main.go` 为 HTTP、Cron、Notify 分别配置独立 8s 停机预算，确保在 `st.Close()` 前所有后台 worker 已退出；`notify_test.go` 等待首条节点告警投递落库后再推进假时钟，彻底消除 `-race -count=20` 抖动。
-5. **MCP Scope 零泄露与 SQL 级过滤（M-03 / L-03）**：
-   * `internal/server/mcp/service.go` & `internal/server/store/sqlite_triage.go`：`ListCronJobs` 核验 `job.LastRunID` 对应 run 的 `node_ids` 严格属于 token scope，否则清零 `last_run_*`；`ListCronRuns` 下推 SQL 级 `json_each` Scope 子集过滤，消除 500 条内存扫描截断与越权/未知 ID 耗时差。
-6. **前端竞态守卫、卸载永久 latch 与 `<768px` 44px 触控底线（M-04 / M-05）**：
-   * `web/src/pages/audit/triageHelpers.ts`：`createLatestRequestGuard` 新增永久 `dispose()` latch 与 `resolveDrawerActiveDetail` 首帧防护；`NotificationChannelsSection.tsx`、`CronJobsTab.tsx`、`TriageRunDrawer.tsx` 补齐卸载 `dispose()`、mutation `cancelAll()` + mounted 校验 + 防双击重入锁、`onRunMutated` 守卫与复制 timer 守卫；全量将 Phase 3A 的 `sm:min-h-0`/`sm:min-h-[34px]` 对齐至 `md:` 断点并补齐节点行、关闭按钮、`AuditPage.tsx` 跳转链接与 `SafeMarkdown.tsx` 复制按钮在 `<768px` 下的 `44px` 热区。
-
-### 11.8 DSH 二轮红队复审最终收口记录（`H-03` / `M-05` / `L-06`）
-
-针对 `docs/security-audit-phase3a-v1.10.0_2.md`（基线 `HEAD = ff9dc692994ab02272fdc2726e39ac9fd6268b03`）二轮复审仅剩的 3 项未闭合发现，完成精准微补丁收口与双端回归固化（零修改已 CLOSED 的 16 项逻辑及全部禁改路径）：
-
-1. **H-03 彻底闭合（三阶段停机强取消持久化 + 严禁活跃写协程存活时关闭 SQLite）**：
-   * `internal/server/notify/dispatcher.go`：导出哨兵错误 `ErrShutdownIncomplete`；新增与 `workerCtx` 解耦的 `persistCtx` / `persistCancel`（派生自 `context.Background()`），`persistDelivery` 改用 `context.WithTimeout(d.persistCtx, defaultPersistTimeout)` 取代不可被停机强中断的裸 `context.WithoutCancel`；`Shutdown(ctx)` 升级为严格三阶段——Phase 1（关队列有界排空）、Phase 2（超时调用 `workerCancel()` 中止慢 HTTP/backoff 并给予 `2s` 优雅落库窗口）、Phase 3（调用 `persistCancel()` 强中断阻塞 DB 写并等待超过 SQLite `busy_timeout=5s` 的确认窗口直到 `workerDone` 关闭，仅当外部自定义 Store 彻底无视 `ctx` 取消导致 worker 仍存活时返回包装 `ErrShutdownIncomplete` 的错误）。
-   * `internal/server/cron/scheduler.go`：导出哨兵错误 `ErrShutdownIncomplete`，同步引入可被停机强中断的 `persistCtx` / `persistCancel` 覆盖所有停机末期 DB 状态写回；`Shutdown(ctx)` 在 `ctx` 到期并并发 `CancelRun` 后调用 `persistCancel()` 中断阻塞持久化并等待全部协程彻底退出，仅当有协程拒绝退出时返回 `ErrShutdownIncomplete`。
-   * `cmd/server/main.go`：消除重复 `cronScheduler.Shutdown` defer，统一由 `executeOrderedShutdown` 严格按 `HTTP → Cron → apiSrv/execBus/upgradeMgr/releaseSyncer/orch/triage → Notify → Hub/Broker → SQLiteStore` 顺序关闭；**强不变量守卫 `st.Close()`**——仅当 `CronShutdown` 与 `NotifyShutdown` 均未返回 `ErrShutdownIncomplete`（100% 确认后台写协程已退出）时才执行 `st.Close()`；若任一组件返回 `ErrShutdownIncomplete`，记录 `logger.Error`、**跳过 `st.Close()`** 并令 `run()` 返回非零错误退出进程，彻底根绝 `database is closed` 竞态。
-   * 固化 DSH 同款双探针回归测试（`internal/server/notify/security_remediation_test.go`、`internal/server/cron/security_remediation_test.go`、`cmd/server/phase3a_h03_l06_test.go`）：覆盖「慢 HTTP + 外部 SQLite 连接持有 WAL `BEGIN IMMEDIATE` 写锁」断言 `workerAlive == false` 且 `st.Close()` 0 次 `database is closed`，以及「门控 Mock Store 无视 ctx 取消」断言返回 `ErrShutdownIncomplete` 且 `executeOrderedShutdown` 跳过 `st.Close()`。
-2. **M-05 彻底闭合（Phase 3A 改动 `.tsx` 文件清零 `sm:min-h`）**：
-   * 移除 `web/src/pages/audit/TriageRunsTab.tsx`「查看全部任务」按钮的 `sm:min-h-0`（修正为 `min-h-[44px] gap-1 border-blue-500/40 text-xs md:min-h-[28px]`），同步清零 `web/src/pages/settings/ServiceTokensSection.tsx`（4 处）与 `web/src/pages/workbench/components/TriageHandoffCard.tsx`（2 处）存量 `sm:min-h`，全部对齐至 `md:` 断点，确保 640–767px 视口全量保持 `>= 44px` 触控热区且 Phase 3A 改动 `.tsx` 检索 `sm:min-h` 为 **0 命中**。
-3. **L-06 彻底闭合（启动孤儿清理原子推进 Cron 连续失败与熔断告警）**：
-   * `internal/server/store/models.go`、`repository.go`、`sqlite_triage.go`：新增 `OrphanedCronBreakEvent` 与 `MarkOrphanedRunningAsFailedDetailed(ctx, reason, now, circuitBreakerThreshold)`（原 `MarkOrphanedRunningAsFailed` 委托调用保持零破坏兼容）；在单次 `WithTx` 事务内先查询 `status = 'running' AND origin_kind = 'cron_triage' AND cron_job_id != ''` 孤儿运行（按 `created_at ASC`），标记孤儿 `triage_executions` 与 `triage_runs` 为 `failed` 后，对涉及的每个 `cron_job_id` 原子递增 `consecutive_failures`、回写 `last_run_id` / `last_run_status = 'failed'` / `last_run_at` / `last_error`，并在达到阈值（5）时原子置 `enabled = 0, next_run_at = NULL, last_error = 'circuit_breaker_paused'` 并返回 `CircuitBroken = true`。
-   * `cmd/server/main.go`：启动时调用 `MarkOrphanedRunningAsFailedDetailed(ctx, "server_restarted", now, cron.DefaultCircuitBreakerThreshold)`，并在 `notifyDispatcher` 启动后通过 `emitOrphanedCronCircuitBreakerAlerts` 对全部 `CircuitBroken == true` 的任务异步派发 `cron_triage.alert` 熔断暂停通知（附带受信 Origin 构造的 `triage_url`）。
-   * 固化 `store` 事务单测与 `cmd/server` 端到端集成测试，验证 0→1 记失、4→5 原子熔断禁用及 `cron_triage.alert` 真实派发落库。
-
-
+* 干净基线与禁改核验：git status \--short 为空；相对 v1.9.0，go.mod、go.sum、internal/protocol/、cmd/agent/、internal/agent/、internal/guard/l3/、internal/server/ai/prefix\_stability\_test.go 全部 0 改动；AGENTS.md 三项静态红线全部 0 命中；migrations.go 相对二轮基线零篡改。  
+* 双端实测门禁（基于 git archive HEAD 584/584 逐文件校验的 WSL2 Linux ext4 隔离副本）：  
+  * go test \-race \-count=1 ./...：27/27 有测试包 PASS，0 FAIL / 0 DATA RACE（196s）；  
+  * go test \-race \-count=20 ./internal/server/notify/... ./internal/server/cron/...：20/20 零抖动 PASS，0 FAIL / 0 DATA RACE；  
+  * cd web && npm test && npm run build：223/223 tests（58 suites）PASS，tsc \--noEmit && vite build 通过；  
+  * CGO\_ENABLED=0 go build \-tags embed\_web ./cmd/server & CGO\_ENABLED=0 go build ./cmd/agent：双端静态 ELF 通过，web/dist 与内嵌 FS 逐文件 SHA-256 校验 EMBEDDED\_FILES=3 DIST\_FILES=3 MISMATCH=0。  
+* 最终裁决：19/19 发现项全部 CLOSED，P3A-01～P3A-08（8/8）全部 CLOSED，正式签发 v1.10.0。
