@@ -5,8 +5,8 @@
 | 项目代号 | APIS |
 | 目标版本 | v1.9.0（Phase 2B：受控 L1 只读 Subagent \+ DSH Agent 级委托排障） |
 | 前置基线 | APIS v1.8.5（Schema Migration 015\_ops\_skills、internal/server/skills/、internal/server/execbus/、ai/tool\_registry.go 过滤机制、Streamable HTTP MCP 网关） |
-| 建议仓库落盘路径 | docs/designs/design-phase2b-subagent-triage.md |
-| 更新日期 | 2026-12-25 |
+| 建议仓库落盘路径 | docs/design-phase2b-subagent-triage.md |
+| 更新日期 | 2026-12-24 |
 | 适用范围 | internal/server/triage/、internal/server/store/、internal/server/ai/、internal/server/mcp/、internal/server/api/、cmd/server/、web/src/ |
 
 # **1\. 背景、目标与已锁定产品决策**
@@ -196,7 +196,7 @@ type PromptSnapshotMeta struct {
 2. 默认启用与零漂移兼容策略：  
    * 在 `OrchestratorConfig` 中新增可选字段 `TriageEngine`（生产环境 `cmd/server/main.go` 与 `api.NewServer` 默认装配）。  
    * 新会话首轮冻结快照时：若 `Orchestrator.triageEngine != nil`，置 `SubagentToolEnabled = true`，并在 System Prompt 末尾（或静态指导段内，仅当 `subagentEnabled == true` 时拼接）补充简短的只读子代理使用指引；若 `Orchestrator.triageEngine == nil`（覆盖既有零漂移单测与金样断言），`SubagentToolEnabled` 保持 `false` 且 System Prompt 与 Tool Definitions 保持 100% 字节零漂移。  
-   * 老冻结会话（升级前已落库且 `SubagentToolEnabled == false`）维持原冻结工具集不变，防止中途修改 Tool Definitions 击穿上游 KV Cache；当老会话触发 `rollup.go`（`executeRollupWithCutSelector`）重建快照时，自动按当前 `triageEngine != nil` 激活 `SubagentToolEnabled = true`。手动轮换缓存亲和（`RotateSessionAffinity`）保持仅递增 `affinity_epoch` 的轻量原语义，不重建冻结快照也不改变已冻结的工具集。  
+   * 老冻结会话（升级前已落库且 `SubagentToolEnabled == false`）维持原冻结工具集不变，防止中途修改 Tool Definitions 击穿上游 KV Cache；当老会话触发 `rollup.go`（`executeRollupWithCutSelector`）重建快照时，自动按当前 `triageEngine != nil` 激活 `SubagentToolEnabled = true`；RotateSessionAffinity 保持轻量原语义（仅递增 affinity\_epoch 并清理亲和熔断器），不重建系统快照、不改变 SubagentToolEnabled。  
 3. `ToolRegistry` 过滤接入（`internal/server/ai/subagent_tool.go`）：  
    * 接入既有 `DefinitionsFiltered` / `NamesFiltered` / `LookupFiltered`，工具名严格 ASCII 升序：`execute_command` \< `load_skill` \< `spawn_readonly_subagent`。  
    * `subagentTool.Execute` 内部二次复核 `SubagentToolEnabled` 与当前节点 Scope，防止旧会话或异常调用绕过。  
@@ -330,78 +330,51 @@ type PromptSnapshotMeta struct {
 * 定时只读巡检（Cron）：Phase 3 将直接复用 Phase 2B 建好的 internal/server/triage 引擎与 ops\_skills 知识库，新增 cron\_schedules 与巡检异常转会话入口，无需重写执行面。  
 * 会话分叉（Fork）与 Webhook 通知：在统一事件流与审计骨架之上增量叠加。
 
-## 11. 与 v1.8.5 代码基线对齐注记
+# **11\. 与 v1.8.5 代码基线对齐及三轮红队审计修订注记**
 
-以下映射与注记基于当前仓库 v1.8.5 真实代码基线逐项核对得出，供 Lane 1～4 实施时直接对齐符号签名与既有行为，**不改变上文任何业务规则与安全语义**。
+本节记录 Phase 2B（v1.9.0）在落地前与 v1.8.5（f6d1c915f18c2cd6d77a6dc2729ad8db3890e228）真实代码基线核对产生的符号与接口映射，以及发版前三轮 DSH 独立红队审计最终确认的 14/14 全量闭合修订。最终签发标的为 main 分支提交 14ecc2392515534fb8de5bf21eadcae8ddcc8ade（三轮终审结论：PASS，Critical 0 / High 0 / Medium 0 / Low 0，OPEN \= 0）。凡与第 1～10 节原始描述存在细微口径或加固收紧之处，以本节最终锁定口径为准。
 
-### 11.1 SQLite Migration 基线与 DDL 对齐（`internal/server/store/migrations.go`）
+# **11.1 SQLite Migration 016 与存储层事务原子性映射**
 
-* **Migration 版本顺延确认**：现网 `schemaMigrations` 最新项为 `version: 15`（`name: "015_ops_skills"`，带 `afterFn: seedBuiltinSkillsTx`），Phase 2B 紧接其后追加 `version: 16`（`name: "016_triage_runs_and_executions"`）。
-* **DDL 幂等风格对齐**：`migrations.go` 中既有建表与建索引语句均统一使用 `CREATE TABLE IF NOT EXISTS` 与 `CREATE INDEX IF NOT EXISTS` / `CREATE UNIQUE INDEX IF NOT EXISTS`；`triage_executions.output_truncated` 建议沿用 `external_executions` 的 `CHECK (output_truncated IN (0, 1))` 约束。
-* **启动孤儿清扫挂接点**：`cmd/server/main.go` 启动阶段已调用 `st.CommandExecutions().MarkStaleRunningInterrupted(ctx, time.Now().UTC())`，Phase 2B 在紧邻其后调用 `st.Triage().MarkOrphanedRunningAsFailed(ctx, "server_restarted", time.Now().UTC())`。
+* 迁移与约束对齐：紧接 v1.8.5 的 version: 15（015\_ops\_skills）落地 version: 16（016\_triage\_runs\_and\_executions），沿用 IF NOT EXISTS 幂等建表风格，为 triage\_executions.output\_truncated 显式增加 CHECK (output\_truncated IN (0, 1))，主程序 cmd/server/main.go 启动接流量前同步执行 MarkOrphanedRunningAsFailed 清扫残留 running 孤儿记录。  
+* 符号与常量补齐：在 internal/server/store/models.go 补齐 TriageRunIDPrefix（"trg\_"）、TriageExecutionIDPrefix（"tex\_"）与 ServiceTokenCapTriageDelegate（"triage:delegate"，仅加入合法能力白名单，不加入默认创建集合）。  
+* Handoff 单事务原子化（审计项 M-03）：在 internal/server/store/sqlite\_triage.go 实现单事务方法 HandoffRun，在单次 WithTx 内原子完成终态校验、复用会话存活复核、现存有效节点过滤、创建会话、绑定节点、写入带结构化元数据（kind: "triage\_handoff"）的 role: system 只读上下文消息及更新 handoff\_session\_id，杜绝并发双建孤儿会话与返回已删除会话。  
+* 10 分钟幂等窗口落地（审计项 L-01）：在不改动 Migration 16 结构的前提下，通过 CreateRunWithIdempotencyWindow 在 WithTx 事务内自动清空 status \!= 'running' AND created\_at \< now \- 10m 旧记录的 idempotency\_key \= ''（完整保留审计历史行），10 分钟内及运行态严格防重并对参数冲突返回 409 / IDEMPOTENCY\_CONFLICT。
 
-### 11.2 AI 编排、工具注册、Rollup 与安全标签净化对齐（`internal/server/ai/`）
+# **11.2 AI 编排引擎解耦、Rollup 与缓存亲和对齐**
 
-| 规范提及符号 / 位置 | v1.8.5 真实导出/内部签名与对齐说明 |
-| :---- | :---- |
-| `PromptSnapshotMeta`（5.1 节、`context.go`） | 现网结构体已包含 `RollupCutoffMessageID string` (`json:"rollup_cutoff_message_id,omitempty"`) 字段；新增 `SubagentToolEnabled bool` (`json:"subagent_tool_enabled,omitempty"`) 时**必须完整保留** `RollupCutoffMessageID`，严禁删漏。 |
-| `tool_registry.go` 过滤接口（5.1 节） | 真实导出签名完全吻合：`(*ToolRegistry).DefinitionsFiltered(allow func(name string) bool) []wire.ToolDefinition`、`(*ToolRegistry).NamesFiltered(allow func(name string) bool) []string`、`(*ToolRegistry).LookupFiltered(name string, allow func(name string) bool) (Tool, bool)`。`ToolExecutionOutcome` 现已有未导出 `skillMeta *skillToolMeta`，可按同模式扩展子代理元数据以写入结构化 `tool_calls_json`。 |
-| `rollup.go` 与亲和轮换（5.1 节） | 真实切入点为未导出方法 `(*Orchestrator).executeRollupWithCutSelector`（`rollup.go`），该方法重建 `BuildStaticSystemPromptWithSkills` 与 `BuildPromptSnapshotMetaWithSkills` 并回填 `newMeta.RollupCutoffMessageID`，老会话在 Rollup 重建快照时自动激活 `SubagentToolEnabled`。`(*Orchestrator).RotateSessionAffinity(ctx, sessionID, reason)`（`orchestrator.go`）明确保持**仅递增 `affinity_epoch` 的轻量原语义**，不重建 `system_prompt_snapshot` / `prompt_snapshot_meta_json`，也不变更老会话的工具集，确保前缀零漂移。 |
-| `skill_tool.go` 安全字节扫描与去重（第 2、3.1、5.1 节） | 安全字节扫描标签净化为包内未导出函数 `sanitizeSkillBodyTagBreakout(body string) string` 与 `matchOpsSkillTagStart(body string, start int) bool`（直接按原串 UTF-8 字节索引扫描，绝不基于 `strings.ToLower` 偏移切片）；活跃窗口与同轮去重为未导出 `(*Orchestrator).isSkillLoadedInActiveWindow(ctx, sessionID, slug, contentSHA256)` 与 `(*activeSessionRun).claimRoundSkill(slug, contentSHA256)`。跨包（`internal/server/triage` 与 `internal/server/ai`）复用 `<ops_skill>` / `<subagent_report>` 隔离净化时，应抽取为按标签名参数化的共享 helper，避免复制分叉。 |
-| `ProviderFactory`（3.3 节） | 现网接口名为 `ai.ProviderClientBuilder`（`internal/server/ai/unified.go`，方法 `BuildFromProvider(provider *store.LLMProvider) (wire.LLMClient, error)`），由 `*providers.ClientFactory` 实现并挂载于 `OrchestratorConfig.ProviderFactory`；`triage` 内核复用同一接口契约即可。 |
-| `guard.Engine.Evaluate`（3.3 节） | 现网已有抽象接口 `guard.Evaluator`（`*guard.Engine` 实现 `Evaluate(command string) guard.Result`），`triage` 内核配置字段应优先使用 `guard.Evaluator` 接口以方便单测替身注入。 |
-| `hub.Hub.DispatchCommand` / `hub.CancelCommand`（第 2、3.3 节） | `*hub.Hub` 真实签名为 `DispatchCommand(ctx context.Context, nodeID string, req protocol.ExecReqPayload, handler hub.TaskHandler) (*hub.TaskHandle, error)` 与 `CancelCommand(ctx context.Context, nodeID, taskID string) error`；建议沿用 `ai.CommandDispatcher` / `execbus.CommandDispatcher` + `NewHubDispatcher(*hub.Hub)` 适配模式，不侵入 `internal/server/hub`。 |
-| `ai.TruncateConfig`（3.2 节） | 现网双路裁剪函数为 `ai.SanitizeAndTruncate(raw string, cfg ai.TruncateConfig) ai.OutputPair`、`ai.TruncateUTF8(s string, maxBytes int) (string, bool)` 与 `ai.StripANSI(s string) string`。注意 `TruncateConfig.MaxAuditBytes` 默认值为 `protocol.DefaultMaxOutputBytes`（1 MiB），`triage_executions` 落库需显式将 `MaxAuditBytes` 设为 `64 * 1024`。 |
-| `activeSessionRun` 与 SSE `subagent.progress`（5.1 节） | `activeSessionRun`、`scopeMembershipMu`、`scopeLocks` 均为 `ai` 包内未导出字段；取消入口已存在 `(*Orchestrator).AbortSession(ctx, sessionID)` 与 `(*Orchestrator).CancelTask(ctx, sessionID, taskID)`（对应既有路由 `POST /api/v1/sessions/{id}/abort` 与 `POST /api/v1/sessions/{id}/tasks/{taskId}/cancel`）。在 `internal/server/ai/types.go` 新增 `EventSubagentProgress EventType = "subagent.progress"` 后，经由现有 `(*api.SSEBroker).PublishAIEvent(ev ai.Event)` 即可直接以 `event: subagent.progress` 按 `session_id` 推送（与现网 `external_approval.changed` 点分命名一致）。 |
+* 单向包依赖与接口抽象：严格锁定 cmd/server & api \-\> triage \-\> ai \-\> skills / store 单向依赖。internal/server/ai 零导入 internal/server/triage，在 subagent\_tool.go 定义 SubagentRunner 抽象接口及 DTO 挂载至 OrchestratorConfig，由 api.NewTriageSubagentRunner(\*triage.Engine) 薄适配器透传父会话主模型覆盖（SubagentLLMOverride）、热 Scope 派发门控与实时进度回调。  
+* PromptSnapshotMeta 与轻量轮换口径（审计项 L-02）：PromptSnapshotMeta 完整保留既有 RollupCutoffMessageID 字段并扩展 SubagentToolEnabled（json:"subagent\_tool\_enabled,omitempty"）。RotateSessionAffinity 保持轻量原语义（仅递增 affinity\_epoch 并清理熔断器），不重建系统快照；升级前老冻结会话统一在 rollup.go 的 executeRollupWithCutSelector 重建快照时按 SubagentRunner \!= nil 自动激活 SubagentToolEnabled \= true。  
+* 标签净化参数化泛化：在 internal/server/ai/skill\_tool.go 与 internal/server/triage/prompts.go 均采用基于原串 UTF-8 字节偏移的参数化安全扫描（SanitizeTagBreakout），统一覆盖 ops\_skill 与 subagent\_report，杜绝 strings.ToLower 字节偏移切片导致的 Unicode 变长折叠 panic 或闭合标签逃逸。  
+* 自动标题 Gemini 2.5 Pro 思考预算边界（审计项 L-08）：在 internal/server/ai/wire/types.go 的 ChatRequest 新增显式开关 OmitThinkingConfig bool，geminiBuildThinkingConfig 见此标志首行短路返回 nil（不再回退读取 Provider 级 thinking\_level / thinking\_budget）；title.go 在 Gemini 2.5 Pro 且 maxTokens \<= 128 时置 OmitThinkingConfig \= true，经真实 geminiBuildRequest 6 组组合探针验证序列化 JSON 完全不含 thinkingConfig。
 
-### 11.3 Service Token 能力模型与 MCP 网关对齐（`internal/server/store/models.go`、`internal/server/mcp/`）
+# **11.3 无头 L1 排障内核并发屏障、撤销闭环与异常防护**
 
-* **`internal/server/store/models.go`**：
-  * 真实导出校验函数：`func IsValidServiceTokenCapability(cap string) bool`，现有 5 个能力常量为 `ServiceTokenCapNodesRead`、`ServiceTokenCapExecPropose`、`ServiceTokenCapAuditRead`、`ServiceTokenCapHistorySearch`、`ServiceTokenCapSkillsRead`。Phase 2B 顺延追加 `ServiceTokenCapTriageDelegate = "triage:delegate"`。
-  * 既有资源 ID 前缀常量为 `ServiceTokenIDPrefix = "st_"`、`ExternalExecutionIDPrefix = "ext_"`、`SkillIDPrefix = "skill_"`；Phase 2B 同风格补充 `TriageRunIDPrefix = "trg_"` 与 `TriageExecutionIDPrefix = "tex_"`。
-* **`internal/server/mcp/tools.go` & `service.go` & `protocol.go`**：
-  * 能力校验前置已实现在 `(*Handler).invokeTool` 中（位于 `decodeToolArgs` 之前），分发层实际辅助函数名为包内未导出 `requireToolCapability(tok *store.ServiceToken, toolName string) error`（单能力场景委托给 `service.go` 中的未导出 `requireTokenCapability(tok *store.ServiceToken, capName string) error`，多能力 `OR` 场景如 `apis_get_exec_status` / `apis_get_triage_status` 在 `requireToolCapability` 内直接判定并返回 `mcp.CodeCapabilityForbidden`）。
-  * 现网导出错误码常量：`mcp.CodeCapabilityForbidden = "CAPABILITY_FORBIDDEN"`、`mcp.CodeIdempotencyConflict = "IDEMPOTENCY_CONFLICT"`、`mcp.CodeScopeForbidden = "SCOPE_FORBIDDEN"`、`mcp.CodeNotFound = "NOT_FOUND"`、`mcp.CodeSkillNotFound = "SKILL_NOT_FOUND"`、`mcp.CodeInvalidRequest = "INVALID_REQUEST"`、`mcp.CodeServiceUnavailable = "SERVICE_UNAVAILABLE"`。Phase 2B 同风格补充 `CodeTriageNotFound = "TRIAGE_NOT_FOUND"`、`CodeConcurrencyLimitExceeded = "CONCURRENCY_LIMIT_EXCEEDED"` 等常量。
-  * `triage_url` 构造复用 `mcp.ServiceConfig.ApprovalBaseURL`（由 `api.(*Server).deriveExternalBaseURL` 注入，参见 `(*Service).BuildApprovalURL`），严禁拼接任意请求 `Host` 头。
-* **联动取消挂接点**：
-  * `ServiceTokens().Revoke` 在 `internal/server/api/service_tokens.go:handleRevokeServiceToken` 中调用，可在此联动取消该 Token 关联的在途 `triage_runs`。
-  * `Nodes().Delete` 在 `internal/server/api/nodes.go:handleDeleteNode` 中经 `orchestrator.MutateGlobalNodeDeleteScope` 屏障执行，可在此联动取消涉及该节点的在途 `triage` 命令。
+* 可撤销派发屏障（审计项 H-01）：triage.Engine 引入 DispatchGate、beginDispatch 活跃入队计数及 CancelBySessionNode。Web 子代理经 Orchestrator.makeSubagentDispatchGate 持会话 scopeMu.RLock() 跨越实时成员复核与 hub.DispatchCommand 入队；外部路径在 beginDispatch 的 in-flight 屏障内二次复核 Token/Scope 并阻断已立围栏的新派发；sessions.go 单删与全量替换移出节点后级联调用 CancelBySessionNode。  
+* 同步取消写出确认与旁路封堵（审计项 H-02）：  
+  * internal/server/hub 引入 wsOutbound{env, written} 与 Hub.CancelCommandAndWait（上限 2s 有界等待，严格在释放 h.mu 后等待）：WSS 等待 wsWriteLoop 真实完成 conn.Write 回执（提前断链排空返回 ErrNodeOffline）；Long-Poll 等待响应 Write \+ Flush 完成（无活跃 waiter 或超时返回 ErrCancelUndelivered）；RevokeNode 清空队列前优先将待发 EXEC\_CANCEL 交予活跃 waiter。  
+  * nodes.go 的 DELETE /api/v1/nodes/{id} 严格按 FenceNode \-\> 同步 CancelByNodeDetailed \-\> RevokeNode \-\> DB Delete 执行：离线节点正常放行；在线节点取消写出失败且未传 ?force=true 时立即 unfence() 回滚、不调 RevokeNode 也不删库，返回 502（TRIAGE\_CANCEL\_DELIVERY\_FAILED）；显式 ?force=true 强删并在响应返回 delivered\_cancels / undelivered\_cancels / cancel\_warnings。  
+  * register.go 的 POST /api/v1/nodes/{id}/revoke 经 BeforeRevokeNode 钩子统一纳入 FenceNode \-\> 同步 CancelByNodeDetailed \-\> UpdateSecretHash \+ RevokeNode 屏障（不阻塞凭据止血，响应明示送达与失败统计）。  
+  * service\_tokens.go（FenceToken \-\> DB Revoke \-\> CancelByTokenDetailed）与 sessions.go 均消除静默吞错，显式记录 slog.Warn 并在吊销响应返回 signaled\_triage\_runs / delivered\_cancels / failed\_cancels / cancel\_warnings。  
+* 取消窗口占位与 Panic 槽位保护（审计项 M-01 / M-02）：prepareRun 在 limiter.TryAcquire 成功后下一行即安装统一 defer \+ recover() 清理守卫（覆盖 prepareRun 与 OnRunStarted 回调），并在 CreateRunWithIdempotencyWindow 前预生成 runID、登记 activeRuns（含 cancel 与 doneCh）；executeRun 首轮前复核 parentCancelCtx，确保取消窗口内 0 次 LLM 调用、0 次下发且任何前期 panic 后槽位与 activeRuns 均 100% 归零、DB 落态 failed（internal\_panic）。
 
-### 11.4 统一审计归并与路由域隔离对齐（`internal/server/api/`）
+# **11.4 MCP 能力前置、三表审计单快照与构建脚本对齐**
 
-* **`internal/server/api/audit.go`**：
-  * 导出类型为 `AuditListResponse`；路由处理器 `handleListAudit`、`handleGetAudit` 及来源常量 `auditOriginAll`、`auditOriginWeb`、`auditOriginExternal` 均为包内未导出符号（Phase 2B 追加 `auditOriginTriage = "triage"`）。
-  * 现网归并顺序为 `CreatedAt.UTC().UnixMilli()` 降序、`ID` 降序 tie-break，且 `listExternalExecutionsForAudit` 已实现针对边界毫秒的 tie-drain（`maxAuditTieDrainRows = 1000`）。接入第三路 `triage_executions` 时，应确保 `ListExecutionsForAudit` 直接按 `created_at DESC, id DESC` 排序或复刻同等边界毫秒 tie-drain 逻辑，防止跨页重复或漏行。
-  * `handleGetAudit` 现网通过 `strings.HasPrefix(id, store.ExternalExecutionIDPrefix)` 优先路由至 `ExternalExecutions().GetByID`；Phase 2B 同理按 `store.TriageExecutionIDPrefix`（`"tex_"`）优先路由至 `Triage().GetExecutionByID` 并保留回退查询。
-* **`CommandExecutionResponse` 所在文件**：该导出结构体实际定义于 **`internal/server/api/sessions.go`**（而非 `audit.go`），已包含 `OriginKind`、`ActorLabel`、`ToolName`、`ApprovalMode` 字段，Phase 2B 只需向后兼容追加 `TriageRunID string` (`json:"triage_run_id,omitempty"`)。
-* **路由域物理隔离复核**：`internal/server/api/auth_service_token.go` 中 `isExternalAgentAPIPath` 严格仅将 `/api/v1/mcp`、`/api/v1/mcp/*` 与 `/api/v1/external/*` 划入 External Agent 域，其余 `/api/v1/*` 均属 Web 管理域。因此新增 `/api/v1/triages*` 天然拒绝 `apis_st_`（返回 403），新增 `/api/v1/external/triages*` 天然拒绝 Web Cookie/JWT。
+* MCP 能力前置与错误码统一：internal/server/mcp/tools.go 的 (\*Handler).invokeTool 经 requireToolCapability 在 decodeToolArgs 之前完成前置校验，缺失权限统一返回 mcp.CodeCapabilityForbidden（"CAPABILITY\_FORBIDDEN"），跨 Token 查询/取消与不存在 ID 统一返回 404 / TRIAGE\_NOT\_FOUND。  
+* 三表审计一致快照与排序对齐（审计项 L-03）：ExternalExecutions().List 统一为 ORDER BY created\_at DESC, id DESC（消除 1000 条 tie-drain 截断与方向不一致）；sqlite.go 新增 WithReadTx 只读事务，audit.go 在 origin=all 下通过单次 WithReadTx 一致快照归并 command\_executions、external\_executions 与 triage\_executions，确定性按 (created\_at DESC, id DESC) 分页。  
+* 单二进制内嵌构建目标（审计项 L-06）：Makefile 保留原 build-server，增补 build-server-embed 目标（CGO\_ENABLED=0 go build \-tags embed\_web），与 Dockerfile 及 web/dist 内嵌产物校验（EMBED\_FILES=3 DISK\_FILES=3 MISMATCH=0）保持一致。
 
-### 11.5 前端文件位置对齐（`web/src/`）
+# **11.5 前端防伪造、状态机竞态与移动端触控收口**
 
-* 工作台工具卡片纯逻辑归一化模块遵循 v1.8.5 既有约定放置于 **`web/src/pages/workbench/subagentToolCard.ts`**（与现有 `web/src/pages/workbench/skillToolCard.ts` 同级，保持零 Vite `@/` 运行时导入以兼容 `node --test`），React 组件放置于 **`web/src/pages/workbench/components/SubagentRunCard.tsx`**（与 `SkillLoadCard.tsx` 同级）。
-* 既有复用组件/Store 实际路径：`web/src/components/SafeMarkdown.tsx`、`web/src/pages/audit/ExecutionSnapshotDrawer.tsx`、`web/src/pages/settings/ServiceTokensSection.tsx`、`web/src/stores/sseStore.ts`。
+* 实际代码路径：工作台对应 web/src/pages/workbench/subagentToolCard.ts、components/SubagentRunCard.tsx、components/TriageHandoffCard.tsx、sessionListFetch.ts 与 useWorkbenchController.ts；状态管理对应 web/src/stores/sseSubagentProgress.ts 与 sseStore.ts；审计页对应 web/src/pages/audit/triageHelpers.ts、TriageRunsTab.tsx、TriageRunDrawer.tsx 与 AuditPage.tsx。  
+* 状态机防乱序与过期覆盖（审计项 L-04 / L-07）：  
+  * sseSubagentProgress.ts 实现单调防乱序、终态锁定、100 条终态上限淘汰及 accepted 返回值，controller 仅在帧被接受且状态为 running 时置 isRunning；后端与前端均严格强制 subagent.progress 的 tool\_name \=== "spawn\_readonly\_subagent"（拒绝缺失或错误值）。  
+  * TriageRunDrawer.tsx 通过 createLatestRequestGuard（序号 \+ AbortController）及 handleCancelRun 后的 currentTriageIdRef \+ isOpenRef 双校验，彻底杜绝快速切换 A-\>B 时的过期响应或取消回调覆写。  
+  * 抽出 createSessionListFetchCoordinator（sessionListFetch.ts），确保 SSE resync 的 silent: true 刷新中止旧请求后在 finally 兜底复位 sessionsLoadingList / sessionsLoadingMore，不再卡死翻页或空列表筛选态。  
+* 移动端交互底线（审计项 L-05）：SubagentRunCard.tsx 步骤命令行采用独立 overflow-x-auto \+ whitespace-nowrap 横向滚动；SubagentRunCard.tsx 重试按钮与 TriageRunDrawer / TriageHandoffCard 移动端核心按钮均补齐 min-h-\[44px\]。
 
-### 11.6 安全审计整改修订记录（Phase 2B v1.9.0 审计闭环）
+# **11.6 特批存量单测修复与三轮终审签发留痕**
 
-针对合并审计报告（基线 `HEAD = b0b0385`）中识别的全部阻断项与低危项，统一落实以下工程修订并固化自动化回归测试：
-
-1. **H-01 + H-02（可撤销派发屏障与节点/Token 删除围栏）**：在 `internal/server/triage` 引入 `DispatchGate`、`FenceNode`、`FenceToken` 与 `CancelBySessionNode`，Web 子代理沿用 `scopeMu.RLock()` R-09 屏障包裹最终成员复核与 `hub.DispatchCommand` 入队；删除节点严格按 `FenceNode -> CancelByNode -> RevokeNode -> DB Delete`（失败回退 `unfence()`）顺序执行，吊销 Token 严格按 `FenceToken -> DB Revoke -> CancelByToken` 顺序执行，移除会话节点后立即级联 `CancelBySessionNode`，并区分记录实际送达 `EXEC_CANCEL` 数量与失败错误。
-2. **M-01 + M-02（先占位后建库与统一槽位清理守卫）**：`prepareRun` 在 `TryAcquire` 成功后立即安装带 `recover()` 与 `handedOff` 的统一清理 `defer`，并在 `CreateRun` 前预登记 `activeRuns`（含 `cancel` 与 `doneCh`），彻底消除 `CreateRun` 取消竞态及回调 panic 槽位泄漏。
-3. **M-03 + L-01 + L-03（存储与审计事务收口，零新增 Migration）**：`HandoffRun` 收口为单次 `WithTx` 写事务防并发双建与复用已删会话；利用既有 `idx_triage_runs_idempotency` 的 `WHERE idempotency_key != ''` 实现 10 分钟幂等窗口（超时终态旧记录清空 `idempotency_key` 且保留完整审计行）；`ExternalExecutions().List` 排序统一为 `ORDER BY created_at DESC, id DESC`，三表 `origin=all` 审计归并在单次 `WithReadTx` 只读快照中执行。
-4. **M-04（人工特批单测修复留痕）**：仅修改存量测试文件 `internal/agent/executor/process_linux_test.go`（零修改 `internal/agent/` 任何生产代码），在 `TestLinuxWaitExitFallsBackToReapOnWaitidErrors` 中改用 `startManagedCmd` + `setReaperRegistration` 纳入 `managedPIDs`，消除前序测试 SIGCHLD 孤儿回收器抢收导致的偶发 `ECHILD`。
-5. **L-02 + L-06 + L-08**：本文档 §5.1 与 §11.2 统一 `RotateSessionAffinity` 轻量原语义口径；`Makefile` 增补 `build-server-embed` 目标；`internal/server/ai/title.go` 在 `maxTokens <= 128` 时省略 Gemini 2.5 Pro 显式 `thinkingBudget`（不再生成低于官方下限 128 的值）。
-6. **L-04 + L-05 + L-07（前端状态机与移动端规范）**：`sseSubagentProgress` 增加终态条目上限淘汰（100 条）与接受判定输出，`useWorkbenchController` 严格校验 `session_id`、`tool_name` 与 reducer 接受结果后再更新 `isRunning`；`TriageRunDrawer` 为 `loadDetail` 增加序号与 `AbortController` 竞态守卫；`fetchSessionsPage` 在 `finally` 匹配当前序号时兜底复位 `sessionsLoadingList`/`sessionsLoadingMore`；补齐移动端 `<768px` 长命令横向滚动与 `>= 44px` 触控热区。
-
-#### 二轮复审收口修订（H-02 / L-08 / L-04 / L-05）
-
-针对二轮红队复审报告（`docs/audits/phase2b-v1.9.0/security-audit-phase2b-v1.9.0_2.md`）中仅剩的 1 项 High 阻断项（H-02）与 3 项 Low 残留项（L-08、L-04、L-05），完成以下精准微补丁收口并固化端到端自动化回归：
-
-1. **H-02 彻底闭合（同步写出确认 + 禁止静默吞错 + 封堵 `/nodes/{id}/revoke` 旁路）**：
-   * **Hub 层同步写出确认**（`internal/server/hub/ws.go`、`dispatch.go`、`hub.go`、`longpoll.go`、`types.go`）：`wsSession` 出站消息队列升级为 `wsOutbound{env, written}`，`wsWriteLoop` 在 `conn.Write` 完成后立即回传写结果，`wsSession.close()` 提前终止时排空队列返回 `ErrNodeOffline`；新增 `Hub.CancelCommandAndWait(ctx, nodeID, taskID)`（`CancelCommand` 保持兼容签名并委托其实现），严格在 `h.mu` 外执行上限 2s 有界等待。WSS 模式等待真实 `conn.Write` 完成，Long-Poll 模式在 `RevokeNode` 清空 `pollQueue` 前优先向活跃 `pollWaiters` 投递待发 `EXEC_CANCEL`，无活跃 waiter 或超时返回 `ErrCancelUndelivered`。
-   * **API 诚实错误处理与差异化响应**（`nodes.go`、`service_tokens.go`、`sessions.go`）：`DELETE /api/v1/nodes/{id}` 不再静默吞错——离线节点（`hub.ErrNodeOffline`）正常放行删除；在线节点取消写出失败且未传 `?force=true` 时立即 `unfence()` 回滚，绝不调用 `RevokeNode` 或删除 DB，返回 `502 Bad Gateway`（`TRIAGE_CANCEL_DELIVERY_FAILED`）；显式传入 `?force=true` 时允许强删并返回 `cancel_warnings` 与 `undelivered_cancels`。`POST /api/v1/settings/service-tokens/{id}/revoke` 保持凭据止血必成功，同时诚实返回 `signaled_triage_runs`（兼容 `canceled_triage_runs`）、`delivered_cancels`、`failed_cancels` 与 `cancel_warnings` 并记录 `slog.Warn`。`handleRemoveSessionNode` / `handleReplaceSessionNodes` 保留作用域移除必成功语义并记录结构化 `slog.Warn`。
-   * **封堵 `POST /api/v1/nodes/{id}/revoke` 旁路**（`register.go`、`server.go`）：`RegistrationService` 新增可选前置钩子 `BeforeRevokeNode`（由 `api/server.go` 接线至 `triageEngine.FenceNode` + 同步 `CancelByNodeDetailed`），确保在 `hub.RevokeNode` 切断连接前完成真实 `EXEC_CANCEL` 写出，同时不阻塞凭据吊销止血，并在响应中明示取消送达/未送达统计。
-   * **真实 Hub/WSS 回归测试**（`internal/server/hub/cancel_sync_test.go`、`internal/server/api/security_audit_phase2b_r2_test.go`）：覆盖真实 `hub.Hub` + WSS 连接下 `DELETE` 与 `revoke` 均先收到 `EXEC_CANCEL` 后断链、Long-Poll 活跃/无 waiter 分支、以及注入取消失败下的 `502` 回滚、`?force=true`、离线节点放行与 Token 吊销统计。
-2. **L-08 彻底闭合（阻断 Gemini Provider 级 `thinkingConfig` 回退）**：在 `wire.ChatRequest` 新增 `OmitThinkingConfig bool`；`geminiBuildThinkingConfig` 入口检测到 `req.OmitThinkingConfig == true` 直接返回 `nil`，阻断回退至 Provider 级 `cfg.ThinkingLevel` / `cfg.ThinkingBudget`；`resolveAutoTitleRequestParams` 在 Gemini 2.5 Pro 且 `maxTokens <= 128` 时设置 `OmitThinkingConfig: true`；并在 `gemini_generate_test.go` 与 `title_test.go` 补充真实序列化 JSON 回归测试。
-3. **L-04 + L-05 彻底闭合（前端竞态与移动端热区）**：`TriageRunDrawer.tsx` 引入 `currentTriageIdRef` 与 `isOpenRef` 守卫 `handleCancelRun` 异步回调，杜绝取消 A 后切到 B 触发旧 `loadDetail(A)` 覆盖；后端 `ai.Event.MarshalJSON` 与 `api/sse.go` 保证 `subagent.progress` 恒定输出 `tool_name: "spawn_readonly_subagent"`，前端 `useWorkbenchController.ts` 与 `sseSubagentProgress.ts` 严格校验 `tool_name === "spawn_readonly_subagent"` 并更新单测；`SubagentRunCard.tsx` 重试按钮补齐 `inline-flex min-h-[44px] items-center sm:min-h-0`。
-
+* M-04 存量单测特批修复：针对 WSL2 Linux 下偶发的 TestLinuxWaitExitFallsBackToReapOnWaitidErrors（ECHILD，非 Phase 2B 引入），经人工特批仅修改单测文件 internal/agent/executor/process\_linux\_test.go（接入 startManagedCmd 纳入 managedPIDs 避免被前序测试 SIGCHLD 回收器抢收），internal/agent/ 全部非测试生产代码相对 v1.8.5 保持零改动。  
+* 禁改路径与终审实测基线（HEAD 14ecc2392515534fb8de5bf21eadcae8ddcc8ade）：go.mod、go.sum、internal/protocol/、cmd/agent/、internal/agent/ 非测试代码、internal/guard/l3/、internal/server/ai/prefix\_stability\_test.go 全部零改动；WSL2 Linux ext4 全量 go test \-race \-count=1 ./... 25/25 通过（M-04 定点 \-race \-count=30 零抖动）；前端 npm test 208/208 通过、npm run build 通过；双平台 CGO\_ENABLED=0 静态构建与 web/dist 嵌入一致。三轮终审 14/14 项全部 CLOSED，正式签发 v1.9.0。
 
