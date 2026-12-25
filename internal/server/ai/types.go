@@ -231,7 +231,7 @@ func (d *hubDispatcher) DispatchCommand(
 }
 
 func (d *hubDispatcher) CancelCommand(ctx context.Context, nodeID, taskID string) error {
-	return d.hub.CancelCommand(ctx, nodeID, taskID)
+	return d.hub.CancelCommandAndWait(ctx, nodeID, taskID)
 }
 
 func (d *hubDispatcher) GetNodeState(nodeID string) (hub.NodeState, bool) {
@@ -376,6 +376,17 @@ type Event struct {
 	Name                    string                   `json:"name,omitempty"`
 	AlreadyLoaded           bool                     `json:"already_loaded,omitempty"`
 	Error                   string                   `json:"error,omitempty"`
+}
+
+// MarshalJSON guarantees subagent.progress events always emit
+// tool_name="spawn_readonly_subagent" on the wire (L-04).
+func (e Event) MarshalJSON() ([]byte, error) {
+	type eventAlias Event
+	alias := eventAlias(e)
+	if alias.Type == EventSubagentProgress && alias.ToolName == "" {
+		alias.ToolName = SpawnReadonlySubagentToolName
+	}
+	return json.Marshal(alias)
 }
 
 type toolMessageMeta struct {

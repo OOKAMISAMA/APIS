@@ -273,6 +273,9 @@ func (b *SSEBroker) PublishAIEvent(ev ai.Event) {
 	if b == nil || ev.Type == "" {
 		return
 	}
+	if ev.Type == ai.EventSubagentProgress && strings.TrimSpace(ev.ToolName) == "" {
+		ev.ToolName = ai.SpawnReadonlySubagentToolName
+	}
 	sessionFilter := ev.SessionID
 	if ev.Type == ai.EventSessionTitleUpdated {
 		sessionFilter = ""
@@ -312,6 +315,9 @@ func (b *SSEBroker) PublishSubagentProgress(ev ai.Event) {
 		return
 	}
 	ev.Type = ai.EventSubagentProgress
+	if strings.TrimSpace(ev.ToolName) == "" {
+		ev.ToolName = ai.SpawnReadonlySubagentToolName
+	}
 	b.Publish(sseEventSubagentProgress, ev.SessionID, ev)
 }
 

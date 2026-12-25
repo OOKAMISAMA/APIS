@@ -311,7 +311,7 @@ func BuildFallbackSessionTitle(userText string, imageCount int) string {
 	return ""
 }
 
-func resolveAutoTitleRequestParams(resolved resolvedLLM) (maxTokens int, thinkingLevel wire.ThinkingLevel, thinkingBudget int) {
+func resolveAutoTitleRequestParams(resolved resolvedLLM) (maxTokens int, thinkingLevel wire.ThinkingLevel, thinkingBudget int, omitThinkingConfig bool) {
 	lowerModel := strings.ToLower(strings.TrimSpace(resolved.modelID))
 	var (
 		providerType store.ProviderType
@@ -350,10 +350,17 @@ func resolveAutoTitleRequestParams(resolved resolvedLLM) (maxTokens int, thinkin
 	if resolved.maxTokens > 0 && resolved.maxTokens < maxTokens {
 		maxTokens = resolved.maxTokens
 	}
-	if thinkingBudget > 0 && maxTokens > 0 && thinkingBudget >= maxTokens {
-		thinkingBudget = max(0, maxTokens/2)
+	if thinkingBudget > 0 && maxTokens > 0 && maxTokens <= thinkingBudget {
+		// L-08: Never clamp below a model's official minimum thinking budget (e.g.
+		// 128 for Gemini 2.5 Pro). When maxTokens <= minimum budget, explicitly
+		// suppress thinkingConfig (OmitThinkingConfig=true) and clear request-level
+		// thinking fields so the Gemini driver never falls back to provider-level
+		// cfg.ThinkingLevel / cfg.ThinkingBudget (e.g. 2048 or 128).
+		thinkingBudget = 0
+		thinkingLevel = ""
+		omitThinkingConfig = true
 	}
-	return maxTokens, thinkingLevel, thinkingBudget
+	return maxTokens, thinkingLevel, thinkingBudget, omitThinkingConfig
 }
 
 func isGeminiV3PlusModelName(lowerModel string) bool {
@@ -627,7 +634,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 		wireAPI = resolved.provider.WireAPI
 	}
 
-	maxTokens, thinkingLevel, thinkingBudget := resolveAutoTitleRequestParams(resolved)
+	maxTokens, thinkingLevel, thinkingBudget, omitThinkingConfig := resolveAutoTitleRequestParams(resolved)
 	title := ""
 
 	for inFlightTry := 0; inFlightTry < 2; inFlightTry++ {
@@ -635,17 +642,18 @@ func (o *Orchestrator) runAutoTitleGeneration(
 			// Leave SessionID & AffinityKey empty and PromptCaching=false so the sidecar
 			// request never pollutes or contends with the main session's prefix cache or
 			// sticky affinity routing.
-			SessionID:      "",
-			AffinityKey:    "",
-			Model:          resolved.modelID,
-			SystemPrompt:   autoTitleSystemPrompt,
-			Messages:       []wire.UnifiedMessage{{Role: wire.RoleUser, Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: promptInput}}}},
-			Tools:          nil,
-			ToolChoice:     "",
-			MaxTokens:      maxTokens,
-			ThinkingLevel:  thinkingLevel,
-			ThinkingBudget: thinkingBudget,
-			PromptCaching:  boolPtrAI(false),
+			SessionID:          "",
+			AffinityKey:        "",
+			Model:              resolved.modelID,
+			SystemPrompt:       autoTitleSystemPrompt,
+			Messages:           []wire.UnifiedMessage{{Role: wire.RoleUser, Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: promptInput}}}},
+			Tools:              nil,
+			ToolChoice:         "",
+			MaxTokens:          maxTokens,
+			ThinkingLevel:      thinkingLevel,
+			ThinkingBudget:     thinkingBudget,
+			OmitThinkingConfig: omitThinkingConfig,
+			PromptCaching:      boolPtrAI(false),
 		}
 
 		resp, err := resolved.client.StreamChat(titleCtx, titleReq, func(wire.StreamEvent) {})

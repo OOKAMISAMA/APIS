@@ -2,7 +2,12 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -123,11 +128,12 @@ func TestBuildAutoTitleInputSanitizesAndRedacts(t *testing.T) {
 
 func TestResolveAutoTitleRequestParams(t *testing.T) {
 	cases := []struct {
-		name       string
-		resolved   resolvedLLM
-		wantTok    int
-		wantLevel  wire.ThinkingLevel
-		wantBudget int
+		name             string
+		resolved         resolvedLLM
+		wantTok          int
+		wantLevel        wire.ThinkingLevel
+		wantBudget       int
+		wantOmitThinking bool
 	}{
 		{
 			name: "standard openai chat",
@@ -190,15 +196,39 @@ func TestResolveAutoTitleRequestParams(t *testing.T) {
 			wantBudget: autoTitleGemini25ProThinkingBudget,
 		},
 		{
-			name: "gemini 2.5 pro with tiny provider max_tokens keeps budget below cap",
+			name: "gemini 2.5 pro with max_tokens=256 sets exact minimum thinking budget 128",
+			resolved: resolvedLLM{
+				modelID:   "gemini-2.5-pro",
+				maxTokens: 256,
+				provider:  &store.LLMProvider{ProviderType: store.ProviderTypeGemini, WireAPI: store.WireAPIGeminiGenerate},
+			},
+			wantTok:    256,
+			wantLevel:  wire.ThinkingLevelLow,
+			wantBudget: autoTitleGemini25ProThinkingBudget,
+		},
+		{
+			name: "gemini 2.5 pro with max_tokens=128 omits explicit thinking config",
+			resolved: resolvedLLM{
+				modelID:   "gemini-2.5-pro",
+				maxTokens: 128,
+				provider:  &store.LLMProvider{ProviderType: store.ProviderTypeGemini, WireAPI: store.WireAPIGeminiGenerate},
+			},
+			wantTok:          128,
+			wantLevel:        "",
+			wantBudget:       0,
+			wantOmitThinking: true,
+		},
+		{
+			name: "gemini 2.5 pro with max_tokens=64 omits explicit thinking config instead of clamping below 128",
 			resolved: resolvedLLM{
 				modelID:   "gemini-2.5-pro",
 				maxTokens: 64,
 				provider:  &store.LLMProvider{ProviderType: store.ProviderTypeGemini, WireAPI: store.WireAPIGeminiGenerate},
 			},
-			wantTok:    64,
-			wantLevel:  wire.ThinkingLevelLow,
-			wantBudget: 32,
+			wantTok:          64,
+			wantLevel:        "",
+			wantBudget:       0,
+			wantOmitThinking: true,
 		},
 		{
 			name: "deepseek reasoner turns thinking off with headroom",
@@ -235,15 +265,101 @@ func TestResolveAutoTitleRequestParams(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotTok, gotLevel, gotBudget := resolveAutoTitleRequestParams(tc.resolved)
-			if gotTok != tc.wantTok || gotLevel != tc.wantLevel || gotBudget != tc.wantBudget {
-				t.Fatalf("resolveAutoTitleRequestParams() = (%d, %q, %d), want (%d, %q, %d)",
-					gotTok, gotLevel, gotBudget, tc.wantTok, tc.wantLevel, tc.wantBudget)
+			gotTok, gotLevel, gotBudget, gotOmit := resolveAutoTitleRequestParams(tc.resolved)
+			if gotTok != tc.wantTok || gotLevel != tc.wantLevel || gotBudget != tc.wantBudget || gotOmit != tc.wantOmitThinking {
+				t.Fatalf("resolveAutoTitleRequestParams() = (%d, %q, %d, %v), want (%d, %q, %d, %v)",
+					gotTok, gotLevel, gotBudget, gotOmit, tc.wantTok, tc.wantLevel, tc.wantBudget, tc.wantOmitThinking)
 			}
 			if gotBudget > 0 && gotTok > 0 && gotBudget >= gotTok {
 				t.Fatalf("thinkingBudget (%d) must be strictly less than maxTokens (%d)", gotBudget, gotTok)
 			}
 		})
+	}
+}
+
+func TestAutoTitleGemini25ProLowMaxTokensSerializedJSONOmitsThinkingConfig(t *testing.T) {
+	driver := wire.NewGeminiGenerateDriver()
+
+	providerConfigs := []struct {
+		name           string
+		thinkingLevel  wire.ThinkingLevel
+		thinkingBudget int
+	}{
+		{name: "provider_level_low", thinkingLevel: wire.ThinkingLevelLow},
+		{name: "provider_budget_128", thinkingBudget: 128},
+		{name: "provider_level_low_and_budget_128", thinkingLevel: wire.ThinkingLevelLow, thinkingBudget: 128},
+	}
+
+	for _, pc := range providerConfigs {
+		for _, maxTok := range []int{64, 128} {
+			t.Run(fmt.Sprintf("%s_maxTokens_%d", pc.name, maxTok), func(t *testing.T) {
+				var capturedBody []byte
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer r.Body.Close()
+					capturedBody, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Nginx 502 排查\"}]},\"finishReason\":\"STOP\"}]}\n\n"))
+				}))
+				defer srv.Close()
+
+				resolved := resolvedLLM{
+					modelID:   "gemini-2.5-pro",
+					maxTokens: maxTok,
+					provider: &store.LLMProvider{
+						ProviderType: store.ProviderTypeGemini,
+						WireAPI:      store.WireAPIGeminiGenerate,
+						ModelID:      "gemini-2.5-pro",
+					},
+				}
+				gotMax, gotLevel, gotBudget, gotOmit := resolveAutoTitleRequestParams(resolved)
+				if !gotOmit {
+					t.Fatalf("expected omitThinkingConfig=true for maxTokens=%d", maxTok)
+				}
+
+				cfg := wire.DriverConfig{
+					ProviderType:   store.ProviderTypeGemini,
+					WireAPI:        store.WireAPIGeminiGenerate,
+					BaseURL:        srv.URL + "/v1beta",
+					APIKey:         "test-key",
+					ModelID:        "gemini-2.5-pro",
+					MaxTokens:      maxTok,
+					ThinkingLevel:  pc.thinkingLevel,
+					ThinkingBudget: pc.thinkingBudget,
+					HTTPClient:     srv.Client(),
+				}
+				_, err := driver.StreamChat(context.Background(), cfg, wire.ChatRequest{
+					Model:              "gemini-2.5-pro",
+					SystemPrompt:       autoTitleSystemPrompt,
+					Messages:           []wire.UnifiedMessage{{Role: wire.RoleUser, Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "排查 502"}}}},
+					MaxTokens:          gotMax,
+					ThinkingLevel:      gotLevel,
+					ThinkingBudget:     gotBudget,
+					OmitThinkingConfig: gotOmit,
+				}, nil)
+				if err != nil {
+					t.Fatalf("StreamChat error: %v", err)
+				}
+
+				rawStr := string(capturedBody)
+				if strings.Contains(rawStr, "thinkingConfig") || strings.Contains(rawStr, "thinkingBudget") || strings.Contains(rawStr, "2048") {
+					t.Fatalf("L-08 FAILURE: Gemini wire JSON leaked thinkingConfig for maxTokens=%d (%s): %s", maxTok, pc.name, rawStr)
+				}
+				var decoded map[string]any
+				if err := json.Unmarshal(capturedBody, &decoded); err != nil {
+					t.Fatalf("decode captured JSON: %v", err)
+				}
+				genCfg, ok := decoded["generationConfig"].(map[string]any)
+				if !ok {
+					t.Fatalf("missing generationConfig in JSON: %s", rawStr)
+				}
+				if got, _ := genCfg["maxOutputTokens"].(float64); int(got) != maxTok {
+					t.Fatalf("maxOutputTokens = %v, want %d (json=%s)", genCfg["maxOutputTokens"], maxTok, rawStr)
+				}
+				if _, hasThinking := genCfg["thinkingConfig"]; hasThinking {
+					t.Fatalf("L-08 FAILURE: thinkingConfig must be absent from generationConfig: %s", rawStr)
+				}
+			})
+		}
 	}
 }
 

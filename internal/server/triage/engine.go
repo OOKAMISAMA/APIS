@@ -123,6 +123,12 @@ func (r *activeTriageRun) getFinalResult() *RunResult {
 	return cloneRunResult(r.finalResult)
 }
 
+type fenceEntry struct {
+	fenced   int           // >0 blocks new dispatches for this node/token
+	inFlight int           // count of dispatches currently between fence-pass and enqueue-done
+	drained  chan struct{} // closed when inFlight drops to 0
+}
+
 // Engine executes headless L1-only autonomous triage runs for both Workbench
 // subagents and external MCP/REST delegation.
 type Engine struct {
@@ -145,6 +151,10 @@ type Engine struct {
 	activeRuns  map[string]*activeTriageRun
 	pendingIdem map[string]*idemFlight
 	bgWG        sync.WaitGroup
+
+	fenceMu     sync.Mutex
+	nodeFences  map[string]*fenceEntry
+	tokenFences map[string]*fenceEntry
 }
 
 // NewEngine constructs a headless triage Engine after validating required dependencies.
@@ -196,6 +206,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 		baseCancel:               baseCancel,
 		activeRuns:               make(map[string]*activeTriageRun),
 		pendingIdem:              make(map[string]*idemFlight),
+		nodeFences:               make(map[string]*fenceEntry),
+		tokenFences:              make(map[string]*fenceEntry),
 	}, nil
 }
 
@@ -228,11 +240,136 @@ func (e *Engine) Close() error {
 			r.cancel()
 		}
 		for taskID, nodeID := range r.snapshotTasks() {
-			e.cancelRemoteTask(nodeID, taskID)
+			_, _ = e.cancelRemoteTask(context.Background(), nodeID, taskID)
 		}
 	}
 	e.bgWG.Wait()
 	return nil
+}
+
+// FenceNode blocks all new triage command dispatches targeting nodeID and waits
+// for any already-authorized microsecond enqueue on nodeID to finish before
+// returning, strictly without holding any mutex across Hub or DB I/O (H-02).
+// Callers must invoke the returned unfence function if the subsequent node
+// deletion fails and the node should resume accepting triage commands.
+func (e *Engine) FenceNode(nodeID string) (unfence func()) {
+	nodeID = strings.TrimSpace(nodeID)
+	if e == nil || nodeID == "" {
+		return func() {}
+	}
+	return e.acquireFence(e.nodeFences, nodeID)
+}
+
+// FenceToken blocks all new triage command dispatches owned by tokenID and
+// waits for any already-authorized enqueue on tokenID to finish before
+// returning, strictly without holding any mutex across Hub or DB I/O (H-01/H-02).
+// Callers must invoke the returned unfence function if token revocation fails.
+func (e *Engine) FenceToken(tokenID string) (unfence func()) {
+	tokenID = strings.TrimSpace(tokenID)
+	if e == nil || tokenID == "" {
+		return func() {}
+	}
+	return e.acquireFence(e.tokenFences, tokenID)
+}
+
+func (e *Engine) acquireFence(table map[string]*fenceEntry, key string) func() {
+	e.fenceMu.Lock()
+	entry := table[key]
+	if entry == nil {
+		entry = &fenceEntry{}
+		table[key] = entry
+	}
+	entry.fenced++
+	for entry.inFlight > 0 {
+		if entry.drained == nil {
+			entry.drained = make(chan struct{})
+		}
+		ch := entry.drained
+		e.fenceMu.Unlock()
+		<-ch
+		e.fenceMu.Lock()
+	}
+	e.fenceMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.fenceMu.Lock()
+			if cur := table[key]; cur == entry {
+				cur.fenced--
+				if cur.fenced <= 0 && cur.inFlight <= 0 {
+					delete(table, key)
+				}
+			}
+			e.fenceMu.Unlock()
+		})
+	}
+}
+
+func (e *Engine) beginDispatch(nodeID, tokenID string) (func(), error) {
+	if e.isClosed() {
+		return nil, ErrEngineClosed
+	}
+
+	e.fenceMu.Lock()
+	if nf := e.nodeFences[nodeID]; nf != nil && nf.fenced > 0 {
+		e.fenceMu.Unlock()
+		return nil, fmt.Errorf("node %q is fenced: %w: %w", nodeID, ErrNodeFenced, ErrScopeForbidden)
+	}
+	if tokenID != "" {
+		if tf := e.tokenFences[tokenID]; tf != nil && tf.fenced > 0 {
+			e.fenceMu.Unlock()
+			return nil, fmt.Errorf("service token %q is fenced: %w", tokenID, store.ErrServiceTokenRevoked)
+		}
+	}
+
+	nf := e.nodeFences[nodeID]
+	if nf == nil {
+		nf = &fenceEntry{}
+		e.nodeFences[nodeID] = nf
+	}
+	nf.inFlight++
+
+	var tf *fenceEntry
+	if tokenID != "" {
+		tf = e.tokenFences[tokenID]
+		if tf == nil {
+			tf = &fenceEntry{}
+			e.tokenFences[tokenID] = tf
+		}
+		tf.inFlight++
+	}
+	e.fenceMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.fenceMu.Lock()
+			nf.inFlight--
+			if nf.inFlight <= 0 {
+				if nf.drained != nil {
+					close(nf.drained)
+					nf.drained = nil
+				}
+				if nf.fenced <= 0 && e.nodeFences[nodeID] == nf {
+					delete(e.nodeFences, nodeID)
+				}
+			}
+			if tf != nil {
+				tf.inFlight--
+				if tf.inFlight <= 0 {
+					if tf.drained != nil {
+						close(tf.drained)
+						tf.drained = nil
+					}
+					if tf.fenced <= 0 && e.tokenFences[tokenID] == tf {
+						delete(e.tokenFences, tokenID)
+					}
+				}
+			}
+			e.fenceMu.Unlock()
+		})
+	}, nil
 }
 
 func (e *Engine) now() time.Time {
@@ -260,6 +397,7 @@ type normalizedRequest struct {
 	maxSteps         int
 	timeoutSec       int
 	scopeChecker     ScopeChecker
+	dispatchGate     DispatchGate
 	llmOverride      *LLMOverride
 	onProgress       ProgressCallback
 	onRunStarted     func(string)
@@ -382,6 +520,7 @@ func validateAndNormalizeRequest(req RunRequest) (*normalizedRequest, error) {
 		maxSteps:         maxSteps,
 		timeoutSec:       timeoutSec,
 		scopeChecker:     req.ScopeChecker,
+		dispatchGate:     req.DispatchGate,
 		llmOverride:      req.LLM,
 		onProgress:       req.OnProgress,
 		onRunStarted:     req.OnRunStarted,
@@ -484,6 +623,12 @@ func (e *Engine) lookupIdempotentReplay(ctx context.Context, norm *normalizedReq
 		}
 		return nil, false, fmt.Errorf("lookup triage idempotency key: %w", err)
 	}
+	// L-01: Expired terminal records (created_at < now - IdempotencyWindow) fall
+	// outside the 10-minute dedup window; let CreateRunWithIdempotencyWindow
+	// atomically release the key while preserving the historical audit record.
+	if existing.Status != StatusRunning && existing.CreatedAt.UTC().UnixMilli() < e.now().Add(-IdempotencyWindow).UnixMilli() {
+		return nil, false, nil
+	}
 	if !matchesIdempotencyFingerprint(existing, norm) {
 		return nil, false, ErrIdempotencyConflict
 	}
@@ -501,7 +646,7 @@ func (e *Engine) prepareRun(
 	ctx context.Context,
 	norm *normalizedRequest,
 	parentCtxForCancel context.Context,
-) (*preparedRun, error) {
+) (prep *preparedRun, retErr error) {
 	if e.isClosed() {
 		return nil, ErrEngineClosed
 	}
@@ -544,10 +689,10 @@ func (e *Engine) prepareRun(
 				return nil, ctx.Err()
 			}
 			// Leader finished; check DB for the created record and verify fingerprint.
-			if prep, found, err := e.lookupIdempotentReplay(ctx, norm); err != nil {
+			if replayPrep, found, err := e.lookupIdempotentReplay(ctx, norm); err != nil {
 				return nil, err
 			} else if found {
-				return prep, nil
+				return replayPrep, nil
 			}
 			// If leader failed before creating a DB row (e.g. validation/provider error), retry loop.
 			if existingFlight.err != nil {
@@ -573,12 +718,12 @@ func (e *Engine) prepareRun(
 
 	// Fast path: check existing idempotency record in SQLite BEFORE acquiring concurrency slot.
 	if norm.serviceTokenID != "" && norm.idempotencyKey != "" {
-		if prep, found, err := e.lookupIdempotentReplay(ctx, norm); err != nil {
+		if replayPrep, found, err := e.lookupIdempotentReplay(ctx, norm); err != nil {
 			leaderErr = err
 			return nil, err
 		} else if found {
-			leaderRunID = prep.existingRun.ID
-			return prep, nil
+			leaderRunID = replayPrep.existingRun.ID
+			return replayPrep, nil
 		}
 	}
 
@@ -611,33 +756,105 @@ func (e *Engine) prepareRun(
 		return nil, err
 	}
 
-	// Resolve LLM client (release slot immediately if no default provider exists).
+	// M-02: Install unified panic-safe cleanup guard IMMEDIATELY after acquiring
+	// the concurrency slot so any error or panic during prepareRun (including
+	// OnRunStarted) reliably returns the slot, clears activeRuns, closes doneCh,
+	// and persists failed status if the DB row was already created.
+	handedOff := false
+	dbCreated := false
+	var (
+		runID        string
+		active       *activeTriageRun
+		parentCancel context.CancelFunc
+	)
+	defer func() {
+		if r := recover(); r != nil {
+			e.logger.Error("panic recovered in triage prepareRun",
+				"triage_id", runID,
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+			if dbCreated && runID != "" {
+				pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), persistResultTimeout)
+				_, _ = e.store.Triage().FinishRun(pCtx, runID, store.TriageRunFinishParams{
+					Status:       StatusFailed,
+					ErrorMessage: "internal_panic",
+					FinishedAt:   e.now(),
+				})
+				pCancel()
+			}
+			leaderErr = fmt.Errorf("triage prepare internal panic: %v", r)
+			prep = nil
+			retErr = leaderErr
+		}
+		if !handedOff {
+			if parentCancel != nil {
+				parentCancel()
+			}
+			if active != nil {
+				e.removeActiveRun(active)
+				close(active.doneCh)
+			}
+			releaseSlot()
+		}
+	}()
+
+	// Resolve LLM client (unified defer releases slot if no default provider exists).
 	model, err := e.resolveModel(ctx, norm.llmOverride)
 	if err != nil {
-		releaseSlot()
 		leaderErr = err
 		return nil, err
 	}
 
-	runID, err := newTriageRunID()
+	runID, err = newTriageRunID()
 	if err != nil {
-		releaseSlot()
 		leaderErr = err
 		return nil, fmt.Errorf("generate triage run id: %w", err)
 	}
 
 	nodeIDsRaw, err := json.Marshal(norm.nodeIDs)
 	if err != nil {
-		releaseSlot()
 		leaderErr = err
 		return nil, fmt.Errorf("marshal node_ids: %w", err)
 	}
 	skillSlugsRaw, err := json.Marshal(norm.skillSlugs)
 	if err != nil {
-		releaseSlot()
 		leaderErr = err
 		return nil, fmt.Errorf("marshal skill_slugs: %w", err)
 	}
+
+	// M-01: Pre-register active run (with runCtx/cancel & doneCh) in e.activeRuns
+	// BEFORE CreateRun so any concurrent CancelRun / CancelByToken during the
+	// DB insert window hits activeRuns, cancels runCtx immediately, and waits on
+	// doneCh for deterministic convergence with 0 LLM calls and 0 dispatches.
+	var parentCancelCtx context.Context
+	parentCancelCtx, parentCancel = context.WithCancel(parentCtxForCancel)
+	active = &activeTriageRun{
+		runID:           runID,
+		origin:          norm.origin,
+		parentSessionID: norm.parentSessionID,
+		serviceTokenID:  norm.serviceTokenID,
+		nodeIDs:         append([]string(nil), norm.nodeIDs...),
+		objective:       norm.objective,
+		cancel:          parentCancel,
+		doneCh:          make(chan struct{}),
+		inflightTasks:   make(map[string]string),
+		loadedSkills:    make(map[string]struct{}),
+	}
+	for _, sk := range preloadedSkills {
+		if sk != nil {
+			active.claimSkill(sk.Slug, sk.ContentSHA256)
+		}
+	}
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		leaderErr = ErrEngineClosed
+		return nil, ErrEngineClosed
+	}
+	e.activeRuns[runID] = active
+	e.mu.Unlock()
 
 	now := e.now()
 	var parentSessPtr, serviceTokenPtr *string
@@ -670,66 +887,28 @@ func (e *Engine) prepareRun(
 		CreatedAt:            now,
 	}
 
-	if err := e.store.Triage().CreateRun(ctx, runRec); err != nil {
-		releaseSlot()
+	if err := e.store.Triage().CreateRunWithIdempotencyWindow(ctx, runRec, IdempotencyWindow, now); err != nil {
 		if errors.Is(err, store.ErrIdempotencyKeyExists) && norm.serviceTokenID != "" && norm.idempotencyKey != "" {
-			if prep, found, lookupErr := e.lookupIdempotentReplay(ctx, norm); lookupErr != nil {
+			if replayPrep, found, lookupErr := e.lookupIdempotentReplay(ctx, norm); lookupErr != nil {
 				leaderErr = lookupErr
 				return nil, lookupErr
 			} else if found {
-				leaderRunID = prep.existingRun.ID
-				return prep, nil
+				leaderRunID = replayPrep.existingRun.ID
+				// handedOff remains false so defer cleans up our pre-registered active & slot.
+				return replayPrep, nil
 			}
 		}
 		leaderErr = err
 		return nil, fmt.Errorf("create triage run: %w", err)
 	}
-
-	parentCancelCtx, parentCancel := context.WithCancel(parentCtxForCancel)
-	active := &activeTriageRun{
-		runID:           runID,
-		origin:          norm.origin,
-		parentSessionID: norm.parentSessionID,
-		serviceTokenID:  norm.serviceTokenID,
-		nodeIDs:         append([]string(nil), norm.nodeIDs...),
-		objective:       norm.objective,
-		cancel:          parentCancel,
-		doneCh:          make(chan struct{}),
-		inflightTasks:   make(map[string]string),
-		loadedSkills:    make(map[string]struct{}),
-	}
-	// Mark preloaded skills as already loaded in this run's dedup table.
-	for _, sk := range preloadedSkills {
-		if sk != nil {
-			active.claimSkill(sk.Slug, sk.ContentSHA256)
-		}
-	}
-
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		parentCancel()
-		releaseSlot()
-		// Clean up newly inserted row on shutdown race.
-		pCtx, pCancel := context.WithTimeout(context.Background(), persistResultTimeout)
-		_, _ = e.store.Triage().FinishRun(pCtx, runID, store.TriageRunFinishParams{
-			Status:       StatusCanceled,
-			ErrorMessage: "engine closed",
-			FinishedAt:   e.now(),
-		})
-		pCancel()
-		leaderErr = ErrEngineClosed
-		return nil, ErrEngineClosed
-	}
-	e.activeRuns[runID] = active
-	e.mu.Unlock()
-
+	dbCreated = true
 	leaderRunID = runID
 
 	if norm.onRunStarted != nil {
 		norm.onRunStarted(runID)
 	}
 
+	handedOff = true
 	return &preparedRun{
 		isReplay:        false,
 		existingRun:     runRec,
@@ -808,9 +987,17 @@ func (e *Engine) Delegate(ctx context.Context, req RunRequest, waitMS int) (*sto
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
+		pCtx, pCancel := context.WithTimeout(context.Background(), persistResultTimeout)
+		_, _ = e.store.Triage().FinishRun(pCtx, prep.active.runID, store.TriageRunFinishParams{
+			Status:       StatusCanceled,
+			ErrorMessage: "engine closed",
+			FinishedAt:   e.now(),
+		})
+		pCancel()
 		prep.parentCancel()
-		prep.releaseSlot()
 		e.removeActiveRun(prep.active)
+		prep.releaseSlot()
+		close(prep.active.doneCh)
 		return nil, ErrEngineClosed
 	}
 	e.bgWG.Add(1)
@@ -870,9 +1057,20 @@ func (e *Engine) waitRunSnapshot(
 // ensures the database row transitions atomically to canceled (or returns
 // idempotently if already terminal).
 func (e *Engine) CancelRun(ctx context.Context, triageID string) (*store.TriageRun, error) {
+	run, _, _, _, cancelErr, err := e.cancelRunInternal(ctx, triageID)
+	if cancelErr != nil {
+		e.logger.Warn("cancel triage run encountered remote cancel delivery errors",
+			"triage_id", strings.TrimSpace(triageID),
+			"err", cancelErr,
+		)
+	}
+	return run, err
+}
+
+func (e *Engine) cancelRunInternal(ctx context.Context, triageID string) (run *store.TriageRun, delivered int, failed int, warnings []string, cancelErr error, err error) {
 	triageID = strings.TrimSpace(triageID)
 	if triageID == "" {
-		return nil, fmt.Errorf("cancel triage run: empty id: %w", ErrInvalidRequest)
+		return nil, 0, 0, nil, nil, fmt.Errorf("cancel triage run: empty id: %w", ErrInvalidRequest)
 	}
 
 	e.mu.Lock()
@@ -884,10 +1082,20 @@ func (e *Engine) CancelRun(ctx context.Context, triageID string) (*store.TriageR
 		if active.cancel != nil {
 			active.cancel()
 		}
+		var errs []error
 		for taskID, nodeID := range tasks {
-			e.cancelRemoteTask(nodeID, taskID)
+			ok, cErr := e.cancelRemoteTask(ctx, nodeID, taskID)
+			if ok {
+				delivered++
+			} else if cErr != nil {
+				failed++
+				msg := fmt.Sprintf("triage %s node %s task %s: %v", triageID, nodeID, taskID, cErr)
+				warnings = append(warnings, msg)
+				errs = append(errs, fmt.Errorf("node %s task %s: %w", nodeID, taskID, cErr))
+			}
 		}
-		// Wait briefly for the run loop to complete its terminal DB commit.
+		cancelErr = errors.Join(errs...)
+		// Wait briefly for the run loop (or pre-registered prepareRun) to complete its terminal DB commit.
 		waitTimer := time.NewTimer(2 * time.Second)
 		select {
 		case <-active.doneCh:
@@ -902,37 +1110,44 @@ func (e *Engine) CancelRun(ctx context.Context, triageID string) (*store.TriageR
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistResultTimeout)
 	defer cancel()
 
-	updated, err := e.store.Triage().FinishRun(persistCtx, triageID, store.TriageRunFinishParams{
+	updated, finishErr := e.store.Triage().FinishRun(persistCtx, triageID, store.TriageRunFinishParams{
 		Status:       StatusCanceled,
 		ErrorMessage: "canceled",
 		FinishedAt:   e.now(),
 	})
-	if err == nil {
-		return updated, nil
+	if finishErr == nil {
+		return updated, delivered, failed, warnings, cancelErr, nil
 	}
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, ErrTriageNotFound
+	if errors.Is(finishErr, store.ErrNotFound) {
+		return nil, delivered, failed, warnings, cancelErr, ErrTriageNotFound
 	}
-	if errors.Is(err, store.ErrConflict) {
+	if errors.Is(finishErr, store.ErrConflict) {
 		// Already terminal; return idempotently.
 		cur, getErr := e.store.Triage().GetRunByID(persistCtx, triageID)
 		if getErr != nil {
 			if errors.Is(getErr, store.ErrNotFound) {
-				return nil, ErrTriageNotFound
+				return nil, delivered, failed, warnings, cancelErr, ErrTriageNotFound
 			}
-			return nil, fmt.Errorf("reload canceled triage run %q: %w", triageID, getErr)
+			return nil, delivered, failed, warnings, cancelErr, fmt.Errorf("reload canceled triage run %q: %w", triageID, getErr)
 		}
-		return cur, nil
+		return cur, delivered, failed, warnings, cancelErr, nil
 	}
-	return nil, fmt.Errorf("cancel triage run %q: %w", triageID, err)
+	return nil, delivered, failed, warnings, cancelErr, fmt.Errorf("cancel triage run %q: %w", triageID, finishErr)
 }
 
 // CancelByToken cancels all active triage runs owned by serviceTokenID without
-// holding locks across I/O. Returns the number of active runs signaled.
+// holding locks across I/O. Logs delivered vs failed remote cancel counts and
+// returns the number of active runs signaled.
 func (e *Engine) CancelByToken(ctx context.Context, serviceTokenID string) int {
+	return e.CancelByTokenDetailed(ctx, serviceTokenID).SignaledRuns
+}
+
+// CancelByTokenDetailed cancels all active triage runs owned by serviceTokenID
+// without holding locks across I/O and returns detailed delivery metrics (H-02).
+func (e *Engine) CancelByTokenDetailed(ctx context.Context, serviceTokenID string) TokenCancelReport {
 	serviceTokenID = strings.TrimSpace(serviceTokenID)
 	if serviceTokenID == "" {
-		return 0
+		return TokenCancelReport{}
 	}
 
 	e.mu.Lock()
@@ -944,21 +1159,51 @@ func (e *Engine) CancelByToken(ctx context.Context, serviceTokenID string) int {
 	}
 	e.mu.Unlock()
 
+	report := TokenCancelReport{
+		SignaledRuns: len(matchedIDs),
+	}
+	var cancelErrs []error
 	for _, id := range matchedIDs {
-		if _, err := e.CancelRun(ctx, id); err != nil && !errors.Is(err, ErrTriageNotFound) {
-			e.logger.Warn("cancel triage run by token failed", "triage_id", id, "service_token_id", serviceTokenID, "err", err)
+		_, deliv, failed, warns, cErr, err := e.cancelRunInternal(ctx, id)
+		report.DeliveredCancels += deliv
+		report.FailedCancels += failed
+		report.Warnings = append(report.Warnings, warns...)
+		if cErr != nil {
+			cancelErrs = append(cancelErrs, fmt.Errorf("triage %s remote cancel: %w", id, cErr))
+		}
+		if err != nil && !errors.Is(err, ErrTriageNotFound) {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("triage %s cancel: %v", id, err))
+			cancelErrs = append(cancelErrs, fmt.Errorf("triage %s cancel: %w", id, err))
 		}
 	}
-	return len(matchedIDs)
+	report.Err = errors.Join(cancelErrs...)
+	if report.Err != nil {
+		e.logger.Warn("cancel triage runs by token completed with errors",
+			"service_token_id", serviceTokenID,
+			"runs_signaled", report.SignaledRuns,
+			"commands_delivered", report.DeliveredCancels,
+			"commands_failed", report.FailedCancels,
+			"err", report.Err,
+		)
+	}
+	return report
 }
 
-// CancelByNode immediately sends Hub CancelCommand for all in-flight triage
-// commands executing on nodeID (e.g. when a node is deleted). Returns the
-// number of in-flight remote commands signaled.
-func (e *Engine) CancelByNode(ctx context.Context, nodeID string) int {
+// CancelByNode immediately sends synchronous Hub CancelCommand for all in-flight
+// triage commands executing on nodeID (e.g. when a node is deleted or revoked)
+// without holding any mutex across Hub I/O. Returns the count of commands whose
+// EXEC_CANCEL was genuinely written (err == nil) and any joined delivery errors (H-02).
+func (e *Engine) CancelByNode(ctx context.Context, nodeID string) (int, error) {
+	report := e.CancelByNodeDetailed(ctx, nodeID)
+	return report.Delivered, report.Err
+}
+
+// CancelByNodeDetailed sends synchronous EXEC_CANCEL for all in-flight triage
+// commands on nodeID and classifies offline skips vs real delivery failures (H-02).
+func (e *Engine) CancelByNodeDetailed(ctx context.Context, nodeID string) NodeCancelReport {
 	nodeID = strings.TrimSpace(nodeID)
 	if nodeID == "" {
-		return 0
+		return NodeCancelReport{}
 	}
 
 	type taskTarget struct {
@@ -980,10 +1225,100 @@ func (e *Engine) CancelByNode(ctx context.Context, nodeID string) int {
 			}
 		}
 	}
-	for _, t := range targets {
-		e.cancelRemoteTask(t.nodeID, t.taskID)
+
+	report := NodeCancelReport{
+		Attempted: len(targets),
 	}
-	return len(targets)
+	var allErrs []error
+	var undeliveredErrs []error
+	for _, t := range targets {
+		ok, err := e.cancelRemoteTask(ctx, t.nodeID, t.taskID)
+		if ok {
+			report.Delivered++
+			continue
+		}
+		if err != nil {
+			wrapped := fmt.Errorf("node %s task %s: %w", t.nodeID, t.taskID, err)
+			allErrs = append(allErrs, wrapped)
+			if errors.Is(err, hub.ErrNodeOffline) {
+				report.OfflineSkipped++
+			} else {
+				report.Undelivered++
+				report.Warnings = append(report.Warnings, wrapped.Error())
+				undeliveredErrs = append(undeliveredErrs, wrapped)
+			}
+		}
+	}
+	report.Err = errors.Join(allErrs...)
+	report.UndeliveredErr = errors.Join(undeliveredErrs...)
+	if report.Err != nil {
+		e.logger.Warn("cancel triage commands by node encountered delivery failures",
+			"node_id", nodeID,
+			"attempted", report.Attempted,
+			"delivered", report.Delivered,
+			"offline_skipped", report.OfflineSkipped,
+			"undelivered", report.Undelivered,
+			"err", report.Err,
+		)
+	}
+	return report
+}
+
+// CancelBySessionNode immediately sends Hub CancelCommand for all in-flight
+// triage commands belonging to parent sessionID targeting nodeID without
+// holding any mutex across Hub I/O (H-01). Returns the count of actually
+// delivered cancels and any joined delivery errors.
+func (e *Engine) CancelBySessionNode(ctx context.Context, sessionID, nodeID string) (int, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	nodeID = strings.TrimSpace(nodeID)
+	if sessionID == "" || nodeID == "" {
+		return 0, nil
+	}
+
+	type taskTarget struct {
+		taskID string
+		nodeID string
+	}
+	e.mu.Lock()
+	runs := make([]*activeTriageRun, 0, len(e.activeRuns))
+	for _, r := range e.activeRuns {
+		if r.parentSessionID == sessionID {
+			runs = append(runs, r)
+		}
+	}
+	e.mu.Unlock()
+
+	var targets []taskTarget
+	for _, r := range runs {
+		for taskID, nID := range r.snapshotTasks() {
+			if nID == nodeID {
+				targets = append(targets, taskTarget{taskID: taskID, nodeID: nID})
+			}
+		}
+	}
+
+	delivered := 0
+	var errs []error
+	for _, t := range targets {
+		ok, err := e.cancelRemoteTask(ctx, t.nodeID, t.taskID)
+		if ok {
+			delivered++
+		} else if err != nil {
+			errs = append(errs, fmt.Errorf("session %s node %s task %s: %w", sessionID, t.nodeID, t.taskID, err))
+		}
+	}
+	joinedErr := errors.Join(errs...)
+	if joinedErr != nil {
+		e.logger.Warn("cancel triage commands by session+node encountered delivery failures",
+			"session_id", sessionID,
+			"node_id", nodeID,
+			"attempted", len(targets),
+			"delivered", delivered,
+			"failed", len(errs),
+			"err", joinedErr,
+		)
+	}
+	return delivered, joinedErr
 }
 
 func (e *Engine) removeActiveRun(active *activeTriageRun) {
@@ -1000,8 +1335,9 @@ func (e *Engine) removeActiveRun(active *activeTriageRun) {
 func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRes *RunResult) {
 	active := prep.active
 	parentCancelCtx := prep.parentCancelCtx
-	deadline := prep.startedAt.Add(time.Duration(norm.timeoutSec) * time.Second)
-	runCtx, runCancel := context.WithDeadline(parentCancelCtx, deadline)
+	timeoutDur := time.Duration(norm.timeoutSec) * time.Second
+	deadline := prep.startedAt.Add(timeoutDur)
+	runCtx, runCancel := context.WithTimeout(parentCancelCtx, timeoutDur)
 
 	var (
 		stateMu          sync.Mutex
@@ -1160,7 +1496,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 				"stack", string(debug.Stack()),
 			)
 			for taskID, nodeID := range active.snapshotTasks() {
-				e.cancelRemoteTask(nodeID, taskID)
+				_, _ = e.cancelRemoteTask(context.Background(), nodeID, taskID)
 			}
 			finalRes = finalize(StatusFailed, "", nil, fmt.Sprintf("internal panic recovered: %v", r))
 		}
@@ -1175,6 +1511,13 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		close(active.doneCh)
 	}()
 
+	// M-01: Immediate pre-loop cancellation check before emitting running progress
+	// or invoking the LLM, guaranteeing 0 LLM calls and 0 dispatches if CancelRun
+	// arrived during the prepareRun/CreateRun window.
+	if parentCancelCtx.Err() != nil || runCtx.Err() != nil {
+		return finalize(StatusCanceled, "", nil, "canceled")
+	}
+
 	// Watch parentCancelCtx so external cancellation kills all in-flight remote PGIDs promptly.
 	cancelWatchStop := make(chan struct{})
 	cancelWatchDone := make(chan struct{})
@@ -1183,7 +1526,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		select {
 		case <-parentCancelCtx.Done():
 			for taskID, nodeID := range active.snapshotTasks() {
-				e.cancelRemoteTask(nodeID, taskID)
+				_, _ = e.cancelRemoteTask(context.Background(), nodeID, taskID)
 			}
 		case <-cancelWatchStop:
 		}
@@ -1660,9 +2003,6 @@ func (e *Engine) executeReadonlyCommand(
 		}), true, "", nodeID, command, nil, false
 	}
 
-	active.registerTask(execID, nodeID)
-	defer active.unregisterTask(execID)
-
 	acc := ai.NewOutputAccumulator(MaxAuditOutputBytes)
 	execReq := protocol.ExecReqPayload{
 		TaskID:         execID,
@@ -1671,25 +2011,132 @@ func (e *Engine) executeReadonlyCommand(
 		MaxOutputBytes: MaxAuditOutputBytes,
 	}
 
-	handle, dispatchErr := e.dispatcher.DispatchCommand(runCtx, nodeID, execReq, hub.TaskHandler{
-		OnStream: func(payload protocol.ExecStreamPayload) {
-			acc.WriteChunk(payload.Chunk)
-		},
-	})
+	// 5. H-01 / H-02 atomic dispatch barrier:
+	// Keep fast ScopeChecker -> AST Guard L1 -> CreateExecution outside the
+	// barrier, then atomically re-verify runCtx liveness, node/token fences, and
+	// live scope/token validity right before registering inflightTask and calling
+	// hub.DispatchCommand. If rejected, mark the persisted execution canceled/failed
+	// immediately and NEVER invoke hub.DispatchCommand.
+	var (
+		handle         DispatchedTask
+		dispatchCalled bool
+		registeredTask bool
+	)
+	innerDispatch := func() error {
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+		endDispatch, fenceErr := e.beginDispatch(nodeID, norm.serviceTokenID)
+		if fenceErr != nil {
+			return fenceErr
+		}
+		defer endDispatch()
+
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+		// When no external DispatchGate already re-verified scope under a barrier
+		// (e.g. external MCP/REST token path), re-verify live token/scope right
+		// before enqueue while the fence inFlight counter is held (no mutex held).
+		if norm.dispatchGate == nil && norm.scopeChecker != nil {
+			if scopeErr := norm.scopeChecker(runCtx, nodeID); scopeErr != nil {
+				return scopeErr
+			}
+		}
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+
+		active.registerTask(execID, nodeID)
+		registeredTask = true
+		dispatchCalled = true
+
+		h, dErr := e.dispatcher.DispatchCommand(runCtx, nodeID, execReq, hub.TaskHandler{
+			OnStream: func(payload protocol.ExecStreamPayload) {
+				acc.WriteChunk(payload.Chunk)
+			},
+		})
+		if dErr != nil {
+			active.unregisterTask(execID)
+			registeredTask = false
+			return dErr
+		}
+		handle = h
+		return nil
+	}
+
+	var dispatchErr error
+	if norm.dispatchGate != nil {
+		dispatchErr = norm.dispatchGate(runCtx, nodeID, innerDispatch)
+	} else {
+		dispatchErr = innerDispatch()
+	}
+
+	if registeredTask {
+		defer active.unregisterTask(execID)
+	}
+
 	if dispatchErr != nil {
+		finishedAt := e.now()
+		durationMS := clampNonNegativeMS(finishedAt.Sub(startedAt).Milliseconds())
+		persistTerm := func(st store.TriageExecutionStatus, out string) {
+			persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(parentCancelCtx), persistResultTimeout)
+			_, _ = e.store.Triage().FinishExecution(persistCtx, execID, store.TriageExecutionFinishParams{
+				Status:     st,
+				OutputText: sanitizeErrorMessage(out),
+				DurationMS: durationMS,
+				FinishedAt: finishedAt,
+			})
+			persistCancel()
+		}
+
+		// Gate / fence / pre-dispatch rejection: hub.DispatchCommand was NEVER invoked.
+		if !dispatchCalled {
+			if errors.Is(dispatchErr, store.ErrServiceTokenRevoked) || errors.Is(dispatchErr, store.ErrServiceTokenExpired) {
+				persistTerm(store.TriageExecStatusCanceled, dispatchErr.Error())
+				return marshalToolJSON(map[string]any{
+					"exec_id": execID,
+					"node_id": nodeID,
+					"status":  "aborted",
+					"error":   "TOKEN_INVALID",
+					"note":    "调用凭证已被吊销或已过期，排障任务已立即中止，命令未下发。",
+				}), true, execID, nodeID, command, dispatchErr, true
+			}
+			if errors.Is(dispatchErr, ErrScopeForbidden) || errors.Is(dispatchErr, ai.ErrNodeRemovedFromScope) || errors.Is(dispatchErr, ErrNodeFenced) {
+				persistTerm(store.TriageExecStatusCanceled, dispatchErr.Error())
+				return marshalToolJSON(map[string]any{
+					"exec_id": execID,
+					"node_id": nodeID,
+					"status":  "scope_revoked",
+					"error":   "SCOPE_REVOKED",
+					"note":    fmt.Sprintf("节点 %q 已被移出活跃作用域或正在删除，命令在派发前已被拦截。", nodeID),
+				}), true, execID, nodeID, command, nil, true
+			}
+			if parentCancelCtx.Err() != nil || runCtx.Err() != nil || errors.Is(dispatchErr, context.Canceled) || errors.Is(dispatchErr, context.DeadlineExceeded) {
+				persistTerm(store.TriageExecStatusCanceled, dispatchErr.Error())
+				return marshalToolJSON(map[string]any{
+					"exec_id": execID,
+					"node_id": nodeID,
+					"status":  "canceled",
+					"note":    "排障任务已取消或超时，命令未下发。",
+				}), true, execID, nodeID, command, nil, false
+			}
+			persistTerm(store.TriageExecStatusFailed, dispatchErr.Error())
+			return marshalToolJSON(map[string]any{
+				"exec_id": execID,
+				"node_id": nodeID,
+				"status":  "failed",
+				"error":   sanitizeErrorMessage(dispatchErr.Error()),
+				"note":    "命令在派发门控阶段被拒绝，未下发至目标节点。",
+			}), true, execID, nodeID, command, nil, false
+		}
+
+		// hub.DispatchCommand itself returned an error (e.g. node offline/revoked).
 		termStatus := store.TriageExecStatusFailed
 		if parentCancelCtx.Err() != nil {
 			termStatus = store.TriageExecStatusCanceled
 		}
-		finishedAt := e.now()
-		persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(parentCancelCtx), persistResultTimeout)
-		_, _ = e.store.Triage().FinishExecution(persistCtx, execID, store.TriageExecutionFinishParams{
-			Status:     termStatus,
-			OutputText: sanitizeErrorMessage(dispatchErr.Error()),
-			DurationMS: clampNonNegativeMS(finishedAt.Sub(startedAt).Milliseconds()),
-			FinishedAt: finishedAt,
-		})
-		persistCancel()
+		persistTerm(termStatus, dispatchErr.Error())
 		return marshalToolJSON(map[string]any{
 			"exec_id": execID,
 			"node_id": nodeID,
@@ -1716,7 +2163,7 @@ func (e *Engine) executeReadonlyCommand(
 			}
 		}
 	case <-runCtx.Done():
-		e.cancelRemoteTask(nodeID, execID)
+		_, _ = e.cancelRemoteTask(context.Background(), nodeID, execID)
 		finishedAt := e.now()
 		outPair := ai.SanitizeAndTruncate(acc.String(), ai.TruncateConfig{MaxAuditBytes: MaxAuditOutputBytes})
 		persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(parentCancelCtx), persistResultTimeout)
@@ -1900,17 +2347,24 @@ func (e *Engine) loadTargetNodeContexts(ctx context.Context, nodeIDs []string) (
 	return out, nil
 }
 
-func (e *Engine) cancelRemoteTask(nodeID, taskID string) {
+func (e *Engine) cancelRemoteTask(parentCtx context.Context, nodeID, taskID string) (bool, error) {
 	if e.dispatcher == nil || nodeID == "" || taskID == "" {
-		return
+		return false, nil
 	}
-	cancelCtx, cancel := context.WithTimeout(context.Background(), cancelCommandTimeout)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	cancelCtx, cancel := context.WithTimeout(parentCtx, cancelCommandTimeout)
 	defer cancel()
-	if err := e.dispatcher.CancelCommand(cancelCtx, nodeID, taskID); err != nil &&
-		!errors.Is(err, hub.ErrTaskNotFound) &&
-		!errors.Is(err, hub.ErrNodeOffline) {
-		e.logger.Warn("triage remote cancel command failed", "node_id", nodeID, "task_id", taskID, "err", err)
+	if err := e.dispatcher.CancelCommand(cancelCtx, nodeID, taskID); err != nil {
+		if errors.Is(err, hub.ErrTaskNotFound) || errors.Is(err, hub.ErrNodeOffline) {
+			e.logger.Debug("triage remote cancel command not delivered", "node_id", nodeID, "task_id", taskID, "err", err)
+		} else {
+			e.logger.Warn("triage remote cancel command failed", "node_id", nodeID, "task_id", taskID, "err", err)
+		}
+		return false, err
 	}
+	return true, nil
 }
 
 func (e *Engine) runRecordToResult(ctx context.Context, run *store.TriageRun) *RunResult {

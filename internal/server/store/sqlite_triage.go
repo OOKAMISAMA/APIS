@@ -155,6 +155,15 @@ func normalizeJSONArrayString(raw string, fallback string) (string, bool) {
 }
 
 func (r *sqliteTriageRepo) CreateRun(ctx context.Context, run *TriageRun) error {
+	return r.CreateRunWithIdempotencyWindow(ctx, run, 0, time.Time{})
+}
+
+func (r *sqliteTriageRepo) CreateRunWithIdempotencyWindow(
+	ctx context.Context,
+	run *TriageRun,
+	window time.Duration,
+	now time.Time,
+) error {
 	if run == nil ||
 		strings.TrimSpace(run.ID) == "" ||
 		!run.OriginKind.IsValid() ||
@@ -184,6 +193,32 @@ func (r *sqliteTriageRepo) CreateRun(ctx context.Context, run *TriageRun) error 
 	}
 
 	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// L-01: Enforce bounded idempotency window without altering Migration 16's
+		// partial unique index (WHERE idempotency_key != ''). Any terminal record
+		// older than (now - window) has its idempotency_key cleared (preserving
+		// the full audit row) before inserting the new run.
+		if window > 0 && run.ServiceTokenID != nil && strings.TrimSpace(*run.ServiceTokenID) != "" && strings.TrimSpace(run.IdempotencyKey) != "" {
+			refNow := now.UTC()
+			if refNow.IsZero() {
+				refNow = time.UnixMilli(nowMS).UTC()
+			}
+			cutoffMS := refNow.Add(-window).UnixMilli()
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE triage_runs
+				 SET idempotency_key = ''
+				 WHERE service_token_id = ?
+				   AND idempotency_key = ?
+				   AND status != 'running'
+				   AND created_at < ?`,
+				strings.TrimSpace(*run.ServiceTokenID),
+				strings.TrimSpace(run.IdempotencyKey),
+				cutoffMS,
+			); err != nil {
+				return mapSQLiteErr("expire stale triage idempotency key", err)
+			}
+		}
+
 		_, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO triage_runs (
@@ -520,6 +555,268 @@ func (r *sqliteTriageRepo) SetHandoffSessionID(ctx context.Context, id, handoffS
 	})
 }
 
+// HandoffRun atomically verifies run status, reuses an existing non-deleted
+// handoff session when !ForceNew, or creates the session, binds still-existing
+// nodes, inserts the structured triage_handoff system message, and updates
+// triage_runs.handoff_session_id — all within a single SQLite write transaction (M-03).
+func (r *sqliteTriageRepo) HandoffRun(ctx context.Context, params TriageHandoffParams) (*TriageHandoffResult, error) {
+	runID := strings.TrimSpace(params.TriageRunID)
+	if runID == "" || params.BuildPayload == nil {
+		return nil, fmt.Errorf("handoff triage run: %w", ErrInvalidInput)
+	}
+	maxNodes := params.MaxSessionNodes
+	if maxNodes <= 0 {
+		maxNodes = 10
+	}
+
+	var result *TriageHandoffResult
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		runRow := tx.QueryRowContext(
+			ctx,
+			`SELECT `+triageRunSelectColumns+` FROM triage_runs WHERE id = ?`,
+			runID,
+		)
+		run, err := scanTriageRun(runRow)
+		if err != nil {
+			return mapSQLiteErr("handoff triage run lookup", err)
+		}
+		if run.Status != TriageRunStatusCompleted && run.Status != TriageRunStatusPartial {
+			return fmt.Errorf("handoff triage run %q (status=%s): %w", runID, run.Status, ErrConflict)
+		}
+
+		// Idempotent reuse if !ForceNew and existing handoff_session_id still exists in sessions.
+		if !params.ForceNew && strings.TrimSpace(run.HandoffSessionID) != "" {
+			existingSessID := strings.TrimSpace(run.HandoffSessionID)
+			var exists int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions WHERE id = ?`, existingSessID).Scan(&exists); err != nil {
+				return fmt.Errorf("verify existing handoff session %q: %w", existingSessID, err)
+			}
+			if exists > 0 {
+				nodeRows, err := tx.QueryContext(
+					ctx,
+					`SELECT node_id FROM session_nodes WHERE session_id = ? ORDER BY added_at ASC, node_id ASC`,
+					existingSessID,
+				)
+				if err != nil {
+					return fmt.Errorf("list reused handoff session nodes: %w", err)
+				}
+				boundIDs := make([]string, 0)
+				for nodeRows.Next() {
+					var nid string
+					if scanErr := nodeRows.Scan(&nid); scanErr != nil {
+						_ = nodeRows.Close()
+						return fmt.Errorf("scan reused handoff session node: %w", scanErr)
+					}
+					if strings.TrimSpace(nid) != "" {
+						boundIDs = append(boundIDs, nid)
+					}
+				}
+				if rowsErr := nodeRows.Err(); rowsErr != nil {
+					_ = nodeRows.Close()
+					return fmt.Errorf("iterate reused handoff session nodes: %w", rowsErr)
+				}
+				_ = nodeRows.Close()
+
+				result = &TriageHandoffResult{
+					SessionID:    existingSessID,
+					Reused:       true,
+					OrigNodeIDs:  dedupeNonEmptyStrings(run.NodeIDs()),
+					BoundNodeIDs: boundIDs,
+				}
+				return nil
+			}
+		}
+
+		// Filter original target nodes against live rows in nodes table inside the same tx.
+		origNodeIDs := dedupeNonEmptyStrings(run.NodeIDs())
+		validNodeIDs := make([]string, 0, len(origNodeIDs))
+		missingNodeIDs := make([]string, 0)
+		if len(origNodeIDs) > 0 {
+			placeholders := make([]string, len(origNodeIDs))
+			args := make([]any, len(origNodeIDs))
+			for i, nid := range origNodeIDs {
+				placeholders[i] = "?"
+				args[i] = nid
+			}
+			nRows, err := tx.QueryContext(
+				ctx,
+				`SELECT id FROM nodes WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
+				args...,
+			)
+			if err != nil {
+				return fmt.Errorf("verify handoff target nodes: %w", err)
+			}
+			existsMap := make(map[string]struct{}, len(origNodeIDs))
+			for nRows.Next() {
+				var nid string
+				if scanErr := nRows.Scan(&nid); scanErr != nil {
+					_ = nRows.Close()
+					return fmt.Errorf("scan handoff target node: %w", scanErr)
+				}
+				existsMap[nid] = struct{}{}
+			}
+			if rowsErr := nRows.Err(); rowsErr != nil {
+				_ = nRows.Close()
+				return fmt.Errorf("iterate handoff target nodes: %w", rowsErr)
+			}
+			_ = nRows.Close()
+
+			for _, nid := range origNodeIDs {
+				if _, ok := existsMap[nid]; ok {
+					if len(validNodeIDs) < maxNodes {
+						validNodeIDs = append(validNodeIDs, nid)
+					}
+				} else {
+					missingNodeIDs = append(missingNodeIDs, nid)
+				}
+			}
+		}
+
+		// Load evidence execution IDs inside the same tx.
+		execRows, err := tx.QueryContext(
+			ctx,
+			`SELECT id FROM triage_executions WHERE triage_run_id = ? ORDER BY step_index ASC, created_at ASC, id ASC`,
+			run.ID,
+		)
+		if err != nil {
+			return fmt.Errorf("load handoff evidence executions: %w", err)
+		}
+		evidenceIDs := make([]string, 0)
+		for execRows.Next() {
+			var exID string
+			if scanErr := execRows.Scan(&exID); scanErr != nil {
+				_ = execRows.Close()
+				return fmt.Errorf("scan handoff evidence execution id: %w", scanErr)
+			}
+			if strings.TrimSpace(exID) != "" {
+				evidenceIDs = append(evidenceIDs, exID)
+			}
+		}
+		if rowsErr := execRows.Err(); rowsErr != nil {
+			_ = execRows.Close()
+			return fmt.Errorf("iterate handoff evidence execution ids: %w", rowsErr)
+		}
+		_ = execRows.Close()
+
+		sess, bindings, msg, err := params.BuildPayload(run, origNodeIDs, validNodeIDs, missingNodeIDs, evidenceIDs)
+		if err != nil {
+			return err
+		}
+		if sess == nil || strings.TrimSpace(sess.ID) == "" || msg == nil || strings.TrimSpace(msg.ID) == "" {
+			return fmt.Errorf("handoff build payload returned incomplete session or message: %w", ErrInvalidInput)
+		}
+
+		titleSource := sess.TitleSource
+		if titleSource == "" {
+			titleSource = SessionTitleSourceManual
+		}
+		if !titleSource.IsValid() {
+			return fmt.Errorf("handoff invalid session title_source %q: %w", titleSource, ErrInvalidInput)
+		}
+		createdMS := timeOrNowMillis(sess.CreatedAt)
+		updatedMS := createdMS
+		if !sess.UpdatedAt.IsZero() {
+			updatedMS = sess.UpdatedAt.UTC().UnixMilli()
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO sessions (
+				id, title, title_source, llm_provider_id, auto_mode_until,
+				system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
+				cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
+				created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sess.ID,
+			sess.Title,
+			string(titleSource),
+			nullableStringToSQL(sess.LLMProviderID),
+			nullableTimeToSQL(sess.AutoModeUntil),
+			sess.SystemPromptSnapshot,
+			defaultIfEmpty(sess.PromptSnapshotMetaJSON, "{}"),
+			sess.AffinityEpoch,
+			defaultIfEmpty(sess.CacheStatsJSON, "{}"),
+			sess.RollupAnchorMessageID,
+			sess.RollupSummaryText,
+			createdMS,
+			updatedMS,
+		); err != nil {
+			return mapSQLiteErr("create handoff session", err)
+		}
+
+		if len(bindings) > 0 {
+			for _, sn := range bindings {
+				if sn == nil || strings.TrimSpace(sn.NodeID) == "" {
+					return fmt.Errorf("handoff invalid session node binding: %w", ErrInvalidInput)
+				}
+				if _, err := tx.ExecContext(
+					ctx,
+					`INSERT INTO session_nodes (session_id, node_id, color_token, added_at) VALUES (?, ?, ?, ?)`,
+					sess.ID,
+					sn.NodeID,
+					sn.ColorToken,
+					timeOrNowMillis(sn.AddedAt),
+				); err != nil {
+					return mapSQLiteErr("bind handoff session node", err)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE sessions SET scope_generation = scope_generation + 1 WHERE id = ?`, sess.ID); err != nil {
+				return mapSQLiteErr("bump scope generation on handoff", err)
+			}
+		}
+
+		var assignedSeq int64
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?`,
+			sess.ID,
+		).Scan(&assignedSeq); err != nil {
+			return fmt.Errorf("allocate handoff message seq: %w", err)
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO messages (id, session_id, role, content, tool_calls_json, blocks_json, seq, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			msg.ID,
+			sess.ID,
+			string(msg.Role),
+			msg.Content,
+			defaultIfEmpty(msg.ToolCallsJSON, "[]"),
+			msg.BlocksJSON,
+			assignedSeq,
+			timeOrNowMillis(msg.CreatedAt),
+		); err != nil {
+			return mapSQLiteErr("create handoff message", err)
+		}
+
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE triage_runs SET handoff_session_id = ? WHERE id = ?`,
+			sess.ID,
+			run.ID,
+		)
+		if err != nil {
+			return mapSQLiteErr("update triage handoff_session_id", err)
+		}
+		if err := ensureRowsAffected(res, "update triage handoff_session_id"); err != nil {
+			return err
+		}
+
+		result = &TriageHandoffResult{
+			SessionID:      sess.ID,
+			Reused:         false,
+			OrigNodeIDs:    origNodeIDs,
+			BoundNodeIDs:   validNodeIDs,
+			MissingNodeIDs: missingNodeIDs,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (r *sqliteTriageRepo) MarkOrphanedRunningAsFailed(ctx context.Context, reason string, now time.Time) (int64, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
@@ -741,7 +1038,7 @@ func (r *sqliteTriageRepo) ListExecutionsForAudit(ctx context.Context, filter Tr
 		args = append(args, filter.Offset)
 	}
 
-	rows, err := r.store.db.QueryContext(ctx, query, args...)
+	rows, err := r.store.queryer(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list triage executions for audit: %w", err)
 	}

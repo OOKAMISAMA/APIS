@@ -1677,7 +1677,7 @@ func (r *sqliteCommandExecutionRepo) ListAudit(ctx context.Context, filter Audit
 		args = append(args, filter.Offset)
 	}
 
-	rows, err := r.store.db.QueryContext(ctx, query, args...)
+	rows, err := r.store.queryer(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list audit executions: %w", err)
 	}
@@ -3476,8 +3476,9 @@ func (r *sqliteExternalExecutionRepo) List(ctx context.Context, filter ExternalE
 		whereSQL = " WHERE " + strings.Join(clauses, " AND ")
 	}
 
+	q := r.store.queryer(ctx)
 	var total int
-	if err := r.store.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM external_executions`+whereSQL, args...).Scan(&total); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(1) FROM external_executions`+whereSQL, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count external executions: %w", err)
 	}
 	if total == 0 {
@@ -3496,10 +3497,10 @@ func (r *sqliteExternalExecutionRepo) List(ctx context.Context, filter ExternalE
 		offset = 0
 	}
 
-	querySQL := `SELECT ` + externalExecutionSelectColumns + ` FROM external_executions` + whereSQL + ` ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?`
+	querySQL := `SELECT ` + externalExecutionSelectColumns + ` FROM external_executions` + whereSQL + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
 	queryArgs := append(append([]any(nil), args...), limit, offset)
 
-	rows, err := r.store.db.QueryContext(ctx, querySQL, queryArgs...)
+	rows, err := q.QueryContext(ctx, querySQL, queryArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list external executions: %w", err)
 	}

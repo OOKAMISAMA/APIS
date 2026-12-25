@@ -175,6 +175,44 @@ func (s *SQLiteStore) WithTx(ctx context.Context, fn func(ctx context.Context, t
 	return nil
 }
 
+type readTxCtxKey struct{}
+
+type dbQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// WithReadTx executes fn inside a single read-only SQLite snapshot transaction
+// so multi-table queries (e.g. unified 3-table audit merge) observe a consistent
+// point-in-time view without cross-table duplicate or missing rows (L-03).
+func (s *SQLiteStore) WithReadTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	if fn == nil {
+		return nil
+	}
+	// Re-enter cleanly if caller already holds a read snapshot on ctx.
+	if _, ok := ctx.Value(readTxCtxKey{}).(*sql.Tx); ok {
+		return fn(ctx)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("begin read tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	txCtx := context.WithValue(ctx, readTxCtxKey{}, tx)
+	return fn(txCtx)
+}
+
+func (s *SQLiteStore) queryer(ctx context.Context) dbQueryer {
+	if ctx != nil {
+		if tx, ok := ctx.Value(readTxCtxKey{}).(*sql.Tx); ok && tx != nil {
+			return tx
+		}
+	}
+	return s.db
+}
+
 func mapSQLiteErr(action string, err error) error {
 	if err == nil {
 		return nil

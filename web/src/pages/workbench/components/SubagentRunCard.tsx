@@ -550,7 +550,7 @@ export const SubagentRunCard: React.FC<SubagentRunCardProps> = ({
                   type="button"
                   disabled={loadingDetail}
                   onClick={() => void fetchRunDetail(model.triageId)}
-                  className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+                  className="inline-flex min-h-[44px] items-center gap-1 rounded border border-border bg-background px-2.5 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50 sm:min-h-0 md:px-2 md:py-0.5"
                 >
                   <RefreshCw
                     className={cn("h-3 w-3", loadingDetail && "animate-spin")}
@@ -572,7 +572,7 @@ export const SubagentRunCard: React.FC<SubagentRunCardProps> = ({
                   <button
                     type="button"
                     onClick={() => void fetchRunDetail(model.triageId)}
-                    className="shrink-0 font-medium underline"
+                    className="inline-flex min-h-[44px] shrink-0 items-center font-medium underline sm:min-h-0"
                   >
                     重试
                   </button>
@@ -601,9 +601,9 @@ export const SubagentRunCard: React.FC<SubagentRunCardProps> = ({
                         )
                       }
                       data-testid={`subagent-step-exec-${exec.id}`}
-                      className="flex w-full min-w-0 flex-col gap-1.5 px-3 py-2 text-left transition-colors hover:bg-accent/60 sm:flex-row sm:items-center sm:justify-between"
+                      className="flex min-h-[44px] w-full min-w-0 flex-col gap-1.5 px-3 py-2 text-left transition-colors hover:bg-accent/60 sm:min-h-0 sm:flex-row sm:items-center sm:justify-between"
                     >
-                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
                           #{exec.step_index}
                         </span>
@@ -623,9 +623,11 @@ export const SubagentRunCard: React.FC<SubagentRunCardProps> = ({
                             {node?.name || exec.node_id}
                           </span>
                         </span>
-                        <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
-                          $ {exec.command}
-                        </code>
+                        <div className="apis-terminal-scroll min-w-0 flex-1 overflow-x-auto">
+                          <code className="whitespace-nowrap font-mono text-[11px] text-foreground">
+                            $ {exec.command}
+                          </code>
+                        </div>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-2">
@@ -730,7 +732,7 @@ export const SubagentRunCard: React.FC<SubagentRunCardProps> = ({
                           <button
                             type="button"
                             onClick={() => void handleCopyAction(act.command, idx)}
-                            className="inline-flex min-h-[28px] items-center gap-1 rounded border border-border bg-card px-2 py-0.5 text-[10px] font-medium text-muted-foreground hover:text-foreground"
+                            className="inline-flex min-h-[44px] items-center gap-1 rounded border border-border bg-card px-2.5 py-1 text-[10px] font-medium text-muted-foreground hover:text-foreground sm:min-h-0 md:min-h-[28px] md:px-2 md:py-0.5"
                           >
                             {copiedActionIdx === idx ? (
                               <>

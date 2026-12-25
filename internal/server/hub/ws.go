@@ -12,10 +12,15 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 )
 
+type wsOutbound struct {
+	env     *protocol.Envelope
+	written chan error // optional buffered(1) channel notified once conn.Write completes or session closes
+}
+
 type wsSession struct {
 	nodeID    string
 	conn      *websocket.Conn
-	sendCh    chan *protocol.Envelope
+	sendCh    chan wsOutbound
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -24,8 +29,29 @@ func newWSSession(nodeID string, conn *websocket.Conn, queueSize int) *wsSession
 	return &wsSession{
 		nodeID: nodeID,
 		conn:   conn,
-		sendCh: make(chan *protocol.Envelope, queueSize),
+		sendCh: make(chan wsOutbound, queueSize),
 		done:   make(chan struct{}),
+	}
+}
+
+func notifyOutbound(ch chan error, err error) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- err:
+	default:
+	}
+}
+
+func (s *wsSession) drainOutbound(err error) {
+	for {
+		select {
+		case item := <-s.sendCh:
+			notifyOutbound(item.written, err)
+		default:
+			return
+		}
 	}
 }
 
@@ -35,17 +61,25 @@ func (s *wsSession) close(_ websocket.StatusCode, _ string) {
 		// Use CloseNow so a silent or half-open peer can never block the Hub
 		// sweep loop, revocation, or shutdown for coder/websocket's 5s close handshake.
 		_ = s.conn.CloseNow()
+		// Drain any queued outbound items awaiting write confirmation so callers
+		// unblock promptly with ErrNodeOffline.
+		s.drainOutbound(ErrNodeOffline)
 	})
 }
 
 func (s *wsSession) enqueue(env *protocol.Envelope) error {
+	return s.enqueueWithAck(env, nil)
+}
+
+func (s *wsSession) enqueueWithAck(env *protocol.Envelope, written chan error) error {
 	select {
 	case <-s.done:
 		return ErrNodeOffline
 	default:
 	}
+	item := wsOutbound{env: env, written: written}
 	select {
-	case s.sendCh <- env:
+	case s.sendCh <- item:
 		return nil
 	case <-s.done:
 		return ErrNodeOffline
@@ -209,7 +243,7 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.CloseNow()
 		return
 	}
-	sess.sendCh <- ackEnv
+	sess.sendCh <- wsOutbound{env: ackEnv}
 
 	meta := hello.AgentMeta
 	if len(meta.Capabilities) == 0 && len(hello.Capabilities) > 0 {
@@ -305,20 +339,23 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) wsWriteLoop(sess *wsSession) {
+	defer sess.drainOutbound(ErrNodeOffline)
 	for {
 		select {
 		case <-sess.done:
 			return
 		case <-h.closedCh:
 			return
-		case env := <-sess.sendCh:
-			data, err := protocol.MarshalEnvelope(env)
+		case item := <-sess.sendCh:
+			data, err := protocol.MarshalEnvelope(item.env)
 			if err != nil {
+				notifyOutbound(item.written, err)
 				continue
 			}
 			writeCtx, cancel := context.WithTimeout(h.ctx, h.cfg.WriteTimeout)
 			err = sess.conn.Write(writeCtx, websocket.MessageText, data)
 			cancel()
+			notifyOutbound(item.written, err)
 			if err != nil {
 				sess.close(websocket.StatusGoingAway, "write failed")
 				return

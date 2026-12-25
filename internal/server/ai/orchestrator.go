@@ -1638,6 +1638,49 @@ func (o *Orchestrator) makeSubagentScopeChecker(sessionID string) SubagentScopeC
 	}
 }
 
+// makeSubagentDispatchGate returns an atomic dispatch barrier for sessionID
+// aligned with the R-09 normal-command barrier: it holds per-session
+// scopeMu.RLock() across final live membership verification and the
+// microsecond hub.DispatchCommand enqueue so MutateSessionScope /
+// MutateGlobalNodeDeleteScope write locks can never race between check and
+// dispatch (H-01).
+func (o *Orchestrator) makeSubagentDispatchGate(sessionID string) SubagentDispatchGate {
+	sessionID = strings.TrimSpace(sessionID)
+	return func(gateCtx context.Context, nodeID string, dispatch func() error) error {
+		nodeID = strings.TrimSpace(nodeID)
+		if sessionID == "" || nodeID == "" {
+			return fmt.Errorf("subagent dispatch gate: empty session_id or node_id: %w", ErrNodeRemovedFromScope)
+		}
+		if gateCtx == nil {
+			gateCtx = o.baseCtx
+		}
+		if err := gateCtx.Err(); err != nil {
+			return err
+		}
+
+		// Mirror R-09: hold per-session scopeMu.RLock across final live scope
+		// verification and hub.DispatchCommand enqueue.
+		scopeMu := o.getSessionScopeLock(sessionID)
+		scopeMu.RLock()
+		defer scopeMu.RUnlock()
+
+		if err := gateCtx.Err(); err != nil {
+			return err
+		}
+		inScope, err := o.isNodeInSessionScope(gateCtx, sessionID, nodeID)
+		if err != nil {
+			return fmt.Errorf("subagent dispatch gate session %q node %q: %w", sessionID, nodeID, err)
+		}
+		if !inScope {
+			return fmt.Errorf("subagent dispatch gate session %q node %q: %w", sessionID, nodeID, ErrNodeRemovedFromScope)
+		}
+		if dispatch != nil {
+			return dispatch()
+		}
+		return nil
+	}
+}
+
 // SubmitApproval delivers a human decision (approve, modify, or reject) for a
 // pending L2/L3 command. Modified commands are re-evaluated by Guard; L3 commands
 // always require ConfirmHighRisk=true. Live session node scope is re-verified

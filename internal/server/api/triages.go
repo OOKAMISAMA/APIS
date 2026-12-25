@@ -65,6 +65,14 @@ func (a *triageSubagentRunnerAdapter) RunSubagent(ctx context.Context, req ai.Su
 		}
 	}
 
+	var dispatchGate triage.DispatchGate
+	if req.DispatchGate != nil {
+		fn := req.DispatchGate
+		dispatchGate = func(gateCtx context.Context, nodeID string, dispatch func() error) error {
+			return fn(gateCtx, nodeID, dispatch)
+		}
+	}
+
 	var onProgress triage.ProgressCallback
 	if req.OnProgress != nil {
 		cb := req.OnProgress
@@ -95,6 +103,7 @@ func (a *triageSubagentRunnerAdapter) RunSubagent(ctx context.Context, req ai.Su
 		MaxSteps:         req.MaxSteps,
 		TimeoutSec:       req.TimeoutSec,
 		ScopeChecker:     scopeChecker,
+		DispatchGate:     dispatchGate,
 		LLM:              llmOverride,
 		OnProgress:       onProgress,
 		OnRunStarted:     req.OnRunStarted,
@@ -598,204 +607,141 @@ func (s *Server) handleHandoffTriage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	run, err := s.store.Triage().GetRunByID(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeAPIError(w, http.StatusNotFound, "triage run not found")
-			return
-		}
-		writeAPIError(w, http.StatusInternalServerError, "failed to load triage run")
-		return
-	}
-
-	// Strictly allow handoff only for completed or partial terminal runs.
-	if run.Status != store.TriageRunStatusCompleted && run.Status != store.TriageRunStatusPartial {
-		writeAPIError(w, http.StatusConflict, "handoff is only permitted for completed or partial triage runs")
-		return
-	}
-
-	// Idempotent reuse of an existing non-deleted handoff session unless force_new=true.
-	if !req.ForceNew && strings.TrimSpace(run.HandoffSessionID) != "" {
-		existingID := strings.TrimSpace(run.HandoffSessionID)
-		if existingSess, getErr := s.store.Sessions().GetByID(r.Context(), existingID); getErr == nil && existingSess != nil {
-			boundIDs := []string{}
-			if bindings, listErr := s.store.Sessions().ListNodes(r.Context(), existingSess.ID); listErr == nil {
-				boundIDs = make([]string, 0, len(bindings))
-				for _, b := range bindings {
-					if b != nil && b.NodeID != "" {
-						boundIDs = append(boundIDs, b.NodeID)
-					}
-				}
-			}
-			writeAPIJSON(w, http.StatusOK, TriageHandoffResponse{
-				SessionID:    existingSess.ID,
-				WorkbenchURL: "/workbench?session=" + url.QueryEscape(existingSess.ID),
-				Reused:       true,
-				BoundNodeIDs: boundIDs,
-			})
-			return
-		} else if getErr != nil && !errors.Is(getErr, store.ErrNotFound) {
-			writeAPIError(w, http.StatusInternalServerError, "failed to inspect existing handoff session")
-			return
-		}
-	}
-
-	// Filter original target nodes to those still present in the nodes table.
-	origNodeIDs := dedupeNodeIDs(run.NodeIDs())
-	validNodeIDs := make([]string, 0, len(origNodeIDs))
-	missingNodeIDs := make([]string, 0)
-	if len(origNodeIDs) > 0 {
-		existingNodes, listErr := s.store.Nodes().ListByIDs(r.Context(), origNodeIDs)
-		if listErr != nil {
-			writeAPIError(w, http.StatusInternalServerError, "failed to verify target nodes for handoff")
-			return
-		}
-		existsMap := make(map[string]struct{}, len(existingNodes))
-		for _, n := range existingNodes {
-			if n != nil {
-				existsMap[n.ID] = struct{}{}
-			}
-		}
-		for _, nid := range origNodeIDs {
-			if _, ok := existsMap[nid]; ok {
-				if len(validNodeIDs) < MaxSessionNodes {
-					validNodeIDs = append(validNodeIDs, nid)
-				}
-			} else {
-				missingNodeIDs = append(missingNodeIDs, nid)
-			}
-		}
-	}
-
-	execs, err := s.store.Triage().ListExecutionsByRun(r.Context(), run.ID)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to load triage evidence for handoff")
-		return
-	}
-	evidenceIDs := make([]string, 0, len(execs))
-	for _, ex := range execs {
-		if ex != nil && strings.TrimSpace(ex.ID) != "" {
-			evidenceIDs = append(evidenceIDs, ex.ID)
-		}
-	}
-	suggestedActions := decodeTriageSuggestedActions(run.SuggestedActionsJSON)
-
-	sessID, err := generateResourceID("sess")
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to generate session id")
-		return
-	}
-
-	now := s.now()
-	sessTitle := buildHandoffSessionTitle(run.Objective, run.ID)
-	sess := &store.Session{
-		ID:          sessID,
-		Title:       sessTitle,
-		TitleSource: store.SessionTitleSourceManual,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}
-	if err := s.store.Sessions().Create(r.Context(), sess); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to create handoff session")
-		return
-	}
-
-	if len(validNodeIDs) > 0 {
-		usedColors := make(map[string]bool, len(validNodeIDs))
-		bindings := make([]*store.SessionNode, 0, len(validNodeIDs))
-		for _, nid := range validNodeIDs {
-			bindings = append(bindings, &store.SessionNode{
-				SessionID:  sessID,
-				NodeID:     nid,
-				ColorToken: pickNextColorToken(usedColors),
-				AddedAt:    now,
-			})
-		}
-		if err := s.store.Sessions().ReplaceNodes(r.Context(), sessID, bindings); err != nil {
-			_ = s.store.Sessions().Delete(r.Context(), sessID)
-			writeAPIError(w, http.StatusInternalServerError, "failed to bind valid nodes to handoff session")
-			return
-		}
-	}
-
-	// Pre-populate a single read-only structured handoff context message.
+	// M-03: Perform status validation, existing-session liveness check, node
+	// filtering, session + node bindings + handoff system message creation, and
+	// handoff_session_id write-back atomically inside a single SQLite write tx.
 	// Option A strictly forbids triggering automatic LLM inference on handoff.
-	handoffMeta := TriageHandoffContextMeta{
-		Kind:             TriageHandoffMetaKind,
-		TriageID:         run.ID,
-		OriginKind:       run.OriginKind,
-		ActorLabel:       run.ActorLabel,
-		Status:           run.Status,
-		Objective:        run.Objective,
-		NodeIDs:          origNodeIDs,
-		BoundNodeIDs:     validNodeIDs,
-		MissingNodeIDs:   missingNodeIDs,
-		SummaryMarkdown:  run.SummaryMarkdown,
-		EvidenceExecIDs:  evidenceIDs,
-		SuggestedActions: suggestedActions,
-		StepsUsed:        run.StepsUsed,
-		MaxSteps:         run.MaxSteps,
-		DurationMS:       run.DurationMS,
-	}
-	metaRaw, err := json.Marshal(handoffMeta)
-	if err != nil {
-		_ = s.store.Sessions().Delete(r.Context(), sessID)
-		writeAPIError(w, http.StatusInternalServerError, "failed to encode handoff metadata")
-		return
-	}
+	now := s.now()
+	res, err := s.store.Triage().HandoffRun(r.Context(), store.TriageHandoffParams{
+		TriageRunID:     id,
+		ForceNew:        req.ForceNew,
+		MaxSessionNodes: MaxSessionNodes,
+		BuildPayload: func(
+			run *store.TriageRun,
+			origNodeIDs []string,
+			validNodeIDs []string,
+			missingNodeIDs []string,
+			evidenceIDs []string,
+		) (*store.Session, []*store.SessionNode, *store.Message, error) {
+			sessID, genErr := generateResourceID("sess")
+			if genErr != nil {
+				return nil, nil, nil, fmt.Errorf("generate session id: %w", genErr)
+			}
+			msgID, genErr := generateResourceID("msg")
+			if genErr != nil {
+				return nil, nil, nil, fmt.Errorf("generate handoff message id: %w", genErr)
+			}
 
-	content := formatHandoffContextMarkdown(handoffMeta)
-	blocksRaw, err := json.Marshal(wire.MessageBlocksEnvelope{
-		Version: 1,
-		Blocks: []wire.ContentBlock{
-			{Type: wire.BlockTypeText, Text: content},
+			sess := &store.Session{
+				ID:          sessID,
+				Title:       buildHandoffSessionTitle(run.Objective, run.ID),
+				TitleSource: store.SessionTitleSourceManual,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+
+			var bindings []*store.SessionNode
+			if len(validNodeIDs) > 0 {
+				usedColors := make(map[string]bool, len(validNodeIDs))
+				bindings = make([]*store.SessionNode, 0, len(validNodeIDs))
+				for _, nid := range validNodeIDs {
+					bindings = append(bindings, &store.SessionNode{
+						SessionID:  sessID,
+						NodeID:     nid,
+						ColorToken: pickNextColorToken(usedColors),
+						AddedAt:    now,
+					})
+				}
+			}
+
+			handoffMeta := TriageHandoffContextMeta{
+				Kind:             TriageHandoffMetaKind,
+				TriageID:         run.ID,
+				OriginKind:       run.OriginKind,
+				ActorLabel:       run.ActorLabel,
+				Status:           run.Status,
+				Objective:        run.Objective,
+				NodeIDs:          origNodeIDs,
+				BoundNodeIDs:     validNodeIDs,
+				MissingNodeIDs:   missingNodeIDs,
+				SummaryMarkdown:  run.SummaryMarkdown,
+				EvidenceExecIDs:  evidenceIDs,
+				SuggestedActions: decodeTriageSuggestedActions(run.SuggestedActionsJSON),
+				StepsUsed:        run.StepsUsed,
+				MaxSteps:         run.MaxSteps,
+				DurationMS:       run.DurationMS,
+			}
+			metaRaw, mErr := json.Marshal(handoffMeta)
+			if mErr != nil {
+				return nil, nil, nil, fmt.Errorf("encode handoff metadata: %w", mErr)
+			}
+
+			content := formatHandoffContextMarkdown(handoffMeta)
+			blocksRaw, bErr := json.Marshal(wire.MessageBlocksEnvelope{
+				Version: 1,
+				Blocks: []wire.ContentBlock{
+					{Type: wire.BlockTypeText, Text: content},
+				},
+			})
+			if bErr != nil {
+				return nil, nil, nil, fmt.Errorf("encode handoff message blocks: %w", bErr)
+			}
+
+			msg := &store.Message{
+				ID:            msgID,
+				SessionID:     sessID,
+				Role:          store.RoleSystem,
+				Content:       content,
+				ToolCallsJSON: string(metaRaw),
+				BlocksJSON:    string(blocksRaw),
+				CreatedAt:     now,
+			}
+			return sess, bindings, msg, nil
 		},
 	})
 	if err != nil {
-		_ = s.store.Sessions().Delete(r.Context(), sessID)
-		writeAPIError(w, http.StatusInternalServerError, "failed to encode handoff message blocks")
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, http.StatusNotFound, "triage run not found")
+		case errors.Is(err, store.ErrConflict):
+			writeAPIError(w, http.StatusConflict, "handoff is only permitted for completed or partial triage runs")
+		default:
+			writeAPIError(w, http.StatusInternalServerError, "failed to create handoff session")
+		}
 		return
 	}
 
-	msgID, err := generateResourceID("msg")
-	if err != nil {
-		_ = s.store.Sessions().Delete(r.Context(), sessID)
-		writeAPIError(w, http.StatusInternalServerError, "failed to generate handoff message id")
-		return
-	}
-	if err := s.store.Messages().Create(r.Context(), &store.Message{
-		ID:            msgID,
-		SessionID:     sessID,
-		Role:          store.RoleSystem,
-		Content:       content,
-		ToolCallsJSON: string(metaRaw),
-		BlocksJSON:    string(blocksRaw),
-		CreatedAt:     now,
-	}); err != nil {
-		_ = s.store.Sessions().Delete(r.Context(), sessID)
-		writeAPIError(w, http.StatusInternalServerError, "failed to persist handoff context message")
-		return
-	}
-
-	if err := s.store.Triage().SetHandoffSessionID(r.Context(), run.ID, sessID); err != nil {
-		_ = s.store.Sessions().Delete(r.Context(), sessID)
-		writeAPIError(w, http.StatusInternalServerError, "failed to record handoff session link")
+	if res.Reused {
+		boundIDs := res.BoundNodeIDs
+		if boundIDs == nil {
+			boundIDs = []string{}
+		}
+		writeAPIJSON(w, http.StatusOK, TriageHandoffResponse{
+			SessionID:    res.SessionID,
+			WorkbenchURL: "/workbench?session=" + url.QueryEscape(res.SessionID),
+			Reused:       true,
+			BoundNodeIDs: boundIDs,
+		})
 		return
 	}
 
 	notice := ""
-	if len(origNodeIDs) > 0 && len(validNodeIDs) == 0 {
+	if len(res.OrigNodeIDs) > 0 && len(res.BoundNodeIDs) == 0 {
 		notice = "原排障任务关联的节点均已删除，已创建空作用域会话，请在工作台手动绑定目标节点。"
-	} else if len(missingNodeIDs) > 0 {
-		notice = fmt.Sprintf("部分原排障节点已不存在（已跳过 %s），其余有效节点已自动绑定。", strings.Join(missingNodeIDs, ", "))
+	} else if len(res.MissingNodeIDs) > 0 {
+		notice = fmt.Sprintf("部分原排障节点已不存在（已跳过 %s），其余有效节点已自动绑定。", strings.Join(res.MissingNodeIDs, ", "))
 	}
 
+	boundIDs := res.BoundNodeIDs
+	if boundIDs == nil {
+		boundIDs = []string{}
+	}
 	writeAPIJSON(w, http.StatusCreated, TriageHandoffResponse{
-		SessionID:      sessID,
-		WorkbenchURL:   "/workbench?session=" + url.QueryEscape(sessID),
+		SessionID:      res.SessionID,
+		WorkbenchURL:   "/workbench?session=" + url.QueryEscape(res.SessionID),
 		Reused:         false,
-		BoundNodeIDs:   validNodeIDs,
-		MissingNodeIDs: missingNodeIDs,
+		BoundNodeIDs:   boundIDs,
+		MissingNodeIDs: res.MissingNodeIDs,
 		Notice:         notice,
 	})
 }

@@ -207,3 +207,52 @@ export function triageExecutionToCommandExecutionDTO(
     triage_run_id: exec.triage_run_id,
   };
 }
+
+/**
+ * Latest-request race guard pairing a monotonic sequence number with an
+ * AbortController so rapid drawer switches (A -> B) or overlapping refreshes
+ * deterministically abort and discard stale responses (L-04).
+ */
+export interface LatestRequestGuard {
+  start: () => { seq: number; signal: AbortSignal };
+  isCurrent: (seq: number, signal: AbortSignal) => boolean;
+  cancelAll: () => void;
+}
+
+/**
+ * Verifies whether an async drawer mutation (such as cancel A) is still
+ * allowed to update drawer state or trigger `loadDetail(targetId)` without
+ * clobbering a newly opened triage run B or a closed drawer (L-04).
+ */
+export function shouldApplyTriageDrawerMutation(
+  isOpen: boolean,
+  currentTriageId: string | null,
+  targetTriageId: string | null
+): boolean {
+  const current = (currentTriageId || "").trim();
+  const target = (targetTriageId || "").trim();
+  return isOpen && current !== "" && current === target;
+}
+
+export function createLatestRequestGuard(): LatestRequestGuard {
+  let currentSeq = 0;
+  let activeController: AbortController | null = null;
+
+  return {
+    start() {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      currentSeq += 1;
+      return { seq: currentSeq, signal: controller.signal };
+    },
+    isCurrent(seq, signal) {
+      return seq === currentSeq && !signal.aborted;
+    },
+    cancelAll() {
+      currentSeq += 1;
+      activeController?.abort();
+      activeController = null;
+    },
+  };
+}

@@ -1431,3 +1431,32 @@ type TriageExecutionFinishParams struct {
 	DurationMS      int64
 	FinishedAt      time.Time
 }
+
+// TriageHandoffBuildPayload is a pure in-memory builder invoked inside the
+// atomic HandoffRun transaction only when a new handoff session must be created.
+// Callers must NOT perform DB or network I/O inside this callback.
+type TriageHandoffBuildPayload func(
+	run *TriageRun,
+	origNodeIDs []string,
+	validNodeIDs []string,
+	missingNodeIDs []string,
+	evidenceExecIDs []string,
+) (session *Session, bindings []*SessionNode, message *Message, err error)
+
+// TriageHandoffParams configures atomic handoff session creation or reuse for a
+// completed/partial triage run inside a single SQLite write transaction (M-03).
+type TriageHandoffParams struct {
+	TriageRunID     string
+	ForceNew        bool
+	MaxSessionNodes int
+	BuildPayload    TriageHandoffBuildPayload
+}
+
+// TriageHandoffResult summarizes the committed outcome of TriageRepository.HandoffRun.
+type TriageHandoffResult struct {
+	SessionID      string
+	Reused         bool
+	OrigNodeIDs    []string
+	BoundNodeIDs   []string
+	MissingNodeIDs []string
+}

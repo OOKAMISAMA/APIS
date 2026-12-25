@@ -42,11 +42,13 @@ import {
 import {
   canCancelTriageRun,
   canHandoffTriageRun,
+  createLatestRequestGuard,
   formatCompactTokens,
   getTriageOriginMeta,
   getTriageStatusMeta,
   getTriageTotalTokens,
   resolveHandoffTargetUrl,
+  shouldApplyTriageDrawerMutation,
   triageExecutionToCommandExecutionDTO,
 } from "./triageHelpers";
 
@@ -112,49 +114,65 @@ export function TriageRunDrawer({
   } | null>(null);
   const [copiedActionIdx, setCopiedActionIdx] = useState<number | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const detailGuardRef = useRef(createLatestRequestGuard());
+  const currentTriageIdRef = useRef<string | null>(triageId);
+  const isOpenRef = useRef<boolean>(Boolean(triageId));
+
+  currentTriageIdRef.current = triageId;
+  isOpenRef.current = Boolean(triageId);
 
   useEffect(() => {
+    const guard = detailGuardRef.current;
     return () => {
+      isOpenRef.current = false;
+      currentTriageIdRef.current = null;
+      guard.cancelAll();
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
 
-  const loadDetail = useCallback(async (id: string, signal?: AbortSignal) => {
+  const loadDetail = useCallback(async (id: string) => {
+    const guard = detailGuardRef.current;
+    const { seq, signal } = guard.start();
     setLoading(true);
     setError(null);
     try {
       const res = await api.triages.get(id, signal);
-      if (!signal?.aborted) {
+      if (guard.isCurrent(seq, signal)) {
         setDetail(res);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
       }
-      if (!signal?.aborted) {
+      if (guard.isCurrent(seq, signal)) {
         setError(
           err instanceof APIError ? err.message : "加载自主排障轨迹详情失败"
         );
       }
     } finally {
-      if (!signal?.aborted) {
+      if (guard.isCurrent(seq, signal)) {
         setLoading(false);
       }
     }
   }, []);
 
   useEffect(() => {
+    const guard = detailGuardRef.current;
     setActionFeedback(null);
     setCopiedActionIdx(null);
+    setCanceling(false);
+    setHandingOff(false);
     if (!triageId) {
+      guard.cancelAll();
       setDetail(null);
       setError(null);
+      setLoading(false);
       return;
     }
     setDetail(null);
-    const controller = new AbortController();
-    void loadDetail(triageId, controller.signal);
-    return () => controller.abort();
+    void loadDetail(triageId);
+    return () => guard.cancelAll();
   }, [triageId, loadDetail]);
 
   // Escape closes TriageRunDrawer ONLY when no child ExecutionSnapshotDrawer is open on top.
@@ -185,46 +203,96 @@ export function TriageRunDrawer({
   const totalTokens = getTriageTotalTokens(run?.token_usage);
 
   const handleCancelRun = async () => {
-    if (!triageId || canceling) return;
+    const targetId = triageId;
+    if (!targetId || canceling) return;
     setCanceling(true);
     setActionFeedback(null);
     try {
-      await api.triages.cancel(triageId);
-      setActionFeedback({
-        tone: "amber",
-        message: "已发送中止指令，排障任务已终止。",
-      });
-      await loadDetail(triageId);
+      await api.triages.cancel(targetId);
       onRunMutated?.();
+      if (
+        shouldApplyTriageDrawerMutation(
+          isOpenRef.current,
+          currentTriageIdRef.current,
+          targetId
+        )
+      ) {
+        setActionFeedback({
+          tone: "amber",
+          message: "已发送中止指令，排障任务已终止。",
+        });
+        await loadDetail(targetId);
+      }
     } catch (err) {
-      setActionFeedback({
-        tone: "rose",
-        message:
-          err instanceof APIError ? err.message : "中止排障任务失败，请重试",
-      });
+      if (
+        shouldApplyTriageDrawerMutation(
+          isOpenRef.current,
+          currentTriageIdRef.current,
+          targetId
+        )
+      ) {
+        setActionFeedback({
+          tone: "rose",
+          message:
+            err instanceof APIError ? err.message : "中止排障任务失败，请重试",
+        });
+      }
     } finally {
-      setCanceling(false);
+      if (
+        shouldApplyTriageDrawerMutation(
+          isOpenRef.current,
+          currentTriageIdRef.current,
+          targetId
+        )
+      ) {
+        setCanceling(false);
+      }
     }
   };
 
   const handleHandoff = async () => {
-    if (!triageId || !canHandoff || handingOff) return;
+    const targetId = triageId;
+    if (!targetId || !canHandoff || handingOff) return;
     setHandingOff(true);
     setActionFeedback(null);
     try {
-      const res = await api.triages.handoff(triageId);
+      const res = await api.triages.handoff(targetId);
       onRunMutated?.();
-      const targetUrl = resolveHandoffTargetUrl(res);
-      onClose();
-      navigate(targetUrl);
+      if (
+        shouldApplyTriageDrawerMutation(
+          isOpenRef.current,
+          currentTriageIdRef.current,
+          targetId
+        )
+      ) {
+        const targetUrl = resolveHandoffTargetUrl(res);
+        onClose();
+        navigate(targetUrl);
+      }
     } catch (err) {
-      setActionFeedback({
-        tone: "rose",
-        message:
-          err instanceof APIError ? err.message : "转入工作台修复失败，请重试",
-      });
+      if (
+        shouldApplyTriageDrawerMutation(
+          isOpenRef.current,
+          currentTriageIdRef.current,
+          targetId
+        )
+      ) {
+        setActionFeedback({
+          tone: "rose",
+          message:
+            err instanceof APIError ? err.message : "转入工作台修复失败，请重试",
+        });
+      }
     } finally {
-      setHandingOff(false);
+      if (
+        shouldApplyTriageDrawerMutation(
+          isOpenRef.current,
+          currentTriageIdRef.current,
+          targetId
+        )
+      ) {
+        setHandingOff(false);
+      }
     }
   };
 
@@ -543,7 +611,7 @@ export function TriageRunDrawer({
                             )
                           }
                           data-testid={`triage-drawer-exec-${exec.id}`}
-                          className="flex w-full min-w-0 flex-col gap-2 px-3.5 py-3 text-left transition-colors hover:bg-accent/55"
+                          className="flex min-h-[44px] w-full min-w-0 flex-col gap-2 px-3.5 py-3 text-left transition-colors hover:bg-accent/55 sm:min-h-0"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -685,7 +753,7 @@ export function TriageRunDrawer({
                                 onClick={() =>
                                   void handleCopyAction(act.command, idx)
                                 }
-                                className="inline-flex min-h-[28px] items-center gap-1 rounded border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                                className="inline-flex min-h-[44px] items-center gap-1 rounded border border-border bg-card px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground sm:min-h-0 md:min-h-[28px] md:px-2 md:py-0.5"
                               >
                                 {copiedActionIdx === idx ? (
                                   <>

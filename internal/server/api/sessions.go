@@ -941,6 +941,22 @@ func (s *Server) handleReplaceSessionNodes(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// H-01 / H-02: Cascade-cancel any in-flight subagent triage commands for nodes
+	// removed from this session immediately after the scope write barrier commits.
+	if s.triageEngine != nil && len(removedIDs) > 0 {
+		for _, removedNodeID := range removedIDs {
+			delivered, cancelErr := s.triageEngine.CancelBySessionNode(r.Context(), id, removedNodeID)
+			if cancelErr != nil {
+				slog.Warn("replace session nodes: triage EXEC_CANCEL delivery reported error",
+					"session_id", id,
+					"node_id", removedNodeID,
+					"delivered", delivered,
+					"err", cancelErr,
+				)
+			}
+		}
+	}
+
 	var dividerParts []string
 	if len(addedNames) > 0 {
 		dividerParts = append(dividerParts, fmt.Sprintf("已将节点 %s 加入本次排障", strings.Join(addedNames, "、")))
@@ -1153,6 +1169,20 @@ func (s *Server) handleRemoveSessionNode(w http.ResponseWriter, r *http.Request)
 		}
 		writeAPIError(w, http.StatusInternalServerError, "failed to remove node from session")
 		return
+	}
+
+	// H-01 / H-02: Cascade-cancel any in-flight subagent triage commands targeting
+	// the removed node in this session immediately after DB removal commits.
+	if s.triageEngine != nil {
+		delivered, cancelErr := s.triageEngine.CancelBySessionNode(r.Context(), id, nodeID)
+		if cancelErr != nil {
+			slog.Warn("remove session node: triage EXEC_CANCEL delivery reported error",
+				"session_id", id,
+				"node_id", nodeID,
+				"delivered", delivered,
+				"err", cancelErr,
+			)
+		}
 	}
 
 	now := s.now()

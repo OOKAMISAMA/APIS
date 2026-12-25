@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
+	"github.com/OOKAMISAMA/APIS/internal/server/triage"
 )
 
 const (
@@ -64,11 +66,15 @@ type CreateServiceTokenResponse struct {
 
 // RevokeServiceTokenResponse is returned by POST /api/v1/settings/service-tokens/{id}/revoke.
 type RevokeServiceTokenResponse struct {
-	OK                       bool   `json:"ok"`
-	ID                       string `json:"id"`
-	Revoked                  bool   `json:"revoked"`
-	CanceledPendingApprovals int64  `json:"canceled_pending_approvals"`
-	CanceledTriageRuns       int    `json:"canceled_triage_runs,omitempty"`
+	OK                       bool     `json:"ok"`
+	ID                       string   `json:"id"`
+	Revoked                  bool     `json:"revoked"`
+	CanceledPendingApprovals int64    `json:"canceled_pending_approvals"`
+	SignaledTriageRuns       int      `json:"signaled_triage_runs,omitempty"`
+	CanceledTriageRuns       int      `json:"canceled_triage_runs,omitempty"`
+	DeliveredCancels         int      `json:"delivered_cancels,omitempty"`
+	FailedCancels            int      `json:"failed_cancels,omitempty"`
+	CancelWarnings           []string `json:"cancel_warnings,omitempty"`
 }
 
 // cidrListInput accepts either a JSON array of CIDR strings or a comma-separated CIDR string.
@@ -303,8 +309,21 @@ func (s *Server) handleRevokeServiceToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// H-01 / H-02 atomic token revocation sequence:
+	// 1. FenceToken blocks any new triage command dispatches under this token and
+	//    drains any microsecond enqueue already past the check.
+	// 2. Persist token revocation in SQLite (unfence if DB revocation fails).
+	// 3. CancelByToken cancels all active triage runs and in-flight commands.
+	var unfence func()
+	if s.triageEngine != nil {
+		unfence = s.triageEngine.FenceToken(id)
+	}
+
 	canceledCount, err := s.store.ServiceTokens().Revoke(r.Context(), id, s.now())
 	if err != nil {
+		if unfence != nil {
+			unfence()
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "service token not found")
 			return
@@ -313,9 +332,18 @@ func (s *Server) handleRevokeServiceToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	canceledTriageRuns := 0
+	var cancelReport triage.TokenCancelReport
 	if s.triageEngine != nil {
-		canceledTriageRuns = s.triageEngine.CancelByToken(r.Context(), id)
+		cancelReport = s.triageEngine.CancelByTokenDetailed(r.Context(), id)
+		if cancelReport.FailedCancels > 0 || cancelReport.Err != nil {
+			slog.Warn("revoke service token: remote triage cancel delivery reported failures",
+				"service_token_id", id,
+				"signaled_triage_runs", cancelReport.SignaledRuns,
+				"delivered_cancels", cancelReport.DeliveredCancels,
+				"failed_cancels", cancelReport.FailedCancels,
+				"err", cancelReport.Err,
+			)
+		}
 	}
 
 	if canceledCount > 0 {
@@ -327,7 +355,11 @@ func (s *Server) handleRevokeServiceToken(w http.ResponseWriter, r *http.Request
 		ID:                       id,
 		Revoked:                  true,
 		CanceledPendingApprovals: canceledCount,
-		CanceledTriageRuns:       canceledTriageRuns,
+		SignaledTriageRuns:       cancelReport.SignaledRuns,
+		CanceledTriageRuns:       cancelReport.SignaledRuns,
+		DeliveredCancels:         cancelReport.DeliveredCancels,
+		FailedCancels:            cancelReport.FailedCancels,
+		CancelWarnings:           cancelReport.Warnings,
 	})
 }
 

@@ -47,13 +47,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_, _ = w.Write(raw)
 }
 
-func writeSignedJSON(w http.ResponseWriter, authCtx *longPollAuthContext, status int, v any) {
+func writeSignedJSON(w http.ResponseWriter, authCtx *longPollAuthContext, status int, v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"error":"internal error"}`))
-		return
+		return err
 	}
 	proof := protocol.ComputeHTTPResponseProof(
 		authCtx.key,
@@ -68,7 +68,36 @@ func writeSignedJSON(w http.ResponseWriter, authCtx *longPollAuthContext, status
 	w.Header().Set(protocol.HeaderServerProof, proof)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_, _ = w.Write(raw)
+	_, writeErr := w.Write(raw)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	return writeErr
+}
+
+func notifyPollOutbounds(items []pollOutbound, err error) {
+	for _, item := range items {
+		notifyOutbound(item.written, err)
+	}
+}
+
+func deliverPollOutbounds(w http.ResponseWriter, authCtx *longPollAuthContext, items []pollOutbound) {
+	msgs := make([]*protocol.Envelope, 0, len(items))
+	for _, item := range items {
+		msgs = append(msgs, item.env)
+	}
+	writeErr := writeSignedJSON(w, authCtx, http.StatusOK, pollMessagesResponse{Messages: msgs})
+	notifyPollOutbounds(items, writeErr)
+}
+
+func drainUnreadPollWakeup(ch chan pollWakeup, err error) {
+	select {
+	case w, ok := <-ch:
+		if ok && len(w.messages) > 0 {
+			notifyPollOutbounds(w.messages, err)
+		}
+	default:
+	}
 }
 
 func writeSignedNoContent(w http.ResponseWriter, authCtx *longPollAuthContext) {
@@ -431,10 +460,10 @@ func (h *Hub) handlePoll(w http.ResponseWriter, r *http.Request) {
 			sess.transport = TransportLongPoll
 		}
 		if len(sess.pollQueue) > 0 {
-			msgs := sess.pollQueue
+			items := sess.pollQueue
 			sess.pollQueue = nil
 			h.mu.Unlock()
-			writeSignedJSON(w, authCtx, http.StatusOK, pollMessagesResponse{Messages: msgs})
+			deliverPollOutbounds(w, authCtx, items)
 			return
 		}
 
@@ -449,19 +478,26 @@ func (h *Hub) handlePoll(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			h.removePollWaiter(authCtx.node.ID, waiterID)
+			drainUnreadPollWakeup(waitCh, ErrNodeOffline)
 			return
 		case <-h.closedCh:
 			h.removePollWaiter(authCtx.node.ID, waiterID)
+			drainUnreadPollWakeup(waitCh, ErrHubClosed)
 			writeSignedNoContent(w, authCtx)
 			return
 		case <-timer.C:
 			h.removePollWaiter(authCtx.node.ID, waiterID)
+			drainUnreadPollWakeup(waitCh, ErrCancelUndelivered)
 			writeSignedNoContent(w, authCtx)
 			return
 		case wakeup, ok = <-waitCh:
 			h.removePollWaiter(authCtx.node.ID, waiterID)
 			if !ok {
 				writeSignedNoContent(w, authCtx)
+				return
+			}
+			if len(wakeup.messages) > 0 {
+				deliverPollOutbounds(w, authCtx, wakeup.messages)
 				return
 			}
 			if wakeup.revoked {

@@ -17,7 +17,6 @@ const (
 	maxAuditLimit          = 200
 	maxAuditOffset         = 10000
 	auditExternalBatchSize = 200
-	maxAuditTieDrainRows   = 1000
 
 	auditOriginAll      = "all"
 	auditOriginWeb      = "web"
@@ -171,26 +170,6 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	need := offset + limit
 	merged := make([]CommandExecutionResponse, 0, need)
 
-	if origin == auditOriginAll && triageRunID == "" {
-		webExecs, err := s.store.CommandExecutions().ListAudit(r.Context(), store.AuditFilter{
-			SessionID:    sessionID,
-			NodeID:       nodeID,
-			RiskLevel:    riskLevel,
-			TriggerType:  triggerType,
-			Status:       status,
-			CommandQuery: cmdQuery,
-			From:         fromTime,
-			To:           toTime,
-			Limit:        need,
-			Offset:       0,
-		})
-		if err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "failed to query web audit logs")
-			return
-		}
-		merged = append(merged, toExecutionResponsesAt(webExecs, now)...)
-	}
-
 	// External executions do not have a web session_id, triage_run_id, or trigger_type,
 	// and only hold valid ExternalExecutionStatus values.
 	shouldQueryExternal := sessionID == "" && triggerType == "" && triageRunID == ""
@@ -203,44 +182,79 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 			extStatus = candidate
 		}
 	}
-	if shouldQueryExternal && s.store.ExternalExecutions() != nil {
-		extExecs, err := s.listExternalExecutionsForAudit(r.Context(), store.ExternalExecutionFilter{
-			NodeID:       nodeID,
-			RiskLevel:    riskLevel,
-			Status:       extStatus,
-			CommandQuery: cmdQuery,
-			From:         fromTime,
-			To:           toTime,
-		}, need)
-		if err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "failed to query external audit logs")
-			return
-		}
-		for _, ext := range extExecs {
-			if ext == nil {
-				continue
-			}
-			merged = append(merged, externalExecutionToCommandResponse(ext, now))
-		}
-	}
 
-	// Triage executions (web_subagent, external_mcp_triage, external_rest_triage)
-	// are ordered by (created_at DESC, id DESC) directly in SQLite.
-	if origin == auditOriginAll && s.store.Triage() != nil {
-		triageFilter, match := buildTriageAuditFilter(sessionID, triageRunID, nodeID, riskLevel, triggerType, status, cmdQuery, fromTime, toTime, need, 0)
-		if match {
-			triageExecs, err := s.store.Triage().ListExecutionsForAudit(r.Context(), triageFilter)
+	// L-03: Execute the 3-table origin=all merge inside a single read-only SQLite
+	// snapshot transaction so concurrent writes cannot introduce duplicate or
+	// missing rows across tables.
+	queryMerged := func(queryCtx context.Context) error {
+		if origin == auditOriginAll && triageRunID == "" {
+			webExecs, err := s.store.CommandExecutions().ListAudit(queryCtx, store.AuditFilter{
+				SessionID:    sessionID,
+				NodeID:       nodeID,
+				RiskLevel:    riskLevel,
+				TriggerType:  triggerType,
+				Status:       status,
+				CommandQuery: cmdQuery,
+				From:         fromTime,
+				To:           toTime,
+				Limit:        need,
+				Offset:       0,
+			})
 			if err != nil {
-				writeAPIError(w, http.StatusInternalServerError, "failed to query triage audit logs")
-				return
+				return err
 			}
-			for _, te := range triageExecs {
-				if te == nil {
+			merged = append(merged, toExecutionResponsesAt(webExecs, now)...)
+		}
+
+		if shouldQueryExternal && s.store.ExternalExecutions() != nil {
+			extExecs, err := s.listExternalExecutionsForAudit(queryCtx, store.ExternalExecutionFilter{
+				NodeID:       nodeID,
+				RiskLevel:    riskLevel,
+				Status:       extStatus,
+				CommandQuery: cmdQuery,
+				From:         fromTime,
+				To:           toTime,
+			}, need)
+			if err != nil {
+				return err
+			}
+			for _, ext := range extExecs {
+				if ext == nil {
 					continue
 				}
-				merged = append(merged, triageExecutionToCommandResponse(te, now))
+				merged = append(merged, externalExecutionToCommandResponse(ext, now))
 			}
 		}
+
+		// Triage executions (web_subagent, external_mcp_triage, external_rest_triage)
+		// are ordered by (created_at DESC, id DESC) directly in SQLite.
+		if origin == auditOriginAll && s.store.Triage() != nil {
+			triageFilter, match := buildTriageAuditFilter(sessionID, triageRunID, nodeID, riskLevel, triggerType, status, cmdQuery, fromTime, toTime, need, 0)
+			if match {
+				triageExecs, err := s.store.Triage().ListExecutionsForAudit(queryCtx, triageFilter)
+				if err != nil {
+					return err
+				}
+				for _, te := range triageExecs {
+					if te == nil {
+						continue
+					}
+					merged = append(merged, triageExecutionToCommandResponse(te, now))
+				}
+			}
+		}
+		return nil
+	}
+
+	var mergeErr error
+	if origin == auditOriginAll {
+		mergeErr = s.store.WithReadTx(r.Context(), queryMerged)
+	} else {
+		mergeErr = queryMerged(r.Context())
+	}
+	if mergeErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to query audit logs")
+		return
 	}
 
 	// Stable deterministic merge order: created_at DESC (Unix ms), tie-break id DESC.
@@ -285,21 +299,14 @@ func (s *Server) listExternalExecutionsForAudit(
 
 	collected := make([]*store.ExternalExecution, 0, need)
 	fetchOffset := 0
-	var (
-		boundaryMS    int64
-		drainingTie   bool
-		tieDrained    int
-		totalExpected int
-	)
 
-	for {
-		batchLimit := auditExternalBatchSize
-		if !drainingTie {
-			remaining := need - len(collected)
-			if remaining > 0 && remaining < batchLimit {
-				// Fetch one full batch when near boundary or remaining rows; keep SQL calls minimal.
-				batchLimit = remaining
-			}
+	// ExternalExecutions().List is aligned to ORDER BY created_at DESC, id DESC
+	// (matching CommandExecutions and TriageExecutions), so paginated batches up
+	// to `need` are exact without boundary tie-draining.
+	for len(collected) < need {
+		batchLimit := need - len(collected)
+		if batchLimit > auditExternalBatchSize {
+			batchLimit = auditExternalBatchSize
 		}
 
 		f := baseFilter
@@ -310,53 +317,12 @@ func (s *Server) listExternalExecutionsForAudit(
 		if err != nil {
 			return nil, err
 		}
-		totalExpected = total
 		if len(batch) == 0 {
 			break
 		}
-
+		collected = append(collected, batch...)
 		fetchOffset += len(batch)
-
-		if !drainingTie {
-			collected = append(collected, batch...)
-			if len(collected) < need {
-				if fetchOffset >= totalExpected {
-					break
-				}
-				continue
-			}
-			// We have at least `need` rows. Because SQLite ExternalExecutions().List
-			// orders by (created_at DESC, id ASC) while unified audit tie-breaks by
-			// (created_at DESC, id DESC), drain any remaining rows sharing the exact
-			// same created_at millisecond as collected[need-1] before stopping.
-			if fetchOffset >= totalExpected {
-				break
-			}
-			boundaryMS = collected[need-1].CreatedAt.UTC().UnixMilli()
-			if collected[len(collected)-1].CreatedAt.UTC().UnixMilli() < boundaryMS {
-				break
-			}
-			drainingTie = true
-			continue
-		}
-
-		reachedOlder := false
-		for _, rec := range batch {
-			if rec == nil {
-				continue
-			}
-			if rec.CreatedAt.UTC().UnixMilli() < boundaryMS {
-				reachedOlder = true
-				break
-			}
-			collected = append(collected, rec)
-			tieDrained++
-			if tieDrained >= maxAuditTieDrainRows {
-				reachedOlder = true
-				break
-			}
-		}
-		if reachedOlder || fetchOffset >= totalExpected {
+		if fetchOffset >= total {
 			break
 		}
 	}

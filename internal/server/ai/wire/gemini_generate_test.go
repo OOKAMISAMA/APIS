@@ -990,3 +990,76 @@ func TestGeminiGenerateThoughtSignatureValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestGeminiGenerateOmitThinkingConfigBlocksProviderFallback(t *testing.T) {
+	t.Parallel()
+
+	providerConfigs := []struct {
+		name           string
+		thinkingLevel  ThinkingLevel
+		thinkingBudget int
+	}{
+		{
+			name:          "provider thinking_level=low",
+			thinkingLevel: ThinkingLevelLow,
+		},
+		{
+			name:           "provider thinking_budget=128",
+			thinkingBudget: 128,
+		},
+		{
+			name:           "provider thinking_level=low and thinking_budget=128",
+			thinkingLevel:  ThinkingLevelLow,
+			thinkingBudget: 128,
+		},
+	}
+
+	for _, pc := range providerConfigs {
+		for _, maxTok := range []int{64, 128} {
+			t.Run(fmt.Sprintf("%s_maxTokens_%d", pc.name, maxTok), func(t *testing.T) {
+				cfg := DriverConfig{
+					ProviderType:   store.ProviderTypeGemini,
+					WireAPI:        store.WireAPIGeminiGenerate,
+					ModelID:        "gemini-2.5-pro",
+					ThinkingLevel:  pc.thinkingLevel,
+					ThinkingBudget: pc.thinkingBudget,
+				}
+				req := ChatRequest{
+					Model:              "gemini-2.5-pro",
+					MaxTokens:          maxTok,
+					ThinkingLevel:      "",
+					ThinkingBudget:     0,
+					OmitThinkingConfig: true,
+					Messages: []UnifiedMessage{
+						{Role: RoleUser, Blocks: []ContentBlock{{Type: BlockTypeText, Text: "generate title"}}},
+					},
+				}
+
+				payload := geminiBuildRequest("gemini-2.5-pro", cfg, req)
+				raw, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatalf("json.Marshal(payload): %v", err)
+				}
+				rawStr := string(raw)
+				if strings.Contains(rawStr, "thinkingConfig") || strings.Contains(rawStr, "thinkingBudget") || strings.Contains(rawStr, "2048") {
+					t.Fatalf("L-08 FAILURE: serialized JSON must completely omit thinkingConfig, got: %s", rawStr)
+				}
+
+				var decoded map[string]any
+				if err := json.Unmarshal(raw, &decoded); err != nil {
+					t.Fatalf("json.Unmarshal: %v", err)
+				}
+				genCfg, ok := decoded["generationConfig"].(map[string]any)
+				if !ok {
+					t.Fatalf("expected generationConfig in JSON: %s", rawStr)
+				}
+				if gotMax, _ := genCfg["maxOutputTokens"].(float64); int(gotMax) != maxTok {
+					t.Fatalf("maxOutputTokens = %v, want %d (json=%s)", genCfg["maxOutputTokens"], maxTok, rawStr)
+				}
+				if _, exists := genCfg["thinkingConfig"]; exists {
+					t.Fatalf("L-08 FAILURE: thinkingConfig key must not exist in generationConfig: %s", rawStr)
+				}
+			})
+		}
+	}
+}

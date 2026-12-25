@@ -20,6 +20,7 @@ type Store interface {
 	ExternalExecutions() ExternalExecutionRepository
 	Skills() SkillRepository
 	Triage() TriageRepository
+	WithReadTx(ctx context.Context, fn func(ctx context.Context) error) error
 	Close() error
 }
 
@@ -198,12 +199,14 @@ type SkillRepository interface {
 // command execution snapshots with atomic CAS state transitions.
 type TriageRepository interface {
 	CreateRun(ctx context.Context, run *TriageRun) error
+	CreateRunWithIdempotencyWindow(ctx context.Context, run *TriageRun, window time.Duration, now time.Time) error
 	GetRunByID(ctx context.Context, id string) (*TriageRun, error)
 	GetRunByIdempotencyKey(ctx context.Context, serviceTokenID, idempotencyKey string) (*TriageRun, error)
 	ListRuns(ctx context.Context, filter TriageRunFilter) ([]*TriageRun, int, error)
 	UpdateRunProgress(ctx context.Context, id string, update TriageRunProgressUpdate) error
 	FinishRun(ctx context.Context, id string, params TriageRunFinishParams) (*TriageRun, error)
 	SetHandoffSessionID(ctx context.Context, id, handoffSessionID string) error
+	HandoffRun(ctx context.Context, params TriageHandoffParams) (*TriageHandoffResult, error)
 	MarkOrphanedRunningAsFailed(ctx context.Context, reason string, now time.Time) (int64, error)
 
 	CreateExecution(ctx context.Context, exec *TriageExecution) error

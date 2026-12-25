@@ -530,6 +530,9 @@ func geminiBuildRequest(model string, cfg DriverConfig, req ChatRequest) geminiR
 }
 
 func geminiBuildThinkingConfig(isV3Plus bool, cfg DriverConfig, req ChatRequest) *geminiReqThinkingCfg {
+	if req.OmitThinkingConfig {
+		return nil
+	}
 	effectiveLevel := req.ThinkingLevel
 	if effectiveLevel == "" {
 		effectiveLevel = cfg.ThinkingLevel

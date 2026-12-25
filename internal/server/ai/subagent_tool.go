@@ -92,6 +92,11 @@ type SubagentProgress struct {
 // before each subagent command evaluation/dispatch.
 type SubagentScopeChecker func(ctx context.Context, nodeID string) error
 
+// SubagentDispatchGate atomically wraps final live session-scope membership
+// verification and hub.DispatchCommand enqueue under the per-session R-09
+// read barrier (scopeMu.RLock), preventing TOCTOU dispatches after node removal.
+type SubagentDispatchGate func(ctx context.Context, nodeID string, dispatch func() error) error
+
 // SubagentRunRequest configures a Workbench L1 read-only subagent execution.
 // By design it carries NO auto_mode_until or L2/L3 approval fields.
 type SubagentRunRequest struct {
@@ -103,6 +108,7 @@ type SubagentRunRequest struct {
 	MaxSteps         int
 	TimeoutSec       int
 	ScopeChecker     SubagentScopeChecker
+	DispatchGate     SubagentDispatchGate
 	LLM              *SubagentLLMOverride
 	OnProgress       func(SubagentProgress)
 	OnRunStarted     func(triageID string)
@@ -482,9 +488,11 @@ func (t *subagentTool) Execute(ctx context.Context, call ToolCallContext) (ToolE
 		return failOutcome("INVALID_ARGUMENTS", "spawn_readonly_subagent 参数校验失败：需要 node_ids(1..5)、objective(1..500字)，可选 skill_slugs(0..3)、max_steps(1..10)，且不允许额外字段。", nil), nil
 	}
 
-	// Live hot scope checker (synchronizes with MutateSessionScope / MutateGlobalNodeDeleteScope
-	// without holding scopeMembershipMu or activeSessionRun.mu across DB/Hub I/O).
+	// Live hot scope checker (fast pre-check outside the dispatch barrier) and
+	// atomic DispatchGate (holds per-session scopeMu.RLock across final live
+	// membership verification and hub.DispatchCommand enqueue, aligning with R-09).
 	scopeChecker := t.orch.makeSubagentScopeChecker(sessionID)
+	dispatchGate := t.orch.makeSubagentDispatchGate(sessionID)
 
 	// Upfront live subset verification before starting the subagent.
 	for _, nid := range args.NodeIDs {
@@ -555,6 +563,7 @@ func (t *subagentTool) Execute(ctx context.Context, call ToolCallContext) (ToolE
 		Objective:        args.Objective,
 		MaxSteps:         args.MaxSteps,
 		ScopeChecker:     scopeChecker,
+		DispatchGate:     dispatchGate,
 		LLM:              llmOverride,
 		OnRunStarted: func(triageID string) {
 			recordTriageID(triageID)

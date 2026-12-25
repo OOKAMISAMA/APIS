@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -55,6 +56,19 @@ type NodeRevoker interface {
 	RevokeNode(ctx context.Context, nodeID string) error
 }
 
+// RevokeNodeCancelStats summarizes pre-revocation in-flight triage EXEC_CANCEL
+// delivery before credential revocation severs the agent transport (H-02).
+type RevokeNodeCancelStats struct {
+	DeliveredCancels   int      `json:"delivered_cancels"`
+	UndeliveredCancels int      `json:"undelivered_cancels"`
+	OfflineSkipped     int      `json:"offline_skipped,omitempty"`
+	CancelWarnings     []string `json:"cancel_warnings,omitempty"`
+}
+
+// BeforeRevokeNodeHook is an optional hook invoked before RevokeNode severs the
+// agent transport connection (e.g. triage FenceNode + synchronous CancelByNode).
+type BeforeRevokeNodeHook func(ctx context.Context, nodeID string) (unfence func(), stats RevokeNodeCancelStats, err error)
+
 // RegisterConfig configures token TTL, default server endpoints for generated
 // offline configs, pinned server Ed25519 public keys, and an injectable clock for tests.
 type RegisterConfig struct {
@@ -65,6 +79,7 @@ type RegisterConfig struct {
 	// ServerPublicKeys holds 1..2 Ed25519 public keys (active + optional rotation key)
 	// pinned during online registration and rendered into offline config.yaml templates.
 	ServerPublicKeys []string
+	BeforeRevokeNode BeforeRevokeNodeHook
 	Now              func() time.Time
 }
 
@@ -91,8 +106,9 @@ type RegistrationService struct {
 	cfg           RegisterConfig
 	serverPubKeys []string // canonical Base64 Ed25519 public keys (0..2)
 
-	mu     sync.Mutex
-	tokens map[string]*registerTokenEntry
+	mu               sync.Mutex
+	tokens           map[string]*registerTokenEntry
+	beforeRevokeNode BeforeRevokeNodeHook
 }
 
 // NewRegistrationService creates a RegistrationService backed by st and revoker.
@@ -117,12 +133,35 @@ func NewRegistrationService(st store.Store, revoker NodeRevoker, cfg RegisterCon
 		}
 	}
 	return &RegistrationService{
-		store:         st,
-		revoker:       revoker,
-		cfg:           cfg.withDefaults(),
-		serverPubKeys: canonicalPubKeys,
-		tokens:        make(map[string]*registerTokenEntry),
+		store:            st,
+		revoker:          revoker,
+		cfg:              cfg.withDefaults(),
+		serverPubKeys:    canonicalPubKeys,
+		tokens:           make(map[string]*registerTokenEntry),
+		beforeRevokeNode: cfg.BeforeRevokeNode,
 	}, nil
+}
+
+// SetBeforeRevokeNode installs an optional pre-revocation hook (such as triage
+// FenceNode + synchronous CancelByNode) executed before credential revocation
+// terminates the node's live transport (H-02).
+func (s *RegistrationService) SetBeforeRevokeNode(hook BeforeRevokeNodeHook) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.beforeRevokeNode = hook
+	s.mu.Unlock()
+}
+
+func (s *RegistrationService) getBeforeRevokeNode() BeforeRevokeNodeHook {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	hook := s.beforeRevokeNode
+	s.mu.Unlock()
+	return hook
 }
 
 // RegisterRoutes mounts the T1.1 node registration and revocation endpoints on mux.
@@ -514,30 +553,69 @@ func (s *RegistrationService) CreateOfflineNode(ctx context.Context, req Offline
 	}, nil
 }
 
-// RevokeNode replaces the node's secret_hash with hub.RevokedSecretHash in
-// SQLite and instructs the Hub to terminate active WSS/long-poll sessions.
+// RevokeNode fences and cancels any in-flight triage commands (when hooked),
+// replaces the node's secret_hash with hub.RevokedSecretHash in SQLite, and
+// instructs the Hub to terminate active WSS/long-poll sessions.
 func (s *RegistrationService) RevokeNode(ctx context.Context, nodeID string) error {
+	_, err := s.revokeNodeWithStats(ctx, nodeID)
+	return err
+}
+
+func (s *RegistrationService) revokeNodeWithStats(ctx context.Context, nodeID string) (RevokeNodeCancelStats, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return RevokeNodeCancelStats{}, err
 	}
 	nodeID = strings.TrimSpace(nodeID)
 	if nodeID == "" {
-		return fmt.Errorf("revoke node: node_id is required: %w", ErrInvalidRequest)
+		return RevokeNodeCancelStats{}, fmt.Errorf("revoke node: node_id is required: %w", ErrInvalidRequest)
+	}
+
+	if _, err := s.store.Nodes().GetByID(ctx, nodeID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return RevokeNodeCancelStats{}, fmt.Errorf("revoke node %q: %w", nodeID, ErrNodeNotFound)
+		}
+		return RevokeNodeCancelStats{}, fmt.Errorf("revoke node %q lookup: %w", nodeID, err)
+	}
+
+	// H-02: FenceNode + synchronous CancelByNode BEFORE hub.RevokeNode severs
+	// the active transport. Credential revocation MUST still proceed even if
+	// remote cancel delivery fails so compromised credentials are always stopped.
+	var (
+		unfence   func()
+		stats     RevokeNodeCancelStats
+		cancelErr error
+	)
+	if hook := s.getBeforeRevokeNode(); hook != nil {
+		unfence, stats, cancelErr = hook(ctx, nodeID)
+		if stats.UndeliveredCancels > 0 || (cancelErr != nil && !errors.Is(cancelErr, hub.ErrNodeOffline)) {
+			slog.Warn("revoke node: in-flight triage EXEC_CANCEL delivery incomplete before credential revocation",
+				"node_id", nodeID,
+				"delivered_cancels", stats.DeliveredCancels,
+				"undelivered_cancels", stats.UndeliveredCancels,
+				"err", cancelErr,
+			)
+		}
 	}
 
 	if err := s.store.Nodes().UpdateSecretHash(ctx, nodeID, hub.RevokedSecretHash); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return fmt.Errorf("revoke node %q: %w", nodeID, ErrNodeNotFound)
+		if unfence != nil {
+			unfence()
 		}
-		return fmt.Errorf("revoke node %q update secret hash: %w", nodeID, err)
+		if errors.Is(err, store.ErrNotFound) {
+			return stats, fmt.Errorf("revoke node %q: %w", nodeID, ErrNodeNotFound)
+		}
+		return stats, fmt.Errorf("revoke node %q update secret hash: %w", nodeID, err)
 	}
 
 	if s.revoker != nil {
 		if err := s.revoker.RevokeNode(ctx, nodeID); err != nil && !errors.Is(err, hub.ErrNodeNotFound) {
-			return fmt.Errorf("revoke node %q kick hub: %w", nodeID, err)
+			if unfence != nil {
+				unfence()
+			}
+			return stats, fmt.Errorf("revoke node %q kick hub: %w", nodeID, err)
 		}
 	}
-	return nil
+	return stats, nil
 }
 
 // --- HTTP Handlers ---
@@ -616,7 +694,8 @@ func (s *RegistrationService) handleRevokeNode(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if err := s.RevokeNode(r.Context(), nodeID); err != nil {
+	stats, err := s.revokeNodeWithStats(r.Context(), nodeID)
+	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidRequest):
 			writeAPIError(w, http.StatusBadRequest, "invalid node id")
@@ -628,11 +707,17 @@ func (s *RegistrationService) handleRevokeNode(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	writeAPIJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"node_id": nodeID,
-		"status":  "revoked",
-	})
+	resp := map[string]any{
+		"ok":                  true,
+		"node_id":             nodeID,
+		"status":              "revoked",
+		"delivered_cancels":   stats.DeliveredCancels,
+		"undelivered_cancels": stats.UndeliveredCancels,
+	}
+	if len(stats.CancelWarnings) > 0 {
+		resp["cancel_warnings"] = stats.CancelWarnings
+	}
+	writeAPIJSON(w, http.StatusOK, resp)
 }
 
 // --- Helpers ---

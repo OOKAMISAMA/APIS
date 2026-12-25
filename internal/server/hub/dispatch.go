@@ -119,8 +119,20 @@ func (h *Hub) DispatchCommand(
 	}, nil
 }
 
-// CancelCommand sends an EXEC_CANCEL envelope to nodeID for taskID.
+const defaultCancelWriteTimeout = 2 * time.Second
+
+// CancelCommand sends an EXEC_CANCEL envelope to nodeID for taskID and waits
+// (bounded by ctx and at most 2s) for actual transport write confirmation.
 func (h *Hub) CancelCommand(ctx context.Context, nodeID, taskID string) error {
+	return h.CancelCommandAndWait(ctx, nodeID, taskID)
+}
+
+// CancelCommandAndWait sends an EXEC_CANCEL envelope to nodeID for taskID and
+// waits (strictly outside h.mu, bounded by ctx and at most 2s) until:
+//   - WSS: wsWriteLoop completes sess.conn.Write(...) (returns error if closed/failed/timed out);
+//   - Long-Poll: an active poll handler writes & flushes the HTTP response containing
+//     EXEC_CANCEL (returns ErrCancelUndelivered if no waiter receives it before timeout).
+func (h *Hub) CancelCommandAndWait(ctx context.Context, nodeID, taskID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -157,6 +169,16 @@ func (h *Hub) CancelCommand(ctx context.Context, nodeID, taskID string) error {
 		return fmt.Errorf("build EXEC_CANCEL envelope: %w", err)
 	}
 
+	waitCtx := ctx
+	var waitCancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > defaultCancelWriteTimeout {
+		waitCtx, waitCancel = context.WithTimeout(ctx, defaultCancelWriteTimeout)
+		defer waitCancel()
+	}
+
+	written := make(chan error, 1)
+	var wsConn *wsSession
+
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -175,12 +197,84 @@ func (h *Hub) CancelCommand(ctx context.Context, nodeID, taskID string) error {
 		h.mu.Unlock()
 		return fmt.Errorf("cancel command on %q: %w", nodeID, ErrNodeOffline)
 	}
-	err = h.enqueueOutboundLocked(sess, env)
-	h.mu.Unlock()
-	if err != nil {
-		return fmt.Errorf("enqueue EXEC_CANCEL to %q: %w", nodeID, err)
+
+	if sess.wsConn != nil {
+		wsConn = sess.wsConn
+		err = wsConn.enqueueWithAck(env, written)
+		h.mu.Unlock()
+		if err != nil {
+			return fmt.Errorf("enqueue EXEC_CANCEL to %q: %w", nodeID, err)
+		}
+
+		select {
+		case wErr := <-written:
+			if wErr != nil {
+				return fmt.Errorf("write EXEC_CANCEL to %q: %w", nodeID, wErr)
+			}
+			return nil
+		case <-wsConn.done:
+			// Check if wsWriteLoop already finished writing right before close.
+			select {
+			case wErr := <-written:
+				if wErr != nil {
+					return fmt.Errorf("write EXEC_CANCEL to %q: %w", nodeID, wErr)
+				}
+				return nil
+			default:
+				return fmt.Errorf("write EXEC_CANCEL to %q: %w", nodeID, ErrNodeOffline)
+			}
+		case <-h.closedCh:
+			return ErrHubClosed
+		case <-waitCtx.Done():
+			return fmt.Errorf("wait EXEC_CANCEL write to %q: %w: %w", nodeID, ErrCancelUndelivered, waitCtx.Err())
+		}
 	}
-	return nil
+
+	// Long-Poll transport: enqueue with confirmation channel, wake active waiters,
+	// release h.mu, and wait for actual HTTP write completion.
+	if len(sess.pollQueue) >= h.cfg.MaxPollQueueSize {
+		h.mu.Unlock()
+		return fmt.Errorf("enqueue EXEC_CANCEL to %q: %w", nodeID, ErrSendQueueFull)
+	}
+	sess.pollQueue = append(sess.pollQueue, pollOutbound{env: env, written: written})
+	for _, ch := range sess.pollWaiters {
+		select {
+		case ch <- pollWakeup{hasMessages: true}:
+		default:
+		}
+	}
+	h.mu.Unlock()
+
+	select {
+	case wErr := <-written:
+		if wErr != nil {
+			return fmt.Errorf("deliver EXEC_CANCEL to long-poll node %q: %w", nodeID, wErr)
+		}
+		return nil
+	case <-h.closedCh:
+		return ErrHubClosed
+	case <-waitCtx.Done():
+		// Remove undelivered frame from pollQueue if no poll handler drained it yet.
+		h.mu.Lock()
+		if curSess, exists := h.nodes[nodeID]; exists {
+			for i := range curSess.pollQueue {
+				if curSess.pollQueue[i].written == written {
+					curSess.pollQueue = append(curSess.pollQueue[:i], curSess.pollQueue[i+1:]...)
+					break
+				}
+			}
+		}
+		h.mu.Unlock()
+		select {
+		case wErr := <-written:
+			if wErr != nil {
+				return fmt.Errorf("deliver EXEC_CANCEL to long-poll node %q: %w", nodeID, wErr)
+			}
+			return nil
+		default:
+			return fmt.Errorf("deliver EXEC_CANCEL to long-poll node %q: %w: %w", nodeID, ErrCancelUndelivered, waitCtx.Err())
+		}
+	}
 }
 
 // DispatchUpgrade signs req with the Hub's Ed25519 private key and enqueues an
@@ -404,7 +498,7 @@ func (h *Hub) enqueueOutboundLocked(sess *nodeSession, env *protocol.Envelope) e
 	if len(sess.pollQueue) >= h.cfg.MaxPollQueueSize {
 		return ErrSendQueueFull
 	}
-	sess.pollQueue = append(sess.pollQueue, env)
+	sess.pollQueue = append(sess.pollQueue, pollOutbound{env: env})
 	for _, ch := range sess.pollWaiters {
 		select {
 		case ch <- pollWakeup{hasMessages: true}:

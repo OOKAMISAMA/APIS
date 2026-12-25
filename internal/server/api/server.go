@@ -423,6 +423,22 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		ownsTriageEngine = true
 	}
 
+	// H-02: Wire POST /api/v1/nodes/{id}/revoke to fence and synchronously cancel
+	// in-flight triage commands before credential revocation severs the transport.
+	if triageEngine != nil && regSvc != nil && regSvc.getBeforeRevokeNode() == nil {
+		te := triageEngine
+		regSvc.SetBeforeRevokeNode(func(ctx context.Context, nodeID string) (func(), RevokeNodeCancelStats, error) {
+			unfence := te.FenceNode(nodeID)
+			report := te.CancelByNodeDetailed(ctx, nodeID)
+			return unfence, RevokeNodeCancelStats{
+				DeliveredCancels:   report.Delivered,
+				UndeliveredCancels: report.Undelivered,
+				OfflineSkipped:     report.OfflineSkipped,
+				CancelWarnings:     report.Warnings,
+			}, report.UndeliveredErr
+		})
+	}
+
 	s := &Server{
 		cfg:               cfg,
 		store:             cfg.Store,

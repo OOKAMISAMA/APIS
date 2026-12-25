@@ -297,9 +297,10 @@ type ChatRequest struct {
 	ToolChoice     string           `json:"tool_choice,omitempty"` // "auto" | "none" | "any"
 	Temperature    *float64         `json:"temperature,omitempty"`
 	MaxTokens      int              `json:"max_tokens,omitempty"`
-	ThinkingLevel  ThinkingLevel    `json:"thinking_level,omitempty"`
-	ThinkingBudget int              `json:"thinking_budget,omitempty"`
-	PromptCaching  *bool            `json:"prompt_caching,omitempty"` // optional per-request override (e.g. false for rollup summarization)
+	ThinkingLevel      ThinkingLevel `json:"thinking_level,omitempty"`
+	ThinkingBudget     int           `json:"thinking_budget,omitempty"`
+	OmitThinkingConfig bool          `json:"omit_thinking_config,omitempty"` // explicitly suppress provider-level thinkingConfig fallback (e.g. Gemini 2.5 Pro low maxTokens)
+	PromptCaching      *bool         `json:"prompt_caching,omitempty"`       // optional per-request override (e.g. false for rollup summarization)
 }
 
 // EffectiveAffinityKey returns AffinityKey when set, falling back to SessionID.

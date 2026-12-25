@@ -31,7 +31,7 @@ import {
   type RealtimeNodeUpgradeState,
 } from "@/stores/sseUpgradeReducer";
 import {
-  applySubagentProgressEvent,
+  applySubagentProgressEventWithMeta,
   markSubagentProgressCanceled,
   type RealtimeSubagentProgress,
 } from "@/stores/sseSubagentProgress";
@@ -292,6 +292,13 @@ export interface SSEState {
   pendingApprovalsById: Record<string, PendingApprovalDTO>;
   // Real-time subagent progress map for the active session (keyed by toolCallId || triageId)
   subagentProgressByKey: Record<string, RealtimeSubagentProgress>;
+  // Outcome of the latest subagent.progress event evaluated by the reducer (L-04)
+  lastSubagentProgressOutcome: {
+    accepted: boolean;
+    status?: string;
+    key?: string;
+    receivedAt: number;
+  } | null;
   // Ring buffer of recent events for debugging & workbench consumption
   recentEvents: SSEEventRecord[];
 
@@ -346,6 +353,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
   upgradeEventSeq: 0,
   pendingApprovalsById: {},
   subagentProgressByKey: {},
+  lastSubagentProgressOutcome: null,
   recentEvents: [],
 
   connect: (sessionId) => {
@@ -358,6 +366,8 @@ export const useSSEStore = create<SSEState>((set, get) => ({
       activeSessionId: normalizedNext,
       subagentProgressByKey:
         prevSession !== normalizedNext ? {} : state.subagentProgressByKey,
+      lastSubagentProgressOutcome:
+        prevSession !== normalizedNext ? null : state.lastSubagentProgressOutcome,
     }));
     client.connect(normalizedNext);
   },
@@ -371,12 +381,16 @@ export const useSSEStore = create<SSEState>((set, get) => ({
         state.activeSessionId !== normalizedNext || normalizedNext === null
           ? {}
           : state.subagentProgressByKey,
+      lastSubagentProgressOutcome:
+        state.activeSessionId !== normalizedNext || normalizedNext === null
+          ? null
+          : state.lastSubagentProgressOutcome,
     }));
     client.switchSession(normalizedNext);
   },
 
   clearSubagentProgress: () => {
-    set({ subagentProgressByKey: {} });
+    set({ subagentProgressByKey: {}, lastSubagentProgressOutcome: null });
   },
 
   markSubagentCanceled: (identifier) => {
@@ -410,6 +424,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
       upgradeEventSeq: 0,
       pendingApprovalsById: {},
       subagentProgressByKey: {},
+      lastSubagentProgressOutcome: null,
       recentEvents: [],
     }));
   },
@@ -782,6 +797,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
         let pendingApprovalsById = state.pendingApprovalsById;
         let pendingApprovalsCount = state.pendingApprovalsCount;
         let subagentProgressByKey = state.subagentProgressByKey;
+        let lastSubagentProgressOutcome = state.lastSubagentProgressOutcome;
 
         if (envelope.type === "approval_required") {
           const approval = aiPayload.approval;
@@ -807,28 +823,37 @@ export const useSSEStore = create<SSEState>((set, get) => ({
           }
           pendingApprovalsCount = Math.max(0, pendingApprovalsCount - 1);
         } else if (envelope.type === "subagent.progress") {
-          subagentProgressByKey = applySubagentProgressEvent(
+          const applied = applySubagentProgressEventWithMeta(
             state.subagentProgressByKey,
             state.activeSessionId,
             aiPayload,
             envelope.receivedAt
           );
+          subagentProgressByKey = applied.map;
+          lastSubagentProgressOutcome = {
+            accepted: applied.accepted,
+            status: applied.entry?.status,
+            key: applied.entry?.key,
+            receivedAt: envelope.receivedAt,
+          };
         } else if (
           envelope.type === "tool_result" &&
           aiPayload.tool_name === "spawn_readonly_subagent"
         ) {
-          subagentProgressByKey = applySubagentProgressEvent(
+          const applied = applySubagentProgressEventWithMeta(
             state.subagentProgressByKey,
             state.activeSessionId,
             aiPayload,
             envelope.receivedAt
           );
+          subagentProgressByKey = applied.map;
         }
 
         return {
           pendingApprovalsById,
           pendingApprovalsCount,
           subagentProgressByKey,
+          lastSubagentProgressOutcome,
           recentEvents: [record, ...state.recentEvents].slice(
             0,
             MAX_RECENT_EVENTS

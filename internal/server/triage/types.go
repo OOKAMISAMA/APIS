@@ -108,6 +108,7 @@ var (
 	ErrEngineClosed             = errors.New("triage: engine closed")
 	ErrConcurrencyLimitExceeded = errors.New("triage: concurrency limit exceeded")
 	ErrScopeForbidden           = errors.New("triage: target node is outside active scope")
+	ErrNodeFenced               = errors.New("triage: target node is fenced for deletion")
 	ErrNoDefaultLLMProvider     = errors.New("triage: no default LLM provider configured")
 	ErrIdempotencyConflict      = errors.New("triage: idempotency key already used with different node_ids or objective")
 	ErrTriageNotFound           = errors.New("triage: triage run not found")
@@ -153,6 +154,12 @@ type ProgressEvent struct {
 // store.ErrServiceTokenExpired aborts the entire run immediately.
 type ScopeChecker func(ctx context.Context, nodeID string) error
 
+// DispatchGate atomically wraps final live scope/token verification and remote
+// command enqueue (e.g. holding per-session scopeMu.RLock across live scope
+// re-check and hub.DispatchCommand, aligning with R-09). Returning an error
+// prevents dispatch from executing and marks the persisted execution canceled/failed.
+type DispatchGate func(ctx context.Context, nodeID string, dispatch func() error) error
+
 // ProgressCallback receives real-time progress events during a triage run.
 type ProgressCallback func(ProgressEvent)
 
@@ -179,6 +186,7 @@ type RunRequest struct {
 	MaxSteps         int
 	TimeoutSec       int
 	ScopeChecker     ScopeChecker
+	DispatchGate     DispatchGate
 	LLM              *LLMOverride
 	OnProgress       ProgressCallback
 	OnRunStarted     func(triageID string)
@@ -199,6 +207,28 @@ type RunResult struct {
 	ModelID          string            `json:"model_id,omitempty"`
 	DurationMS       int64             `json:"duration_ms"`
 	ErrorMessage     string            `json:"error_message,omitempty"`
+}
+
+// NodeCancelReport summarizes synchronous EXEC_CANCEL delivery outcomes for
+// all in-flight triage commands executing on a specific node (H-02).
+type NodeCancelReport struct {
+	Attempted      int
+	Delivered      int
+	OfflineSkipped int
+	Undelivered    int
+	Warnings       []string
+	Err            error
+	UndeliveredErr error
+}
+
+// TokenCancelReport summarizes the outcome of canceling all active triage runs
+// owned by a revoked Service Token (H-02).
+type TokenCancelReport struct {
+	SignaledRuns     int
+	DeliveredCancels int
+	FailedCancels    int
+	Warnings         []string
+	Err              error
 }
 
 // Config configures a headless triage Engine.

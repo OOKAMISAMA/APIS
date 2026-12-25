@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
+	"github.com/OOKAMISAMA/APIS/internal/server/triage"
 )
 
 // NodeActiveUpgradeSummary embeds the current non-terminal upgrade status on NodeResponse.
@@ -443,20 +445,69 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Cancel any in-flight triage commands targeting this node while the transport
-	// is still reachable so remote PGID termination signals are delivered promptly.
+	// H-02 deterministic node deletion sequence:
+	// 1. FenceNode blocks all new triage dispatches for this node and drains any
+	//    microsecond enqueue already past the check (strictly lock-free across I/O).
+	// 2. CancelByNodeDetailed synchronously writes EXEC_CANCEL to all in-flight
+	//    triage commands BEFORE hub.RevokeNode severs the transport connection.
+	//    - If the node is already offline (hub.ErrNodeOffline), deletion proceeds.
+	//    - If the node is online and EXEC_CANCEL write fails without ?force=true,
+	//      unfence() immediately, do NOT call RevokeNode or delete DB, and return 502.
+	//    - If ?force=true is explicitly passed, proceed and surface cancel_warnings.
+	// 3. hub.RevokeNode disconnects the active agent.
+	// 4. MutateGlobalNodeDeleteScope + DB delete (unfence on error so the node
+	//    can resume if deletion fails).
+	forceDelete := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force")), "true")
+	var (
+		unfence      func()
+		cancelReport triage.NodeCancelReport
+	)
 	if s.triageEngine != nil {
-		s.triageEngine.CancelByNode(r.Context(), id)
+		unfence = s.triageEngine.FenceNode(id)
+		cancelReport = s.triageEngine.CancelByNodeDetailed(r.Context(), id)
+		if cancelReport.Undelivered > 0 {
+			if !forceDelete {
+				unfence()
+				slog.Warn("delete node rejected: failed to confirm EXEC_CANCEL delivery on online node",
+					"node_id", id,
+					"delivered_cancels", cancelReport.Delivered,
+					"undelivered_cancels", cancelReport.Undelivered,
+					"err", cancelReport.UndeliveredErr,
+				)
+				writeAPIJSON(w, http.StatusBadGateway, map[string]any{
+					"error_code":          "TRIAGE_CANCEL_DELIVERY_FAILED",
+					"error":               "failed to deliver EXEC_CANCEL to in-flight triage commands on online node; retry or pass ?force=true to force deletion",
+					"node_id":             id,
+					"delivered_cancels":   cancelReport.Delivered,
+					"undelivered_cancels": cancelReport.Undelivered,
+					"cancel_warnings":     cancelReport.Warnings,
+					"detail":              cancelReport.UndeliveredErr.Error(),
+				})
+				return
+			}
+			slog.Warn("delete node forced despite EXEC_CANCEL delivery failures",
+				"node_id", id,
+				"delivered_cancels", cancelReport.Delivered,
+				"undelivered_cancels", cancelReport.Undelivered,
+				"err", cancelReport.UndeliveredErr,
+			)
+		}
 	}
 
-	// Kick active agent session first if Hub is attached.
+	// Kick active agent session after in-flight triage commands received EXEC_CANCEL.
 	if s.hub != nil {
 		if err := s.hub.RevokeNode(r.Context(), id); err != nil && !errors.Is(err, hub.ErrNodeNotFound) {
+			if unfence != nil {
+				unfence()
+			}
 			writeAPIError(w, http.StatusInternalServerError, "failed to disconnect active node")
 			return
 		}
 	} else if s.registration != nil && s.registration.revoker != nil {
 		if err := s.registration.revoker.RevokeNode(r.Context(), id); err != nil && !errors.Is(err, hub.ErrNodeNotFound) {
+			if unfence != nil {
+				unfence()
+			}
 			writeAPIError(w, http.StatusInternalServerError, "failed to disconnect active node")
 			return
 		}
@@ -481,6 +532,9 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		delErr = deleteFn(r.Context())
 	}
 	if delErr != nil {
+		if unfence != nil {
+			unfence()
+		}
 		if errors.Is(delErr, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "node not found")
 			return
@@ -489,19 +543,21 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Sweep any triage commands dispatched during the delete window.
-	if s.triageEngine != nil {
-		s.triageEngine.CancelByNode(r.Context(), id)
-	}
-
 	// Node deletion cascades to cancel any pending external approvals for this node.
 	// Unconditionally broadcast after releasing the global scope barrier to avoid pre-check races.
 	s.broadcastExternalApprovalChanged(r.Context(), "")
 
-	writeAPIJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok": true,
 		"id": id,
-	})
+	}
+	if cancelReport.Undelivered > 0 {
+		resp["forced"] = true
+		resp["delivered_cancels"] = cancelReport.Delivered
+		resp["undelivered_cancels"] = cancelReport.Undelivered
+		resp["cancel_warnings"] = cancelReport.Warnings
+	}
+	writeAPIJSON(w, http.StatusOK, resp)
 }
 
 func containsString(items []string, target string) bool {

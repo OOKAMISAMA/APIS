@@ -1,4 +1,4 @@
-.PHONY: security-regression test build-server build-agent lint-install-script redline-audit verify-all
+.PHONY: security-regression test build-server build-server-embed build-agent lint-install-script redline-audit verify-all
 
 VERSION ?= dev
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -33,10 +33,15 @@ redline-audit:
 		echo "ERROR: dangerouslySetInnerHTML is forbidden in web/src"; exit 1; \
 	fi
 
-# Build apis-server with unified buildinfo metadata
+# Build apis-server (API-only binary without embedded web/dist; suited for split frontend/dev builds)
 build-server:
 	mkdir -p $(dir $(SERVER_OUT))
 	CGO_ENABLED=0 go build -trimpath -ldflags="$(BUILD_LDFLAGS)" -o $(SERVER_OUT) ./cmd/server
+
+# Build single-binary apis-server with embedded web/dist static assets (requires prior `cd web && npm run build`)
+build-server-embed:
+	mkdir -p $(dir $(SERVER_OUT))
+	CGO_ENABLED=0 go build -tags embed_web -trimpath -ldflags="$(BUILD_LDFLAGS)" -o $(SERVER_OUT) ./cmd/server
 
 # Static CGO_ENABLED=0 cross-compilation for Linux amd64 & arm64 agents
 build-agent:

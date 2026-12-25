@@ -47,6 +47,7 @@ var (
 	ErrInvalidRequest         = errors.New("hub: invalid request")
 	ErrHubClosed              = errors.New("hub: hub closed")
 	ErrSendQueueFull          = errors.New("hub: node outbound queue is full")
+	ErrCancelUndelivered      = errors.New("hub: EXEC_CANCEL was not delivered to an active transport")
 	ErrUpgradeNotFound          = errors.New("hub: upgrade task not found")
 	ErrUpgradeNotDownloadable   = errors.New("hub: upgrade task is not downloadable")
 	ErrLegacyUpgradeSigDisabled = errors.New("hub: legacy upgrade signature v1 fallback is disabled; upgrade agent manually to a v2-capable release")

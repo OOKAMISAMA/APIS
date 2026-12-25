@@ -37,6 +37,7 @@ export interface SubagentProgressEventInput {
   session_id?: string;
   message_id?: string;
   tool_call_id?: string;
+  tool_name?: string;
   triage_id?: string;
   status?: string;
   steps_used?: number;
@@ -47,6 +48,20 @@ export interface SubagentProgressEventInput {
   duration_ms?: number;
   summary_preview?: string;
   timestamp?: string;
+}
+
+export const SPAWN_READONLY_SUBAGENT_TOOL = "spawn_readonly_subagent";
+
+/**
+ * Maximum number of terminal subagent entries retained in memory per active
+ * session to prevent unbounded map growth in long-lived sessions (L-04).
+ */
+export const MAX_TERMINAL_SUBAGENT_ENTRIES = 100;
+
+export interface SubagentProgressApplyResult {
+  map: Record<string, RealtimeSubagentProgress>;
+  accepted: boolean;
+  entry?: RealtimeSubagentProgress;
 }
 
 export function isTerminalSubagentStatus(status: string | undefined): boolean {
@@ -105,22 +120,60 @@ function clampNonNegativeInt(value: unknown, fallback = 0): number {
   return Math.floor(value);
 }
 
+function evictExcessTerminalEntries(
+  map: Record<string, RealtimeSubagentProgress>,
+  maxTerminalEntries: number
+): Record<string, RealtimeSubagentProgress> {
+  if (maxTerminalEntries <= 0) return map;
+  const terminalEntries: Array<[string, RealtimeSubagentProgress]> = [];
+  for (const [k, entry] of Object.entries(map)) {
+    if (isTerminalSubagentStatus(entry.status)) {
+      terminalEntries.push([k, entry]);
+    }
+  }
+  if (terminalEntries.length <= maxTerminalEntries) {
+    return map;
+  }
+  // Evict oldest terminal entries first (ascending updatedAt, tie-break key).
+  terminalEntries.sort((a, b) => {
+    if (a[1].updatedAt !== b[1].updatedAt) {
+      return a[1].updatedAt - b[1].updatedAt;
+    }
+    return a[0].localeCompare(b[0]);
+  });
+  const toRemove = terminalEntries.length - maxTerminalEntries;
+  const pruned = { ...map };
+  for (let i = 0; i < toRemove; i++) {
+    delete pruned[terminalEntries[i][0]];
+  }
+  return pruned;
+}
+
 /**
  * Merges a single `subagent.progress` SSE frame into the active session's
- * progress map with session isolation, terminal locking, and monotonic ordering.
+ * progress map and explicitly reports whether the frame was accepted (not
+ * rejected by session isolation, tool_name guard, terminal lock, or out-of-order
+ * regression). Caps terminal entries at `maxTerminalEntries` (L-04).
  */
-export function applySubagentProgressEvent(
+export function applySubagentProgressEventWithMeta(
   prevMap: Record<string, RealtimeSubagentProgress>,
   activeSessionId: string | null,
   payload: SubagentProgressEventInput,
-  receivedAt: number = Date.now()
-): Record<string, RealtimeSubagentProgress> {
+  receivedAt: number = Date.now(),
+  maxTerminalEntries: number = MAX_TERMINAL_SUBAGENT_ENTRIES
+): SubagentProgressApplyResult {
   const eventSessionId = (payload.session_id || "").trim();
   const activeId = (activeSessionId || "").trim();
 
-  // Strict session isolation: never accept cross-session events or events when no session is active.
+  // Strict session isolation: never accept cross-session or sessionless events.
   if (!activeId || !eventSessionId || eventSessionId !== activeId) {
-    return prevMap;
+    return { map: prevMap, accepted: false };
+  }
+
+  // Strictly require tool_name === "spawn_readonly_subagent" (reject missing or mismatched tool_name, L-04).
+  const toolName = (payload.tool_name || "").trim();
+  if (toolName !== SPAWN_READONLY_SUBAGENT_TOOL) {
+    return { map: prevMap, accepted: false };
   }
 
   const toolCallId = (payload.tool_call_id || "").trim();
@@ -130,7 +183,7 @@ export function applySubagentProgressEvent(
     triage_id: triageId,
   });
   if (!key) {
-    return prevMap;
+    return { map: prevMap, accepted: false };
   }
 
   // If keyed previously by triageId and now toolCallId arrives (or vice versa), find existing entry.
@@ -184,7 +237,7 @@ export function applySubagentProgressEvent(
     // Terminal state lock: once terminal, never allow regression back to running or older frame.
     if (isTerminalSubagentStatus(existing.status)) {
       if (!isTerminalSubagentStatus(incomingStatus)) {
-        return prevMap;
+        return { map: prevMap, accepted: false };
       }
       // If both terminal, only allow filling missing metadata (e.g. triageId or summaryPreview)
       // when timestamp didn't regress.
@@ -193,7 +246,7 @@ export function applySubagentProgressEvent(
         existing.lastTimestampMs > 0 &&
         incomingTsMs < existing.lastTimestampMs
       ) {
-        return prevMap;
+        return { map: prevMap, accepted: false };
       }
       const nextTerminal: RealtimeSubagentProgress = {
         ...existing,
@@ -214,7 +267,11 @@ export function applySubagentProgressEvent(
       if (legacyKeyToDelete) {
         delete nextMap[legacyKeyToDelete];
       }
-      return nextMap;
+      return {
+        map: evictExcessTerminalEntries(nextMap, maxTerminalEntries),
+        accepted: true,
+        entry: nextTerminal,
+      };
     }
 
     // Both non-terminal (running): enforce monotonic ordering against out-of-order delivery.
@@ -224,23 +281,23 @@ export function applySubagentProgressEvent(
         existing.lastTimestampMs > 0 &&
         incomingTsMs < existing.lastTimestampMs
       ) {
-        return prevMap;
+        return { map: prevMap, accepted: false };
       }
       if (incomingSteps < existing.stepsUsed) {
-        return prevMap;
+        return { map: prevMap, accepted: false };
       }
       if (
         incomingSteps === existing.stepsUsed &&
         incomingExecCount < existing.execCount
       ) {
-        return prevMap;
+        return { map: prevMap, accepted: false };
       }
       if (
         incomingSteps === existing.stepsUsed &&
         incomingExecCount === existing.execCount &&
         incomingDurationMs < existing.durationMs
       ) {
-        return prevMap;
+        return { map: prevMap, accepted: false };
       }
     }
   }
@@ -267,7 +324,42 @@ export function applySubagentProgressEvent(
   if (legacyKeyToDelete) {
     delete nextMap[legacyKeyToDelete];
   }
-  return nextMap;
+  return {
+    map: evictExcessTerminalEntries(nextMap, maxTerminalEntries),
+    accepted: true,
+    entry: nextEntry,
+  };
+}
+
+/**
+ * Merges a single `subagent.progress` SSE frame into the active session's
+ * progress map with session isolation, terminal locking, and monotonic ordering.
+ */
+export function applySubagentProgressEvent(
+  prevMap: Record<string, RealtimeSubagentProgress>,
+  activeSessionId: string | null,
+  payload: SubagentProgressEventInput,
+  receivedAt: number = Date.now(),
+  maxTerminalEntries: number = MAX_TERMINAL_SUBAGENT_ENTRIES
+): Record<string, RealtimeSubagentProgress> {
+  return applySubagentProgressEventWithMeta(
+    prevMap,
+    activeSessionId,
+    payload,
+    receivedAt,
+    maxTerminalEntries
+  ).map;
+}
+
+/**
+ * Returns true strictly when the reducer accepted the frame AND the reconciled
+ * status is still `running`, preventing delayed/terminal-locked frames from
+ * flipping Workbench `isRunning` back to true (L-04).
+ */
+export function shouldSubagentProgressSetRunning(
+  result: SubagentProgressApplyResult
+): boolean {
+  return result.accepted && result.entry?.status === "running";
 }
 
 /**

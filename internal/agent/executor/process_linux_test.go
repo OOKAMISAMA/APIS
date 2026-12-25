@@ -146,14 +146,25 @@ func TestLinuxWaitExitFallsBackToReapOnWaitidErrors(t *testing.T) {
 
 		cmd := exec.Command("/bin/sh", "-c", "exit 0")
 		configureProcessGroup(cmd)
-		if err := cmd.Start(); err != nil {
-			t.Fatalf("Start failed: %v", err)
+		// M-04: Start via startManagedCmd so the child PID is atomically
+		// registered in defaultOrphanReaper.managedPIDs before exit, preventing
+		// a prior test's SIGCHLD orphan reaper from stealing the exit status
+		// (ECHILD) when attachProcessGroup registers the task PGID.
+		pid, token, err := startManagedCmd(cmd)
+		if err != nil {
+			t.Fatalf("startManagedCmd failed: %v", err)
 		}
 		state := attachProcessGroup(cmd, "")
-		defer state.cleanup()
+		state.setReaperRegistration(pid, token)
 
-		if err := state.waitExit(cmd); err != nil {
-			t.Fatalf("waitExit fallback on %v returned error: %v", waitidErr, err)
+		waitErr := state.waitExit(cmd)
+		state.cleanup()
+		if !state.reaped.Load() && pid > 0 && token != 0 {
+			finishManagedPID(pid, token)
+		}
+
+		if waitErr != nil {
+			t.Fatalf("waitExit fallback on %v returned error: %v", waitidErr, waitErr)
 		}
 		if !state.reaped.Load() {
 			t.Fatalf("waitExit fallback on %v did not reap child via cmd.Wait()", waitidErr)

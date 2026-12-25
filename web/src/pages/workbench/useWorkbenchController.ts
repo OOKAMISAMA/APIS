@@ -61,6 +61,7 @@ import {
   mergeLoadedSessionListTitles,
   mergeLoadedSessionTitle,
 } from "@/pages/workbench/sessionTitle";
+import { createSessionListFetchCoordinator } from "@/pages/workbench/sessionListFetch";
 import {
   MAX_ATTACHMENTS_PER_MESSAGE,
   prepareImageForUpload,
@@ -238,8 +239,12 @@ export function useWorkbenchController() {
     new Map()
   );
   const detailAbortRef = useRef<AbortController | null>(null);
-  const listAbortRef = useRef<AbortController | null>(null);
-  const listSeqRef = useRef(0);
+  const listFetchCoordinatorRef = useRef(
+    createSessionListFetchCoordinator(({ loadingList, loadingMore }) => {
+      setSessionsLoadingList(loadingList);
+      setSessionsLoadingMore(loadingMore);
+    })
+  );
   const deepLinkNonceRef = useRef(0);
   const creatingSessionPromiseRef = useRef<Promise<string | null> | null>(null);
   const [isSendingMessage, setIsSendingMessage] = useState(false);
@@ -271,7 +276,7 @@ export function useWorkbenchController() {
       }
       uploadAbortControllersRef.current.clear();
       detailAbortRef.current?.abort();
-      listAbortRef.current?.abort();
+      listFetchCoordinatorRef.current.abortAll();
       const seen = new Set<string>();
       for (const list of Object.values(draftsBySessionRef.current)) {
         for (const item of list) {
@@ -1038,22 +1043,12 @@ export function useWorkbenchController() {
         return;
       }
 
-      listAbortRef.current?.abort();
-      const controller = new AbortController();
-      listAbortRef.current = controller;
-      const seq = ++listSeqRef.current;
-
-      if (!silent) {
-        if (append) {
-          setSessionsLoadingMore(true);
-        } else {
-          setSessionsLoadingList(true);
-        }
-      }
+      const coordinator = listFetchCoordinatorRef.current;
+      const { seq, controller } = coordinator.begin({ append, silent });
 
       try {
         const res = await api.sessions.list(query, controller.signal);
-        if (listSeqRef.current !== seq) return;
+        if (!coordinator.isLatest(seq)) return;
         const normalized = (res.sessions ?? []).map(normalizeSessionItem);
         if (!append) {
           const nextDetached = resolveDetachedActiveOnListReplace(
@@ -1089,18 +1084,12 @@ export function useWorkbenchController() {
         if (err instanceof DOMException && err.name === "AbortError") {
           return;
         }
-        if (listSeqRef.current !== seq) return;
+        if (!coordinator.isLatest(seq)) return;
         if (!silent) {
           setError(err instanceof Error ? err.message : "加载排障会话列表失败");
         }
       } finally {
-        if (listAbortRef.current === controller) {
-          listAbortRef.current = null;
-        }
-        if (!silent && listSeqRef.current === seq) {
-          setSessionsLoadingList(false);
-          setSessionsLoadingMore(false);
-        }
+        coordinator.finish(seq, controller);
       }
     },
     [buildListQueryFromFilters, isDemoMode]
@@ -1595,13 +1584,29 @@ export function useWorkbenchController() {
           break;
         }
         case "subagent.progress": {
-          const now = Date.now();
+          // L-04: Strictly require exact active session match (reject missing
+          // session_id), verify tool_name when present, and only update
+          // isRunning / card state when the sseSubagentProgress reducer actually
+          // accepted this frame (not terminal-locked or out-of-order rejected).
+          const evtSessionId = (evt.session_id || "").trim();
+          if (!evtSessionId || evtSessionId !== activeSessionId) break;
+          const evtToolName = (evt.tool_name || "").trim();
+          if (evtToolName !== SPAWN_READONLY_SUBAGENT_TOOL_NAME) {
+            break;
+          }
           const toolCallId = (evt.tool_call_id || "").trim();
           const triageId = (evt.triage_id || "").trim();
           if (!toolCallId && !triageId) break;
+
+          const lastOutcome = useSSEStore.getState().lastSubagentProgressOutcome;
+          if (!lastOutcome || !lastOutcome.accepted) {
+            break;
+          }
+
+          const now = Date.now();
           const cardTaskId = buildSubagentCardTaskId(toolCallId, triageId);
           sseTaskMutationTimeRef.current.set(cardTaskId, now);
-          if (evt.status === "running") {
+          if (lastOutcome.status === "running") {
             sseRunStateUpdatedAtRef.current = {
               sessionId: activeSessionId,
               at: now,

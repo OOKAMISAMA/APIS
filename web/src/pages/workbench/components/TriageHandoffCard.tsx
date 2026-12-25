@@ -199,7 +199,7 @@ export const TriageHandoffCard: React.FC<TriageHandoffCardProps> = ({
                   type="button"
                   onClick={() => onOpenEvidenceExecId?.(execId)}
                   data-testid={`triage-handoff-evidence-${execId}`}
-                  className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 font-mono text-[11px] text-foreground transition-colors hover:border-primary/50 hover:bg-accent"
+                  className="inline-flex min-h-[44px] items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-mono text-[11px] text-foreground transition-colors hover:border-primary/50 hover:bg-accent sm:min-h-0 md:px-2"
                 >
                   <Terminal className="h-3 w-3 shrink-0 text-primary" />
                   <span>{execId}</span>
@@ -263,7 +263,7 @@ export const TriageHandoffCard: React.FC<TriageHandoffCardProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleCopyCommand(act.command, idx)}
-                          className="inline-flex min-h-[28px] items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                          className="inline-flex min-h-[44px] items-center gap-1 rounded border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground sm:min-h-0 md:min-h-[28px] md:px-2 md:py-0.5"
                         >
                           {copiedIdx === idx ? (
                             <>

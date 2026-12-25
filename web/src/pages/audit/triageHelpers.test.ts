@@ -3,11 +3,13 @@ import { describe, it } from "node:test";
 import {
   canCancelTriageRun,
   canHandoffTriageRun,
+  createLatestRequestGuard,
   formatCompactTokens,
   getTriageOriginMeta,
   getTriageStatusMeta,
   getTriageTotalTokens,
   resolveHandoffTargetUrl,
+  shouldApplyTriageDrawerMutation,
   triageExecutionToCommandExecutionDTO,
 } from "./triageHelpers.ts";
 
@@ -103,5 +105,50 @@ describe("triageHelpers — status gating, handoff URLs, token formatting, and s
     assert.equal(blockedDto.trigger_type, "rejected");
     assert.equal(blockedDto.approval_mode, "blocked");
     assert.equal(blockedDto.reject_reason, "只读子代理禁止执行 L2 变更");
+  });
+
+  it("L-04: createLatestRequestGuard aborts request A and discards A's stale response on rapid A -> B drawer switch", () => {
+    const guard = createLatestRequestGuard();
+    let committedDetailId: string | null = null;
+
+    // Request A starts for triage A
+    const reqA = guard.start();
+    assert.equal(reqA.signal.aborted, false);
+    assert.equal(guard.isCurrent(reqA.seq, reqA.signal), true);
+
+    // User rapidly switches drawer to triage B before A resolves
+    const reqB = guard.start();
+    assert.equal(reqA.signal.aborted, true, "switching to B must abort A");
+    assert.equal(guard.isCurrent(reqA.seq, reqA.signal), false);
+    assert.equal(guard.isCurrent(reqB.seq, reqB.signal), true);
+
+    // Request B resolves first
+    if (guard.isCurrent(reqB.seq, reqB.signal)) {
+      committedDetailId = "trg_B";
+    }
+    assert.equal(committedDetailId, "trg_B");
+
+    // Stale Request A resolves late (e.g. non-aborting mock or race) -> MUST be discarded
+    if (guard.isCurrent(reqA.seq, reqA.signal)) {
+      committedDetailId = "trg_A";
+    }
+    assert.equal(committedDetailId, "trg_B");
+
+    // Closing drawer cancels in-flight requests
+    guard.cancelAll();
+    assert.equal(reqB.signal.aborted, true);
+    assert.equal(guard.isCurrent(reqB.seq, reqB.signal), false);
+  });
+
+  it("L-04: shouldApplyTriageDrawerMutation blocks stale cancel-A callback after switching to B or closing drawer", () => {
+    // Still open on triage A -> allowed to reload A
+    assert.equal(shouldApplyTriageDrawerMutation(true, "trg_A", "trg_A"), true);
+
+    // User switched drawer to triage B while cancel(A) was in flight -> MUST reject reload of A
+    assert.equal(shouldApplyTriageDrawerMutation(true, "trg_B", "trg_A"), false);
+
+    // User closed drawer while cancel(A) was in flight -> MUST reject reload of A
+    assert.equal(shouldApplyTriageDrawerMutation(false, "trg_A", "trg_A"), false);
+    assert.equal(shouldApplyTriageDrawerMutation(false, null, "trg_A"), false);
   });
 });

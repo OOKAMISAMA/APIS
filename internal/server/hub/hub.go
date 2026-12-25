@@ -22,9 +22,15 @@ import (
 
 const maxRelayTopologyDepth = 64
 
+type pollOutbound struct {
+	env     *protocol.Envelope
+	written chan error // optional buffered(1) channel notified once HTTP poll response is written
+}
+
 type pollWakeup struct {
 	hasMessages bool
 	revoked     bool
+	messages    []pollOutbound
 }
 
 type nodeSession struct {
@@ -41,7 +47,7 @@ type nodeSession struct {
 
 	wsConn *wsSession
 
-	pollQueue   []*protocol.Envelope
+	pollQueue   []pollOutbound
 	pollWaiters map[uint64]chan pollWakeup
 }
 
@@ -253,6 +259,10 @@ func (h *Hub) Close() error {
 			wsConns = append(wsConns, sess.wsConn)
 			sess.wsConn = nil
 		}
+		for _, item := range sess.pollQueue {
+			notifyOutbound(item.written, ErrHubClosed)
+		}
+		sess.pollQueue = nil
 		for id, ch := range sess.pollWaiters {
 			delete(sess.pollWaiters, id)
 			close(ch)
@@ -375,13 +385,42 @@ func (h *Hub) RevokeNode(ctx context.Context, nodeID string) error {
 	oldConn = sess.wsConn
 	sess.wsConn = nil
 	sess.transport = TransportNone
+
+	// H-02: Before clearing pollQueue, hand any queued EXEC_CANCEL envelopes to
+	// an active pollWaiter so long-poll agents receive cancel signals before
+	// revocation drops the queue; fail any remaining undelivered waiters promptly.
+	var pendingCancels []pollOutbound
+	var droppedPoll []pollOutbound
+	for _, item := range sess.pollQueue {
+		if item.env != nil && item.env.Type == protocol.TypeExecCancel {
+			pendingCancels = append(pendingCancels, item)
+		} else {
+			droppedPoll = append(droppedPoll, item)
+		}
+	}
 	sess.pollQueue = nil
+
+	deliveredCancelsToWaiter := false
 	for id, ch := range sess.pollWaiters {
 		delete(sess.pollWaiters, id)
+		if len(pendingCancels) > 0 && !deliveredCancelsToWaiter {
+			select {
+			case ch <- pollWakeup{hasMessages: true, messages: pendingCancels}:
+				deliveredCancelsToWaiter = true
+				continue
+			default:
+			}
+		}
 		select {
 		case ch <- pollWakeup{revoked: true}:
 		default:
 		}
+	}
+	if !deliveredCancelsToWaiter {
+		droppedPoll = append(droppedPoll, pendingCancels...)
+	}
+	for _, item := range droppedPoll {
+		notifyOutbound(item.written, ErrNodeRevoked)
 	}
 
 	targetStatus := h.offlineStatusForNodeLocked(sess)
@@ -596,10 +635,9 @@ func (h *Hub) activateAuthenticatedNode(
 		sess.wsConn = wsConn
 		// Flush any queued long-poll envelopes directly into the new WSS session.
 		if wsConn != nil && len(sess.pollQueue) > 0 {
-			for _, env := range sess.pollQueue {
-				select {
-				case wsConn.sendCh <- env:
-				default:
+			for _, item := range sess.pollQueue {
+				if err := wsConn.enqueueWithAck(item.env, item.written); err != nil {
+					notifyOutbound(item.written, err)
 				}
 			}
 			sess.pollQueue = nil
