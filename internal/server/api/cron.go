@@ -426,26 +426,12 @@ func (s *Server) handleUpdateCronJob(w http.ResponseWriter, r *http.Request) {
 		autoHandoff = *req.AutoHandoffOnCritical
 	}
 
-	// Optional pointer *bool prevents concurrent lost updates when enabled is omitted.
-	effectiveEnabled := existing.Enabled
-	if req.Enabled != nil {
-		effectiveEnabled = *req.Enabled
-	}
+	next := sched.Next(now).UTC()
+	nextRunAt := &next
 
-	consecutiveFailures := existing.ConsecutiveFailures
-	lastError := existing.LastError
-	if !existing.Enabled && effectiveEnabled {
-		consecutiveFailures = 0
-		lastError = ""
-	}
-
-	var nextRunAt *time.Time
-	if effectiveEnabled {
-		next := sched.Next(now).UTC()
-		nextRunAt = &next
-	}
-
-	updated := &store.CronTriageJob{
+	// H-02: Pure configuration update — NEVER write back stale runtime state
+	// (enabled, consecutive_failures, last_error, last_run_*).
+	updatedCfg := &store.CronTriageJob{
 		ID:                    existing.ID,
 		Name:                  name,
 		CronExpr:              sched.Expr(),
@@ -457,19 +443,11 @@ func (s *Server) handleUpdateCronJob(w http.ResponseWriter, r *http.Request) {
 		TimeoutSec:            timeoutSec,
 		NotifyMinSeverity:     notifyMin,
 		AutoHandoffOnCritical: autoHandoff,
-		Enabled:               effectiveEnabled,
-		ConsecutiveFailures:   consecutiveFailures,
-		LastRunID:             existing.LastRunID,
-		LastRunStatus:         existing.LastRunStatus,
-		LastSeverity:          existing.LastSeverity,
-		LastError:             lastError,
-		LastRunAt:             existing.LastRunAt,
 		NextRunAt:             nextRunAt,
-		CreatedAt:             existing.CreatedAt,
 		UpdatedAt:             now,
 	}
 
-	if err := s.store.CronJobs().Update(r.Context(), updated); err != nil {
+	if err := s.store.CronJobs().Update(r.Context(), updatedCfg); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIErrorCode(w, http.StatusNotFound, errCodeCronJobNotFound, "cron triage job not found")
 			return
@@ -478,7 +456,28 @@ func (s *Server) handleUpdateCronJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeAPIJSON(w, http.StatusOK, toCronJobDTO(updated))
+	// If PUT explicitly requests an enabled state change, route through atomic
+	// SetEnabled (which only resets consecutive_failures on SQL 0 -> 1 transition).
+	var reloaded *store.CronTriageJob
+	if req.Enabled != nil {
+		var setNext *time.Time
+		if *req.Enabled {
+			setNext = nextRunAt
+		}
+		reloaded, err = s.store.CronJobs().SetEnabled(r.Context(), id, *req.Enabled, setNext, *req.Enabled, now)
+	} else {
+		reloaded, err = s.store.CronJobs().GetByID(r.Context(), id)
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIErrorCode(w, http.StatusNotFound, errCodeCronJobNotFound, "cron triage job not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to reload cron triage job")
+		return
+	}
+
+	writeAPIJSON(w, http.StatusOK, toCronJobDTO(reloaded))
 }
 
 func (s *Server) handleSetCronJobEnabled(w http.ResponseWriter, r *http.Request) {
@@ -557,10 +556,13 @@ func (s *Server) handleDeleteCronJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Cancel any in-flight triage run for this job BEFORE deleting its configuration,
-	// while preserving all historical triage_runs audit records.
+	// M-06: Fence job first so neither stale ListDue ticks nor concurrent
+	// TriggerAsync calls can start this job while we cancel in-flight runs and
+	// delete its DB record. Unfencing runs after Delete completes (or on error).
 	canceledInFlight := false
 	if s.cronScheduler != nil {
+		unfence := s.cronScheduler.FenceJob(id)
+		defer unfence()
 		canceledInFlight = s.cronScheduler.CancelJob(id)
 	}
 
@@ -610,7 +612,7 @@ func (s *Server) handleTriggerCronJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status := http.StatusOK
-	if res != nil && !res.Skipped && res.Status == store.TriageRunStatusRunning {
+	if res != nil && !res.Skipped && (res.Status == store.TriageRunStatusRunning || res.Status == cron.RunStatusQueued) {
 		status = http.StatusAccepted
 	}
 	writeAPIJSON(w, status, res)

@@ -9,6 +9,7 @@ import {
   getTriageSeverityMeta,
   getTriageStatusMeta,
   getTriageTotalTokens,
+  resolveDrawerActiveDetail,
   resolveHandoffTargetUrl,
   shouldApplyTriageDrawerMutation,
   TRIAGE_ORIGIN_FILTER_OPTIONS,
@@ -167,5 +168,61 @@ describe("triageHelpers — status gating, handoff URLs, token formatting, and s
     // User closed drawer while cancel(A) was in flight -> MUST reject reload of A
     assert.equal(shouldApplyTriageDrawerMutation(false, "trg_A", "trg_A"), false);
     assert.equal(shouldApplyTriageDrawerMutation(false, null, "trg_A"), false);
+  });
+
+  it("M-04: stale GET resolving after PATCH toggle cannot revert state once mutation calls cancelAll()", () => {
+    const readGuard = createLatestRequestGuard();
+    let enabledState = true;
+
+    // 1. User triggers list refresh (GET #1 in flight, server still has enabled=true).
+    const staleGet = readGuard.start();
+    assert.equal(readGuard.isCurrent(staleGet.seq, staleGet.signal), true);
+
+    // 2. User toggles enabled -> false via PATCH; on PATCH success, component calls cancelAll() before applying state.
+    readGuard.cancelAll();
+    enabledState = false;
+
+    // 3. Stale GET #1 resolves late with old enabled=true -> MUST be discarded, toggle does NOT bounce back!
+    if (readGuard.isCurrent(staleGet.seq, staleGet.signal)) {
+      enabledState = true;
+    }
+    assert.equal(enabledState, false);
+    assert.equal(staleGet.signal.aborted, true);
+  });
+
+  it("M-04: dispose() permanently latches LatestRequestGuard so unmounted components never start or commit requests", () => {
+    const guard = createLatestRequestGuard();
+    const inFlight = guard.start();
+    assert.equal(guard.isDisposed(), false);
+    assert.equal(guard.isCurrent(inFlight.seq, inFlight.signal), true);
+
+    // Component unmounts -> permanent dispose() latch.
+    guard.dispose();
+    assert.equal(guard.isDisposed(), true);
+    assert.equal(inFlight.signal.aborted, true);
+    assert.equal(guard.isCurrent(inFlight.seq, inFlight.signal), false);
+
+    // Even if a late mutation callback mistakenly invokes start() after unmount,
+    // it MUST return an already-aborted signal and isCurrent() MUST stay false forever.
+    const postUnmount = guard.start();
+    assert.equal(postUnmount.signal.aborted, true);
+    assert.equal(guard.isCurrent(postUnmount.seq, postUnmount.signal), false);
+  });
+
+  it("M-04: resolveDrawerActiveDetail immediately clears run A detail on A -> B switch first frame", () => {
+    const detailA = {
+      id: "trg_A",
+      run: { id: "trg_A", summary_markdown: "Detail A" },
+      executions: [{ id: "tex_1" }],
+    };
+
+    // Matching triageId -> returns detail A
+    assert.equal(resolveDrawerActiveDetail(detailA, "trg_A"), detailA);
+
+    // Rapid switch to B before useEffect clears state -> MUST return null so B never flashes A
+    assert.equal(resolveDrawerActiveDetail(detailA, "trg_B"), null);
+
+    // Closed drawer -> MUST return null
+    assert.equal(resolveDrawerActiveDetail(detailA, null), null);
   });
 });

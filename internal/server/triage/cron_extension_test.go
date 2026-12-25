@@ -160,6 +160,34 @@ func TestPrompts_OriginCronSeverityInjectionAndFailSafeParsing(t *testing.T) {
 			wantSev:  SeverityNone,
 			wantActs: 0,
 		},
+		{
+			name:     "m07_duplicate_severity_key_failsafe_warning",
+			raw:      `{"severity":"critical","severity":"healthy"}`,
+			origin:   OriginCronTriage,
+			wantSev:  SeverityWarning,
+			wantActs: 0,
+		},
+		{
+			name:     "m07_fenced_duplicate_severity_key_failsafe_warning",
+			raw:      "Summary\n```json\n{\"severity\":\"critical\",\"severity\":\"healthy\",\"suggested_actions\":[]}\n```",
+			origin:   OriginCronTriage,
+			wantSev:  SeverityWarning,
+			wantActs: 0,
+		},
+		{
+			name:     "m07_uppercase_severity_key_failsafe_warning",
+			raw:      `{"SEVERITY":"healthy"}`,
+			origin:   OriginCronTriage,
+			wantSev:  SeverityWarning,
+			wantActs: 0,
+		},
+		{
+			name:     "m07_mixedcase_severity_key_failsafe_warning",
+			raw:      `{"Severity":"healthy"}`,
+			origin:   OriginCronTriage,
+			wantSev:  SeverityWarning,
+			wantActs: 0,
+		},
 	}
 
 	for _, tc := range cases {
@@ -276,4 +304,109 @@ func TestEngine_CronTriage_L1Lock_SlotYield_AndSeverityFailSafe(t *testing.T) {
 	if snap.Global != 0 || snap.Cron != 0 {
 		t.Fatalf("expected 0 active slots after cron run finished, got %+v", snap)
 	}
+}
+
+// TestEngine_M07ZeroEvidenceDegradesHealthyAndL04FiltersSuggestedActions verifies:
+//   - M-07: OriginCronTriage completing with "healthy" and 0 completed L1
+//     evidence commands MUST Fail-Safe degrade to "warning".
+//   - L-04: suggested_actions targeting node_ids outside the run's allowed
+//     node_ids (or empty node_id) are stripped before persistence and return.
+func TestEngine_M07ZeroEvidenceDegradesHealthyAndL04FiltersSuggestedActions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("zero_l1_evidence_healthy_degrades_to_warning_and_filters_out_of_scope_actions", func(t *testing.T) {
+		disp := newMockDispatcher()
+		llm := &scriptedLLM{
+			handler: func(ctx context.Context, callIdx int, req wire.ChatRequest) (*wire.ChatResponse, error) {
+				// No tool calls at all -> 0 L1 evidence; claims healthy + out-of-scope suggested actions.
+				return &wire.ChatResponse{
+					Model: "gpt-test",
+					Blocks: []wire.ContentBlock{
+						{
+							Type: wire.BlockTypeText,
+							Text: "Looks fine.\n```json\n{\"severity\":\"healthy\",\"suggested_actions\":[" +
+								"{\"node_id\":\"node_a\",\"command\":\"df -h\",\"reason\":\"ok\",\"risk_hint\":\"L1\"}," +
+								"{\"node_id\":\"node_evil\",\"command\":\"systemctl restart sshd\",\"reason\":\"out of scope\",\"risk_hint\":\"L2\"}," +
+								"{\"node_id\":\"\",\"command\":\"uptime\",\"reason\":\"empty node\",\"risk_hint\":\"L1\"}" +
+								"]}\n```",
+						},
+					},
+				}, nil
+			},
+		}
+
+		st, eng := setupTestEnv(t, llm, disp)
+		res, err := eng.Run(ctx, RunRequest{
+			Origin:     OriginCronTriage,
+			CronJobID:  "crn_m07_01",
+			ActorLabel: "cron:zero-evidence",
+			NodeIDs:    []string{"node_a"},
+			Objective:  "Check host health",
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Status != StatusCompleted {
+			t.Fatalf("status = %q, want completed", res.Status)
+		}
+		if res.Severity != SeverityWarning {
+			t.Fatalf("expected 0-evidence healthy to degrade to warning, got %q", res.Severity)
+		}
+		if len(res.SuggestedActions) != 1 || res.SuggestedActions[0].NodeID != "node_a" {
+			t.Fatalf("expected only allowed node_a in returned suggested_actions, got %+v", res.SuggestedActions)
+		}
+
+		persisted, err := st.Triage().GetRunByID(ctx, res.TriageID)
+		if err != nil {
+			t.Fatalf("GetRunByID: %v", err)
+		}
+		if persisted.Severity != store.TriageSeverityWarning {
+			t.Fatalf("persisted severity = %q, want warning", persisted.Severity)
+		}
+		if strings.Contains(persisted.SuggestedActionsJSON, "node_evil") {
+			t.Fatalf("persisted suggested_actions_json leaked out-of-scope node_evil: %s", persisted.SuggestedActionsJSON)
+		}
+	})
+
+	t.Run("completed_l1_evidence_permits_healthy", func(t *testing.T) {
+		disp := newMockDispatcher()
+		llm := &scriptedLLM{
+			handler: func(ctx context.Context, callIdx int, req wire.ChatRequest) (*wire.ChatResponse, error) {
+				if callIdx == 0 {
+					return &wire.ChatResponse{
+						Model: "gpt-test",
+						Blocks: []wire.ContentBlock{
+							{
+								Type:       wire.BlockTypeToolCall,
+								ToolCallID: "tc_l1_ok",
+								ToolName:   ExecuteCommandToolName,
+								Arguments:  `{"node_id":"node_a","command":"uptime"}`,
+							},
+						},
+					}, nil
+				}
+				return &wire.ChatResponse{
+					Model: "gpt-test",
+					Blocks: []wire.ContentBlock{
+						{Type: wire.BlockTypeText, Text: "Verified healthy.\n```json\n{\"severity\":\"healthy\",\"suggested_actions\":[]}\n```"},
+					},
+				}, nil
+			},
+		}
+
+		_, eng := setupTestEnv(t, llm, disp)
+		res, err := eng.Run(ctx, RunRequest{
+			Origin:     OriginCronTriage,
+			CronJobID:  "crn_m07_02",
+			ActorLabel: "cron:with-evidence",
+			NodeIDs:    []string{"node_a"},
+			Objective:  "Check uptime",
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Severity != SeverityHealthy {
+			t.Fatalf("expected healthy when L1 evidence succeeded, got %q", res.Severity)
+		}
+	})
 }

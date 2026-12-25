@@ -391,6 +391,10 @@ func (s *Server) handleCreateNotificationChannel(w http.ResponseWriter, r *http.
 	var secretEnc string
 	hasSecret := false
 	if plainSecret != "" {
+		if len(plainSecret) < notify.MinSigningSecretBytes {
+			writeAPIErrorCode(w, http.StatusBadRequest, errCodeNotificationInvalidInput, fmt.Sprintf("secret must be at least %d bytes", notify.MinSigningSecretBytes))
+			return
+		}
 		secretEnc, err = s.encryptor.Encrypt(plainSecret)
 		if err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "failed to encrypt notification secret")
@@ -518,9 +522,14 @@ func (s *Server) handleUpdateNotificationChannel(w http.ResponseWriter, r *http.
 		enabled = *req.Enabled
 	}
 
+	typeChanged := channelType != existing.ChannelType
 	targetEnc := existing.TargetEncrypted
 	targetMasked := existing.TargetMasked
 	newTarget := strings.TrimSpace(req.Target)
+	if typeChanged && newTarget == "" {
+		writeAPIErrorCode(w, http.StatusBadRequest, errCodeNotificationInvalidInput, "changing channel_type requires a new non-empty target")
+		return
+	}
 	if newTarget != "" {
 		if err := validateNotificationTargetPolicy(channelType, newTarget, extraJSON, normalizedCIDRs); err != nil {
 			writeNotificationValidationError(w, err)
@@ -532,11 +541,10 @@ func (s *Server) handleUpdateNotificationChannel(w http.ResponseWriter, r *http.
 			return
 		}
 		targetMasked = notify.MaskTarget(channelType, newTarget)
-	} else if channelType != existing.ChannelType ||
-		normalizedCIDRs != existing.AllowedPrivateCIDRs ||
+	} else if normalizedCIDRs != existing.AllowedPrivateCIDRs ||
 		extraJSON != existing.ExtraConfigJSON {
-		// When keeping the persisted encrypted target while changing channel_type,
-		// allowed_private_cidrs, or extra_config, decrypt the old target, re-validate
+		// When keeping the persisted encrypted target while changing
+		// allowed_private_cidrs or extra_config, decrypt the old target, re-validate
 		// against the new policy, and recompute the masked preview.
 		plainOldTarget, decErr := s.encryptor.Decrypt(existing.TargetEncrypted)
 		if decErr != nil {
@@ -553,10 +561,14 @@ func (s *Server) handleUpdateNotificationChannel(w http.ResponseWriter, r *http.
 	secretEnc := existing.SecretEncrypted
 	hasSecret := existing.HasSecret
 	newSecret := strings.TrimSpace(req.Secret)
-	if req.ClearSecret {
+	if req.ClearSecret || (typeChanged && newSecret == "") {
 		secretEnc = ""
 		hasSecret = false
 	} else if newSecret != "" {
+		if len(newSecret) < notify.MinSigningSecretBytes {
+			writeAPIErrorCode(w, http.StatusBadRequest, errCodeNotificationInvalidInput, fmt.Sprintf("secret must be at least %d bytes", notify.MinSigningSecretBytes))
+			return
+		}
 		secretEnc, err = s.encryptor.Encrypt(newSecret)
 		if err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "failed to encrypt notification secret")
@@ -814,11 +826,8 @@ func normalizeNotificationCIDRs(raw string) (string, error) {
 }
 
 func validateNotificationDebounceSec(sec int) error {
-	if sec == 0 {
-		return nil
-	}
 	if sec < notify.MinDebounceSec || sec > notify.MaxDebounceSec {
-		return fmt.Errorf("debounce_sec must be 0 or between %d and %d seconds", notify.MinDebounceSec, notify.MaxDebounceSec)
+		return fmt.Errorf("debounce_sec must be between %d and %d seconds", notify.MinDebounceSec, notify.MaxDebounceSec)
 	}
 	return nil
 }

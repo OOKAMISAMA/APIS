@@ -118,11 +118,18 @@ export function CronJobsTab({
   const [deleteTarget, setDeleteTarget] = useState<CronJobDTO | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+  const deletingRef = useRef(false);
   const listGuardRef = useRef(createLatestRequestGuard());
 
   useEffect(() => {
+    mountedRef.current = true;
     const guard = listGuardRef.current;
-    return () => guard.cancelAll();
+    return () => {
+      mountedRef.current = false;
+      guard.dispose();
+    };
   }, []);
 
   // Periodic minute ticker for relative next-run countdown display
@@ -135,12 +142,13 @@ export function CronJobsTab({
 
   const loadJobs = useCallback(async () => {
     const guard = listGuardRef.current;
+    if (!mountedRef.current || guard.isDisposed()) return;
     const { seq, signal } = guard.start();
     setLoading(true);
     setError(null);
     try {
       const res = await api.cronJobs.list(undefined, signal);
-      if (guard.isCurrent(seq, signal)) {
+      if (mountedRef.current && guard.isCurrent(seq, signal)) {
         setJobs(res.items ?? []);
         setScheduler(res.scheduler ?? null);
         setClockOffsetMs(computeServerClockOffsetMs(res.server_time));
@@ -150,11 +158,11 @@ export function CronJobsTab({
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
       }
-      if (guard.isCurrent(seq, signal)) {
+      if (mountedRef.current && guard.isCurrent(seq, signal)) {
         setError(formatCronAPIError(err, "加载定时巡检任务失败，请检查网络连接"));
       }
     } finally {
-      if (guard.isCurrent(seq, signal)) {
+      if (mountedRef.current && guard.isCurrent(seq, signal)) {
         setLoading(false);
       }
     }
@@ -291,7 +299,7 @@ export function CronJobsTab({
 
   const handleSubmitModal = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!modalMode) return;
+    if (!modalMode || submittingRef.current) return;
     setFormError(null);
 
     const validated = validateCronJobForm(draft, modalMode);
@@ -300,12 +308,15 @@ export function CronJobsTab({
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       if (modalMode === "create") {
         const created = await api.cronJobs.create(
           validated.payload as CreateCronJobRequest
         );
+        if (!mountedRef.current) return;
+        listGuardRef.current.cancelAll();
         setJobs((prev) => [created, ...prev]);
         setModalMode(null);
         setFeedback({
@@ -317,6 +328,8 @@ export function CronJobsTab({
           editingJob.id,
           validated.payload as UpdateCronJobRequest
         );
+        if (!mountedRef.current) return;
+        listGuardRef.current.cancelAll();
         setJobs((prev) =>
           prev.map((item) => (item.id === updated.id ? updated : item))
         );
@@ -328,6 +341,7 @@ export function CronJobsTab({
         });
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setFormError(
         formatCronAPIError(
           err,
@@ -335,7 +349,10 @@ export function CronJobsTab({
         )
       );
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -346,6 +363,8 @@ export function CronJobsTab({
     setFeedback(null);
     try {
       const updated = await api.cronJobs.setEnabled(job.id, nextEnabled);
+      if (!mountedRef.current) return;
+      listGuardRef.current.cancelAll();
       setJobs((prev) =>
         prev.map((item) => (item.id === updated.id ? updated : item))
       );
@@ -356,16 +375,19 @@ export function CronJobsTab({
           : `已暂停定时巡检「${updated.name}」。`,
       });
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         tone: "rose",
         message: formatCronAPIError(err, "切换定时巡检启停状态失败"),
       });
     } finally {
-      setTogglingIds((prev) => {
-        const next = { ...prev };
-        delete next[job.id];
-        return next;
-      });
+      if (mountedRef.current) {
+        setTogglingIds((prev) => {
+          const next = { ...prev };
+          delete next[job.id];
+          return next;
+        });
+      }
     }
   };
 
@@ -375,50 +397,65 @@ export function CronJobsTab({
     setFeedback(null);
     try {
       const res = await api.cronJobs.trigger(job.id);
+      if (!mountedRef.current) return;
+      listGuardRef.current.cancelAll();
       const fb = formatCronTriggerFeedback(res);
       setFeedback({
         tone: fb.tone,
         message: fb.message,
         triageId: res.triage_id || undefined,
       });
-      void loadJobs();
+      if (mountedRef.current && !listGuardRef.current.isDisposed()) {
+        void loadJobs();
+      }
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         tone: "rose",
         message: formatCronAPIError(err, "触发立即巡检失败"),
       });
     } finally {
-      setTriggeringIds((prev) => {
-        const next = { ...prev };
-        delete next[job.id];
-        return next;
-      });
+      if (mountedRef.current) {
+        setTriggeringIds((prev) => {
+          const next = { ...prev };
+          delete next[job.id];
+          return next;
+        });
+      }
     }
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget || deleting) return;
+    if (!deleteTarget || deletingRef.current) return;
+    const target = deleteTarget;
+    deletingRef.current = true;
     setDeleting(true);
     setFeedback(null);
     try {
-      const res = await api.cronJobs.delete(deleteTarget.id);
-      setJobs((prev) => prev.filter((item) => item.id !== deleteTarget.id));
+      const res = await api.cronJobs.delete(target.id);
+      if (!mountedRef.current) return;
+      listGuardRef.current.cancelAll();
+      setJobs((prev) => prev.filter((item) => item.id !== target.id));
       const cancelNote = res.canceled_in_flight
         ? "，并已中止该任务正在执行中的巡检"
         : "";
       setFeedback({
         tone: "amber",
-        message: `已删除定时巡检「${deleteTarget.name}」${cancelNote}（历史排障轨迹记录将永久保留）。`,
+        message: `已删除定时巡检「${target.name}」${cancelNote}（历史排障轨迹记录将永久保留）。`,
       });
       setDeleteTarget(null);
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         tone: "rose",
         message: formatCronAPIError(err, "删除定时巡检任务失败"),
       });
       setDeleteTarget(null);
     } finally {
-      setDeleting(false);
+      deletingRef.current = false;
+      if (mountedRef.current) {
+        setDeleting(false);
+      }
     }
   };
 
@@ -475,7 +512,7 @@ export function CronJobsTab({
             onClick={() => void loadJobs()}
             disabled={loading}
             data-testid="cron-jobs-refresh-btn"
-            className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[36px]"
+            className="min-h-[44px] gap-1.5 md:min-h-[36px]"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
             <span>刷新</span>
@@ -485,7 +522,7 @@ export function CronJobsTab({
             size="sm"
             onClick={handleOpenCreate}
             data-testid="cron-jobs-create-btn"
-            className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[36px]"
+            className="min-h-[44px] gap-1.5 md:min-h-[36px]"
           >
             <Plus className="h-4 w-4" />
             <span>新建定时巡检</span>
@@ -515,7 +552,7 @@ export function CronJobsTab({
                 variant="outline"
                 size="sm"
                 onClick={() => onOpenTriageRun(feedback.triageId!)}
-                className="min-h-[44px] text-xs sm:min-h-0 md:min-h-[28px]"
+                className="min-h-[44px] text-xs md:min-h-[28px]"
               >
                 打开轨迹详情
               </Button>
@@ -524,7 +561,7 @@ export function CronJobsTab({
               type="button"
               onClick={() => setFeedback(null)}
               aria-label="关闭定时巡检提示"
-              className="opacity-75 hover:opacity-100"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded opacity-75 hover:opacity-100 md:min-h-0 md:min-w-0"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -547,7 +584,7 @@ export function CronJobsTab({
             variant="outline"
             size="sm"
             onClick={() => void loadJobs()}
-            className="min-h-[44px] border-rose-500/40 sm:min-h-0 md:min-h-[34px]"
+            className="min-h-[44px] border-rose-500/40 md:min-h-[34px]"
           >
             重试加载
           </Button>
@@ -580,7 +617,7 @@ export function CronJobsTab({
             type="button"
             size="sm"
             onClick={handleOpenCreate}
-            className="mt-1 min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[36px]"
+            className="mt-1 min-h-[44px] gap-1.5 md:min-h-[36px]"
           >
             <Plus className="h-4 w-4" />
             <span>创建第一个定时巡检</span>
@@ -828,7 +865,7 @@ export function CronJobsTab({
                       disabled={isToggling}
                       onClick={() => void handleToggleEnabled(job)}
                       data-testid={`cron-job-switch-${job.id}`}
-                      className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50 sm:min-h-[34px]"
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50 md:min-h-[34px]"
                     >
                       <span
                         className={cn(
@@ -855,7 +892,7 @@ export function CronJobsTab({
                       disabled={isTriggering || job.node_ids.length === 0}
                       onClick={() => void handleTriggerNow(job)}
                       data-testid={`cron-job-trigger-${job.id}`}
-                      className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[34px]"
+                      className="min-h-[44px] gap-1.5 md:min-h-[34px]"
                     >
                       {isTriggering ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -871,7 +908,7 @@ export function CronJobsTab({
                       size="sm"
                       onClick={() => onViewHistory(job.id)}
                       data-testid={`cron-job-history-${job.id}`}
-                      className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[34px]"
+                      className="min-h-[44px] gap-1.5 md:min-h-[34px]"
                     >
                       <History className="h-3.5 w-3.5" />
                       <span>查看历史</span>
@@ -883,7 +920,7 @@ export function CronJobsTab({
                       size="sm"
                       onClick={() => handleOpenEdit(job)}
                       data-testid={`cron-job-edit-${job.id}`}
-                      className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[34px]"
+                      className="min-h-[44px] gap-1.5 md:min-h-[34px]"
                     >
                       <Edit3 className="h-3.5 w-3.5" />
                       <span>编辑</span>
@@ -895,7 +932,7 @@ export function CronJobsTab({
                       size="sm"
                       onClick={() => setDeleteTarget(job)}
                       data-testid={`cron-job-delete-${job.id}`}
-                      className="min-h-[44px] gap-1.5 border-rose-500/40 text-rose-700 hover:bg-rose-500/10 hover:text-rose-800 dark:text-rose-300 dark:hover:text-rose-200 sm:min-h-0 md:min-h-[34px]"
+                      className="min-h-[44px] gap-1.5 border-rose-500/40 text-rose-700 hover:bg-rose-500/10 hover:text-rose-800 dark:text-rose-300 dark:hover:text-rose-200 md:min-h-[34px]"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                       <span>删除</span>
@@ -952,7 +989,7 @@ export function CronJobsTab({
                   setEditingJob(null);
                 }}
                 aria-label="关闭定时巡检弹窗"
-                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50 sm:min-h-[36px] sm:min-w-[36px]"
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50 md:min-h-[36px] md:min-w-[36px]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1007,7 +1044,7 @@ export function CronJobsTab({
                           onClick={() => handleSelectPreset(preset.key)}
                           data-testid={`cron-preset-${preset.key}`}
                           className={cn(
-                            "min-h-[44px] rounded-lg border px-3 text-xs font-medium transition-colors sm:min-h-[34px]",
+                            "min-h-[44px] rounded-lg border px-3 text-xs font-medium transition-colors md:min-h-[34px]",
                             active
                               ? "border-primary/50 bg-primary/15 text-primary dark:text-blue-300"
                               : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -1139,7 +1176,7 @@ export function CronJobsTab({
                           <label
                             key={n.id}
                             className={cn(
-                              "flex min-h-[40px] cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors",
+                              "flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors md:min-h-[40px]",
                               checked
                                 ? "border-primary/45 bg-primary/10"
                                 : "border-transparent hover:bg-accent/50",
@@ -1213,7 +1250,7 @@ export function CronJobsTab({
                             data-testid={`cron-form-skill-${sk.slug}`}
                             title={sk.description}
                             className={cn(
-                              "inline-flex min-h-[44px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-0",
+                              "inline-flex min-h-[44px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 md:min-h-0",
                               checked
                                 ? "border-emerald-500/50 bg-emerald-500/15 font-medium text-emerald-700 dark:text-emerald-300"
                                 : "border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -1364,7 +1401,7 @@ export function CronJobsTab({
                     setModalMode(null);
                     setEditingJob(null);
                   }}
-                  className="min-h-[44px] sm:min-h-0 md:min-h-[36px]"
+                  className="min-h-[44px] md:min-h-[36px]"
                 >
                   取消
                 </Button>
@@ -1372,7 +1409,7 @@ export function CronJobsTab({
                   type="submit"
                   disabled={submitting || !liveCronCheck.ok}
                   data-testid="cron-modal-submit"
-                  className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[36px]"
+                  className="min-h-[44px] gap-1.5 md:min-h-[36px]"
                 >
                   {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
                   <span>
@@ -1426,7 +1463,7 @@ export function CronJobsTab({
                 variant="outline"
                 disabled={deleting}
                 onClick={() => setDeleteTarget(null)}
-                className="min-h-[44px] sm:min-h-0 md:min-h-[36px]"
+                className="min-h-[44px] md:min-h-[36px]"
               >
                 取消
               </Button>
@@ -1436,7 +1473,7 @@ export function CronJobsTab({
                 disabled={deleting}
                 onClick={() => void handleConfirmDelete()}
                 data-testid="confirm-delete-cron-job"
-                className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[36px]"
+                className="min-h-[44px] gap-1.5 md:min-h-[36px]"
               >
                 {deleting && <Loader2 className="h-4 w-4 animate-spin" />}
                 <span>确认删除</span>

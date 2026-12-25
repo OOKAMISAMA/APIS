@@ -246,5 +246,11 @@ type CronJobRepository interface {
 	Update(ctx context.Context, job *CronTriageJob) error
 	SetEnabled(ctx context.Context, id string, enabled bool, nextRunAt *time.Time, resetFailures bool, updatedAt time.Time) (*CronTriageJob, error)
 	UpdateRunState(ctx context.Context, id string, state CronJobRunStateUpdate) (*CronTriageJob, error)
+	AdvanceNextRun(ctx context.Context, id string, nextRunAt time.Time, updatedAt time.Time) error
+	RecordSkippedRun(ctx context.Context, id string, status string, nextRunAt *time.Time, updatedAt time.Time) error
+	RecordRunCompleted(ctx context.Context, id, runID, status, severity string, runAt time.Time, nextRunAt *time.Time) error
+	RecordRunFailureAndMaybeBreak(ctx context.Context, id, runID, errMsg string, runAt time.Time, nextRunAt *time.Time, threshold int) (consecutiveFailures int, tripped bool, err error)
+	RecordRunCanceled(ctx context.Context, id, runID string, runAt time.Time) error
+	DisableJobWithError(ctx context.Context, id, status, errCode string, updatedAt time.Time) error
 	Delete(ctx context.Context, id string) error
 }

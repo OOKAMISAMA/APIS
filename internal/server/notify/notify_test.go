@@ -587,11 +587,22 @@ func TestP3A02_TemplatesHMACQueueOverflowDebounceAndRetry(t *testing.T) {
 		NewStatus: "offline",
 		Reason:    "heartbeat timeout",
 	})
+	// Wait until the first node.status_alert delivery row is persisted in SQLite
+	// (which strictly follows markDebounced) BEFORE advancing the fake clock.
 	waitForCondition(t, 2*time.Second, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(captured["/generic"]) == 2
+		rows, _, err := st.Notifications().ListDeliveries(ctx, store.NotificationDeliveryFilter{
+			ChannelID: "nch_wh",
+			EventType: EventNodeStatusAlert,
+			Status:    store.NotificationDeliverySuccess,
+		})
+		return err == nil && len(rows) == 1
 	})
+	mu.Lock()
+	firstAlertCount := len(captured["/generic"])
+	mu.Unlock()
+	if firstAlertCount != 2 {
+		t.Fatalf("expected 2 generic requests after first node alert, got %d", firstAlertCount)
+	}
 
 	// Second offline within 300s (120s later) must be suppressed -> 0 extra HTTP requests, 1 suppressed delivery row.
 	advanceNow(120 * time.Second)
@@ -873,7 +884,9 @@ func TestP3A08_PanicRecoveryAndGracefulShutdownNoLeak(t *testing.T) {
 		t.Fatalf("expected panic recovery error log, got: %q", errLog.String())
 	}
 
-	// Event 3 hits HTTP 500 and enters 30s backoff; Shutdown must exit well under 1s.
+	// Event 3 hits HTTP 500 and enters 30s backoff; two-phase Shutdown waits up
+	// to shutCtx (250ms), then aborts the backoff promptly in Phase 2 and returns
+	// context.DeadlineExceeded with zero goroutine leaks.
 	disp.EmitCronTriageAlert(ctx, CronTriageAlertPayload{
 		TriageID:    "trg_backoff",
 		CronJobID:   "crn_p8",
@@ -885,13 +898,14 @@ func TestP3A08_PanicRecoveryAndGracefulShutdownNoLeak(t *testing.T) {
 	})
 
 	shutStart := time.Now()
-	shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	shutCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	if err := disp.Shutdown(shutCtx); err != nil {
-		t.Fatalf("Shutdown returned error: %v", err)
+	shutErr := disp.Shutdown(shutCtx)
+	if !errors.Is(shutErr, context.DeadlineExceeded) {
+		t.Fatalf("expected drain timeout error (DeadlineExceeded) during 30s backoff, got: %v", shutErr)
 	}
-	if elapsed := time.Since(shutStart); elapsed > time.Second {
-		t.Fatalf("Shutdown took %v, expected immediate cancellation during retry backoff", elapsed)
+	if elapsed := time.Since(shutStart); elapsed > 1500*time.Millisecond {
+		t.Fatalf("Shutdown took %v, expected prompt Phase 2 abort after 250ms drain window", elapsed)
 	}
 
 	// Emit after Shutdown must return false cleanly.

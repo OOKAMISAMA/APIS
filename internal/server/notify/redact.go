@@ -12,13 +12,16 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
-const redactedToken = "[REDACTED]"
+const (
+	redactedToken      = "[REDACTED]"
+	redactedInvalidURL = "[REDACTED_INVALID_URL]"
+)
 
 var (
 	reTelegramBotPath  = regexp.MustCompile(`/bot[0-9]+:[A-Za-z0-9_-]+`)
 	reTelegramRawToken = regexp.MustCompile(`\b[0-9]{6,}:[A-Za-z0-9_-]{16,}\b`)
 	reFeishuHookPath   = regexp.MustCompile(`/open-apis/bot/v2/hook/[^/\s"'?]+`)
-	reQuerySecret      = regexp.MustCompile(`(?i)\b(access_token|token|secret|sign|signature|key|api_key|apikey|password|auth)=[^&\s"'<>]+`)
+	reQuerySecret      = regexp.MustCompile(`(?i)\b(access_token|token|secret|signature|sign|sig|api_key|apikey|key|password|auth)=[^&\s"'<>]+`)
 	reEmbeddedURL      = regexp.MustCompile(`https?://[^\s"'<>]+`)
 )
 
@@ -79,7 +82,7 @@ func MaskURL(rawURL string) string {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return RedactText(trimmed)
+		return redactedInvalidURL
 	}
 
 	scheme := strings.ToLower(u.Scheme)
@@ -173,7 +176,7 @@ func expandSecretCandidates(secrets []string) []string {
 	out := make([]string, 0, len(secrets)*3)
 	add := func(s string) {
 		s = strings.TrimSpace(s)
-		if len(s) < 3 {
+		if s == "" {
 			return
 		}
 		if _, ok := seen[s]; ok {
@@ -213,10 +216,15 @@ func collectURLSecrets(rawURL string) []string {
 	}
 	if u.RawQuery != "" {
 		out = append(out, u.RawQuery)
-		for _, vals := range u.Query() {
+		for k, vals := range u.Query() {
+			sensitiveKey := isSensitiveQueryKey(k)
 			for _, v := range vals {
-				if len(strings.TrimSpace(v)) >= 4 {
-					out = append(out, v)
+				trimmedVal := strings.TrimSpace(v)
+				if trimmedVal == "" {
+					continue
+				}
+				if sensitiveKey || len(trimmedVal) >= 4 {
+					out = append(out, trimmedVal)
 				}
 			}
 		}
@@ -241,4 +249,13 @@ func collectURLSecrets(rawURL string) []string {
 		}
 	}
 	return out
+}
+
+func isSensitiveQueryKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "token", "access_token", "secret", "sign", "signature", "sig", "key", "api_key", "apikey", "password", "auth":
+		return true
+	default:
+		return false
+	}
 }

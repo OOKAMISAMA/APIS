@@ -13,7 +13,7 @@ import (
 const (
 	DefaultTimezone        = "Asia/Shanghai"
 	MinScheduleInterval    = 15 * time.Minute
-	MinIntervalSampleCount = 10
+	MinIntervalSampleCount = 60
 	maxSearchYears         = 8
 )
 
@@ -126,9 +126,10 @@ func NextRunTime(expr, tz string, after time.Time) (time.Time, error) {
 	return next.UTC(), nil
 }
 
-// ValidateMinInterval computes the next 10 consecutive trigger instants starting
-// after ref and rejects the schedule with ErrIntervalTooShort if any adjacent
-// pair is closer than MinScheduleInterval (15 minutes).
+// ValidateMinInterval computes the next 60 consecutive trigger instants starting
+// after ref AND explicitly probes any DST fall-back transition days within the
+// next year in s.loc, rejecting the schedule with ErrIntervalTooShort if any
+// adjacent pair is closer than MinScheduleInterval (15 minutes).
 func (s *Schedule) ValidateMinInterval(ref time.Time) error {
 	if s == nil {
 		return ErrInvalidCronExpr
@@ -143,7 +144,7 @@ func (s *Schedule) ValidateMinInterval(ref time.Time) error {
 	for i := 1; i < MinIntervalSampleCount; i++ {
 		next := s.Next(cur)
 		if next.IsZero() {
-			return fmt.Errorf("schedule %q has fewer than %d triggers within search horizon: %w: %w", s.expr, MinIntervalSampleCount, ErrNoNextRun, ErrInvalidCronExpr)
+			break
 		}
 		gap := next.Sub(cur)
 		if gap < MinScheduleInterval {
@@ -158,6 +159,45 @@ func (s *Schedule) ValidateMinInterval(ref time.Time) error {
 			)
 		}
 		cur = next
+	}
+
+	// L-05: Explicitly probe any DST fall-back day in the next 366 days so a
+	// clock rollback (e.g. 01:55 EDT -> 01:05 EST = 10m gap) cannot bypass the
+	// 15-minute minimum interval guard.
+	if s.loc != nil {
+		refLocal := ref.In(s.loc)
+		dayStart := time.Date(refLocal.Year(), refLocal.Month(), refLocal.Day(), 0, 0, 0, 0, s.loc)
+		for d := 0; d < 366; d++ {
+			t0 := dayStart.AddDate(0, 0, d)
+			t1 := dayStart.AddDate(0, 0, d+1)
+			_, off0 := t0.Zone()
+			_, off1 := t1.Zone()
+			if off1 >= off0 {
+				continue
+			}
+			// Clock falls back during [t0, t1]; check all consecutive triggers in [t0-2h, t1+2h].
+			winStart := t0.Add(-2 * time.Hour)
+			winEnd := t1.Add(2 * time.Hour)
+			prev := s.Next(winStart)
+			for !prev.IsZero() && prev.Before(winEnd) {
+				nxt := s.Next(prev)
+				if nxt.IsZero() || !nxt.Before(winEnd.Add(2*time.Hour)) {
+					break
+				}
+				if gap := nxt.Sub(prev); gap < MinScheduleInterval {
+					return fmt.Errorf(
+						"schedule %q fires at %s and %s across DST fall-back (gap %s < %s): %w",
+						s.expr,
+						prev.Format(time.RFC3339),
+						nxt.Format(time.RFC3339),
+						gap,
+						MinScheduleInterval,
+						ErrIntervalTooShort,
+					)
+				}
+				prev = nxt
+			}
+		}
 	}
 	return nil
 }
@@ -216,23 +256,15 @@ func (s *Schedule) Next(after time.Time) time.Time {
 }
 
 // matchDay applies standard Vixie Cron DOM/DOW semantics:
-//   - Both wildcard: match every day.
-//   - Only DOM restricted: match DOM.
-//   - Only DOW restricted: match DOW.
-//   - Both restricted: match DOM OR DOW.
+//   - If either DOM or DOW starts with '*' (e.g. "*" or "*/n"), match DOM AND DOW.
+//   - If neither starts with '*' (both explicitly restricted), match DOM OR DOW.
 func (s *Schedule) matchDay(t time.Time) bool {
 	domMatch := s.doms[t.Day()]
 	dowMatch := s.dows[int(t.Weekday())]
-	switch {
-	case s.domWildcard && s.dowWildcard:
-		return true
-	case s.domWildcard:
-		return dowMatch
-	case s.dowWildcard:
-		return domMatch
-	default:
-		return domMatch || dowMatch
+	if s.domWildcard || s.dowWildcard {
+		return domMatch && dowMatch
 	}
+	return domMatch || dowMatch
 }
 
 func parseFields(expr string, loc *time.Location, normTZ string) (*Schedule, error) {
@@ -245,8 +277,8 @@ func parseFields(expr string, loc *time.Location, normTZ string) (*Schedule, err
 		expr:        strings.Join(fields, " "),
 		timezone:    normTZ,
 		loc:         loc,
-		domWildcard: fields[2] == "*",
-		dowWildcard: fields[4] == "*",
+		domWildcard: strings.HasPrefix(fields[2], "*"),
+		dowWildcard: strings.HasPrefix(fields[4], "*"),
 	}
 
 	if err := parseField(fields[0], 0, 59, false, s.minutes[:]); err != nil {

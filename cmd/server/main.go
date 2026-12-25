@@ -246,11 +246,16 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	}
 	// Run with a dedicated shutdown lifecycle controlled strictly by Shutdown()
 	// so in-flight triage/execbus shutdown steps can still enqueue before Dispatcher
-	// drains and exits ahead of Hub and SQLiteStore.
+	// drains and exits ahead of Hub and SQLiteStore (H-03 independent 8s budget).
+	const (
+		httpShutdownBudget   = 8 * time.Second
+		cronShutdownBudget   = 8 * time.Second
+		notifyShutdownBudget = 8 * time.Second
+	)
 	notifyDispatcher.Start(context.Background())
 	defer func() {
 		onNodeStatusNotify.Store(nil)
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), notifyShutdownBudget)
 		defer cancel()
 		if cerr := notifyDispatcher.Shutdown(shutCtx); cerr != nil {
 			logger.Warn("shutdown notification dispatcher failed", "err", cerr)
@@ -467,7 +472,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	}
 	cronScheduler.Start(context.Background())
 	defer func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), cronShutdownBudget)
 		defer cancel()
 		if cerr := cronScheduler.Shutdown(shutCtx); cerr != nil {
 			logger.Warn("shutdown cron triage scheduler failed", "err", cerr)
@@ -554,14 +559,19 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	select {
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining connections")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if serr := httpSrv.Shutdown(shutdownCtx); serr != nil {
+		// H-03: Give HTTP, Cron, and Notify (in defer) separate bounded budgets
+		// so a slow HTTP drain never starves Cron or Notify drainage ahead of SQLite close.
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), httpShutdownBudget)
+		if serr := httpSrv.Shutdown(httpCtx); serr != nil {
 			logger.Warn("http server graceful shutdown error", "err", serr)
 		}
-		if cerr := cronScheduler.Shutdown(shutdownCtx); cerr != nil {
+		httpCancel()
+
+		cronCtx, cronCancel := context.WithTimeout(context.Background(), cronShutdownBudget)
+		if cerr := cronScheduler.Shutdown(cronCtx); cerr != nil {
 			logger.Warn("cron scheduler graceful shutdown error", "err", cerr)
 		}
+		cronCancel()
 		return nil
 	case serr := <-errCh:
 		return serr

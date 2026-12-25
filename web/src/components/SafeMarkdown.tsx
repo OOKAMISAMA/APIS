@@ -92,7 +92,7 @@ const FencedCodeBlock: React.FC<CodeBlockRenderProps> = memo(({ lang, code }) =>
           onClick={handleCopy}
           data-testid="md-code-copy-btn"
           aria-label={copied ? "已复制代码" : "复制代码"}
-          className="inline-flex h-6 shrink-0 items-center gap-1 rounded px-1.5 font-mono text-[10px] text-slate-300 transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-400"
+          className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded px-2.5 font-mono text-[11px] text-slate-300 transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-400 md:min-h-0 md:h-6 md:px-1.5 md:text-[10px]"
         >
           {copied ? (
             <>

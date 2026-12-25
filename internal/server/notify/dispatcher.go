@@ -54,8 +54,11 @@ type Dispatcher struct {
 	stateMu     sync.Mutex
 	started     bool
 	stopped     bool
+	queueClosed bool
 	cancelFn    context.CancelFunc
 	wg          sync.WaitGroup
+
+	shutdownAbortGrace time.Duration
 
 	debounceMu  sync.Mutex
 	debounceMap map[debounceKey]time.Time
@@ -115,6 +118,7 @@ func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
 		baseURLResolver:    cfg.BaseURLResolver,
 		nowFn:              nowFn,
 		logger:             logger,
+		shutdownAbortGrace: 2 * time.Second,
 		debounceMap:        make(map[debounceKey]time.Time),
 	}, nil
 }
@@ -134,17 +138,29 @@ func (d *Dispatcher) Start(ctx context.Context) {
 	go d.runWorker(workerCtx)
 }
 
-// Shutdown cancels the background worker and waits for it to exit cleanly or until
-// ctx expires. Safe to call multiple times or even if Start was never invoked.
+// Shutdown performs a two-phase bounded drain (H-03):
+//  1. Atomically stops accepting new events (stopped=true) and closes d.queue
+//     WITHOUT canceling the worker context so runWorker consumes all remaining
+//     queued events and persists their audit rows cleanly.
+//  2. Only if ctx expires before the queue drains does Shutdown cancel the
+//     worker context to abort slow in-flight HTTP deliveries, then waits a
+//     bounded grace window for the worker goroutine to exit cleanly before
+//     returning an error so callers do not close SQLite prematurely.
+//
+// Safe to call multiple times or even if Start was never invoked.
 func (d *Dispatcher) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	d.stateMu.Lock()
 	d.stopped = true
+	if !d.queueClosed {
+		close(d.queue)
+		d.queueClosed = true
+	}
 	cancel := d.cancelFn
 	d.stateMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
 
 	done := make(chan struct{})
 	go func() {
@@ -152,34 +168,61 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 		close(done)
 	}()
 
+	// Phase 1: Wait for natural drain of all queued events.
 	select {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+	}
+
+	// Phase 2: Drain budget exhausted; abort slow in-flight HTTP/backoff and
+	// wait a short finalization window so worker exits before SQLite closes.
+	drainErr := ctx.Err()
+	if cancel != nil {
+		cancel()
+	}
+
+	grace := d.shutdownAbortGrace
+	if grace <= 0 {
+		grace = 2 * time.Second
+	}
+	graceTimer := time.NewTimer(grace)
+	defer graceTimer.Stop()
+
+	select {
+	case <-done:
+		return fmt.Errorf("notify dispatcher drain timed out (in-flight aborted cleanly): %w", drainErr)
+	case <-graceTimer.C:
+		return fmt.Errorf("notify dispatcher drain timed out and worker did not exit within %s: %w", grace, drainErr)
 	}
 }
 
 // Emit enqueues ev into the bounded memory queue without blocking. When the queue
 // is full or the dispatcher has stopped, the event is dropped with a warning log.
+// Holding stateMu across the non-blocking buffered channel send guarantees Emit
+// can never race with Shutdown's close(d.queue).
 func (d *Dispatcher) Emit(ev Event) bool {
 	if d == nil {
-		return false
-	}
-	d.stateMu.Lock()
-	stopped := d.stopped
-	d.stateMu.Unlock()
-	if stopped {
 		return false
 	}
 	if ev.OccurredAt.IsZero() {
 		ev.OccurredAt = d.nowFn()
 	}
 
+	var dropped bool
+	d.stateMu.Lock()
+	if d.stopped || d.queueClosed {
+		d.stateMu.Unlock()
+		return false
+	}
 	select {
 	case d.queue <- ev:
-		return true
 	default:
+		dropped = true
+	}
+	d.stateMu.Unlock()
+
+	if dropped {
 		d.logger.Warn("notify queue full; dropping event",
 			"event_type", ev.EventType,
 			"entity_id", ev.EntityID,
@@ -187,6 +230,7 @@ func (d *Dispatcher) Emit(ev Event) bool {
 		)
 		return false
 	}
+	return true
 }
 
 // EmitExternalApprovalPending enqueues an external_approval.pending event non-blockingly.
@@ -373,7 +417,10 @@ func (d *Dispatcher) runWorker(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case ev := <-d.queue:
+		case ev, ok := <-d.queue:
+			if !ok {
+				return
+			}
 			d.safeHandleEvent(ctx, ev)
 		case <-gcTicker.C:
 			d.safeRunGC(ctx)

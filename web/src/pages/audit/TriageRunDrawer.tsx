@@ -49,6 +49,7 @@ import {
   getTriageSeverityMeta,
   getTriageStatusMeta,
   getTriageTotalTokens,
+  resolveDrawerActiveDetail,
   resolveHandoffTargetUrl,
   shouldApplyTriageDrawerMutation,
   triageExecutionToCommandExecutionDTO,
@@ -116,6 +117,7 @@ export function TriageRunDrawer({
   } | null>(null);
   const [copiedActionIdx, setCopiedActionIdx] = useState<number | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
   const detailGuardRef = useRef(createLatestRequestGuard());
   const currentTriageIdRef = useRef<string | null>(triageId);
   const isOpenRef = useRef<boolean>(Boolean(triageId));
@@ -124,36 +126,42 @@ export function TriageRunDrawer({
   isOpenRef.current = Boolean(triageId);
 
   useEffect(() => {
+    mountedRef.current = true;
     const guard = detailGuardRef.current;
     return () => {
+      mountedRef.current = false;
       isOpenRef.current = false;
       currentTriageIdRef.current = null;
-      guard.cancelAll();
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      guard.dispose();
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
   const loadDetail = useCallback(async (id: string) => {
     const guard = detailGuardRef.current;
+    if (!mountedRef.current || guard.isDisposed()) return;
     const { seq, signal } = guard.start();
     setLoading(true);
     setError(null);
     try {
       const res = await api.triages.get(id, signal);
-      if (guard.isCurrent(seq, signal)) {
+      if (mountedRef.current && guard.isCurrent(seq, signal)) {
         setDetail(res);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
       }
-      if (guard.isCurrent(seq, signal)) {
+      if (mountedRef.current && guard.isCurrent(seq, signal)) {
         setError(
           err instanceof APIError ? err.message : "加载自主排障轨迹详情失败"
         );
       }
     } finally {
-      if (guard.isCurrent(seq, signal)) {
+      if (mountedRef.current && guard.isCurrent(seq, signal)) {
         setLoading(false);
       }
     }
@@ -163,6 +171,10 @@ export function TriageRunDrawer({
     const guard = detailGuardRef.current;
     setActionFeedback(null);
     setCopiedActionIdx(null);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     setCanceling(false);
     setHandingOff(false);
     if (!triageId) {
@@ -196,8 +208,11 @@ export function TriageRunDrawer({
 
   if (!triageId) return null;
 
-  const run: TriageRunDTO | null = detail?.run ?? detail ?? initialRun ?? null;
-  const executions = detail?.executions ?? [];
+  // M-04: Never let run A's stale detail render on the first frame when triageId switches A -> B.
+  const activeDetail = resolveDrawerActiveDetail(detail, triageId);
+  const run: TriageRunDTO | null =
+    activeDetail?.run ?? activeDetail ?? initialRun ?? null;
+  const executions = activeDetail?.executions ?? [];
   const statusMeta = getTriageStatusMeta(run?.status ?? "running");
   const originMeta = getTriageOriginMeta(run?.origin_kind);
   const severityMeta = getTriageSeverityMeta(run?.severity);
@@ -212,14 +227,15 @@ export function TriageRunDrawer({
     setActionFeedback(null);
     try {
       await api.triages.cancel(targetId);
-      onRunMutated?.();
       if (
+        mountedRef.current &&
         shouldApplyTriageDrawerMutation(
           isOpenRef.current,
           currentTriageIdRef.current,
           targetId
         )
       ) {
+        onRunMutated?.();
         setActionFeedback({
           tone: "amber",
           message: "已发送中止指令，排障任务已终止。",
@@ -228,6 +244,7 @@ export function TriageRunDrawer({
       }
     } catch (err) {
       if (
+        mountedRef.current &&
         shouldApplyTriageDrawerMutation(
           isOpenRef.current,
           currentTriageIdRef.current,
@@ -242,6 +259,7 @@ export function TriageRunDrawer({
       }
     } finally {
       if (
+        mountedRef.current &&
         shouldApplyTriageDrawerMutation(
           isOpenRef.current,
           currentTriageIdRef.current,
@@ -260,20 +278,22 @@ export function TriageRunDrawer({
     setActionFeedback(null);
     try {
       const res = await api.triages.handoff(targetId);
-      onRunMutated?.();
       if (
+        mountedRef.current &&
         shouldApplyTriageDrawerMutation(
           isOpenRef.current,
           currentTriageIdRef.current,
           targetId
         )
       ) {
+        onRunMutated?.();
         const targetUrl = resolveHandoffTargetUrl(res);
         onClose();
         navigate(targetUrl);
       }
     } catch (err) {
       if (
+        mountedRef.current &&
         shouldApplyTriageDrawerMutation(
           isOpenRef.current,
           currentTriageIdRef.current,
@@ -288,6 +308,7 @@ export function TriageRunDrawer({
       }
     } finally {
       if (
+        mountedRef.current &&
         shouldApplyTriageDrawerMutation(
           isOpenRef.current,
           currentTriageIdRef.current,
@@ -300,13 +321,35 @@ export function TriageRunDrawer({
   };
 
   const handleCopyAction = async (cmd: string, idx: number) => {
-    if (!cmd) return;
+    const targetId = triageId;
+    if (!cmd || !targetId) return;
     const ok = await copyToClipboard(cmd);
-    if (ok) {
-      setCopiedActionIdx(idx);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => setCopiedActionIdx(null), 1800);
+    if (
+      !ok ||
+      !mountedRef.current ||
+      !shouldApplyTriageDrawerMutation(
+        isOpenRef.current,
+        currentTriageIdRef.current,
+        targetId
+      )
+    ) {
+      return;
     }
+    setCopiedActionIdx(idx);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      if (
+        mountedRef.current &&
+        shouldApplyTriageDrawerMutation(
+          isOpenRef.current,
+          currentTriageIdRef.current,
+          targetId
+        )
+      ) {
+        setCopiedActionIdx(null);
+      }
+      copyTimerRef.current = null;
+    }, 1800);
   };
 
   return (
@@ -642,7 +685,7 @@ export function TriageRunDrawer({
                             )
                           }
                           data-testid={`triage-drawer-exec-${exec.id}`}
-                          className="flex min-h-[44px] w-full min-w-0 flex-col gap-2 px-3.5 py-3 text-left transition-colors hover:bg-accent/55 sm:min-h-0"
+                          className="flex min-h-[44px] w-full min-w-0 flex-col gap-2 px-3.5 py-3 text-left transition-colors hover:bg-accent/55 md:min-h-0"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -784,7 +827,7 @@ export function TriageRunDrawer({
                                 onClick={() =>
                                   void handleCopyAction(act.command, idx)
                                 }
-                                className="inline-flex min-h-[44px] items-center gap-1 rounded border border-border bg-card px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground sm:min-h-0 md:min-h-[28px] md:px-2 md:py-0.5"
+                                className="inline-flex min-h-[44px] items-center gap-1 rounded border border-border bg-card px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground md:min-h-[28px] md:px-2 md:py-0.5"
                               >
                                 {copiedActionIdx === idx ? (
                                   <>

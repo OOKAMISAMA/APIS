@@ -399,30 +399,39 @@ func waitEventually(t *testing.T, timeout time.Duration, desc string, cond func(
 func TestP3A01_SSRFRedirectAndSecretRedaction(t *testing.T) {
 	h := newP3AHarness(t, p3aHarnessOpts{})
 
-	// 1. IMDS hard-blocked even if caller tries to allowlist 169.254.0.0/16.
+	// 1. IMDS hard-blocked even if caller tries to allowlist a private CIDR or link-local CIDR.
 	for _, tc := range []struct {
-		name string
-		body string
+		name     string
+		body     string
+		wantCode string
 	}{
 		{
-			name: "imds_with_allowlist_attempt",
-			body: `{"name":"IMDS","channel_type":"generic_webhook","target":"http://169.254.169.254/latest/meta-data","allowed_private_cidrs":"169.254.0.0/16","events":["node.status_alert"]}`,
+			name:     "imds_with_link_local_cidr_rejected_by_L01",
+			body:     `{"name":"IMDS","channel_type":"generic_webhook","target":"http://169.254.169.254/latest/meta-data","allowed_private_cidrs":"169.254.0.0/16","events":["node.status_alert"]}`,
+			wantCode: errCodeNotificationInvalidInput,
 		},
 		{
-			name: "loopback_without_allowlist",
-			body: `{"name":"Loopback","channel_type":"generic_webhook","target":"http://127.0.0.1:9999/hook","events":["node.status_alert"]}`,
+			name:     "imds_with_valid_private_cidr_blocked_by_SSRF",
+			body:     `{"name":"IMDS","channel_type":"generic_webhook","target":"http://169.254.169.254/latest/meta-data","allowed_private_cidrs":"10.0.0.0/8","events":["node.status_alert"]}`,
+			wantCode: errCodeNotificationSSRFBlocked,
 		},
 		{
-			name: "rfc1918_without_allowlist",
-			body: `{"name":"RFC1918","channel_type":"generic_webhook","target":"http://10.0.0.8/hook","events":["node.status_alert"]}`,
+			name:     "loopback_without_allowlist",
+			body:     `{"name":"Loopback","channel_type":"generic_webhook","target":"http://127.0.0.1:9999/hook","events":["node.status_alert"]}`,
+			wantCode: errCodeNotificationSSRFBlocked,
+		},
+		{
+			name:     "rfc1918_without_allowlist",
+			body:     `{"name":"RFC1918","channel_type":"generic_webhook","target":"http://10.0.0.8/hook","events":["node.status_alert"]}`,
+			wantCode: errCodeNotificationSSRFBlocked,
 		},
 	} {
 		rec := h.adminReq(t, http.MethodPost, "/api/v1/notifications/channels", tc.body)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s: status = %d, want 400; body = %s", tc.name, rec.Code, rec.Body.String())
 		}
-		if !strings.Contains(rec.Body.String(), errCodeNotificationSSRFBlocked) {
-			t.Fatalf("%s: expected %s, got %s", tc.name, errCodeNotificationSSRFBlocked, rec.Body.String())
+		if !strings.Contains(rec.Body.String(), tc.wantCode) {
+			t.Fatalf("%s: expected %s, got %s", tc.name, tc.wantCode, rec.Body.String())
 		}
 	}
 
@@ -488,16 +497,18 @@ func TestP3A01_SSRFRedirectAndSecretRedaction(t *testing.T) {
 		t.Fatalf("expected PUT clearing CIDR to fail SSRF re-validation, got %d: %s", removeCIDRRec.Code, removeCIDRRec.Body.String())
 	}
 
-	// 4. PUT keeping blank target & omitted enabled preserves enabled=false after PATCH disable,
-	//    and recomputes target_masked when channel_type changes.
+	// 4. PUT keeping blank target & omitted enabled on same channel_type preserves
+	//    enabled=false and has_secret=true; changing channel_type without a new target
+	//    is rejected (L-07), and changing channel_type with new target & blank secret
+	//    explicitly clears the old secret.
 	disableRec := h.adminReq(t, http.MethodPatch, "/api/v1/notifications/channels/"+chDTO.ID+"/enabled", `{"enabled":false}`)
 	if disableRec.Code != http.StatusOK {
 		t.Fatalf("PATCH disable status = %d, body = %s", disableRec.Code, disableRec.Body.String())
 	}
-	putKeepBody := `{"name":"Renamed Bark","channel_type":"bark"}`
-	putKeepRec := h.adminReq(t, http.MethodPut, "/api/v1/notifications/channels/"+chDTO.ID, putKeepBody)
+	putKeepSameType := `{"name":"Renamed Webhook","channel_type":"generic_webhook"}`
+	putKeepRec := h.adminReq(t, http.MethodPut, "/api/v1/notifications/channels/"+chDTO.ID, putKeepSameType)
 	if putKeepRec.Code != http.StatusOK {
-		t.Fatalf("PUT keep target status = %d, body = %s", putKeepRec.Code, putKeepRec.Body.String())
+		t.Fatalf("PUT keep target same type status = %d, body = %s", putKeepRec.Code, putKeepRec.Body.String())
 	}
 	var updatedDTO NotificationChannelDTO
 	_ = json.Unmarshal(putKeepRec.Body.Bytes(), &updatedDTO)
@@ -506,6 +517,29 @@ func TestP3A01_SSRFRedirectAndSecretRedaction(t *testing.T) {
 	}
 	if !updatedDTO.HasSecret || strings.Contains(updatedDTO.TargetMasked, secretURLToken) || !strings.HasSuffix(updatedDTO.TargetMasked, "/***") {
 		t.Fatalf("unexpected updated channel dto: %+v", updatedDTO)
+	}
+	// L-07: Changing channel_type without providing new non-empty target MUST fail with 400.
+	putTypeNoTarget := h.adminReq(t, http.MethodPut, "/api/v1/notifications/channels/"+chDTO.ID, `{"name":"Switched Bark","channel_type":"bark"}`)
+	if putTypeNoTarget.Code != http.StatusBadRequest {
+		t.Fatalf("L-07: changing channel_type without target status = %d, want 400; body = %s", putTypeNoTarget.Code, putTypeNoTarget.Body.String())
+	}
+	// L-07: Changing channel_type WITH new target and omitted secret clears old secret.
+	putTypeWithTargetBody, _ := json.Marshal(map[string]any{
+		"name":         "Renamed Bark",
+		"channel_type": "bark",
+		"target":       redirectSrv.URL + "/bark/" + secretURLToken,
+	})
+	putTypeWithTarget := h.adminReq(t, http.MethodPut, "/api/v1/notifications/channels/"+chDTO.ID, string(putTypeWithTargetBody))
+	if putTypeWithTarget.Code != http.StatusOK {
+		t.Fatalf("L-07: changing channel_type with new target status = %d, body = %s", putTypeWithTarget.Code, putTypeWithTarget.Body.String())
+	}
+	var barkDTO NotificationChannelDTO
+	_ = json.Unmarshal(putTypeWithTarget.Body.Bytes(), &barkDTO)
+	if barkDTO.HasSecret {
+		t.Fatalf("L-07: changing channel_type with blank secret MUST clear old secret, got has_secret=true")
+	}
+	if strings.Contains(barkDTO.TargetMasked, secretURLToken) || !strings.HasSuffix(barkDTO.TargetMasked, "/***") {
+		t.Fatalf("unexpected bark target_masked: %+v", barkDTO)
 	}
 
 	// 5. Synchronous /test against 302 redirect target MUST fail with 302 block and 0 retries,
@@ -1610,4 +1644,220 @@ func TestP3A08_PanicRecoveryGracefulShutdownNoGoroutineLeak(t *testing.T) {
 		return runtime.NumGoroutine() <= baseGoroutines+2
 	})
 	_ = ai.StripANSI("") // keep explicit import alignment clean
+}
+
+// TestDSHRedTeamRemediation_C01_M02_M03_M06_L01_L02_L03_L04_L07 solidifies all
+// Phase 3A DSH round-1 red-team probes into automated API/MCP regression tests.
+func TestDSHRedTeamRemediation_C01_M02_M03_M06_L01_L02_L03_L04_L07(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("C01_approval_hook_handles_malformed_url_without_crash", func(t *testing.T) {
+		h := newP3AHarness(t, p3aHarnessOpts{})
+		h.seedNode(t, "node_c01", "web-c01", store.NodeStatusOnline)
+
+		handler := NewExternalApprovalPendingNotifyHandler(h.store, h.notifyDisp)
+		if handler == nil {
+			t.Fatal("expected non-nil approval pending notify handler")
+		}
+		// Must not panic / stack-overflow on malformed URL inside L2 command.
+		handler(ctx, &store.ExternalExecution{
+			ID:         "ext_c01_malformed",
+			NodeID:     "node_c01",
+			ActorLabel: "redteam-agent",
+			Command:    "systemctl restart nginx # http://x/%s http:///x http://x:abc/",
+			GuardRule:  "L2_ARG_NOT_ALLOWED",
+			Status:     store.ExternalExecStatusPendingApproval,
+		})
+	})
+
+	t.Run("M02_L01_L02_notification_channel_config_validation", func(t *testing.T) {
+		h := newP3AHarness(t, p3aHarnessOpts{})
+
+		// M-02: debounce_sec=0 and < 60 rejected; omitted defaults to 300.
+		for _, badDebounce := range []int{0, -1, 59, 3601} {
+			body := fmt.Sprintf(`{"name":"Bad Debounce","channel_type":"generic_webhook","target":"https://hooks.example.com/ok","events":["node.status_alert"],"debounce_sec":%d}`, badDebounce)
+			rec := h.adminReq(t, http.MethodPost, "/api/v1/notifications/channels", body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("debounce_sec=%d: status=%d, want 400; body=%s", badDebounce, rec.Code, rec.Body.String())
+			}
+		}
+
+		// L-01: 0.0.0.0/0 and ::/0 rejected.
+		for _, badCIDR := range []string{"0.0.0.0/0", "::/0", "8.8.8.0/24", "10.0.0.0/7"} {
+			body := fmt.Sprintf(`{"name":"Bad CIDR","channel_type":"generic_webhook","target":"https://hooks.example.com/ok","events":["node.status_alert"],"allowed_private_cidrs":%q}`, badCIDR)
+			rec := h.adminReq(t, http.MethodPost, "/api/v1/notifications/channels", body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("cidr=%q: status=%d, want 400; body=%s", badCIDR, rec.Code, rec.Body.String())
+			}
+		}
+
+		// L-02: short signing_secret (< 8 bytes) rejected on POST and PUT.
+		shortRec := h.adminReq(t, http.MethodPost, "/api/v1/notifications/channels", `{"name":"Short Secret","channel_type":"generic_webhook","target":"https://hooks.example.com/ok","secret":"1234567","events":["node.status_alert"]}`)
+		if shortRec.Code != http.StatusBadRequest {
+			t.Fatalf("short secret POST: status=%d, want 400; body=%s", shortRec.Code, shortRec.Body.String())
+		}
+
+		// Omitted debounce_sec defaults to 300; valid >= 8-byte secret succeeds.
+		okRec := h.adminReq(t, http.MethodPost, "/api/v1/notifications/channels", `{"name":"Default Debounce","channel_type":"generic_webhook","target":"https://hooks.example.com/ok","secret":"12345678","events":["node.status_alert"]}`)
+		if okRec.Code != http.StatusCreated {
+			t.Fatalf("valid POST: status=%d, body=%s", okRec.Code, okRec.Body.String())
+		}
+		var dto NotificationChannelDTO
+		_ = json.Unmarshal(okRec.Body.Bytes(), &dto)
+		if dto.DebounceSec != notify.DefaultDebounceSec {
+			t.Fatalf("omitted debounce_sec = %d, want %d", dto.DebounceSec, notify.DefaultDebounceSec)
+		}
+
+		// Short secret rejected on PUT too.
+		putShort := h.adminReq(t, http.MethodPut, "/api/v1/notifications/channels/"+dto.ID, `{"name":"Default Debounce","channel_type":"generic_webhook","secret":"short"}`)
+		if putShort.Code != http.StatusBadRequest {
+			t.Fatalf("short secret PUT: status=%d, want 400; body=%s", putShort.Code, putShort.Body.String())
+		}
+	})
+
+	t.Run("M03_L03_L04_mcp_scope_metadata_sql_filter_and_suggested_actions", func(t *testing.T) {
+		h := newP3AHarness(t, p3aHarnessOpts{})
+		h.seedNode(t, "node_a", "alpha", store.NodeStatusOnline)
+		h.seedNode(t, "node_b", "beta", store.NodeStatusOnline)
+
+		// Create job covering [node_a, node_b].
+		rec := h.adminReq(t, http.MethodPost, "/api/v1/cron-jobs", `{"name":"Multi Node","cron_expr":"0 * * * *","timezone":"UTC","node_ids":["node_a","node_b"],"objective":"Check cluster"}`)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create cron job: %d %s", rec.Code, rec.Body.String())
+		}
+		var jobDTO CronJobDTO
+		_ = json.Unmarshal(rec.Body.Bytes(), &jobDTO)
+
+		// Record a critical run on [node_a, node_b] and bind it as job's last_run_*.
+		now := h.now
+		crossRun := &store.TriageRun{
+			ID: "trg_m03_cross", OriginKind: store.TriageOriginCron, CronJobID: jobDTO.ID,
+			Severity: store.TriageSeverityCritical, NodeIDsJSON: `["node_a","node_b"]`, SkillSlugsJSON: `[]`,
+			Objective: "Cross node critical", Status: store.TriageRunStatusCompleted, MaxSteps: 6,
+			SummaryMarkdown: "Beta failed", SuggestedActionsJSON: `[]`, StartedAt: now, FinishedAt: &now, CreatedAt: now,
+		}
+		if err := h.store.Triage().CreateRun(ctx, crossRun); err != nil {
+			t.Fatalf("create crossRun: %v", err)
+		}
+		if err := h.store.CronJobs().RecordRunCompleted(ctx, jobDTO.ID, crossRun.ID, "completed", "critical", now, nil); err != nil {
+			t.Fatalf("RecordRunCompleted: %v", err)
+		}
+
+		// Narrow job to [node_a] via PUT (Update clears stale last_run_*).
+		narrowRec := h.adminReq(t, http.MethodPut, "/api/v1/cron-jobs/"+jobDTO.ID, `{"name":"Multi Node Narrowed","cron_expr":"0 * * * *","timezone":"UTC","node_ids":["node_a"],"objective":"Check alpha"}`)
+		if narrowRec.Code != http.StatusOK {
+			t.Fatalf("PUT narrow job: %d %s", narrowRec.Code, narrowRec.Body.String())
+		}
+
+		// Even if DB still had stale last_run_* pointing to crossRun (e.g., direct DB update),
+		// MCP ListCronJobs MUST verify LastRunID's run.node_ids ⊆ scope and zero out last_run_*.
+		if err := h.store.CronJobs().RecordRunCompleted(ctx, jobDTO.ID, crossRun.ID, "completed", "critical", now, nil); err != nil {
+			t.Fatalf("re-seed stale last_run_*: %v", err)
+		}
+
+		tokAlpha, _ := h.createServiceToken(
+			t, "alpha-only", []string{"node_a"}, store.RiskLevelL1, store.L2ApprovalPolicyAPISOOB,
+			[]string{store.ServiceTokenCapCronRead},
+		)
+
+		jobsReq := httptest.NewRequest(http.MethodGet, "/api/v1/external/cron-jobs", nil)
+		jobsReq.Header.Set("Authorization", "Bearer "+tokAlpha)
+		jobsRec := httptest.NewRecorder()
+		h.handler.ServeHTTP(jobsRec, jobsReq)
+		if jobsRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/external/cron-jobs: %d %s", jobsRec.Code, jobsRec.Body.String())
+		}
+		var jobsRes mcp.ListCronJobsResult
+		if err := json.Unmarshal(jobsRec.Body.Bytes(), &jobsRes); err != nil {
+			t.Fatalf("decode jobsRes: %v", err)
+		}
+		if len(jobsRes.Jobs) != 1 {
+			t.Fatalf("expected 1 visible job, got %d", len(jobsRes.Jobs))
+		}
+		gotJob := jobsRes.Jobs[0]
+		if gotJob.LastRunStatus != "" || gotJob.LastSeverity != "" || gotJob.LastRunAt != nil {
+			t.Fatalf("M-03 regression: narrowed job leaked out-of-scope last_run_* metadata: status=%q sev=%q at=%v",
+				gotJob.LastRunStatus, gotJob.LastSeverity, gotJob.LastRunAt)
+		}
+
+		// L-03 + L-04: Seed 2 older in-scope runs (with one containing out-of-scope suggested_action node_b)
+		// followed by 520 newer out-of-scope runs -> SQL json_each filter MUST still return both in-scope runs
+		// AND strip node_b from suggested_actions.
+		for i := 0; i < 2; i++ {
+			ts := now.Add(time.Duration(i+1) * time.Second)
+			r := &store.TriageRun{
+				ID: fmt.Sprintf("trg_l03_in_%d", i), OriginKind: store.TriageOriginCron, CronJobID: jobDTO.ID,
+				Severity: store.TriageSeverityWarning, NodeIDsJSON: `["node_a"]`, SkillSlugsJSON: `[]`,
+				Objective: "Alpha old run", Status: store.TriageRunStatusCompleted, MaxSteps: 6,
+				SummaryMarkdown:      "Alpha issue",
+				SuggestedActionsJSON: `[{"node_id":"node_a","command":"df -h","reason":"check","risk_hint":"L1"},{"node_id":"node_b","command":"reboot","reason":"out of scope","risk_hint":"L2"}]`,
+				StartedAt:            ts, FinishedAt: &ts, CreatedAt: ts,
+			}
+			if err := h.store.Triage().CreateRun(ctx, r); err != nil {
+				t.Fatalf("create in-scope run %d: %v", i, err)
+			}
+		}
+		for i := 0; i < 520; i++ {
+			ts := now.Add(time.Duration(100+i) * time.Second)
+			r := &store.TriageRun{
+				ID: fmt.Sprintf("trg_l03_out_%03d", i), OriginKind: store.TriageOriginCron, CronJobID: jobDTO.ID,
+				Severity: store.TriageSeverityCritical, NodeIDsJSON: `["node_a","node_b"]`, SkillSlugsJSON: `[]`,
+				Objective: "Out of scope bulk", Status: store.TriageRunStatusCompleted, MaxSteps: 6,
+				SummaryMarkdown: "Hidden", SuggestedActionsJSON: `[]`,
+				StartedAt: ts, FinishedAt: &ts, CreatedAt: ts,
+			}
+			if err := h.store.Triage().CreateRun(ctx, r); err != nil {
+				t.Fatalf("create out-of-scope run %d: %v", i, err)
+			}
+		}
+
+		runsReq := httptest.NewRequest(http.MethodGet, "/api/v1/external/cron-runs?cron_job_id="+jobDTO.ID+"&limit=10", nil)
+		runsReq.Header.Set("Authorization", "Bearer "+tokAlpha)
+		runsRec := httptest.NewRecorder()
+		h.handler.ServeHTTP(runsRec, runsReq)
+		if runsRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/external/cron-runs: %d %s", runsRec.Code, runsRec.Body.String())
+		}
+		var runsRes mcp.ListCronRunsResult
+		if err := json.Unmarshal(runsRec.Body.Bytes(), &runsRes); err != nil {
+			t.Fatalf("decode runsRes: %v", err)
+		}
+		if len(runsRes.Runs) != 2 {
+			t.Fatalf("L-03 regression: expected 2 older in-scope runs past 520 newer out-of-scope runs, got %d", len(runsRes.Runs))
+		}
+		for _, r := range runsRes.Runs {
+			if len(r.SuggestedActions) != 1 || r.SuggestedActions[0].NodeID != "node_a" {
+				t.Fatalf("L-04 regression: expected out-of-scope node_b stripped from suggested_actions, got %+v", r.SuggestedActions)
+			}
+		}
+	})
+
+	t.Run("M06_repeated_patch_enabled_true_preserves_failure_count", func(t *testing.T) {
+		h := newP3AHarness(t, p3aHarnessOpts{})
+		h.seedNode(t, "node_m06", "m06", store.NodeStatusOnline)
+
+		rec := h.adminReq(t, http.MethodPost, "/api/v1/cron-jobs", `{"name":"M06 Patch","cron_expr":"0 * * * *","timezone":"UTC","node_ids":["node_m06"],"objective":"Check"}`)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+		}
+		var jobDTO CronJobDTO
+		_ = json.Unmarshal(rec.Body.Bytes(), &jobDTO)
+
+		for i := 0; i < 4; i++ {
+			if _, _, err := h.store.CronJobs().RecordRunFailureAndMaybeBreak(ctx, jobDTO.ID, "", "llm_err", h.now, nil, 5); err != nil {
+				t.Fatalf("record failure %d: %v", i, err)
+			}
+		}
+
+		// Repeated PATCH {"enabled":true} on already-enabled job MUST NOT clear failures.
+		patchRec := h.adminReq(t, http.MethodPatch, "/api/v1/cron-jobs/"+jobDTO.ID+"/enabled", `{"enabled":true}`)
+		if patchRec.Code != http.StatusOK {
+			t.Fatalf("PATCH enabled=true: %d %s", patchRec.Code, patchRec.Body.String())
+		}
+		var afterPatch CronJobDTO
+		_ = json.Unmarshal(patchRec.Body.Bytes(), &afterPatch)
+		if afterPatch.ConsecutiveFailures != 4 {
+			t.Fatalf("M-06 regression: repeated PATCH enabled=true reset consecutive_failures to %d, want 4", afterPatch.ConsecutiveFailures)
+		}
+	})
 }

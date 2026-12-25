@@ -1169,7 +1169,7 @@ export function AuditPage() {
                             handleOpenTriageRun(originBadge.triageRunId!)
                           }
                           data-testid={`audit-card-triage-link-${item.id}`}
-                          className="inline-flex items-center gap-1 rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary dark:text-blue-300"
+                          className="inline-flex min-h-[44px] items-center gap-1 rounded border border-primary/40 bg-primary/10 px-2.5 py-1 font-mono text-[11px] font-medium text-primary dark:text-blue-300 md:min-h-0 md:px-1.5 md:py-0.5 md:text-[10px]"
                         >
                           <span>{originBadge.triageRunId}</span>
                           <ExternalLink className="h-2.5 w-2.5 shrink-0" />

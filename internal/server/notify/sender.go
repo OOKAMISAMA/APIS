@@ -85,6 +85,11 @@ func (s *Sender) Send(
 		}
 	}
 
+	// M-01: Disable implicit environment proxies (HTTP_PROXY/HTTPS_PROXY) so every
+	// outbound webhook delivery uses netguard's IP-pinned directTransport and cannot
+	// suffer proxy-side DNS rebinding TOCTOU.
+	disableProxy := func(*http.Request) (*url.URL, error) { return nil, nil }
+
 	rt, err := netguard.NewSafeRoundTripper(netguard.ClientOptions{
 		Policy:                netguard.PolicyStrict,
 		ProviderType:          store.ProviderTypeOpenAI,
@@ -95,7 +100,7 @@ func (s *Sender) Send(
 		TLSHandshakeTimeout:   timeout,
 		ResponseHeaderTimeout: timeout,
 		Resolver:              s.Resolver,
-		ProxyFunc:             s.ProxyFunc,
+		ProxyFunc:             disableProxy,
 		TLSClientConfig:       s.TLSClientConfig,
 	})
 	if err != nil {

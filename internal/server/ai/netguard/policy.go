@@ -105,16 +105,29 @@ func ConfigFromEnv() (Config, error) {
 
 // Layer 1 Hard Denylist IP ranges (always checked after addr = addr.Unmap().WithZone("")).
 var hardBlockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local & AWS/GCP/Azure/DigitalOcean IMDS
-	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud ECS IMDS
-	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
-	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
-	netip.MustParsePrefix("0.0.0.0/8"),          // IPv4 unspecified / "this network"
-	netip.MustParsePrefix("::/128"),             // IPv6 unspecified
-	netip.MustParsePrefix("224.0.0.0/4"),        // IPv4 multicast
-	netip.MustParsePrefix("ff00::/8"),           // IPv6 multicast
-	netip.MustParsePrefix("240.0.0.0/4"),        // IPv4 reserved / limited broadcast
+	netip.MustParsePrefix("169.254.0.0/16"),      // IPv4 link-local & AWS/GCP/Azure/DigitalOcean IMDS
+	netip.MustParsePrefix("100.100.100.200/32"),  // Alibaba Cloud ECS IMDS
+	netip.MustParsePrefix("fe80::/10"),           // IPv6 link-local
+	netip.MustParsePrefix("fd00:ec2::254/128"),   // AWS IPv6 IMDS
+	netip.MustParsePrefix("fd20:ce::254/128"),    // GCP IPv6 metadata
+	netip.MustParsePrefix("fd00:c1::a9fe:a9fe/128"), // OCI IPv6 metadata
+	netip.MustParsePrefix("64:ff9b::/96"),        // NAT64 Well-Known Prefix (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),      // NAT64 Local-Use Prefix (RFC 8215)
+	netip.MustParsePrefix("2002::/16"),           // 6to4 IPv6 transition prefix (RFC 3056)
+	netip.MustParsePrefix("2001::/32"),           // Teredo IPv6 transition prefix (RFC 4380)
+	netip.MustParsePrefix("0.0.0.0/8"),           // IPv4 unspecified / "this network"
+	netip.MustParsePrefix("::/128"),              // IPv6 unspecified
+	netip.MustParsePrefix("224.0.0.0/4"),         // IPv4 multicast
+	netip.MustParsePrefix("ff00::/8"),            // IPv6 multicast
+	netip.MustParsePrefix("240.0.0.0/4"),         // IPv4 reserved / limited broadcast
 }
+
+// Deprecated IPv4-compatible IPv6 prefix (::/96) — hard-blocked for all addresses
+// except ::1 (loopback), which is governed by Layer 2 loopback policy.
+var (
+	ipv4CompatibleV6Prefix = netip.MustParsePrefix("::/96")
+	ipv6LoopbackAddr       = netip.MustParseAddr("::1")
+)
 
 // Private / internal network ranges governed by Layer 2 Policy.
 var (
@@ -210,6 +223,9 @@ func isNonCanonicalIPLiteral(host string) bool {
 func IsHardBlockedIP(addr netip.Addr) bool {
 	addr = addr.Unmap().WithZone("")
 	if !addr.IsValid() {
+		return true
+	}
+	if ipv4CompatibleV6Prefix.Contains(addr) && addr != ipv6LoopbackAddr {
 		return true
 	}
 	for _, prefix := range hardBlockedPrefixes {

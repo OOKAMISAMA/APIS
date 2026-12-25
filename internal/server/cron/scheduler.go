@@ -39,6 +39,11 @@ const (
 	RunStatusSkippedBusy     = "skipped_busy"
 	RunStatusDisabledNoNodes = "disabled_no_nodes"
 
+	// RunStatusQueued is returned in TriggerAsync 202 responses when a manual
+	// trigger has been accepted by the scheduler but triage_id creation has not
+	// finished within the initial wait window (L-08).
+	RunStatusQueued store.TriageRunStatus = "queued"
+
 	// Standardized last_error codes.
 	LastErrorCircuitBreakerPaused = "circuit_breaker_paused"
 	LastErrorAllNodesDeleted      = "all_nodes_deleted"
@@ -165,8 +170,9 @@ type Scheduler struct {
 	stopped    bool
 	loopCancel context.CancelFunc
 
-	mu       sync.Mutex
-	inFlight map[string]*runningJob
+	mu         sync.Mutex
+	inFlight   map[string]*runningJob
+	fencedJobs map[string]int
 
 	wg sync.WaitGroup
 }
@@ -228,6 +234,7 @@ func NewScheduler(cfg Config) (*Scheduler, error) {
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
 		inFlight:             make(map[string]*runningJob),
+		fencedJobs:           make(map[string]int),
 	}
 	if s.autoHandoff == nil {
 		s.autoHandoff = s.defaultAutoHandoff
@@ -266,9 +273,35 @@ func (s *Scheduler) Start(ctx context.Context) {
 	go s.runLoop(loopCtx)
 }
 
-// Shutdown stops the scheduler loop, cancels all in-flight cron triage runs
-// without holding any lock across I/O, and waits for all goroutines to exit
-// cleanly or until ctx expires. Safe to call multiple times.
+// FenceJob prevents any new Tick or TriggerAsync/TriggerNow execution of jobID
+// from starting until the returned unfence function is invoked (M-06).
+// Callers deleting a job MUST call FenceJob -> CancelJob -> store.Delete -> unfence.
+func (s *Scheduler) FenceJob(jobID string) func() {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return func() {}
+	}
+	s.mu.Lock()
+	s.fencedJobs[jobID]++
+	s.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if s.fencedJobs[jobID] <= 1 {
+				delete(s.fencedJobs, jobID)
+			} else {
+				s.fencedJobs[jobID]--
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+// Shutdown stops the scheduler loop, concurrently cancels all in-flight cron
+// triage runs bounded by ctx without holding any lock across I/O, and waits for
+// all goroutines to exit cleanly or until ctx expires. Safe to call multiple times.
 func (s *Scheduler) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -292,17 +325,25 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 
+	// H-03: Cancel all in-flight runs concurrently under the caller's ctx budget
+	// instead of serially waiting up to 5s per job.
+	var cancelWG sync.WaitGroup
 	for _, rj := range active {
 		rj.cancel()
 		if runID := rj.getTriageRunID(); runID != "" {
-			cancelCtx, cancel := context.WithTimeout(context.Background(), cancelRunTimeout)
-			_, _ = s.engine.CancelRun(cancelCtx, runID)
-			cancel()
+			cancelWG.Add(1)
+			go func(id string) {
+				defer cancelWG.Done()
+				cancelCtx, cancel := context.WithTimeout(ctx, cancelRunTimeout)
+				defer cancel()
+				_, _ = s.engine.CancelRun(cancelCtx, id)
+			}(runID)
 		}
 	}
 
 	done := make(chan struct{})
 	go func() {
+		cancelWG.Wait()
 		s.wg.Wait()
 		close(done)
 	}()
@@ -439,79 +480,133 @@ func (s *Scheduler) Tick(ctx context.Context) error {
 	return nil
 }
 
+type startJobOutcome int
+
+const (
+	startJobStarted startJobOutcome = iota
+	startJobOverlap
+	startJobFenced
+	startJobNotFound
+	startJobDisabled
+	startJobClosed
+)
+
+// tryStartJob atomically checks stop/fence/single-flight state, claims an
+// in-flight slot, and re-verifies live DB presence (and enabled status when
+// requireEnabled is true) before allowing any execution to begin (M-06).
+// On startJobStarted, the caller owns s.wg.Done() and s.finishRunningJob(jobID, rj).
+func (s *Scheduler) tryStartJob(
+	ctx context.Context,
+	jobID string,
+	requireEnabled bool,
+	parentCtx context.Context,
+) (freshJob *store.CronTriageJob, rj *runningJob, jobCtx context.Context, outcome startJobOutcome, err error) {
+	s.mu.Lock()
+	if s.isStopped() || s.baseCtx.Err() != nil {
+		s.mu.Unlock()
+		return nil, nil, nil, startJobClosed, ErrSchedulerClosed
+	}
+	if s.fencedJobs[jobID] > 0 {
+		s.mu.Unlock()
+		return nil, nil, nil, startJobFenced, ErrJobNotFound
+	}
+	if _, active := s.inFlight[jobID]; active {
+		s.mu.Unlock()
+		return nil, nil, nil, startJobOverlap, nil
+	}
+	jCtx, jCancel := context.WithCancel(parentCtx)
+	rj = newRunningJob(jCancel)
+	s.inFlight[jobID] = rj
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	// Re-verify live DB row after registering inFlight so concurrent DELETE +
+	// FenceJob -> CancelJob -> Delete cannot race past us.
+	dbJob, dbErr := s.store.CronJobs().GetByID(ctx, jobID)
+	if dbErr != nil {
+		s.finishRunningJob(jobID, rj)
+		s.wg.Done()
+		if errors.Is(dbErr, store.ErrNotFound) {
+			return nil, nil, nil, startJobNotFound, ErrJobNotFound
+		}
+		return nil, nil, nil, startJobNotFound, fmt.Errorf("load cron job %q: %w", jobID, dbErr)
+	}
+	if jCtx.Err() != nil {
+		s.finishRunningJob(jobID, rj)
+		s.wg.Done()
+		return nil, nil, nil, startJobFenced, ErrJobNotFound
+	}
+	if requireEnabled && !dbJob.Enabled {
+		s.finishRunningJob(jobID, rj)
+		s.wg.Done()
+		return nil, nil, nil, startJobDisabled, nil
+	}
+
+	// Re-check fence after DB read before launching work.
+	s.mu.Lock()
+	fenced := s.fencedJobs[jobID] > 0 || s.isStopped()
+	s.mu.Unlock()
+	if fenced {
+		s.finishRunningJob(jobID, rj)
+		s.wg.Done()
+		if s.isStopped() {
+			return nil, nil, nil, startJobClosed, ErrSchedulerClosed
+		}
+		return nil, nil, nil, startJobFenced, ErrJobNotFound
+	}
+
+	return dbJob, rj, jCtx, startJobStarted, nil
+}
+
 func (s *Scheduler) dispatchDueJob(ctx context.Context, job *store.CronTriageJob, now time.Time) {
 	sched, err := ParseScheduleAt(job.CronExpr, job.Timezone, now)
 	if err != nil {
-		disabled := false
-		_, _ = s.store.CronJobs().UpdateRunState(ctx, job.ID, store.CronJobRunStateUpdate{
-			Enabled:             &disabled,
-			ConsecutiveFailures: job.ConsecutiveFailures,
-			LastRunID:           job.LastRunID,
-			LastRunStatus:       RunStatusFailed,
-			LastSeverity:        job.LastSeverity,
-			LastError:           LastErrorInvalidSchedule,
-			NextRunAt:           nil,
-			UpdateNextRunAt:     true,
-			UpdatedAt:           now,
-		})
+		if derr := s.store.CronJobs().DisableJobWithError(ctx, job.ID, RunStatusFailed, LastErrorInvalidSchedule, now); derr != nil && !errors.Is(derr, store.ErrNotFound) {
+			s.logger.Warn("failed to disable cron job with invalid schedule", "job_id", job.ID, "err", derr)
+		}
 		s.logger.Warn("disabled cron job with invalid schedule", "job_id", job.ID, "err", err)
+		// L-05: Emit critical alert instead of silently disabling on runtime reparse failure.
+		s.safeEmitAlert(ctx, notify.CronTriageAlertPayload{
+			CronJobID:      job.ID,
+			CronJobName:    job.Name,
+			Severity:       string(store.TriageSeverityCritical),
+			SummaryPreview: fmt.Sprintf("定时巡检任务「%s」的 Cron 调度配置运行时校验失败（%v），已自动暂停，请检查表达式或时区后重新启用。", job.Name, err),
+			Reason:         LastErrorInvalidSchedule,
+		})
 		return
 	}
 
 	// Always advance next_run_at from current `now` (never catch up missed historical slots).
 	nextRun := sched.Next(now).UTC()
 
-	// Single-flight anti-reentrancy check under short mutex.
-	s.mu.Lock()
-	if s.isStopped() {
-		s.mu.Unlock()
-		return
-	}
-	if _, active := s.inFlight[job.ID]; active {
-		s.mu.Unlock()
-		_, updateErr := s.store.CronJobs().UpdateRunState(ctx, job.ID, store.CronJobRunStateUpdate{
-			ConsecutiveFailures: job.ConsecutiveFailures,
-			LastRunID:           job.LastRunID,
-			LastRunStatus:       RunStatusSkippedOverlap,
-			LastSeverity:        job.LastSeverity,
-			LastError:           job.LastError,
-			NextRunAt:           &nextRun,
-			UpdateNextRunAt:     true,
-			UpdatedAt:           now,
-		})
-		if updateErr != nil && !errors.Is(updateErr, store.ErrNotFound) {
+	freshJob, rj, jobCtx, outcome, startErr := s.tryStartJob(ctx, job.ID, true, s.baseCtx)
+	switch outcome {
+	case startJobOverlap:
+		// H-02: Field-level atomic skip update — NEVER clobbers consecutive_failures/last_run_id/last_severity/last_error.
+		if updateErr := s.store.CronJobs().RecordSkippedRun(ctx, job.ID, RunStatusSkippedOverlap, &nextRun, now); updateErr != nil && !errors.Is(updateErr, store.ErrNotFound) {
 			s.logger.Warn("failed to persist skipped_overlap state", "job_id", job.ID, "err", updateErr)
 		}
 		return
-	}
-
-	jobCtx, jobCancel := context.WithCancel(s.baseCtx)
-	rj := newRunningJob(jobCancel)
-	s.inFlight[job.ID] = rj
-	s.wg.Add(1)
-	s.mu.Unlock()
-
-	// Persist advanced next_run_at immediately before launching background execution
-	// so subsequent 15s ticks within the same period do not re-trigger this job.
-	if _, updateErr := s.store.CronJobs().UpdateRunState(ctx, job.ID, store.CronJobRunStateUpdate{
-		ConsecutiveFailures: job.ConsecutiveFailures,
-		LastRunID:           job.LastRunID,
-		LastRunStatus:       job.LastRunStatus,
-		LastSeverity:        job.LastSeverity,
-		LastError:           job.LastError,
-		NextRunAt:           &nextRun,
-		UpdateNextRunAt:     true,
-		UpdatedAt:           now,
-	}); updateErr != nil {
-		s.finishRunningJob(job.ID, rj)
-		s.wg.Done()
-		if !errors.Is(updateErr, store.ErrNotFound) {
-			s.logger.Warn("failed to advance cron next_run_at", "job_id", job.ID, "err", updateErr)
+	case startJobStarted:
+	default:
+		if startErr != nil && !errors.Is(startErr, ErrJobNotFound) && !errors.Is(startErr, ErrSchedulerClosed) {
+			s.logger.Warn("failed to start due cron job", "job_id", job.ID, "err", startErr)
 		}
 		return
 	}
 
-	jobCopy := *job
+	// H-02: Persist advanced next_run_at via field-level atomic AdvanceNextRun
+	// so concurrent completion/failure/edit writes are never overwritten.
+	if advErr := s.store.CronJobs().AdvanceNextRun(ctx, freshJob.ID, nextRun, now); advErr != nil {
+		s.finishRunningJob(freshJob.ID, rj)
+		s.wg.Done()
+		if !errors.Is(advErr, store.ErrNotFound) && !errors.Is(advErr, store.ErrConflict) {
+			s.logger.Warn("failed to advance cron next_run_at", "job_id", freshJob.ID, "err", advErr)
+		}
+		return
+	}
+
+	jobCopy := *freshJob
 	jobCopy.NextRunAt = &nextRun
 
 	go func() {
@@ -535,39 +630,25 @@ func (s *Scheduler) TriggerNow(ctx context.Context, jobID string) (*TriggerResul
 		return nil, ErrJobNotFound
 	}
 
-	job, err := s.store.CronJobs().GetByID(ctx, jobID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, ErrJobNotFound
-		}
-		return nil, fmt.Errorf("load cron job %q: %w", jobID, err)
-	}
-
-	s.mu.Lock()
-	if s.isStopped() {
-		s.mu.Unlock()
-		return nil, ErrSchedulerClosed
-	}
-	if _, active := s.inFlight[job.ID]; active {
-		s.mu.Unlock()
+	freshJob, rj, jobCtx, outcome, err := s.tryStartJob(ctx, jobID, false, ctx)
+	switch outcome {
+	case startJobOverlap:
 		return &TriggerResult{
 			Skipped:    true,
 			SkipReason: RunStatusSkippedOverlap,
 		}, nil
+	case startJobStarted:
+	default:
+		return nil, err
 	}
-	jobCtx, jobCancel := context.WithCancel(ctx)
-	stopBaseWatch := context.AfterFunc(s.baseCtx, jobCancel)
-	rj := newRunningJob(jobCancel)
-	s.inFlight[job.ID] = rj
-	s.wg.Add(1)
-	s.mu.Unlock()
 
+	stopBaseWatch := context.AfterFunc(s.baseCtx, rj.cancel)
 	defer func() {
 		stopBaseWatch()
 		s.wg.Done()
 	}()
 
-	return s.executeJob(jobCtx, job, rj)
+	return s.executeJob(jobCtx, freshJob, rj)
 }
 
 // TriggerAsync launches a single manual read-only cron triage run asynchronously
@@ -585,38 +666,24 @@ func (s *Scheduler) TriggerAsync(ctx context.Context, jobID string) (*TriggerRes
 		return nil, ErrJobNotFound
 	}
 
-	job, err := s.store.CronJobs().GetByID(ctx, jobID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, ErrJobNotFound
-		}
-		return nil, fmt.Errorf("load cron job %q: %w", jobID, err)
-	}
-
-	s.mu.Lock()
-	if s.isStopped() {
-		s.mu.Unlock()
-		return nil, ErrSchedulerClosed
-	}
-	if _, active := s.inFlight[job.ID]; active {
-		s.mu.Unlock()
+	freshJob, rj, jobCtx, outcome, err := s.tryStartJob(ctx, jobID, false, s.baseCtx)
+	switch outcome {
+	case startJobOverlap:
 		return &TriggerResult{
 			Skipped:    true,
 			SkipReason: RunStatusSkippedOverlap,
 		}, nil
+	case startJobStarted:
+	default:
+		return nil, err
 	}
-	jobCtx, jobCancel := context.WithCancel(s.baseCtx)
-	rj := newRunningJob(jobCancel)
-	s.inFlight[job.ID] = rj
-	s.wg.Add(1)
-	s.mu.Unlock()
 
 	type asyncOutcome struct {
 		res *TriggerResult
 		err error
 	}
 	outcomeCh := make(chan asyncOutcome, 1)
-	jobCopy := *job
+	jobCopy := *freshJob
 
 	go func() {
 		defer s.wg.Done()
@@ -633,9 +700,16 @@ func (s *Scheduler) TriggerAsync(ctx context.Context, jobID string) (*TriggerRes
 			Status:   store.TriageRunStatusRunning,
 		}, nil
 	case <-ctx.Done():
+		// L-08: If triage_id was already bound before wait expiry, return running
+		// with deterministic triage_id; otherwise explicitly report status="queued".
+		if tid := rj.getTriageRunID(); tid != "" {
+			return &TriggerResult{
+				TriageID: tid,
+				Status:   store.TriageRunStatusRunning,
+			}, nil
+		}
 		return &TriggerResult{
-			TriageID: rj.getTriageRunID(),
-			Status:   store.TriageRunStatusRunning,
+			Status: RunStatusQueued,
 		}, nil
 	}
 }
@@ -694,8 +768,11 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronTriageJob, rj
 				"panic", r,
 				"stack", string(debug.Stack()),
 			)
-			retErr = fmt.Errorf("cron job %q internal panic recovered: %v", job.ID, r)
-			res = nil
+			// L-06: Route recovered panics through handleJobFailure so consecutive
+			// failures increment and circuit breaker protection triggers.
+			errMsg := fmt.Sprintf("cron job %q internal panic recovered: %v", job.ID, r)
+			res = s.handleJobFailure(job, rj.getTriageRunID(), nil, errMsg)
+			retErr = nil
 		}
 	}()
 
@@ -710,17 +787,8 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronTriageJob, rj
 	}
 	if len(validNodes) == 0 {
 		now := s.now()
-		disabled := false
 		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
-		_, _ = s.store.CronJobs().UpdateRunState(pCtx, job.ID, store.CronJobRunStateUpdate{
-			Enabled:             &disabled,
-			ConsecutiveFailures: job.ConsecutiveFailures,
-			LastRunID:           job.LastRunID,
-			LastRunStatus:       RunStatusDisabledNoNodes,
-			LastSeverity:        job.LastSeverity,
-			LastError:           LastErrorAllNodesDeleted,
-			UpdatedAt:           now,
-		})
+		_ = s.store.CronJobs().DisableJobWithError(pCtx, job.ID, RunStatusDisabledNoNodes, LastErrorAllNodesDeleted, now)
 		pCancel()
 		return &TriggerResult{
 			Skipped:    true,
@@ -786,15 +854,7 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronTriageJob, rj
 		}
 		now := s.now()
 		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
-		_, updateErr := s.store.CronJobs().UpdateRunState(pCtx, job.ID, store.CronJobRunStateUpdate{
-			ConsecutiveFailures: 0,
-			LastRunID:           runRes.TriageID,
-			LastRunStatus:       string(runRes.Status),
-			LastSeverity:        string(sev),
-			LastError:           "",
-			LastRunAt:           &now,
-			UpdatedAt:           now,
-		})
+		updateErr := s.store.CronJobs().RecordRunCompleted(pCtx, job.ID, runRes.TriageID, string(runRes.Status), string(sev), now, nil)
 		pCancel()
 		if updateErr != nil && !errors.Is(updateErr, store.ErrNotFound) {
 			s.logger.Warn("failed to update cron job state after completion", "job_id", job.ID, "err", updateErr)
@@ -969,17 +1029,9 @@ func (s *Scheduler) handleAllOfflineShortCircuit(
 	}
 
 	// All-offline short-circuit is a valid completed critical finding, NOT a model
-	// failure: reset consecutive_failures to 0.
+	// failure: atomically reset consecutive_failures to 0 via RecordRunCompleted.
 	uCtx, uCancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
-	_, updateErr := s.store.CronJobs().UpdateRunState(uCtx, job.ID, store.CronJobRunStateUpdate{
-		ConsecutiveFailures: 0,
-		LastRunID:           triageID,
-		LastRunStatus:       RunStatusCompleted,
-		LastSeverity:        string(store.TriageSeverityCritical),
-		LastError:           "",
-		LastRunAt:           &finishedAt,
-		UpdatedAt:           finishedAt,
-	})
+	updateErr := s.store.CronJobs().RecordRunCompleted(uCtx, job.ID, triageID, RunStatusCompleted, string(store.TriageSeverityCritical), finishedAt, nil)
 	uCancel()
 	if updateErr != nil && !errors.Is(updateErr, store.ErrNotFound) {
 		s.logger.Warn("failed to update cron job state after all-offline short-circuit", "job_id", job.ID, "err", updateErr)
@@ -1029,42 +1081,15 @@ func (s *Scheduler) filterEnabledSkillSlugs(ctx context.Context, slugs []string)
 func (s *Scheduler) recordSkippedBusy(job *store.CronTriageJob, now time.Time) {
 	pCtx, pCancel := context.WithTimeout(context.Background(), persistTimeout)
 	defer pCancel()
-
-	cur, err := s.store.CronJobs().GetByID(pCtx, job.ID)
-	if err != nil {
-		return
-	}
-	_, _ = s.store.CronJobs().UpdateRunState(pCtx, job.ID, store.CronJobRunStateUpdate{
-		ConsecutiveFailures: cur.ConsecutiveFailures, // Do NOT increment consecutive failures on busy yield.
-		LastRunID:           cur.LastRunID,
-		LastRunStatus:       RunStatusSkippedBusy,
-		LastSeverity:        cur.LastSeverity,
-		LastError:           cur.LastError,
-		UpdatedAt:           now,
-	})
+	// H-02: Field-level atomic skip update — never touches consecutive_failures/last_run_id/last_severity/last_error.
+	_ = s.store.CronJobs().RecordSkippedRun(pCtx, job.ID, RunStatusSkippedBusy, nil, now)
 }
 
 func (s *Scheduler) recordCanceled(job *store.CronTriageJob, triageID string, now time.Time) {
 	pCtx, pCancel := context.WithTimeout(context.Background(), persistTimeout)
 	defer pCancel()
-
-	cur, err := s.store.CronJobs().GetByID(pCtx, job.ID)
-	if err != nil {
-		return
-	}
-	lastRunID := cur.LastRunID
-	if triageID != "" {
-		lastRunID = triageID
-	}
-	_, _ = s.store.CronJobs().UpdateRunState(pCtx, job.ID, store.CronJobRunStateUpdate{
-		ConsecutiveFailures: cur.ConsecutiveFailures, // Explicit cancel/shutdown does not trip circuit breaker.
-		LastRunID:           lastRunID,
-		LastRunStatus:       RunStatusCanceled,
-		LastSeverity:        cur.LastSeverity,
-		LastError:           cur.LastError,
-		LastRunAt:           &now,
-		UpdatedAt:           now,
-	})
+	// H-02: Field-level atomic cancel update — never touches consecutive_failures or enabled.
+	_ = s.store.CronJobs().RecordRunCanceled(pCtx, job.ID, triageID, now)
 }
 
 func (s *Scheduler) handleJobFailure(job *store.CronTriageJob, triageID string, nodeNames []string, errMsg string) *TriggerResult {
@@ -1072,46 +1097,25 @@ func (s *Scheduler) handleJobFailure(job *store.CronTriageJob, triageID string, 
 	pCtx, pCancel := context.WithTimeout(context.Background(), persistTimeout)
 	defer pCancel()
 
-	cur, err := s.store.CronJobs().GetByID(pCtx, job.ID)
-	if err != nil {
-		// Job may have been deleted concurrently.
+	// H-02: Single atomic SQL transaction increments consecutive_failures and trips
+	// the circuit breaker (enabled=0, last_error='circuit_breaker_paused') when threshold is hit.
+	failures, tripped, updateErr := s.store.CronJobs().RecordRunFailureAndMaybeBreak(
+		pCtx,
+		job.ID,
+		triageID,
+		errMsg,
+		now,
+		nil,
+		s.failureThreshold,
+	)
+	if updateErr != nil {
+		if !errors.Is(updateErr, store.ErrNotFound) {
+			s.logger.Warn("failed to persist cron job failure state", "job_id", job.ID, "err", updateErr)
+		}
 		return &TriggerResult{
 			TriageID: triageID,
 			Status:   store.TriageRunStatusFailed,
 		}
-	}
-
-	failures := cur.ConsecutiveFailures + 1
-	tripped := cur.Enabled && failures >= s.failureThreshold
-
-	lastRunID := cur.LastRunID
-	if triageID != "" {
-		lastRunID = triageID
-	}
-	persistedErr := strings.TrimSpace(errMsg)
-	if len(persistedErr) > 512 {
-		persistedErr = persistedErr[:512]
-	}
-
-	var enabledPtr *bool
-	if tripped {
-		disabled := false
-		enabledPtr = &disabled
-		persistedErr = LastErrorCircuitBreakerPaused
-	}
-
-	_, updateErr := s.store.CronJobs().UpdateRunState(pCtx, job.ID, store.CronJobRunStateUpdate{
-		Enabled:             enabledPtr,
-		ConsecutiveFailures: failures,
-		LastRunID:           lastRunID,
-		LastRunStatus:       RunStatusFailed,
-		LastSeverity:        "",
-		LastError:           persistedErr,
-		LastRunAt:           &now,
-		UpdatedAt:           now,
-	})
-	if updateErr != nil && !errors.Is(updateErr, store.ErrNotFound) {
-		s.logger.Warn("failed to persist cron job failure state", "job_id", job.ID, "err", updateErr)
 	}
 
 	if tripped {

@@ -23,6 +23,7 @@ export const MAX_NOTIFICATION_NAME_RUNES = 80;
 export const DEFAULT_DEBOUNCE_SEC = 300;
 export const MIN_DEBOUNCE_SEC = 60;
 export const MAX_DEBOUNCE_SEC = 3600;
+export const MIN_SIGNING_SECRET_BYTES = 8;
 
 export const NOTIFICATION_CIDR_PRESETS: readonly {
   cidr: string;
@@ -328,6 +329,14 @@ export function parseAllowedPrivateCIDRsString(
         error: `无效的 CIDR 网段 "${token}"，请填写标准 CIDR（例如 10.0.0.0/8 或 192.168.1.0/24）`,
       };
     }
+    const slashIdx = token.lastIndexOf("/");
+    const prefixBits = Number(token.slice(slashIdx + 1));
+    if (!Number.isInteger(prefixBits) || prefixBits < 8) {
+      return {
+        ok: false,
+        error: `CIDR 网段 "${token}" 范围过宽，禁止配置 0.0.0.0/0、::/0 或前缀短于 /8 的网段`,
+      };
+    }
     if (!seen.has(token)) {
       seen.add(token);
       unique.push(token);
@@ -358,7 +367,8 @@ function validateHttpUrlWithoutUserinfo(raw: string): string | null {
 
 export function validateNotificationChannelForm(
   draft: NotificationChannelFormDraft,
-  mode: "create" | "edit"
+  mode: "create" | "edit",
+  originalChannelType?: NotificationChannelType
 ):
   | {
       ok: true;
@@ -382,11 +392,16 @@ export function validateNotificationChannelForm(
   }
 
   const target = draft.target.trim();
-  if (mode === "create" && !target) {
+  const typeChanged =
+    mode === "edit" &&
+    originalChannelType !== undefined &&
+    originalChannelType !== draft.channelType;
+  if ((mode === "create" || typeChanged) && !target) {
     return {
       ok: false,
-      error:
-        draft.channelType === "telegram"
+      error: typeChanged
+        ? "切换渠道类型时必须重新填写目标地址（禁止沿用旧协议凭据）"
+        : draft.channelType === "telegram"
           ? "请填写 Telegram Bot Token（或完整 Bot API 地址）"
           : "请填写目标 Webhook URL",
     };
@@ -432,12 +447,12 @@ export function validateNotificationChannelForm(
   const debounceSec = Number(draft.debounceSec);
   if (
     !Number.isInteger(debounceSec) ||
-    (debounceSec !== 0 &&
-      (debounceSec < MIN_DEBOUNCE_SEC || debounceSec > MAX_DEBOUNCE_SEC))
+    debounceSec < MIN_DEBOUNCE_SEC ||
+    debounceSec > MAX_DEBOUNCE_SEC
   ) {
     return {
       ok: false,
-      error: `节点告警防抖窗口须为 0（关闭）或 ${MIN_DEBOUNCE_SEC}–${MAX_DEBOUNCE_SEC} 秒之间的整数`,
+      error: `节点告警防抖窗口须为 ${MIN_DEBOUNCE_SEC}–${MAX_DEBOUNCE_SEC} 秒之间的整数（不可关闭）`,
     };
   }
 
@@ -451,6 +466,16 @@ export function validateNotificationChannelForm(
 
   const secret = draft.secret.trim();
   const meta = getNotificationChannelTypeMeta(draft.channelType);
+  if (
+    meta.supportsSecret &&
+    secret &&
+    new TextEncoder().encode(secret).length < MIN_SIGNING_SECRET_BYTES
+  ) {
+    return {
+      ok: false,
+      error: `签名密钥长度至少为 ${MIN_SIGNING_SECRET_BYTES} 字节`,
+    };
+  }
 
   if (mode === "create") {
     const payload: CreateNotificationChannelRequest = {

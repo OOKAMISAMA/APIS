@@ -1361,6 +1361,34 @@ func (e *Engine) removeActiveRun(active *activeTriageRun) {
 	e.mu.Unlock()
 }
 
+func filterSuggestedActionsByAllowedNodes(actions []SuggestedAction, allowedNodeIDs []string) []SuggestedAction {
+	if len(actions) == 0 {
+		return []SuggestedAction{}
+	}
+	allowed := make(map[string]struct{}, len(allowedNodeIDs))
+	for _, raw := range allowedNodeIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			allowed[id] = struct{}{}
+		}
+	}
+	if len(allowed) == 0 {
+		return []SuggestedAction{}
+	}
+	filtered := make([]SuggestedAction, 0, len(actions))
+	for _, act := range actions {
+		id := strings.TrimSpace(act.NodeID)
+		if id == "" {
+			continue
+		}
+		if _, ok := allowed[id]; !ok {
+			continue
+		}
+		act.NodeID = id
+		filtered = append(filtered, act)
+	}
+	return filtered
+}
+
 func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRes *RunResult) {
 	active := prep.active
 	parentCancelCtx := prep.parentCancelCtx
@@ -1372,6 +1400,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		stateMu          sync.Mutex
 		stepsUsed        int
 		execCount        int
+		completedL1Count int
 		evidenceExecIDs  []string
 		usage            TokenUsage
 		latestNodeID     string
@@ -1380,9 +1409,12 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		fatalTokenErr    error
 	)
 
-	recordExec := func(execID, nodeID, cmd string) int {
+	recordExec := func(execID, nodeID, cmd string, completedL1 bool) int {
 		stateMu.Lock()
 		execCount++
+		if completedL1 {
+			completedL1Count++
+		}
 		if execID != "" {
 			evidenceExecIDs = append(evidenceExecIDs, execID)
 		}
@@ -1438,26 +1470,13 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 
 	finalize := func(status RunStatus, summary string, actions []SuggestedAction, severity Severity, errMsg string) *RunResult {
 		summary, _ = ai.TruncateUTF8(strings.TrimSpace(summary), MaxSummaryBytes)
-		actions = sanitizeSuggestedActions(actions)
+		// L-04: Filter out suggested_actions targeting node_ids outside this run's allowed node_ids.
+		actions = filterSuggestedActionsByAllowedNodes(sanitizeSuggestedActions(actions), norm.nodeIDs)
 		actionsRaw, err := json.Marshal(actions)
 		if err != nil {
 			actionsRaw = []byte("[]")
 		}
 		errMsg = sanitizeErrorMessage(errMsg)
-
-		// Enforce Fail-Safe severity invariant for completed/partial cron_triage runs:
-		// missing or invalid severity conservatively degrades to warning (never healthy).
-		if norm.origin == OriginCronTriage {
-			if status == StatusCompleted || status == StatusPartial {
-				if !severity.IsNonEmptyValid() {
-					severity = SeverityWarning
-				}
-			} else {
-				severity = SeverityNone
-			}
-		} else {
-			severity = SeverityNone
-		}
 
 		finishedAt := e.now()
 		durationMS := clampNonNegativeMS(finishedAt.Sub(prep.startedAt).Milliseconds())
@@ -1466,9 +1485,28 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 		curSteps := stepsUsed
 		curUsage := usage
 		curExecCount := execCount
+		curCompletedL1Count := completedL1Count
 		curEvidence := make([]string, len(evidenceExecIDs))
 		copy(curEvidence, evidenceExecIDs)
 		stateMu.Unlock()
+
+		// Enforce Fail-Safe severity invariant for completed/partial cron_triage runs:
+		// 1) missing or invalid severity conservatively degrades to warning (never healthy).
+		// 2) M-07: completed+healthy with 0 successful L1 evidence executions degrades to warning.
+		if norm.origin == OriginCronTriage {
+			if status == StatusCompleted || status == StatusPartial {
+				if !severity.IsNonEmptyValid() {
+					severity = SeverityWarning
+				}
+				if status == StatusCompleted && severity == SeverityHealthy && curCompletedL1Count == 0 {
+					severity = SeverityWarning
+				}
+			} else {
+				severity = SeverityNone
+			}
+		} else {
+			severity = SeverityNone
+		}
 
 		// Terminal persistence ALWAYS uses a detached context with a 5s timeout so
 		// canceled/timed-out runs never leave orphaned 'running' records in SQLite.
@@ -1794,7 +1832,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 						call.Arguments,
 					)
 					if execID != "" {
-						recordExec(execID, nodeID, cmd)
+						recordExec(execID, nodeID, cmd, !isErr)
 					}
 					if tokenFatal != nil {
 						stateMu.Lock()

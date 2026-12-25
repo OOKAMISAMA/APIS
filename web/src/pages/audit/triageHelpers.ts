@@ -274,12 +274,16 @@ export interface LatestRequestGuard {
   start: () => { seq: number; signal: AbortSignal };
   isCurrent: (seq: number, signal: AbortSignal) => boolean;
   cancelAll: () => void;
+  /** Permanently latches this guard as disposed (component unmounted). */
+  dispose: () => void;
+  /** Reports whether dispose() has been called. */
+  isDisposed: () => boolean;
 }
 
 /**
  * Verifies whether an async drawer mutation (such as cancel A) is still
  * allowed to update drawer state or trigger `loadDetail(targetId)` without
- * clobbering a newly opened triage run B or a closed drawer (L-04).
+ * clobbering a newly opened triage run B or a closed drawer (L-04 / M-04).
  */
 export function shouldApplyTriageDrawerMutation(
   isOpen: boolean,
@@ -291,25 +295,55 @@ export function shouldApplyTriageDrawerMutation(
   return isOpen && current !== "" && current === target;
 }
 
+/**
+ * Returns `detail` ONLY when it matches the currently active `triageId`,
+ * preventing run A's stale detail from flashing on the first render frame
+ * after switching the drawer from A to B (M-04).
+ */
+export function resolveDrawerActiveDetail<
+  T extends { id?: string; run?: { id?: string } | null },
+>(detail: T | null, triageId: string | null): T | null {
+  const target = (triageId || "").trim();
+  if (!detail || !target) return null;
+  const detailId = (detail.run?.id ?? detail.id ?? "").trim();
+  return detailId === target ? detail : null;
+}
+
 export function createLatestRequestGuard(): LatestRequestGuard {
   let currentSeq = 0;
   let activeController: AbortController | null = null;
+  let disposed = false;
 
   return {
     start() {
       activeController?.abort();
+      if (disposed) {
+        const aborted = new AbortController();
+        aborted.abort();
+        currentSeq += 1;
+        return { seq: -1, signal: aborted.signal };
+      }
       const controller = new AbortController();
       activeController = controller;
       currentSeq += 1;
       return { seq: currentSeq, signal: controller.signal };
     },
     isCurrent(seq, signal) {
-      return seq === currentSeq && !signal.aborted;
+      return !disposed && seq > 0 && seq === currentSeq && !signal.aborted;
     },
     cancelAll() {
       currentSeq += 1;
       activeController?.abort();
       activeController = null;
+    },
+    dispose() {
+      disposed = true;
+      currentSeq += 1;
+      activeController?.abort();
+      activeController = null;
+    },
+    isDisposed() {
+      return disposed;
     },
   };
 }

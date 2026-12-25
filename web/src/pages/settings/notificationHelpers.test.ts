@@ -193,8 +193,10 @@ describe("notificationHelpers form validation & credential safety", () => {
     }
   });
 
-  it("validates CIDR allowlist strings, debounce bounds, and SSRF error localization", () => {
+  it("validates CIDR allowlist strings, debounce bounds, short secrets, type-change target requirement, and SSRF error localization", () => {
     assert.equal(parseAllowedPrivateCIDRsString("192.168.1.1").ok, false);
+    assert.equal(parseAllowedPrivateCIDRsString("0.0.0.0/0").ok, false);
+    assert.equal(parseAllowedPrivateCIDRsString("::/0").ok, false);
     assert.deepEqual(
       parseAllowedPrivateCIDRsString("100.64.0.0/10, 10.0.0.0/8"),
       {
@@ -216,6 +218,7 @@ describe("notificationHelpers form validation & credential safety", () => {
     );
     assert.equal(badDebounce.ok, false);
 
+    // M-02: debounce_sec=0 is strictly disallowed.
     const zeroDebounce = validateNotificationChannelForm(
       {
         ...base,
@@ -225,7 +228,32 @@ describe("notificationHelpers form validation & credential safety", () => {
       },
       "create"
     );
-    assert.equal(zeroDebounce.ok, true);
+    assert.equal(zeroDebounce.ok, false);
+
+    // L-02: signing_secret < 8 bytes is rejected.
+    const shortSecret = validateNotificationChannelForm(
+      {
+        ...base,
+        name: "Test",
+        target: "https://hooks.example.com/ok",
+        secret: "short77",
+      },
+      "create"
+    );
+    assert.equal(shortSecret.ok, false);
+
+    // L-07: changing channel_type during edit requires a new non-empty target.
+    const changeTypeNoTarget = validateNotificationChannelForm(
+      {
+        ...base,
+        name: "Switched",
+        channelType: "bark",
+        target: "",
+      },
+      "edit",
+      "generic_webhook"
+    );
+    assert.equal(changeTypeNoTarget.ok, false);
 
     const ssrfMsg = formatNotificationAPIError({
       code: "NOTIFICATION_SSRF_BLOCKED",

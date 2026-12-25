@@ -107,39 +107,45 @@ export function NotificationChannelsSection() {
   const [deliveriesError, setDeliveriesError] = useState<string | null>(null);
   const [deliveriesRefreshTick, setDeliveriesRefreshTick] = useState(0);
 
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+  const deletingRef = useRef(false);
   const channelsGuardRef = useRef(createLatestRequestGuard());
   const deliveriesGuardRef = useRef(createLatestRequestGuard());
 
   useEffect(() => {
+    mountedRef.current = true;
     const channelsGuard = channelsGuardRef.current;
     const deliveriesGuard = deliveriesGuardRef.current;
     return () => {
-      channelsGuard.cancelAll();
-      deliveriesGuard.cancelAll();
+      mountedRef.current = false;
+      channelsGuard.dispose();
+      deliveriesGuard.dispose();
     };
   }, []);
 
   const loadChannels = useCallback(async () => {
     const guard = channelsGuardRef.current;
+    if (!mountedRef.current || guard.isDisposed()) return;
     const { seq, signal } = guard.start();
     setLoadingChannels(true);
     setChannelsError(null);
     try {
       const res = await listNotificationChannels(signal);
-      if (guard.isCurrent(seq, signal)) {
+      if (mountedRef.current && guard.isCurrent(seq, signal)) {
         setChannels(res.items ?? []);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
       }
-      if (guard.isCurrent(seq, signal)) {
+      if (mountedRef.current && guard.isCurrent(seq, signal)) {
         setChannelsError(
           formatNotificationAPIError(err, "加载通知渠道列表失败，请检查网络连接")
         );
       }
     } finally {
-      if (guard.isCurrent(seq, signal)) {
+      if (mountedRef.current && guard.isCurrent(seq, signal)) {
         setLoadingChannels(false);
       }
     }
@@ -269,21 +275,28 @@ export function NotificationChannelsSection() {
 
   const handleSubmitModal = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!modalMode) return;
+    if (!modalMode || submittingRef.current) return;
     setFormError(null);
 
-    const validated = validateNotificationChannelForm(draft, modalMode);
+    const validated = validateNotificationChannelForm(
+      draft,
+      modalMode,
+      editingChannel?.channel_type
+    );
     if (!validated.ok) {
       setFormError(validated.error);
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       if (modalMode === "create") {
         const created = await createNotificationChannel(
           validated.payload as CreateNotificationChannelRequest
         );
+        if (!mountedRef.current) return;
+        channelsGuardRef.current.cancelAll();
         setChannels((prev) => [created, ...prev]);
         setModalMode(null);
         setFeedback({
@@ -295,6 +308,8 @@ export function NotificationChannelsSection() {
           editingChannel.id,
           validated.payload as UpdateNotificationChannelRequest
         );
+        if (!mountedRef.current) return;
+        channelsGuardRef.current.cancelAll();
         setChannels((prev) =>
           prev.map((item) => (item.id === updated.id ? updated : item))
         );
@@ -306,6 +321,7 @@ export function NotificationChannelsSection() {
         });
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setFormError(
         formatNotificationAPIError(
           err,
@@ -313,7 +329,10 @@ export function NotificationChannelsSection() {
         )
       );
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -324,6 +343,8 @@ export function NotificationChannelsSection() {
     setFeedback(null);
     try {
       const updated = await setNotificationChannelEnabled(ch.id, nextEnabled);
+      if (!mountedRef.current) return;
+      channelsGuardRef.current.cancelAll();
       setChannels((prev) =>
         prev.map((item) => (item.id === updated.id ? updated : item))
       );
@@ -334,16 +355,19 @@ export function NotificationChannelsSection() {
           : `已停用通知渠道「${updated.name}」`,
       });
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         tone: "rose",
         message: formatNotificationAPIError(err, "切换渠道启停状态失败"),
       });
     } finally {
-      setTogglingIds((prev) => {
-        const next = { ...prev };
-        delete next[ch.id];
-        return next;
-      });
+      if (mountedRef.current) {
+        setTogglingIds((prev) => {
+          const next = { ...prev };
+          delete next[ch.id];
+          return next;
+        });
+      }
     }
   };
 
@@ -353,6 +377,8 @@ export function NotificationChannelsSection() {
     setFeedback(null);
     try {
       const res = await testNotificationChannel(ch.id);
+      if (!mountedRef.current) return;
+      channelsGuardRef.current.cancelAll();
       setLatestDurationByChannel((prev) => ({
         ...prev,
         [ch.id]: res.duration_ms,
@@ -368,47 +394,60 @@ export function NotificationChannelsSection() {
           message: `渠道「${ch.name}」测试投递失败${res.http_status ? `（HTTP ${res.http_status}）` : ""}：${res.error_message || "请检查目标地址与内网白名单配置"}`,
         });
       }
-      void loadChannels();
-      setDeliveriesRefreshTick((n) => n + 1);
+      if (mountedRef.current && !channelsGuardRef.current.isDisposed()) {
+        void loadChannels();
+        setDeliveriesRefreshTick((n) => n + 1);
+      }
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         tone: "rose",
         message: formatNotificationAPIError(err, "发送测试通知失败"),
       });
     } finally {
-      setTestingIds((prev) => {
-        const next = { ...prev };
-        delete next[ch.id];
-        return next;
-      });
+      if (mountedRef.current) {
+        setTestingIds((prev) => {
+          const next = { ...prev };
+          delete next[ch.id];
+          return next;
+        });
+      }
     }
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget || deleting) return;
+    if (!deleteTarget || deletingRef.current) return;
+    const target = deleteTarget;
+    deletingRef.current = true;
     setDeleting(true);
     setFeedback(null);
     try {
-      await deleteNotificationChannel(deleteTarget.id);
-      setChannels((prev) => prev.filter((item) => item.id !== deleteTarget.id));
-      if (deliveryChannelId === deleteTarget.id) {
+      await deleteNotificationChannel(target.id);
+      if (!mountedRef.current) return;
+      channelsGuardRef.current.cancelAll();
+      setChannels((prev) => prev.filter((item) => item.id !== target.id));
+      if (deliveryChannelId === target.id) {
         setDeliveryChannelId("");
         setDeliveryPage(0);
       }
       setFeedback({
         tone: "amber",
-        message: `已删除通知渠道「${deleteTarget.name}」及其关联投递日志。`,
+        message: `已删除通知渠道「${target.name}」及其关联投递日志。`,
       });
       setDeleteTarget(null);
       setDeliveriesRefreshTick((n) => n + 1);
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         tone: "rose",
         message: formatNotificationAPIError(err, "删除通知渠道失败"),
       });
       setDeleteTarget(null);
     } finally {
-      setDeleting(false);
+      deletingRef.current = false;
+      if (mountedRef.current) {
+        setDeleting(false);
+      }
     }
   };
 
@@ -449,7 +488,7 @@ export function NotificationChannelsSection() {
             }}
             disabled={loadingChannels}
             data-testid="notifications-refresh-btn"
-            className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[36px]"
+            className="min-h-[44px] gap-1.5 md:min-h-[36px]"
           >
             <RefreshCw
               className={cn("h-3.5 w-3.5", loadingChannels && "animate-spin")}
@@ -461,7 +500,7 @@ export function NotificationChannelsSection() {
             size="sm"
             onClick={handleOpenCreate}
             data-testid="notifications-create-btn"
-            className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[36px]"
+            className="min-h-[44px] gap-1.5 md:min-h-[36px]"
           >
             <Plus className="h-4 w-4" />
             <span>新增通知渠道</span>
@@ -488,7 +527,7 @@ export function NotificationChannelsSection() {
             type="button"
             onClick={() => setFeedback(null)}
             aria-label="关闭通知提示"
-            className="shrink-0 opacity-75 hover:opacity-100"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded opacity-75 hover:opacity-100 md:min-h-0 md:min-w-0"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -510,7 +549,7 @@ export function NotificationChannelsSection() {
             variant="outline"
             size="sm"
             onClick={() => void loadChannels()}
-            className="min-h-[44px] border-rose-500/40 sm:min-h-0 md:min-h-[34px]"
+            className="min-h-[44px] border-rose-500/40 md:min-h-[34px]"
           >
             重试加载
           </Button>
@@ -543,7 +582,7 @@ export function NotificationChannelsSection() {
             type="button"
             size="sm"
             onClick={handleOpenCreate}
-            className="mt-1 min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[36px]"
+            className="mt-1 min-h-[44px] gap-1.5 md:min-h-[36px]"
           >
             <Plus className="h-4 w-4" />
             <span>添加第一个通知渠道</span>
@@ -711,7 +750,7 @@ export function NotificationChannelsSection() {
                       disabled={isToggling}
                       onClick={() => void handleToggleEnabled(ch)}
                       data-testid={`notification-channel-switch-${ch.id}`}
-                      className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50 sm:min-h-[34px]"
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50 md:min-h-[34px]"
                     >
                       <span
                         className={cn(
@@ -738,7 +777,7 @@ export function NotificationChannelsSection() {
                       disabled={isTesting}
                       onClick={() => void handleTestChannel(ch)}
                       data-testid={`notification-channel-test-${ch.id}`}
-                      className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[34px]"
+                      className="min-h-[44px] gap-1.5 md:min-h-[34px]"
                     >
                       {isTesting ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -754,7 +793,7 @@ export function NotificationChannelsSection() {
                       size="sm"
                       onClick={() => handleOpenEdit(ch)}
                       data-testid={`notification-channel-edit-${ch.id}`}
-                      className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[34px]"
+                      className="min-h-[44px] gap-1.5 md:min-h-[34px]"
                     >
                       <Edit3 className="h-3.5 w-3.5" />
                       <span>编辑</span>
@@ -766,7 +805,7 @@ export function NotificationChannelsSection() {
                       size="sm"
                       onClick={() => setDeleteTarget(ch)}
                       data-testid={`notification-channel-delete-${ch.id}`}
-                      className="min-h-[44px] gap-1.5 border-rose-500/40 text-rose-700 hover:bg-rose-500/10 hover:text-rose-800 dark:text-rose-300 dark:hover:text-rose-200 sm:min-h-0 md:min-h-[34px]"
+                      className="min-h-[44px] gap-1.5 border-rose-500/40 text-rose-700 hover:bg-rose-500/10 hover:text-rose-800 dark:text-rose-300 dark:hover:text-rose-200 md:min-h-[34px]"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                       <span>删除</span>
@@ -811,7 +850,7 @@ export function NotificationChannelsSection() {
                   setDeliveryStatus("");
                   setDeliveryPage(0);
                 }}
-                className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[34px]"
+                className="min-h-[44px] gap-1.5 md:min-h-[34px]"
               >
                 <X className="h-3.5 w-3.5" />
                 <span>清空筛选</span>
@@ -824,7 +863,7 @@ export function NotificationChannelsSection() {
               onClick={() => setDeliveriesRefreshTick((n) => n + 1)}
               disabled={loadingDeliveries}
               data-testid="deliveries-refresh-btn"
-              className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[34px]"
+              className="min-h-[44px] gap-1.5 md:min-h-[34px]"
             >
               <RefreshCw
                 className={cn(
@@ -1109,7 +1148,7 @@ export function NotificationChannelsSection() {
                 size="sm"
                 disabled={deliveryPage === 0 || loadingDeliveries}
                 onClick={() => setDeliveryPage((p) => Math.max(0, p - 1))}
-                className="min-h-[44px] flex-1 gap-1 sm:min-h-0 sm:flex-initial md:min-h-[32px]"
+                className="min-h-[44px] flex-1 gap-1 md:min-h-[32px] md:flex-initial"
               >
                 <ChevronLeft className="h-4 w-4" />
                 <span>上一页</span>
@@ -1120,7 +1159,7 @@ export function NotificationChannelsSection() {
                 size="sm"
                 disabled={!hasNextDeliveryPage || loadingDeliveries}
                 onClick={() => setDeliveryPage((p) => p + 1)}
-                className="min-h-[44px] flex-1 gap-1 sm:min-h-0 sm:flex-initial md:min-h-[32px]"
+                className="min-h-[44px] flex-1 gap-1 md:min-h-[32px] md:flex-initial"
               >
                 <span>下一页</span>
                 <ChevronRight className="h-4 w-4" />
@@ -1174,7 +1213,7 @@ export function NotificationChannelsSection() {
                   setEditingChannel(null);
                 }}
                 aria-label="关闭通知渠道弹窗"
-                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50 sm:min-h-[36px] sm:min-w-[36px]"
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50 md:min-h-[36px] md:min-w-[36px]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1359,7 +1398,7 @@ export function NotificationChannelsSection() {
                       />
                     </label>
                     {modalMode === "edit" && editingChannel?.has_secret && (
-                      <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 text-xs text-muted-foreground sm:min-h-0">
+                      <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 text-xs text-muted-foreground md:min-h-0">
                         <input
                           type="checkbox"
                           checked={draft.clearSecret}
@@ -1429,7 +1468,7 @@ export function NotificationChannelsSection() {
                   </span>
                   <input
                     type="number"
-                    min={0}
+                    min={60}
                     max={3600}
                     step={30}
                     value={draft.debounceSec}
@@ -1443,7 +1482,7 @@ export function NotificationChannelsSection() {
                     className="h-11 w-full rounded-lg border border-input bg-background px-3 font-mono text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring sm:w-48 md:h-9"
                   />
                   <span className="text-[11px] text-muted-foreground">
-                    默认 300 秒（范围 60–3600 秒，填 0 表示关闭防抖）；外部待审批与巡检告警不受此窗口抑制。
+                    默认 300 秒（强制范围 60–3600 秒，不可关闭）；外部待审批与巡检告警不受此窗口抑制。
                   </span>
                 </label>
 
@@ -1454,7 +1493,7 @@ export function NotificationChannelsSection() {
                     onClick={() => setAdvancedOpen((v) => !v)}
                     aria-expanded={advancedOpen}
                     data-testid="notification-form-advanced-toggle"
-                    className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-foreground hover:bg-accent/40 sm:min-h-0"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-foreground hover:bg-accent/40 md:min-h-0"
                   >
                     <span className="inline-flex items-center gap-2">
                       <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400" />
@@ -1516,7 +1555,7 @@ export function NotificationChannelsSection() {
                                 ),
                               }))
                             }
-                            className="inline-flex min-h-[44px] items-center rounded-md border border-border bg-card px-2.5 py-1 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground sm:min-h-0"
+                            className="inline-flex min-h-[44px] items-center rounded-md border border-border bg-card px-2.5 py-1 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground md:min-h-0"
                           >
                             + {preset.label} ({preset.cidr})
                           </button>
@@ -1537,7 +1576,7 @@ export function NotificationChannelsSection() {
                     setModalMode(null);
                     setEditingChannel(null);
                   }}
-                  className="min-h-[44px] sm:min-h-0 md:min-h-[36px]"
+                  className="min-h-[44px] md:min-h-[36px]"
                 >
                   取消
                 </Button>
@@ -1545,7 +1584,7 @@ export function NotificationChannelsSection() {
                   type="submit"
                   disabled={submitting}
                   data-testid="notification-modal-submit"
-                  className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[36px]"
+                  className="min-h-[44px] gap-1.5 md:min-h-[36px]"
                 >
                   {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
                   <span>
@@ -1599,7 +1638,7 @@ export function NotificationChannelsSection() {
                 variant="outline"
                 disabled={deleting}
                 onClick={() => setDeleteTarget(null)}
-                className="min-h-[44px] sm:min-h-0 md:min-h-[36px]"
+                className="min-h-[44px] md:min-h-[36px]"
               >
                 取消
               </Button>
@@ -1609,7 +1648,7 @@ export function NotificationChannelsSection() {
                 disabled={deleting}
                 onClick={() => void handleConfirmDelete()}
                 data-testid="confirm-delete-notification-channel"
-                className="min-h-[44px] gap-1.5 sm:min-h-0 md:min-h-[36px]"
+                className="min-h-[44px] gap-1.5 md:min-h-[36px]"
               >
                 {deleting && <Loader2 className="h-4 w-4 animate-spin" />}
                 <span>确认删除</span>

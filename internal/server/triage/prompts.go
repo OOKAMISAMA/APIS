@@ -3,6 +3,7 @@ package triage
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -373,6 +374,82 @@ func ExtractStructuredReportWithSeverity(raw string, origin OriginKind) (string,
 	return summary, actions, ParseCronSeverity(rawSeverity)
 }
 
+// parseStrictStructuredReportEnvelope decodes a single JSON object via token
+// scanning so duplicate keys (e.g. two "severity" fields) and non-exact-case
+// "severity" keys (e.g. "SEVERITY") are deterministically rejected (M-07).
+func parseStrictStructuredReportEnvelope(raw string, acceptSeverity bool) (structuredReportEnvelope, bool) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return structuredReportEnvelope{}, false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return structuredReportEnvelope{}, false
+	}
+
+	var env structuredReportEnvelope
+	seenKeys := make(map[string]struct{}, 4)
+
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return structuredReportEnvelope{}, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return structuredReportEnvelope{}, false
+		}
+		if _, dup := seenKeys[key]; dup {
+			return structuredReportEnvelope{}, false
+		}
+		seenKeys[key] = struct{}{}
+
+		// M-07: Reject any case-variant of "severity" other than exact lowercase "severity".
+		if acceptSeverity && strings.EqualFold(key, "severity") && key != "severity" {
+			return structuredReportEnvelope{}, false
+		}
+
+		switch key {
+		case "severity":
+			var val string
+			if err := dec.Decode(&val); err != nil {
+				return structuredReportEnvelope{}, false
+			}
+			env.Severity = val
+		case "summary_markdown":
+			var val string
+			if err := dec.Decode(&val); err != nil {
+				return structuredReportEnvelope{}, false
+			}
+			env.SummaryMarkdown = val
+		case "suggested_actions":
+			var actions []SuggestedAction
+			if err := dec.Decode(&actions); err != nil {
+				return structuredReportEnvelope{}, false
+			}
+			env.SuggestedActions = actions
+		default:
+			var discard any
+			if err := dec.Decode(&discard); err != nil {
+				return structuredReportEnvelope{}, false
+			}
+		}
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return structuredReportEnvelope{}, false
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return structuredReportEnvelope{}, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return structuredReportEnvelope{}, false
+	}
+	return env, true
+}
+
 func extractStructuredReportInternal(raw string, acceptSeverity bool) (string, []SuggestedAction, string) {
 	trimmed := strings.TrimSpace(skills.NormalizeLineEndings(raw))
 	if trimmed == "" {
@@ -388,8 +465,7 @@ func extractStructuredReportInternal(raw string, acceptSeverity bool) (string, [
 
 	// Case 1: Entire response is a single JSON object containing summary_markdown / suggested_actions / severity.
 	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
-		var env structuredReportEnvelope
-		if err := json.Unmarshal([]byte(trimmed), &env); err == nil && isEnvelopeMatch(env) {
+		if env, ok := parseStrictStructuredReportEnvelope(trimmed, acceptSeverity); ok && isEnvelopeMatch(env) {
 			summary := strings.TrimSpace(env.SummaryMarkdown)
 			if summary == "" {
 				if len(env.SuggestedActions) > 0 {
@@ -433,11 +509,12 @@ func extractStructuredReportInternal(raw string, acceptSeverity bool) (string, [
 		}
 
 		candidate := strings.TrimSpace(trimmed[bodyStart:bodyEnd])
-		var env structuredReportEnvelope
-		if strings.HasPrefix(candidate, "{") && json.Unmarshal([]byte(candidate), &env) == nil && isEnvelopeMatch(env) {
-			bestStart = fenceStart
-			bestEnd = blockEnd
-			bestEnv = env
+		if strings.HasPrefix(candidate, "{") {
+			if env, ok := parseStrictStructuredReportEnvelope(candidate, acceptSeverity); ok && isEnvelopeMatch(env) {
+				bestStart = fenceStart
+				bestEnd = blockEnd
+				bestEnv = env
+			}
 		}
 		searchFrom = blockEnd
 	}

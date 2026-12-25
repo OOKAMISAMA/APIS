@@ -29,6 +29,7 @@ const (
 	DefaultDebounceSec        = 300
 	MinDebounceSec            = 60
 	MaxDebounceSec            = 3600
+	MinSigningSecretBytes     = 8
 	DefaultDeliveryRetention  = 14 * 24 * time.Hour
 	DefaultDeliveryMaxRows    = 2000
 	DefaultDeliveryGCInterval = 1 * time.Hour
@@ -96,9 +97,50 @@ func ParseChannelExtraConfig(raw string) (ChannelExtraConfig, error) {
 	return cfg, nil
 }
 
+// Permitted private/loopback/CGNAT/ULA containers for allowed_private_cidrs (L-01).
+// Public space and overly broad wildcards (0.0.0.0/0, ::/0, < /8) are strictly rejected.
+var (
+	allowedPrivateV4Containers = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+	}
+	allowedPrivateV6Containers = []netip.Prefix{
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("::1/128"),
+	}
+)
+
+func isAllowedPrivateCIDRPrefix(prefix netip.Prefix) bool {
+	prefix = prefix.Masked()
+	if !prefix.IsValid() || prefix.Bits() < 8 {
+		return false
+	}
+	if prefix.Addr().Is4() {
+		for _, container := range allowedPrivateV4Containers {
+			if container.Contains(prefix.Addr()) && prefix.Bits() >= container.Bits() {
+				return true
+			}
+		}
+		return false
+	}
+	if prefix.Addr().Is6() {
+		for _, container := range allowedPrivateV6Containers {
+			if container.Contains(prefix.Addr()) && prefix.Bits() >= container.Bits() {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
 // ParseAllowedPrivateCIDRs parses a comma-separated list of private CIDRs strictly
-// via netip.ParsePrefix. Bare IPs, hostnames, and schemes are rejected so only
-// explicit CIDR blocks are permitted in notification_channels.allowed_private_cidrs.
+// via netip.ParsePrefix. Bare IPs, hostnames, schemes, public ranges, and broad
+// wildcards (0.0.0.0/0, ::/0, prefix < /8) are rejected so only explicit private,
+// loopback, CGNAT, or IPv6 ULA CIDR blocks are permitted.
 func ParseAllowedPrivateCIDRs(raw string) ([]string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -118,7 +160,11 @@ func ParseAllowedPrivateCIDRs(raw string) ([]string, error) {
 		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
 			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
 		}
-		out = append(out, prefix.Masked().String())
+		prefix = prefix.Masked()
+		if !isAllowedPrivateCIDRPrefix(prefix) {
+			return nil, fmt.Errorf("cidr %q must be a private/loopback/CGNAT/ULA prefix with mask >= /8: %w", entry, ErrInvalidCIDR)
+		}
+		out = append(out, prefix.String())
 	}
 	return out, nil
 }

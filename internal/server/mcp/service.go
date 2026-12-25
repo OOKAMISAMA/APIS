@@ -24,8 +24,6 @@ const (
 	maxSearchHistoryLimit     = 20
 	defaultCronRunsLimit      = 10
 	maxCronRunsLimit          = 20
-	cronRunsScanPageSize      = 50
-	maxCronRunsScanPages      = 10
 	maxSearchQueryRunes       = 200
 	maxSearchQueryTerms       = 8
 	maxSkillFilterTagRunes    = 64
@@ -1317,6 +1315,26 @@ func (s *Service) ListCronJobs(
 		if !isNonEmptySubsetOfScope(nodeIDs, allowed) {
 			continue
 		}
+
+		// M-03: Only expose last_run_* metadata when LastRunID resolves to a run
+		// whose node_ids are strictly a subset of the token's node_scope_ids.
+		// If LastRunID is empty or references an out-of-scope historical run (e.g.,
+		// after narrowing job.node_ids), zero out all last_run_* fields.
+		var (
+			lastRunStatus string
+			lastSeverity  string
+			lastRunAt     *time.Time
+		)
+		if lastRunID := strings.TrimSpace(job.LastRunID); lastRunID != "" && s.store.Triage() != nil {
+			if run, rerr := s.store.Triage().GetRunByID(ctx, lastRunID); rerr == nil && run != nil {
+				if isNonEmptySubsetOfScope(run.NodeIDs(), allowed) {
+					lastRunStatus = job.LastRunStatus
+					lastSeverity = job.LastSeverity
+					lastRunAt = job.LastRunAt
+				}
+			}
+		}
+
 		out = append(out, ExternalCronJobDTO{
 			ID:            job.ID,
 			Name:          job.Name,
@@ -1324,9 +1342,9 @@ func (s *Service) ListCronJobs(
 			Timezone:      job.Timezone,
 			NodeIDs:       nodeIDs,
 			Enabled:       job.Enabled,
-			LastRunStatus: job.LastRunStatus,
-			LastSeverity:  job.LastSeverity,
-			LastRunAt:     job.LastRunAt,
+			LastRunStatus: lastRunStatus,
+			LastSeverity:  lastSeverity,
+			LastRunAt:     lastRunAt,
 			NextRunAt:     job.NextRunAt,
 		})
 	}
@@ -1335,8 +1353,9 @@ func (s *Service) ListCronJobs(
 
 // ListCronRuns implements apis_list_cron_runs and GET /api/v1/external/cron-runs.
 // It strictly returns only cron_triage runs whose non-empty node_ids are a
-// complete subset of the service token's node_scope_ids. Querying an out-of-scope
-// or unknown cron_job_id uniformly returns an empty list to prevent enumeration.
+// complete subset of the service token's node_scope_ids via SQL-level json_each
+// filtering (L-03), eliminating in-memory scan truncation and out-of-scope vs
+// unknown cron_job_id timing differences.
 func (s *Service) ListCronRuns(
 	ctx context.Context,
 	tok *store.ServiceToken,
@@ -1387,70 +1406,91 @@ func (s *Service) ListCronRuns(
 		return &ListCronRunsResult{Runs: []ExternalCronRunDTO{}}, nil
 	}
 
+	allowedList := make([]string, 0, len(allowed))
+	for id := range allowed {
+		allowedList = append(allowedList, id)
+	}
+	sort.Strings(allowedList)
+
 	cronJobID := strings.TrimSpace(in.CronJobID)
-	// If the requested cron_job_id currently exists in cron_triage_jobs and its
-	// active node set is not a subset of allowed, return an empty list immediately
-	// without disclosing whether the job exists (anti-enumeration).
-	if cronJobID != "" && s.store.CronJobs() != nil {
-		if job, err := s.store.CronJobs().GetByID(ctx, cronJobID); err == nil && job != nil {
-			if !isNonEmptySubsetOfScope(job.NodeIDs(), allowed) {
-				return &ListCronRunsResult{Runs: []ExternalCronRunDTO{}}, nil
-			}
-		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, fmt.Errorf("lookup cron job %q for scope check: %w", cronJobID, err)
-		}
+	runs, _, err := s.store.Triage().ListRuns(ctx, store.TriageRunFilter{
+		OriginKind:     store.TriageOriginCron,
+		CronJobID:      cronJobID,
+		Severity:       sevFilter,
+		AllowedNodeIDs: allowedList,
+		Limit:          limit,
+		Offset:         0,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list cron triage runs: %w", err)
 	}
 
-	out := make([]ExternalCronRunDTO, 0, limit)
-	for pageIdx := 0; pageIdx < maxCronRunsScanPages && len(out) < limit; pageIdx++ {
-		runs, total, err := s.store.Triage().ListRuns(ctx, store.TriageRunFilter{
-			OriginKind: store.TriageOriginCron,
-			CronJobID:  cronJobID,
-			Severity:   sevFilter,
-			Limit:      cronRunsScanPageSize,
-			Offset:     pageIdx * cronRunsScanPageSize,
+	out := make([]ExternalCronRunDTO, 0, len(runs))
+	for _, run := range runs {
+		if run == nil {
+			continue
+		}
+		nodeIDs := run.NodeIDs()
+		// Defense-in-depth re-check after SQL json_each scope filtering.
+		if !isNonEmptySubsetOfScope(nodeIDs, allowed) {
+			continue
+		}
+		var actions []triage.SuggestedAction
+		if err := json.Unmarshal([]byte(run.SuggestedActionsJSON), &actions); err != nil || actions == nil {
+			actions = []triage.SuggestedAction{}
+		}
+		// L-04: Filter out any suggested_actions whose node_id falls outside
+		// this run's allowed node_ids / token scope.
+		actions = filterSuggestedActionsByScope(actions, nodeIDs, allowed)
+
+		out = append(out, ExternalCronRunDTO{
+			TriageID:         run.ID,
+			CronJobID:        run.CronJobID,
+			Status:           run.Status,
+			Severity:         run.Severity,
+			NodeIDs:          nodeIDs,
+			SummaryMarkdown:  run.SummaryMarkdown,
+			SuggestedActions: actions,
+			TriageURL:        s.BuildTriageURL(ctx, run.ID),
+			CreatedAt:        run.CreatedAt,
 		})
-		if err != nil {
-			return nil, fmt.Errorf("list cron triage runs: %w", err)
-		}
-		if len(runs) == 0 {
-			break
-		}
-
-		for _, run := range runs {
-			if len(out) >= limit {
-				break
-			}
-			if run == nil {
-				continue
-			}
-			nodeIDs := run.NodeIDs()
-			if !isNonEmptySubsetOfScope(nodeIDs, allowed) {
-				continue
-			}
-			var actions []triage.SuggestedAction
-			if err := json.Unmarshal([]byte(run.SuggestedActionsJSON), &actions); err != nil || actions == nil {
-				actions = []triage.SuggestedAction{}
-			}
-			out = append(out, ExternalCronRunDTO{
-				TriageID:         run.ID,
-				CronJobID:        run.CronJobID,
-				Status:           run.Status,
-				Severity:         run.Severity,
-				NodeIDs:          nodeIDs,
-				SummaryMarkdown:  run.SummaryMarkdown,
-				SuggestedActions: actions,
-				TriageURL:        s.BuildTriageURL(ctx, run.ID),
-				CreatedAt:        run.CreatedAt,
-			})
-		}
-
-		if (pageIdx+1)*cronRunsScanPageSize >= total {
-			break
-		}
 	}
 
 	return &ListCronRunsResult{Runs: out}, nil
+}
+
+func filterSuggestedActionsByScope(
+	actions []triage.SuggestedAction,
+	runNodeIDs []string,
+	tokenScope map[string]struct{},
+) []triage.SuggestedAction {
+	if len(actions) == 0 {
+		return []triage.SuggestedAction{}
+	}
+	runSet := make(map[string]struct{}, len(runNodeIDs))
+	for _, raw := range runNodeIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			runSet[id] = struct{}{}
+		}
+	}
+	filtered := make([]triage.SuggestedAction, 0, len(actions))
+	for _, act := range actions {
+		id := strings.TrimSpace(act.NodeID)
+		if id == "" {
+			continue
+		}
+		if _, inRun := runSet[id]; !inRun {
+			continue
+		}
+		if tokenScope != nil {
+			if _, inScope := tokenScope[id]; !inScope {
+				continue
+			}
+		}
+		act.NodeID = id
+		filtered = append(filtered, act)
+	}
+	return filtered
 }
 
 func requireCronReadCapability(tok *store.ServiceToken) error {
@@ -1523,6 +1563,7 @@ func (s *Service) toTriageRunResultDTO(ctx context.Context, run *store.TriageRun
 	if err := json.Unmarshal([]byte(run.SuggestedActionsJSON), &actions); err != nil || actions == nil {
 		actions = []triage.SuggestedAction{}
 	}
+	actions = filterSuggestedActionsByScope(actions, run.NodeIDs(), nil)
 	durationMS := run.DurationMS
 	if durationMS < 0 {
 		durationMS = 0

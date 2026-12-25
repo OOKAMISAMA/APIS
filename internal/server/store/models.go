@@ -1382,6 +1382,7 @@ type TriageRunFilter struct {
 	CronJobID       string
 	Severity        TriageSeverity
 	NodeID          string
+	AllowedNodeIDs  []string // When non-empty, restricts to runs whose non-empty node_ids_json is a strict subset.
 	Query           string
 	From            *time.Time
 	To              *time.Time

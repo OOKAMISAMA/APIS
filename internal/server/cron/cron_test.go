@@ -433,9 +433,18 @@ func TestP3A04_SingleFlightOverlap_AndNoCatchUpStorm(t *testing.T) {
 	startedCh := make(chan struct{})
 	releaseCh := make(chan struct{})
 
+	var startOnce sync.Once
 	llm := &scriptedLLM{
 		handler: func(ctx context.Context, callIdx int, req wire.ChatRequest) (*wire.ChatResponse, error) {
-			close(startedCh)
+			if callIdx == 0 {
+				return &wire.ChatResponse{
+					Model: "gpt-test",
+					Blocks: []wire.ContentBlock{
+						{Type: wire.BlockTypeToolCall, ToolCallID: "tc_ov_1", ToolName: triage.ExecuteCommandToolName, Arguments: `{"node_id":"node_1","command":"uptime"}`},
+					},
+				}, nil
+			}
+			startOnce.Do(func() { close(startedCh) })
 			select {
 			case <-releaseCh:
 			case <-ctx.Done():
@@ -509,8 +518,8 @@ func TestP3A04_SingleFlightOverlap_AndNoCatchUpStorm(t *testing.T) {
 	if afterTick2.NextRunAt == nil || !afterTick2.NextRunAt.Equal(wantNext2) {
 		t.Fatalf("next_run_at after overlap = %v, want %v", afterTick2.NextRunAt, wantNext2)
 	}
-	if llm.CallCount() != 1 {
-		t.Fatalf("expected strictly 1 LLM call during overlap, got %d", llm.CallCount())
+	if llm.CallCount() != 2 {
+		t.Fatalf("expected strictly 2 LLM calls for Run 1 during overlap (no Run 2 calls), got %d", llm.CallCount())
 	}
 
 	// Release Run 1 and verify clean completion.
@@ -732,10 +741,19 @@ func TestP3A05_L1HardLock_SlotYield_AndCircuitBreaker(t *testing.T) {
 		var failMode atomic.Bool
 		failMode.Store(true)
 
+		var recoverStep atomic.Int32
 		llm := &scriptedLLM{
 			handler: func(ctx context.Context, callIdx int, req wire.ChatRequest) (*wire.ChatResponse, error) {
 				if failMode.Load() {
 					return nil, errors.New("upstream 503 service unavailable")
+				}
+				if recoverStep.Add(1) == 1 {
+					return &wire.ChatResponse{
+						Model: "gpt-test",
+						Blocks: []wire.ContentBlock{
+							{Type: wire.BlockTypeToolCall, ToolCallID: "tc_cb_ok", ToolName: triage.ExecuteCommandToolName, Arguments: `{"node_id":"node_1","command":"uptime"}`},
+						},
+					}, nil
 				}
 				return &wire.ChatResponse{
 					Model: "gpt-test",
@@ -809,18 +827,33 @@ func TestP3A05_L1HardLock_SlotYield_AndCircuitBreaker(t *testing.T) {
 func TestP3A06_SeverityFailSafe_CriticalOnlyAutoHandoff_AndHealthyGC(t *testing.T) {
 	t.Run("severity_failsafe_and_critical_only_auto_handoff", func(t *testing.T) {
 		ctx := context.Background()
-		responses := []string{
-			"Everything healthy.\n```json\n{\"severity\":\"healthy\",\"suggested_actions\":[]}\n```",
-			"High CPU noticed but no json severity block.",
-			"Root filesystem at 99% full!\n```json\n{\"severity\":\"critical\",\"suggested_actions\":[{\"node_id\":\"node_1\",\"command\":\"journalctl --vacuum-time=2d\",\"reason\":\"reclaim disk\",\"risk_hint\":\"L2\"}]}\n```",
-		}
 		llm := &scriptedLLM{
 			handler: func(ctx context.Context, callIdx int, req wire.ChatRequest) (*wire.ChatResponse, error) {
-				text := responses[callIdx]
-				return &wire.ChatResponse{
-					Model:  "gpt-test",
-					Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: text}},
-				}, nil
+				switch callIdx {
+				case 0:
+					// Run 1 step 1: execute an L1 evidence command so healthy is backed by evidence (M-07).
+					return &wire.ChatResponse{
+						Model: "gpt-test",
+						Blocks: []wire.ContentBlock{
+							{Type: wire.BlockTypeToolCall, ToolCallID: "tc_h_1", ToolName: triage.ExecuteCommandToolName, Arguments: `{"node_id":"node_1","command":"uptime"}`},
+						},
+					}, nil
+				case 1:
+					return &wire.ChatResponse{
+						Model:  "gpt-test",
+						Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "Everything healthy.\n```json\n{\"severity\":\"healthy\",\"suggested_actions\":[]}\n```"}},
+					}, nil
+				case 2:
+					return &wire.ChatResponse{
+						Model:  "gpt-test",
+						Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "High CPU noticed but no json severity block."}},
+					}, nil
+				default:
+					return &wire.ChatResponse{
+						Model:  "gpt-test",
+						Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "Root filesystem at 99% full!\n```json\n{\"severity\":\"critical\",\"suggested_actions\":[{\"node_id\":\"node_1\",\"command\":\"journalctl --vacuum-time=2d\",\"reason\":\"reclaim disk\",\"risk_hint\":\"L2\"}]}\n```"}},
+					}, nil
+				}
 			},
 		}
 

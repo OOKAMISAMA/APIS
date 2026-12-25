@@ -226,51 +226,93 @@ func (r *sqliteCronJobRepo) ListDue(ctx context.Context, now time.Time) ([]*Cron
 	return result, nil
 }
 
+// Update performs a pure configuration update (H-02). It NEVER writes back
+// runtime state columns (enabled, consecutive_failures, last_error). It only
+// updates next_run_at when cron_expr or timezone actually changed (and the job
+// is currently enabled), and clears stale last_run_* metadata only when
+// node_ids_json changed (defense-in-depth for M-03).
 func (r *sqliteCronJobRepo) Update(ctx context.Context, job *CronTriageJob) error {
 	nodeIDsJSON, skillSlugsJSON, tz, notifyMin, err := validateCronJobFields(job)
 	if err != nil {
 		return fmt.Errorf("update cron triage job: %w", err)
 	}
-	res, err := r.store.db.ExecContext(
-		ctx,
-		`UPDATE cron_triage_jobs
-		 SET name = ?,
-		     cron_expr = ?,
-		     timezone = ?,
-		     node_ids_json = ?,
-		     skill_slugs_json = ?,
-		     objective = ?,
-		     max_steps = ?,
-		     timeout_sec = ?,
-		     notify_min_severity = ?,
-		     auto_handoff_on_critical = ?,
-		     enabled = ?,
-		     consecutive_failures = ?,
-		     last_error = ?,
-		     next_run_at = ?,
-		     updated_at = ?
-		 WHERE id = ?`,
-		strings.TrimSpace(job.Name),
-		strings.TrimSpace(job.CronExpr),
-		tz,
-		nodeIDsJSON,
-		skillSlugsJSON,
-		strings.TrimSpace(job.Objective),
-		job.MaxSteps,
-		job.TimeoutSec,
-		string(notifyMin),
-		boolToSQL(job.AutoHandoffOnCritical),
-		boolToSQL(job.Enabled),
-		job.ConsecutiveFailures,
-		job.LastError,
-		nullableTimeToSQL(job.NextRunAt),
-		timeOrNowMillis(job.UpdatedAt),
-		strings.TrimSpace(job.ID),
-	)
-	if err != nil {
-		return mapSQLiteErr("update cron triage job", err)
-	}
-	return ensureRowsAffected(res, "update cron triage job")
+	id := strings.TrimSpace(job.ID)
+	newExpr := strings.TrimSpace(job.CronExpr)
+	nowMS := timeOrNowMillis(job.UpdatedAt)
+
+	return r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var (
+			curExpr        string
+			curTZ          string
+			curNodeIDsJSON string
+			curEnabled     int
+		)
+		if scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT cron_expr, timezone, node_ids_json, enabled FROM cron_triage_jobs WHERE id = ?`,
+			id,
+		).Scan(&curExpr, &curTZ, &curNodeIDsJSON, &curEnabled); scanErr != nil {
+			return mapSQLiteErr("update cron triage job", scanErr)
+		}
+
+		scheduleChanged := curExpr != newExpr || curTZ != tz
+		nodesChanged := curNodeIDsJSON != nodeIDsJSON
+
+		setClauses := []string{
+			"name = ?",
+			"cron_expr = ?",
+			"timezone = ?",
+			"node_ids_json = ?",
+			"skill_slugs_json = ?",
+			"objective = ?",
+			"max_steps = ?",
+			"timeout_sec = ?",
+			"notify_min_severity = ?",
+			"auto_handoff_on_critical = ?",
+			"updated_at = ?",
+		}
+		args := []any{
+			strings.TrimSpace(job.Name),
+			newExpr,
+			tz,
+			nodeIDsJSON,
+			skillSlugsJSON,
+			strings.TrimSpace(job.Objective),
+			job.MaxSteps,
+			job.TimeoutSec,
+			string(notifyMin),
+			boolToSQL(job.AutoHandoffOnCritical),
+			nowMS,
+		}
+
+		if scheduleChanged {
+			if curEnabled != 0 {
+				setClauses = append(setClauses, "next_run_at = ?")
+				args = append(args, nullableTimeToSQL(job.NextRunAt))
+			} else {
+				setClauses = append(setClauses, "next_run_at = NULL")
+			}
+		}
+		if nodesChanged {
+			setClauses = append(setClauses,
+				"last_run_id = ''",
+				"last_run_status = ''",
+				"last_severity = ''",
+				"last_run_at = NULL",
+			)
+		}
+
+		args = append(args, id)
+		res, execErr := tx.ExecContext(
+			ctx,
+			`UPDATE cron_triage_jobs SET `+strings.Join(setClauses, ", ")+` WHERE id = ?`,
+			args...,
+		)
+		if execErr != nil {
+			return mapSQLiteErr("update cron triage job", execErr)
+		}
+		return ensureRowsAffected(res, "update cron triage job")
+	})
 }
 
 func (r *sqliteCronJobRepo) SetEnabled(
@@ -288,40 +330,31 @@ func (r *sqliteCronJobRepo) SetEnabled(
 
 	var updated *CronTriageJob
 	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var (
-			res sql.Result
-			err error
+		enabledInt := boolToSQL(enabled)
+		resetInt := boolToSQL(resetFailures)
+		// M-06: Only reset consecutive_failures and last_error on an actual
+		// SQL-level 0 -> 1 transition. Repeated PATCH {"enabled": true} on an
+		// already-enabled job MUST NOT clear consecutive_failures or last_error.
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE cron_triage_jobs
+			 SET consecutive_failures = CASE WHEN ? = 1 AND enabled = 0 AND ? = 1 THEN 0 ELSE consecutive_failures END,
+			     last_error = CASE WHEN ? = 1 AND enabled = 0 AND ? = 1 THEN '' ELSE last_error END,
+			     enabled = ?,
+			     next_run_at = CASE
+			         WHEN ? = 0 THEN NULL
+			         WHEN enabled = 0 OR next_run_at IS NULL THEN ?
+			         ELSE next_run_at
+			     END,
+			     updated_at = ?
+			 WHERE id = ?`,
+			resetInt, enabledInt,
+			resetInt, enabledInt,
+			enabledInt,
+			enabledInt, nullableTimeToSQL(nextRunAt),
+			timeOrNowMillis(updatedAt),
+			id,
 		)
-		if resetFailures {
-			res, err = tx.ExecContext(
-				ctx,
-				`UPDATE cron_triage_jobs
-				 SET enabled = ?,
-				     consecutive_failures = 0,
-				     last_error = CASE WHEN ? = 1 THEN '' ELSE last_error END,
-				     next_run_at = ?,
-				     updated_at = ?
-				 WHERE id = ?`,
-				boolToSQL(enabled),
-				boolToSQL(enabled),
-				nullableTimeToSQL(nextRunAt),
-				timeOrNowMillis(updatedAt),
-				id,
-			)
-		} else {
-			res, err = tx.ExecContext(
-				ctx,
-				`UPDATE cron_triage_jobs
-				 SET enabled = ?,
-				     next_run_at = ?,
-				     updated_at = ?
-				 WHERE id = ?`,
-				boolToSQL(enabled),
-				nullableTimeToSQL(nextRunAt),
-				timeOrNowMillis(updatedAt),
-				id,
-			)
-		}
 		if err != nil {
 			return mapSQLiteErr("set cron triage job enabled", err)
 		}
@@ -403,6 +436,278 @@ func (r *sqliteCronJobRepo) UpdateRunState(ctx context.Context, id string, state
 		return nil, err
 	}
 	return updated, nil
+}
+
+func (r *sqliteCronJobRepo) AdvanceNextRun(ctx context.Context, id string, nextRunAt time.Time, updatedAt time.Time) error {
+	id = strings.TrimSpace(id)
+	if id == "" || nextRunAt.IsZero() {
+		return fmt.Errorf("advance cron next_run_at: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE cron_triage_jobs
+		 SET next_run_at = ?,
+		     updated_at = ?
+		 WHERE id = ? AND enabled = 1`,
+		nextRunAt.UTC().UnixMilli(),
+		timeOrNowMillis(updatedAt),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("advance cron next_run_at", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("advance cron next_run_at rows affected: %w", err)
+	}
+	if affected == 0 {
+		var exists int
+		if qerr := r.store.db.QueryRowContext(ctx, `SELECT 1 FROM cron_triage_jobs WHERE id = ?`, id).Scan(&exists); qerr != nil {
+			return mapSQLiteErr("advance cron next_run_at", qerr)
+		}
+		return fmt.Errorf("advance cron next_run_at (job disabled): %w", ErrConflict)
+	}
+	return nil
+}
+
+func (r *sqliteCronJobRepo) RecordSkippedRun(ctx context.Context, id string, status string, nextRunAt *time.Time, updatedAt time.Time) error {
+	id = strings.TrimSpace(id)
+	status = strings.TrimSpace(status)
+	if id == "" || status == "" {
+		return fmt.Errorf("record skipped cron run: %w", ErrInvalidInput)
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	if nextRunAt != nil {
+		res, err = r.store.db.ExecContext(
+			ctx,
+			`UPDATE cron_triage_jobs
+			 SET last_run_status = ?,
+			     next_run_at = CASE WHEN enabled = 1 THEN ? ELSE next_run_at END,
+			     updated_at = ?
+			 WHERE id = ?`,
+			status,
+			nextRunAt.UTC().UnixMilli(),
+			timeOrNowMillis(updatedAt),
+			id,
+		)
+	} else {
+		res, err = r.store.db.ExecContext(
+			ctx,
+			`UPDATE cron_triage_jobs
+			 SET last_run_status = ?,
+			     updated_at = ?
+			 WHERE id = ?`,
+			status,
+			timeOrNowMillis(updatedAt),
+			id,
+		)
+	}
+	if err != nil {
+		return mapSQLiteErr("record skipped cron run", err)
+	}
+	return ensureRowsAffected(res, "record skipped cron run")
+}
+
+func (r *sqliteCronJobRepo) RecordRunCompleted(
+	ctx context.Context,
+	id, runID, status, severity string,
+	runAt time.Time,
+	nextRunAt *time.Time,
+) error {
+	id = strings.TrimSpace(id)
+	status = strings.TrimSpace(status)
+	if id == "" || status == "" {
+		return fmt.Errorf("record completed cron run: %w", ErrInvalidInput)
+	}
+	runAtMS := timeOrNowMillis(runAt)
+	var (
+		res sql.Result
+		err error
+	)
+	if nextRunAt != nil {
+		res, err = r.store.db.ExecContext(
+			ctx,
+			`UPDATE cron_triage_jobs
+			 SET consecutive_failures = 0,
+			     last_error = '',
+			     last_run_id = ?,
+			     last_run_status = ?,
+			     last_severity = ?,
+			     last_run_at = ?,
+			     next_run_at = CASE WHEN enabled = 1 THEN ? ELSE next_run_at END,
+			     updated_at = ?
+			 WHERE id = ?`,
+			strings.TrimSpace(runID),
+			status,
+			strings.TrimSpace(severity),
+			runAtMS,
+			nextRunAt.UTC().UnixMilli(),
+			runAtMS,
+			id,
+		)
+	} else {
+		res, err = r.store.db.ExecContext(
+			ctx,
+			`UPDATE cron_triage_jobs
+			 SET consecutive_failures = 0,
+			     last_error = '',
+			     last_run_id = ?,
+			     last_run_status = ?,
+			     last_severity = ?,
+			     last_run_at = ?,
+			     updated_at = ?
+			 WHERE id = ?`,
+			strings.TrimSpace(runID),
+			status,
+			strings.TrimSpace(severity),
+			runAtMS,
+			runAtMS,
+			id,
+		)
+	}
+	if err != nil {
+		return mapSQLiteErr("record completed cron run", err)
+	}
+	return ensureRowsAffected(res, "record completed cron run")
+}
+
+func (r *sqliteCronJobRepo) RecordRunFailureAndMaybeBreak(
+	ctx context.Context,
+	id, runID, errMsg string,
+	runAt time.Time,
+	nextRunAt *time.Time,
+	threshold int,
+) (int, bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || threshold <= 0 {
+		return 0, false, fmt.Errorf("record failed cron run: %w", ErrInvalidInput)
+	}
+	runAtMS := timeOrNowMillis(runAt)
+	cleanRunID := strings.TrimSpace(runID)
+	cleanErr := strings.TrimSpace(errMsg)
+	if len(cleanErr) > 512 {
+		cleanErr = cleanErr[:512]
+	}
+
+	var (
+		newFailures int
+		tripped     bool
+	)
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var (
+			wasEnabled int
+			curFail    int
+		)
+		if scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT enabled, consecutive_failures FROM cron_triage_jobs WHERE id = ?`,
+			id,
+		).Scan(&wasEnabled, &curFail); scanErr != nil {
+			return mapSQLiteErr("record failed cron run", scanErr)
+		}
+
+		newFailures = curFail + 1
+		tripped = wasEnabled != 0 && newFailures >= threshold
+
+		persistedErr := cleanErr
+		if tripped {
+			persistedErr = "circuit_breaker_paused"
+		}
+
+		setClauses := []string{
+			"consecutive_failures = consecutive_failures + 1",
+			"last_run_id = CASE WHEN ? != '' THEN ? ELSE last_run_id END",
+			"last_run_status = 'failed'",
+			"last_severity = ''",
+			"last_error = ?",
+			"last_run_at = ?",
+			"updated_at = ?",
+		}
+		args := []any{
+			cleanRunID,
+			cleanRunID,
+			persistedErr,
+			runAtMS,
+			runAtMS,
+		}
+
+		if tripped {
+			setClauses = append(setClauses, "enabled = 0", "next_run_at = NULL")
+		} else if nextRunAt != nil {
+			setClauses = append(setClauses, "next_run_at = CASE WHEN enabled = 1 THEN ? ELSE next_run_at END")
+			args = append(args, nextRunAt.UTC().UnixMilli())
+		}
+
+		args = append(args, id)
+		res, execErr := tx.ExecContext(
+			ctx,
+			`UPDATE cron_triage_jobs SET `+strings.Join(setClauses, ", ")+` WHERE id = ?`,
+			args...,
+		)
+		if execErr != nil {
+			return mapSQLiteErr("record failed cron run", execErr)
+		}
+		return ensureRowsAffected(res, "record failed cron run")
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return newFailures, tripped, nil
+}
+
+func (r *sqliteCronJobRepo) RecordRunCanceled(ctx context.Context, id, runID string, runAt time.Time) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("record canceled cron run: %w", ErrInvalidInput)
+	}
+	runAtMS := timeOrNowMillis(runAt)
+	cleanRunID := strings.TrimSpace(runID)
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE cron_triage_jobs
+		 SET last_run_id = CASE WHEN ? != '' THEN ? ELSE last_run_id END,
+		     last_run_status = 'canceled',
+		     last_run_at = ?,
+		     updated_at = ?
+		 WHERE id = ?`,
+		cleanRunID,
+		cleanRunID,
+		runAtMS,
+		runAtMS,
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("record canceled cron run", err)
+	}
+	return ensureRowsAffected(res, "record canceled cron run")
+}
+
+func (r *sqliteCronJobRepo) DisableJobWithError(ctx context.Context, id, status, errCode string, updatedAt time.Time) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("disable cron job with error: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE cron_triage_jobs
+		 SET enabled = 0,
+		     last_run_status = ?,
+		     last_error = ?,
+		     next_run_at = NULL,
+		     updated_at = ?
+		 WHERE id = ?`,
+		strings.TrimSpace(status),
+		strings.TrimSpace(errCode),
+		timeOrNowMillis(updatedAt),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("disable cron job with error", err)
+	}
+	return ensureRowsAffected(res, "disable cron job with error")
 }
 
 func (r *sqliteCronJobRepo) Delete(ctx context.Context, id string) error {

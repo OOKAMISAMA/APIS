@@ -353,6 +353,36 @@ func (r *sqliteTriageRepo) ListRuns(ctx context.Context, filter TriageRunFilter)
 		clauses = append(clauses, "EXISTS (SELECT 1 FROM json_each(triage_runs.node_ids_json) WHERE json_each.value = ?)")
 		args = append(args, v)
 	}
+	if len(filter.AllowedNodeIDs) > 0 {
+		seen := make(map[string]struct{}, len(filter.AllowedNodeIDs))
+		cleanAllowed := make([]string, 0, len(filter.AllowedNodeIDs))
+		for _, raw := range filter.AllowedNodeIDs {
+			id := strings.TrimSpace(raw)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			cleanAllowed = append(cleanAllowed, id)
+		}
+		if len(cleanAllowed) == 0 {
+			return []*TriageRun{}, 0, nil
+		}
+		placeholders := make([]string, len(cleanAllowed))
+		for i, id := range cleanAllowed {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		clauses = append(clauses,
+			"json_valid(triage_runs.node_ids_json) "+
+				"AND json_type(triage_runs.node_ids_json) = 'array' "+
+				"AND json_array_length(triage_runs.node_ids_json) > 0 "+
+				"AND NOT EXISTS (SELECT 1 FROM json_each(triage_runs.node_ids_json) "+
+				"WHERE json_each.type != 'text' OR TRIM(json_each.value) = '' OR json_each.value NOT IN ("+strings.Join(placeholders, ",")+"))",
+		)
+	}
 	if q := strings.TrimSpace(filter.Query); q != "" {
 		like := EscapeLikePattern(q)
 		clauses = append(clauses, `(objective LIKE ? ESCAPE '\' OR summary_markdown LIKE ? ESCAPE '\' OR actor_label LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\')`)
