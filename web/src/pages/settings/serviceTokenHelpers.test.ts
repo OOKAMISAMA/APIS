@@ -211,6 +211,34 @@ describe("serviceTokenHelpers policy & TTL guardrails", () => {
       ]);
     }
   });
+
+  it("exposes cron:read unchecked by default, allows opt-in, and strictly blocks cron:write", () => {
+    const cronOpt = SERVICE_TOKEN_CAPABILITY_OPTIONS.find(
+      (opt) => opt.value === "cron:read"
+    );
+    assert.ok(cronOpt, "cron:read must be exposed in capability options");
+    assert.equal(cronOpt?.defaultChecked, false);
+    assert.ok((cronOpt?.description ?? "").includes("定时巡检"));
+
+    const initial = createInitialServiceTokenDraft();
+    assert.equal(initial.capabilities.includes("cron:read"), false);
+
+    const res = validateCreateServiceTokenForm({
+      ...initial,
+      name: "DSH Cron Inspector",
+      actorLabel: "dsh-cron-ro",
+      nodeScopeIds: ["node_1"],
+      capabilities: [
+        "nodes:read",
+        "cron:read",
+        "cron:write" as unknown as "cron:read",
+      ],
+    });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.deepEqual(res.payload.capabilities, ["nodes:read", "cron:read"]);
+    }
+  });
 });
 
 describe("serviceTokenHelpers DSH MCP JSON config generation", () => {

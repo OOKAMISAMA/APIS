@@ -4,22 +4,30 @@ import {
   type CodexOAuthExchangeResponse,
   type CodexOAuthRevokeResponse,
   type CodexOAuthStartResponse,
+  type CreateNotificationChannelRequest,
   type CreateServiceTokenRequest,
   type CreateServiceTokenResponse,
   type CreateSkillRequest,
+  type DeleteNotificationChannelResponse,
   type DeleteSkillResponse,
   type ExportSkillResult,
   type FetchModelsRequest,
   type FetchModelsResponse,
   type ImportSkillRequest,
+  type ListNotificationDeliveriesQuery,
   type ListSkillsQuery,
   type LLMConnectionTestResult,
+  type NotificationChannelDTO,
+  type NotificationChannelListResponse,
+  type NotificationDeliveryListResponse,
+  type NotificationDeliveryResult,
   type ProviderCatalogDTO,
   type RevokeServiceTokenResponse,
   type ServiceTokenListResponse,
   type SkillDTO,
   type SkillListResponse,
   type TestLLMConfigPayload,
+  type UpdateNotificationChannelRequest,
   type UpdateSkillRequest,
 } from "@/lib/api";
 import type { RiskLevel } from "@/lib/semantics";
@@ -31,18 +39,30 @@ export type {
   CodexOAuthRevokeResponse,
   CodexOAuthStartResponse,
   CreateLLMProviderRequest,
+  CreateNotificationChannelRequest,
   CreateServiceTokenRequest,
   CreateServiceTokenResponse,
   CreateSkillRequest,
+  DeleteNotificationChannelResponse,
   DeleteSkillResponse,
   ExportSkillResult,
   FetchModelsRequest,
   FetchModelsResponse,
   ImportSkillRequest,
   L2ApprovalPolicy,
+  ListNotificationDeliveriesQuery,
   ListSkillsQuery,
   LLMProviderDTO,
   ModelSource,
+  NotificationChannelDTO,
+  NotificationChannelExtraConfig,
+  NotificationChannelListResponse,
+  NotificationChannelType,
+  NotificationDeliveryDTO,
+  NotificationDeliveryListResponse,
+  NotificationDeliveryResult,
+  NotificationDeliveryStatus,
+  NotificationEventType,
   OAuthStatus,
   OpenCodeGoPrefixRuleDTO,
   ProviderCatalogDTO,
@@ -63,6 +83,7 @@ export type {
   TestLLMConfigPayload,
   ThinkingLevel,
   UpdateLLMProviderRequest,
+  UpdateNotificationChannelRequest,
   UpdateSkillRequest,
   WireAPI,
 } from "@/lib/api";
@@ -394,4 +415,53 @@ export function resetBuiltinSkill(id: string): Promise<SkillDTO> {
 
 export function deleteSkill(id: string): Promise<DeleteSkillResponse> {
   return api.skills.delete(id);
+}
+
+// ============================================================================
+// Notification Channels & Deliveries Helpers
+// ============================================================================
+
+export function listNotificationChannels(
+  signal?: AbortSignal
+): Promise<NotificationChannelListResponse> {
+  return api.notifications.listChannels(signal);
+}
+
+export function createNotificationChannel(
+  payload: CreateNotificationChannelRequest
+): Promise<NotificationChannelDTO> {
+  return api.notifications.createChannel(payload);
+}
+
+export function updateNotificationChannel(
+  id: string,
+  payload: UpdateNotificationChannelRequest
+): Promise<NotificationChannelDTO> {
+  return api.notifications.updateChannel(id, payload);
+}
+
+export function setNotificationChannelEnabled(
+  id: string,
+  enabled: boolean
+): Promise<NotificationChannelDTO> {
+  return api.notifications.setChannelEnabled(id, enabled);
+}
+
+export function deleteNotificationChannel(
+  id: string
+): Promise<DeleteNotificationChannelResponse> {
+  return api.notifications.deleteChannel(id);
+}
+
+export function testNotificationChannel(
+  id: string
+): Promise<NotificationDeliveryResult> {
+  return api.notifications.testChannel(id);
+}
+
+export function listNotificationDeliveries(
+  query?: ListNotificationDeliveriesQuery,
+  signal?: AbortSignal
+): Promise<NotificationDeliveryListResponse> {
+  return api.notifications.listDeliveries(query, signal);
 }

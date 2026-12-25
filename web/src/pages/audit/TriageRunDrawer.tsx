@@ -5,6 +5,7 @@ import {
   ArrowRightLeft,
   BookOpen,
   Bot,
+  CalendarClock,
   Check,
   Clock,
   Copy,
@@ -45,6 +46,7 @@ import {
   createLatestRequestGuard,
   formatCompactTokens,
   getTriageOriginMeta,
+  getTriageSeverityMeta,
   getTriageStatusMeta,
   getTriageTotalTokens,
   resolveHandoffTargetUrl,
@@ -198,6 +200,7 @@ export function TriageRunDrawer({
   const executions = detail?.executions ?? [];
   const statusMeta = getTriageStatusMeta(run?.status ?? "running");
   const originMeta = getTriageOriginMeta(run?.origin_kind);
+  const severityMeta = getTriageSeverityMeta(run?.severity);
   const canHandoff = canHandoffTriageRun(run?.status);
   const canCancel = canCancelTriageRun(run?.status);
   const totalTokens = getTriageTotalTokens(run?.token_usage);
@@ -440,6 +443,34 @@ export function TriageRunDrawer({
                   >
                     {originMeta.label}
                   </span>
+
+                  {severityMeta && (
+                    <span
+                      data-testid="triage-drawer-severity"
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold",
+                        severityMeta.style.badge
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "h-1.5 w-1.5 rounded-full",
+                          severityMeta.style.dot
+                        )}
+                      />
+                      <span>严重度：{severityMeta.label}</span>
+                    </span>
+                  )}
+
+                  {run.cron_job_id && (
+                    <span
+                      data-testid="triage-drawer-cron-job-id"
+                      className="inline-flex items-center gap-1 rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-muted-foreground"
+                    >
+                      <CalendarClock className="h-3 w-3 shrink-0" />
+                      {run.cron_job_id}
+                    </span>
+                  )}
 
                   {run.actor_label && (
                     <span className="inline-flex items-center rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground">

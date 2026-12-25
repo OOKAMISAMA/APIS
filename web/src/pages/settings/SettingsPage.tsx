@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
+  Bell,
   BookOpen,
   Cable,
   Cpu,
@@ -21,6 +22,7 @@ import { AccountSecuritySection } from "./AccountSecuritySection";
 import { AgentIngressSection } from "./AgentIngressSection";
 import { GlobalContextSection } from "./GlobalContextSection";
 import { LLMSettingsSection } from "./LLMSettingsSection";
+import { NotificationChannelsSection } from "./NotificationChannelsSection";
 import { OpsSkillsSection } from "./OpsSkillsSection";
 import { SecurityPolicySection } from "./SecurityPolicySection";
 import { ServiceTokensSection } from "./ServiceTokensSection";
@@ -32,6 +34,7 @@ type SettingsTabKey =
   | "security"
   | "context"
   | "skills"
+  | "notifications"
   | "agent"
   | "tokens"
   | "account"
@@ -70,6 +73,12 @@ const SETTINGS_TABS: SettingsNavItem[] = [
     icon: BookOpen,
   },
   {
+    key: "notifications",
+    label: "消息通知",
+    description: "Webhook、Bark、飞书、钉钉与 Telegram 告警",
+    icon: Bell,
+  },
+  {
     key: "agent",
     label: "节点接入配置",
     description: "默认 Agent 接入域名与安装脚本基址",
@@ -101,6 +110,7 @@ function parseTabParam(raw: string | null): SettingsTabKey {
     raw === "security" ||
     raw === "context" ||
     raw === "skills" ||
+    raw === "notifications" ||
     raw === "agent" ||
     raw === "tokens" ||
     raw === "account" ||
@@ -320,6 +330,8 @@ export function SettingsPage() {
             ))}
 
           {activeTab === "skills" && <OpsSkillsSection />}
+
+          {activeTab === "notifications" && <NotificationChannelsSection />}
 
           {activeTab === "agent" &&
             (loadingOverview && !overview ? (

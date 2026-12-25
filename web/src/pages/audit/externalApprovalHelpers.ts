@@ -21,20 +21,24 @@ export type AuditTabKey =
   | "commands"
   | "external-approvals"
   | "triage"
+  | "cron"
   | "upgrades";
 
 export interface ParsedAuditSearchParams {
   tab: AuditTabKey;
   approvalId: string | null;
   triageRunId: string | null;
+  cronJobId: string | null;
 }
 
 /**
  * Parses URL search params for AuditPage:
  * - `?tab=external-approvals&approval=<exec_id>` -> external-approvals + approvalId
  * - `?approval=<exec_id>` (without explicit tab) -> external-approvals + approvalId
- * - `?tab=triage&run=<triage_id>` -> triage + triageRunId
+ * - `?tab=triage&run=<triage_id>&cron_job_id=<cron_id>` -> triage + triageRunId + cronJobId
  * - `?run=<triage_id>` (without explicit tab) -> triage + triageRunId
+ * - `?cron_job_id=<cron_id>` (without explicit tab) -> triage + cronJobId
+ * - `?tab=cron` -> cron
  * - `?tab=upgrades` -> upgrades
  * - default / invalid -> commands
  */
@@ -49,28 +53,58 @@ export function parseAuditSearchParams(
   const rawTab = (sp.get("tab") ?? "").trim();
   const rawApproval = (sp.get("approval") ?? "").trim();
   const rawRun = (sp.get("run") ?? "").trim();
+  const rawCronJobId = (sp.get("cron_job_id") ?? "").trim();
   const approvalId = rawApproval || null;
   const triageRunId = rawRun || null;
+  const cronJobId = rawCronJobId || null;
 
   if (rawTab === "external-approvals") {
-    return { tab: "external-approvals", approvalId, triageRunId: null };
+    return {
+      tab: "external-approvals",
+      approvalId,
+      triageRunId: null,
+      cronJobId: null,
+    };
   }
   if (rawTab === "triage") {
-    return { tab: "triage", approvalId: null, triageRunId };
+    return { tab: "triage", approvalId: null, triageRunId, cronJobId };
+  }
+  if (rawTab === "cron") {
+    return { tab: "cron", approvalId: null, triageRunId: null, cronJobId: null };
   }
   if (rawTab === "upgrades") {
-    return { tab: "upgrades", approvalId: null, triageRunId: null };
+    return {
+      tab: "upgrades",
+      approvalId: null,
+      triageRunId: null,
+      cronJobId: null,
+    };
   }
   if (rawTab === "commands") {
-    return { tab: "commands", approvalId: null, triageRunId: null };
+    return {
+      tab: "commands",
+      approvalId: null,
+      triageRunId: null,
+      cronJobId: null,
+    };
   }
-  if (!rawTab && triageRunId) {
-    return { tab: "triage", approvalId: null, triageRunId };
+  if (!rawTab && (triageRunId || cronJobId)) {
+    return { tab: "triage", approvalId: null, triageRunId, cronJobId };
   }
   if (!rawTab && approvalId) {
-    return { tab: "external-approvals", approvalId, triageRunId: null };
+    return {
+      tab: "external-approvals",
+      approvalId,
+      triageRunId: null,
+      cronJobId: null,
+    };
   }
-  return { tab: "commands", approvalId: null, triageRunId: null };
+  return {
+    tab: "commands",
+    approvalId: null,
+    triageRunId: null,
+    cronJobId: null,
+  };
 }
 
 export const AUDIT_ORIGIN_OPTIONS: readonly {
@@ -177,6 +211,7 @@ export function isTriageExecutionRecord(
   if (!record) return false;
   if (
     record.origin_kind === "web_subagent" ||
+    record.origin_kind === "cron_triage" ||
     record.origin_kind === "external_mcp_triage" ||
     record.origin_kind === "external_rest_triage"
   ) {
@@ -216,7 +251,7 @@ export function getExternalOriginProtocolLabel(
 }
 
 export interface AuditOriginBadgeMeta {
-  protocol: "MCP" | "REST" | "SUBAGENT";
+  protocol: "MCP" | "REST" | "SUBAGENT" | "CRON";
   label: string;
   tone: SemanticTone;
   style: SemanticToneStyle;
@@ -244,6 +279,20 @@ export function getAuditOriginBadgeMeta(
     const triageRunId = record.triage_run_id?.trim() || undefined;
     const actorLabel = record.actor_label?.trim() || undefined;
     const origin = (record.origin_kind ?? "").trim();
+
+    if (origin === "cron_triage") {
+      return {
+        protocol: "CRON",
+        label: isBlocked ? "定时巡检 · 策略阻断" : "定时巡检 · L1 只读",
+        tone: isBlocked ? "rose" : "blue",
+        style: isBlocked ? SEMANTIC_STYLES.rose : SEMANTIC_STYLES.blue,
+        actorLabel,
+        toolName: record.tool_name?.trim() || undefined,
+        approvalMode: record.approval_mode?.trim() || undefined,
+        triageRunId,
+        isTriage: true,
+      };
+    }
 
     if (origin === "external_mcp_triage") {
       return {

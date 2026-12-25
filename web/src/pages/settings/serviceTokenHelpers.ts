@@ -67,6 +67,12 @@ export const SERVICE_TOKEN_CAPABILITY_OPTIONS: readonly ServiceTokenCapabilityMe
         "允许通过 MCP 发起 L1 只读多机自主排障，消耗主模型 Token，单 Token 并发上限 2",
       defaultChecked: false,
     },
+    {
+      value: "cron:read",
+      label: "cron:read",
+      description: "只读查看 Scope 内节点的定时巡检任务与结果",
+      defaultChecked: false,
+    },
   ] as const;
 
 export const DEFAULT_SERVICE_TOKEN_CAPABILITIES: ServiceTokenCapability[] = [
@@ -302,6 +308,7 @@ const ALLOWED_CAPABILITIES = new Set<ServiceTokenCapability>([
   "history:search",
   "skills:read",
   "triage:delegate",
+  "cron:read",
 ]);
 
 export function validateCreateServiceTokenForm(

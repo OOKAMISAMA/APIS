@@ -10,13 +10,14 @@ import {
 } from "./externalApprovalHelpers.ts";
 
 describe("externalApprovalHelpers URL deep-link parsing", () => {
-  it("parses external-approvals, triage (?tab=triage&run=<id>), upgrades, and commands deep links", () => {
+  it("parses external-approvals, triage (?tab=triage&run=<id>&cron_job_id=<id>), cron, upgrades, and commands deep links", () => {
     assert.deepEqual(
       parseAuditSearchParams("?tab=external-approvals&approval=ext_01abc"),
       {
         tab: "external-approvals",
         approvalId: "ext_01abc",
         triageRunId: null,
+        cronJobId: null,
       }
     );
 
@@ -25,43 +26,69 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       tab: "external-approvals",
       approvalId: "ext_02def",
       triageRunId: null,
+      cronJobId: null,
     });
 
-    // Triage deep link: ?tab=triage&run=<triage_id> and standalone ?run=<triage_id>
+    // Triage deep link: ?tab=triage&run=<triage_id>, ?tab=triage&cron_job_id=<cron_id>, and standalone params
     assert.deepEqual(parseAuditSearchParams("?tab=triage&run=trg_01xyz"), {
       tab: "triage",
       approvalId: null,
       triageRunId: "trg_01xyz",
+      cronJobId: null,
     });
+    assert.deepEqual(
+      parseAuditSearchParams("?tab=triage&cron_job_id=crn_01abc"),
+      {
+        tab: "triage",
+        approvalId: null,
+        triageRunId: null,
+        cronJobId: "crn_01abc",
+      }
+    );
     assert.deepEqual(parseAuditSearchParams("?run=trg_02uvw"), {
       tab: "triage",
       approvalId: null,
       triageRunId: "trg_02uvw",
+      cronJobId: null,
     });
     assert.deepEqual(parseAuditSearchParams("?tab=triage"), {
       tab: "triage",
       approvalId: null,
       triageRunId: null,
+      cronJobId: null,
     });
 
-    // Explicit commands or upgrades tab ignores/clears approvalId and triageRunId
+    // Cron jobs tab deep link
+    assert.deepEqual(parseAuditSearchParams("?tab=cron"), {
+      tab: "cron",
+      approvalId: null,
+      triageRunId: null,
+      cronJobId: null,
+    });
+
+    // Explicit commands or upgrades tab ignores/clears approvalId, triageRunId, and cronJobId
     assert.deepEqual(
-      parseAuditSearchParams("?tab=commands&approval=ext_stale&run=trg_stale"),
+      parseAuditSearchParams(
+        "?tab=commands&approval=ext_stale&run=trg_stale&cron_job_id=crn_stale"
+      ),
       {
         tab: "commands",
         approvalId: null,
         triageRunId: null,
+        cronJobId: null,
       }
     );
     assert.deepEqual(parseAuditSearchParams("?tab=upgrades"), {
       tab: "upgrades",
       approvalId: null,
       triageRunId: null,
+      cronJobId: null,
     });
     assert.deepEqual(parseAuditSearchParams(""), {
       tab: "commands",
       approvalId: null,
       triageRunId: null,
+      cronJobId: null,
     });
   });
 
@@ -218,6 +245,19 @@ describe("externalApprovalHelpers origin/approval-mode badges & error messages",
     assert.ok(blockedTriage);
     assert.equal(blockedTriage.label, "REST 委托 · 策略阻断");
     assert.equal(blockedTriage.tone, "rose");
+
+    const cronTriage = getAuditOriginBadgeMeta({
+      session_id: "",
+      origin_kind: "cron_triage",
+      approval_mode: "none_l1",
+      status: "completed",
+      triage_run_id: "trg_cron_1",
+    });
+    assert.ok(cronTriage);
+    assert.equal(cronTriage.protocol, "CRON");
+    assert.equal(cronTriage.label, "定时巡检 · L1 只读");
+    assert.equal(cronTriage.tone, "blue");
+    assert.equal(cronTriage.triageRunId, "trg_cron_1");
   });
 
   it("localizes known backend external approval error codes clearly", () => {

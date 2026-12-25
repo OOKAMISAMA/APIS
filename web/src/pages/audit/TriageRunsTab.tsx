@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowRightLeft,
   Bot,
+  CalendarClock,
   ChevronLeft,
   ChevronRight,
   Cpu,
@@ -11,6 +13,7 @@ import {
   RotateCcw,
   Search,
   Server,
+  X,
   XCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -21,6 +24,7 @@ import {
   type TriageOriginKind,
   type TriageRunDTO,
   type TriageRunStatus,
+  type TriageSeverity,
 } from "@/lib/api";
 import { getNodeColorCapsule } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
@@ -30,11 +34,14 @@ import {
   formatDurationMs,
 } from "./auditUtils";
 import {
+  createLatestRequestGuard,
   formatCompactTokens,
   getTriageOriginMeta,
+  getTriageSeverityMeta,
   getTriageStatusMeta,
   getTriageTotalTokens,
   TRIAGE_ORIGIN_FILTER_OPTIONS,
+  TRIAGE_SEVERITY_FILTER_OPTIONS,
   TRIAGE_STATUS_FILTER_OPTIONS,
 } from "./triageHelpers";
 
@@ -44,6 +51,8 @@ interface TriageRunsTabProps {
   nodes: NodeDTO[];
   nodesMap: Record<string, NodeDTO>;
   refreshToken: number;
+  cronJobId?: string | null;
+  onClearCronJobId?: () => void;
   onSelectRun: (run: TriageRunDTO) => void;
   onRunningCountChange?: (count: number) => void;
 }
@@ -52,11 +61,16 @@ export function TriageRunsTab({
   nodes,
   nodesMap,
   refreshToken,
+  cronJobId = null,
+  onClearCronJobId,
   onSelectRun,
   onRunningCountChange,
 }: TriageRunsTabProps) {
-  const [origin, setOrigin] = useState<TriageOriginKind | "all">("all");
+  const [origin, setOrigin] = useState<TriageOriginKind | "all">(
+    cronJobId ? "cron_triage" : "all"
+  );
   const [status, setStatus] = useState<TriageRunStatus | "">("");
+  const [severity, setSeverity] = useState<TriageSeverity | "">("");
   const [nodeId, setNodeId] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -69,6 +83,21 @@ export function TriageRunsTab({
   const [error, setError] = useState<string | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
 
+  const listGuardRef = useRef(createLatestRequestGuard());
+
+  useEffect(() => {
+    const guard = listGuardRef.current;
+    return () => guard.cancelAll();
+  }, []);
+
+  // Synchronize origin and pagination when navigating from CronJobsTab (?tab=triage&cron_job_id=...)
+  useEffect(() => {
+    if (cronJobId) {
+      setOrigin("cron_triage");
+      setPage(0);
+    }
+  }, [cronJobId]);
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedQuery(searchInput.trim());
@@ -78,7 +107,8 @@ export function TriageRunsTab({
   }, [searchInput]);
 
   useEffect(() => {
-    const controller = new AbortController();
+    const guard = listGuardRef.current;
+    const { seq, signal } = guard.start();
     setLoading(true);
     setError(null);
 
@@ -87,15 +117,17 @@ export function TriageRunsTab({
         {
           origin: origin !== "all" ? origin : undefined,
           status: status || undefined,
+          severity: severity || undefined,
+          cron_job_id: cronJobId || undefined,
           node_id: nodeId || undefined,
           q: debouncedQuery || undefined,
           limit: PAGE_SIZE,
           offset: page * PAGE_SIZE,
         },
-        controller.signal
+        signal
       )
       .then((res) => {
-        if (controller.signal.aborted) return;
+        if (!guard.isCurrent(seq, signal)) return;
         setItems(res.items ?? []);
         setTotal(res.total ?? 0);
         const nextRunning = res.running_count ?? 0;
@@ -106,22 +138,26 @@ export function TriageRunsTab({
         if (err instanceof DOMException && err.name === "AbortError") {
           return;
         }
-        setError(
-          err instanceof APIError
-            ? err.message
-            : "加载自主排障轨迹列表失败，请检查网络连接"
-        );
+        if (guard.isCurrent(seq, signal)) {
+          setError(
+            err instanceof APIError
+              ? err.message
+              : "加载自主排障轨迹列表失败，请检查网络连接"
+          );
+        }
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        if (guard.isCurrent(seq, signal)) {
           setLoading(false);
         }
       });
 
-    return () => controller.abort();
+    return () => guard.cancelAll();
   }, [
     origin,
     status,
+    severity,
+    cronJobId,
     nodeId,
     debouncedQuery,
     page,
@@ -131,17 +167,24 @@ export function TriageRunsTab({
   ]);
 
   const hasActiveFilters = Boolean(
-    origin !== "all" || status || nodeId || debouncedQuery
+    origin !== "all" ||
+      status ||
+      severity ||
+      cronJobId ||
+      nodeId ||
+      debouncedQuery
   );
 
   const handleReset = useCallback(() => {
     setOrigin("all");
     setStatus("");
+    setSeverity("");
     setNodeId("");
     setSearchInput("");
     setDebouncedQuery("");
     setPage(0);
-  }, []);
+    onClearCronJobId?.();
+  }, [onClearCronJobId]);
 
   const hasNextPage = (page + 1) * PAGE_SIZE < total;
   const rangeStart = items.length === 0 ? 0 : page * PAGE_SIZE + 1;
@@ -207,7 +250,42 @@ export function TriageRunsTab({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+        {/* Active Cron Job Filter Banner (?tab=triage&cron_job_id=...) */}
+        {cronJobId && (
+          <div
+            data-testid="triage-cron-job-filter-banner"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-500/35 bg-blue-500/10 px-3 py-2 text-xs text-blue-700 dark:text-blue-300"
+          >
+            <div className="flex items-center gap-2">
+              <CalendarClock className="h-4 w-4 shrink-0" />
+              <span>
+                当前仅展示定时巡检任务{" "}
+                <code className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-foreground">
+                  {cronJobId}
+                </code>{" "}
+                的历史巡检轨迹
+              </span>
+            </div>
+            {onClearCronJobId && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  onClearCronJobId();
+                  setPage(0);
+                }}
+                data-testid="triage-clear-cron-filter"
+                className="min-h-[44px] gap-1 border-blue-500/40 text-xs sm:min-h-0 md:min-h-[28px]"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>查看全部任务</span>
+              </Button>
+            )}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
           <label className="flex flex-col gap-1">
             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
               <Filter className="h-3 w-3" />
@@ -247,6 +325,29 @@ export function TriageRunsTab({
               className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
             >
               {TRIAGE_STATUS_FILTER_OPTIONS.map((opt) => (
+                <option key={opt.value || "all"} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+              <AlertTriangle className="h-3 w-3" />
+              巡检严重度
+            </span>
+            <select
+              value={severity}
+              onChange={(e) => {
+                setSeverity(e.target.value as TriageSeverity | "");
+                setPage(0);
+              }}
+              aria-label="筛选排障严重度"
+              data-testid="triage-filter-severity"
+              className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+            >
+              {TRIAGE_SEVERITY_FILTER_OPTIONS.map((opt) => (
                 <option key={opt.value || "all"} value={opt.value}>
                   {opt.label}
                 </option>
@@ -365,6 +466,7 @@ export function TriageRunsTab({
                   {items.map((run) => {
                     const statusMeta = getTriageStatusMeta(run.status);
                     const originMeta = getTriageOriginMeta(run.origin_kind);
+                    const severityMeta = getTriageSeverityMeta(run.severity);
                     const totalTokens = getTriageTotalTokens(run.token_usage);
                     const visibleNodes = run.node_ids.slice(0, 2);
                     const extraNodes = Math.max(0, run.node_ids.length - 2);
@@ -424,6 +526,12 @@ export function TriageRunsTab({
                             </p>
                             <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted-foreground">
                               <span>{run.id}</span>
+                              {run.cron_job_id && (
+                                <span className="inline-flex items-center gap-0.5 rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                  <CalendarClock className="h-2.5 w-2.5" />
+                                  {run.cron_job_id}
+                                </span>
+                              )}
                               {run.handoff_session_id && (
                                 <span className="inline-flex items-center gap-0.5 rounded border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 font-sans text-[10px] font-medium text-blue-700 dark:text-blue-300">
                                   <ArrowRightLeft className="h-2.5 w-2.5" />
@@ -474,21 +582,34 @@ export function TriageRunsTab({
 
                         <td className="px-3 py-3">
                           <div className="flex flex-col items-start gap-1">
-                            <span
-                              className={cn(
-                                "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold",
-                                statusMeta.style.badge
-                              )}
-                            >
+                            <div className="flex flex-wrap items-center gap-1">
                               <span
                                 className={cn(
-                                  "h-1.5 w-1.5 rounded-full",
-                                  statusMeta.style.dot,
-                                  statusMeta.pulse && "animate-pulse"
+                                  "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold",
+                                  statusMeta.style.badge
                                 )}
-                              />
-                              <span>{statusMeta.label}</span>
-                            </span>
+                              >
+                                <span
+                                  className={cn(
+                                    "h-1.5 w-1.5 rounded-full",
+                                    statusMeta.style.dot,
+                                    statusMeta.pulse && "animate-pulse"
+                                  )}
+                                />
+                                <span>{statusMeta.label}</span>
+                              </span>
+                              {severityMeta && (
+                                <span
+                                  data-testid={`triage-severity-${run.id}`}
+                                  className={cn(
+                                    "inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold",
+                                    severityMeta.style.badge
+                                  )}
+                                >
+                                  {severityMeta.label}
+                                </span>
+                              )}
+                            </div>
                             <span className="font-mono text-[10px] text-muted-foreground">
                               {run.steps_used}/{run.max_steps} 步
                             </span>
@@ -517,6 +638,7 @@ export function TriageRunsTab({
               {items.map((run) => {
                 const statusMeta = getTriageStatusMeta(run.status);
                 const originMeta = getTriageOriginMeta(run.origin_kind);
+                const severityMeta = getTriageSeverityMeta(run.severity);
                 const totalTokens = getTriageTotalTokens(run.token_usage);
 
                 return (
@@ -535,6 +657,16 @@ export function TriageRunsTab({
                         >
                           {originMeta.shortLabel}
                         </span>
+                        {severityMeta && (
+                          <span
+                            className={cn(
+                              "inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold",
+                              severityMeta.style.badge
+                            )}
+                          >
+                            {severityMeta.label}
+                          </span>
+                        )}
                         {run.actor_label && (
                           <span className="rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-foreground">
                             {run.actor_label}

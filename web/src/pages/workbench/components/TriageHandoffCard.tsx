@@ -30,6 +30,8 @@ function getHandoffOriginLabel(
   actorLabel?: string
 ): string {
   switch (originKind) {
+    case "cron_triage":
+      return actorLabel ? `定时巡检 · ${actorLabel}` : "定时只读巡检";
     case "external_mcp_triage":
       return actorLabel ? `MCP 委托 · ${actorLabel}` : "MCP 委托排障";
     case "external_rest_triage":

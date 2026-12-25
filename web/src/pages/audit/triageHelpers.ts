@@ -16,6 +16,7 @@ import type {
   TriageOriginKind,
   TriageRunDTO,
   TriageRunStatus,
+  TriageSeverity,
   TriageTokenUsage,
 } from "@/lib/api";
 
@@ -25,9 +26,57 @@ export const TRIAGE_ORIGIN_FILTER_OPTIONS: readonly {
 }[] = [
   { value: "all", label: "全部排障来源" },
   { value: "web_subagent", label: "工作台子代理" },
+  { value: "cron_triage", label: "定时巡检" },
   { value: "external_mcp_triage", label: "MCP 委托排障" },
   { value: "external_rest_triage", label: "REST 委托排障" },
 ] as const;
+
+export const TRIAGE_SEVERITY_FILTER_OPTIONS: readonly {
+  value: TriageSeverity | "";
+  label: string;
+}[] = [
+  { value: "", label: "全部严重度" },
+  { value: "healthy", label: "健康 (healthy)" },
+  { value: "warning", label: "警告 (warning)" },
+  { value: "critical", label: "严重 (critical)" },
+] as const;
+
+export interface TriageSeverityMeta {
+  severity: TriageSeverity;
+  label: string;
+  tone: SemanticTone;
+  style: SemanticToneStyle;
+}
+
+export function getTriageSeverityMeta(
+  severity?: TriageSeverity | string | null
+): TriageSeverityMeta | null {
+  switch ((severity ?? "").toLowerCase().trim()) {
+    case "healthy":
+      return {
+        severity: "healthy",
+        label: "健康",
+        tone: "emerald",
+        style: SEMANTIC_STYLES.emerald,
+      };
+    case "warning":
+      return {
+        severity: "warning",
+        label: "警告",
+        tone: "amber",
+        style: SEMANTIC_STYLES.amber,
+      };
+    case "critical":
+      return {
+        severity: "critical",
+        label: "严重",
+        tone: "rose",
+        style: SEMANTIC_STYLES.rose,
+      };
+    default:
+      return null;
+  }
+}
 
 export const TRIAGE_STATUS_FILTER_OPTIONS: readonly {
   value: TriageRunStatus | "";
@@ -109,6 +158,14 @@ export function getTriageOriginMeta(
   origin?: TriageOriginKind | string | null
 ): TriageOriginMeta {
   switch ((origin ?? "").toLowerCase().trim()) {
+    case "cron_triage":
+      return {
+        origin: "cron_triage",
+        label: "定时巡检",
+        shortLabel: "定时巡检",
+        tone: "blue",
+        style: SEMANTIC_STYLES.blue,
+      };
     case "external_mcp_triage":
       return {
         origin: "external_mcp_triage",

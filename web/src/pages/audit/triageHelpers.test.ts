@@ -6,10 +6,13 @@ import {
   createLatestRequestGuard,
   formatCompactTokens,
   getTriageOriginMeta,
+  getTriageSeverityMeta,
   getTriageStatusMeta,
   getTriageTotalTokens,
   resolveHandoffTargetUrl,
   shouldApplyTriageDrawerMutation,
+  TRIAGE_ORIGIN_FILTER_OPTIONS,
+  TRIAGE_SEVERITY_FILTER_OPTIONS,
   triageExecutionToCommandExecutionDTO,
 } from "./triageHelpers.ts";
 
@@ -40,8 +43,22 @@ describe("triageHelpers — status gating, handoff URLs, token formatting, and s
     assert.equal(getTriageStatusMeta("canceled").tone, "rose");
 
     assert.equal(getTriageOriginMeta("web_subagent").shortLabel, "子代理");
+    assert.equal(getTriageOriginMeta("cron_triage").shortLabel, "定时巡检");
+    assert.equal(getTriageOriginMeta("cron_triage").tone, "blue");
     assert.equal(getTriageOriginMeta("external_mcp_triage").shortLabel, "MCP 委托");
     assert.equal(getTriageOriginMeta("external_rest_triage").shortLabel, "REST 委托");
+
+    assert.ok(
+      TRIAGE_ORIGIN_FILTER_OPTIONS.some((opt) => opt.value === "cron_triage")
+    );
+    assert.deepEqual(
+      TRIAGE_SEVERITY_FILTER_OPTIONS.map((opt) => opt.value),
+      ["", "healthy", "warning", "critical"]
+    );
+    assert.equal(getTriageSeverityMeta("healthy")?.tone, "emerald");
+    assert.equal(getTriageSeverityMeta("warning")?.tone, "amber");
+    assert.equal(getTriageSeverityMeta("critical")?.tone, "rose");
+    assert.equal(getTriageSeverityMeta(""), null);
   });
 
   it("resolves safe Workbench Handoff navigation URLs and formats token totals", () => {

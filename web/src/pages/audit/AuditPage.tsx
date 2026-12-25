@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import {
   Bot,
   Cable,
+  CalendarClock,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -40,6 +41,7 @@ import {
 } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import { useSSEStore } from "@/stores/sseStore";
+import { CronJobsTab } from "./CronJobsTab";
 import { ExecutionSnapshotDrawer } from "./ExecutionSnapshotDrawer";
 import { ExternalApprovalsTab } from "./ExternalApprovalsTab";
 import { TriageRunDrawer } from "./TriageRunDrawer";
@@ -77,6 +79,7 @@ export function AuditPage() {
     tab: activeTab,
     approvalId: targetApprovalId,
     triageRunId: targetTriageRunId,
+    cronJobId: targetCronJobId,
   } = useMemo(() => parseAuditSearchParams(searchParams), [searchParams]);
 
   const externalPendingApprovalsCount = useSSEStore(
@@ -93,21 +96,50 @@ export function AuditPage() {
         next.set("tab", "upgrades");
         next.delete("approval");
         next.delete("run");
+        next.delete("cron_job_id");
       } else if (tab === "external-approvals") {
         next.set("tab", "external-approvals");
         next.delete("run");
+        next.delete("cron_job_id");
       } else if (tab === "triage") {
         next.set("tab", "triage");
         next.delete("approval");
+      } else if (tab === "cron") {
+        next.set("tab", "cron");
+        next.delete("approval");
+        next.delete("run");
+        next.delete("cron_job_id");
       } else {
         next.delete("tab");
         next.delete("approval");
         next.delete("run");
+        next.delete("cron_job_id");
       }
       setSearchParams(next, { replace: true });
     },
     [searchParams, setSearchParams]
   );
+
+  const handleViewCronJobHistory = useCallback(
+    (cronJobId: string) => {
+      const cleanId = cronJobId.trim();
+      if (!cleanId) return;
+      const next = new URLSearchParams(searchParams);
+      next.set("tab", "triage");
+      next.set("cron_job_id", cleanId);
+      next.delete("approval");
+      next.delete("run");
+      setSearchParams(next, { replace: false });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const handleClearCronJobIdParam = useCallback(() => {
+    if (!searchParams.has("cron_job_id")) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("cron_job_id");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   const handleClearApprovalParam = useCallback(() => {
     if (!searchParams.has("approval")) return;
@@ -350,8 +382,10 @@ export function AuditPage() {
               : activeTab === "external-approvals"
                 ? "处理外部 MCP / REST Agent 发起的 L2 变更待审批单据，支持实时推送与一键批准/拒绝"
                 : activeTab === "triage"
-                  ? "按排障任务维度聚合查看工作台子代理与外部委托 L1 只读排障轨迹，支持一键转入工作台修复"
-                  : "全量追踪 Web、子代理自主排障与外部 Agent 命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果"}
+                  ? "按排障任务维度聚合查看工作台子代理、定时巡检与外部委托 L1 只读排障轨迹，支持一键转入工作台修复"
+                  : activeTab === "cron"
+                    ? "配置无人值守的定时 L1 只读巡检计划，自动检出异常推送通知并联动排障轨迹"
+                    : "全量追踪 Web、子代理自主排障、定时巡检与外部 Agent 命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果"}
           </p>
         </div>
 
@@ -389,11 +423,11 @@ export function AuditPage() {
         </div>
       </header>
 
-      {/* Segmented Tab Switcher (All Records | External Approvals | Triage Runs | Agent Upgrades) */}
+      {/* Segmented Tab Switcher (All Records | External Approvals | Triage Runs | Cron Jobs | Agent Upgrades) */}
       <div
         role="tablist"
         aria-label="审计日志分类切换"
-        className="flex w-full overflow-x-auto rounded-xl border border-border bg-muted/40 p-1 sm:inline-flex sm:w-auto sm:self-start"
+        className="flex w-full max-w-full overflow-x-auto rounded-xl border border-border bg-muted/40 p-1 sm:inline-flex sm:w-auto sm:self-start"
       >
         <button
           type="button"
@@ -402,7 +436,7 @@ export function AuditPage() {
           data-testid="audit-tab-commands"
           onClick={() => handleSelectTab("commands")}
           className={cn(
-            "inline-flex min-h-[44px] shrink-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:flex-none sm:px-4 md:min-h-[36px]",
+            "inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:px-4 md:min-h-[36px]",
             activeTab === "commands"
               ? "bg-card text-foreground shadow-sm"
               : "text-muted-foreground hover:text-foreground"
@@ -419,7 +453,7 @@ export function AuditPage() {
           data-testid="audit-tab-external-approvals"
           onClick={() => handleSelectTab("external-approvals")}
           className={cn(
-            "inline-flex min-h-[44px] shrink-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:flex-none sm:px-4 md:min-h-[36px]",
+            "inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:px-4 md:min-h-[36px]",
             activeTab === "external-approvals"
               ? "bg-card text-foreground shadow-sm"
               : "text-muted-foreground hover:text-foreground"
@@ -449,7 +483,7 @@ export function AuditPage() {
           data-testid="audit-tab-triage"
           onClick={() => handleSelectTab("triage")}
           className={cn(
-            "inline-flex min-h-[44px] shrink-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:flex-none sm:px-4 md:min-h-[36px]",
+            "inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:px-4 md:min-h-[36px]",
             activeTab === "triage"
               ? "bg-card text-foreground shadow-sm"
               : "text-muted-foreground hover:text-foreground"
@@ -470,11 +504,28 @@ export function AuditPage() {
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "cron"}
+          data-testid="audit-tab-cron"
+          onClick={() => handleSelectTab("cron")}
+          className={cn(
+            "inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:px-4 md:min-h-[36px]",
+            activeTab === "cron"
+              ? "bg-card text-foreground shadow-sm"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <CalendarClock className="h-3.5 w-3.5 shrink-0" />
+          <span>定时巡检</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "upgrades"}
           data-testid="audit-tab-upgrades"
           onClick={() => handleSelectTab("upgrades")}
           className={cn(
-            "inline-flex min-h-[44px] shrink-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:flex-none sm:px-4 md:min-h-[36px]",
+            "inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:px-4 md:min-h-[36px]",
             activeTab === "upgrades"
               ? "bg-card text-foreground shadow-sm"
               : "text-muted-foreground hover:text-foreground"
@@ -504,8 +555,18 @@ export function AuditPage() {
           nodes={nodes}
           nodesMap={nodesMap}
           refreshToken={refreshTick}
+          cronJobId={targetCronJobId}
+          onClearCronJobId={handleClearCronJobIdParam}
           onSelectRun={(run) => handleOpenTriageRun(run.id, run)}
           onRunningCountChange={setRunningTriageCount}
+        />
+      ) : activeTab === "cron" ? (
+        <CronJobsTab
+          nodes={nodes}
+          nodesMap={nodesMap}
+          refreshToken={refreshTick}
+          onViewHistory={handleViewCronJobHistory}
+          onOpenTriageRun={(runId) => handleOpenTriageRun(runId)}
         />
       ) : (
         <>

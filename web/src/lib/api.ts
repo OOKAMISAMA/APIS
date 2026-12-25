@@ -794,7 +794,10 @@ export type ExternalOriginKind = "external_mcp" | "external_rest";
 export type TriageOriginKind =
   | "web_subagent"
   | "external_mcp_triage"
-  | "external_rest_triage";
+  | "external_rest_triage"
+  | "cron_triage";
+
+export type TriageSeverity = "healthy" | "warning" | "critical";
 
 export type TriageRunStatus =
   | "running"
@@ -830,6 +833,8 @@ export interface TriageRunDTO {
   parent_tool_call_id?: string;
   service_token_id?: string;
   actor_label?: string;
+  cron_job_id?: string;
+  severity?: TriageSeverity | "";
   node_ids: string[];
   skill_slugs: string[];
   objective: string;
@@ -871,6 +876,8 @@ export interface TriageExecutionDTO {
 export interface TriageRunListQuery {
   origin?: TriageOriginKind | "all" | "";
   status?: TriageRunStatus | "";
+  cron_job_id?: string;
+  severity?: TriageSeverity | "";
   node_id?: string;
   q?: string;
   from?: string;
@@ -957,7 +964,222 @@ export type ServiceTokenCapability =
   | "audit:read"
   | "history:search"
   | "skills:read"
-  | "triage:delegate";
+  | "triage:delegate"
+  | "cron:read";
+
+// ============================================================================
+// Event Notification Bus DTOs (Aligned with internal/server/api/notifications.go)
+// ============================================================================
+
+export type NotificationChannelType =
+  | "generic_webhook"
+  | "bark"
+  | "feishu"
+  | "dingtalk"
+  | "telegram";
+
+export type NotificationDeliveryStatus = "success" | "failed" | "suppressed";
+
+export type NotificationEventType =
+  | "external_approval.pending"
+  | "cron_triage.alert"
+  | "node.status_alert"
+  | "test.ping";
+
+export interface NotificationChannelExtraConfig {
+  chat_id?: string;
+  group?: string;
+}
+
+export interface NotificationChannelDTO {
+  id: string;
+  name: string;
+  channel_type: NotificationChannelType;
+  target_masked: string;
+  has_secret: boolean;
+  extra_config: NotificationChannelExtraConfig;
+  events: string[];
+  allowed_private_cidrs: string;
+  debounce_sec: number;
+  enabled: boolean;
+  last_delivery_status?: string;
+  last_delivery_at?: string | null;
+  last_delivery_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotificationChannelListResponse {
+  items: NotificationChannelDTO[];
+  event_types: string[];
+  server_time: string;
+}
+
+export interface CreateNotificationChannelRequest {
+  name: string;
+  channel_type: NotificationChannelType;
+  target: string;
+  secret?: string;
+  extra_config?: NotificationChannelExtraConfig;
+  events?: string[];
+  allowed_private_cidrs?: string;
+  debounce_sec?: number;
+  enabled?: boolean;
+}
+
+export interface UpdateNotificationChannelRequest {
+  name: string;
+  channel_type: NotificationChannelType;
+  target?: string;
+  secret?: string;
+  clear_secret?: boolean;
+  extra_config?: NotificationChannelExtraConfig;
+  events?: string[];
+  allowed_private_cidrs?: string;
+  debounce_sec?: number;
+}
+
+export interface DeleteNotificationChannelResponse {
+  ok: boolean;
+  id: string;
+}
+
+export interface NotificationDeliveryResult {
+  delivery_id: string;
+  channel_id: string;
+  channel_name: string;
+  status: NotificationDeliveryStatus;
+  attempts: number;
+  http_status: number;
+  error_message?: string;
+  duration_ms: number;
+}
+
+export interface NotificationDeliveryDTO {
+  id: string;
+  channel_id: string;
+  channel_name: string;
+  event_type: string;
+  entity_id?: string;
+  status: NotificationDeliveryStatus;
+  attempts: number;
+  http_status: number;
+  error_message?: string;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface ListNotificationDeliveriesQuery {
+  channel_id?: string;
+  event_type?: string;
+  status?: NotificationDeliveryStatus | "";
+  limit?: number;
+  offset?: number;
+}
+
+export interface NotificationDeliveryListResponse {
+  items: NotificationDeliveryDTO[];
+  total: number;
+  limit: number;
+  offset: number;
+  server_time: string;
+}
+
+// ============================================================================
+// Scheduled Read-Only Cron Triage DTOs (Aligned with internal/server/api/cron.go)
+// ============================================================================
+
+export type CronNotifyMinSeverity = "warning" | "critical" | "none";
+
+export interface CronSchedulerStatusDTO {
+  running: boolean;
+  in_flight_count: number;
+  in_flight_jobs: string[];
+}
+
+export interface CronJobDTO {
+  id: string;
+  name: string;
+  cron_expr: string;
+  timezone: string;
+  node_ids: string[];
+  skill_slugs: string[];
+  objective: string;
+  max_steps: number;
+  timeout_sec: number;
+  notify_min_severity: CronNotifyMinSeverity;
+  auto_handoff_on_critical: boolean;
+  enabled: boolean;
+  consecutive_failures: number;
+  last_run_id?: string;
+  last_run_status?: string;
+  last_severity?: TriageSeverity | "";
+  last_error?: string;
+  last_run_at?: string | null;
+  next_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CronJobListResponse {
+  items: CronJobDTO[];
+  scheduler: CronSchedulerStatusDTO;
+  server_time: string;
+}
+
+export interface ListCronJobsQuery {
+  enabled_only?: boolean;
+}
+
+export interface CreateCronJobRequest {
+  name: string;
+  cron_expr: string;
+  timezone?: string;
+  node_ids: string[];
+  skill_slugs?: string[];
+  objective: string;
+  max_steps?: number;
+  timeout_sec?: number;
+  notify_min_severity?: CronNotifyMinSeverity;
+  auto_handoff_on_critical?: boolean;
+  enabled?: boolean;
+}
+
+export interface UpdateCronJobRequest {
+  name: string;
+  cron_expr: string;
+  timezone?: string;
+  node_ids: string[];
+  skill_slugs?: string[];
+  objective: string;
+  max_steps?: number;
+  timeout_sec?: number;
+  notify_min_severity?: CronNotifyMinSeverity;
+  auto_handoff_on_critical?: boolean;
+}
+
+export interface DeleteCronJobResponse {
+  ok: boolean;
+  id: string;
+  canceled_in_flight: boolean;
+}
+
+export interface TriggerCronJobResponse {
+  triage_id?: string;
+  status?: TriageRunStatus;
+  severity?: TriageSeverity | "";
+  skipped: boolean;
+  skip_reason?: string;
+  handoff_session_id?: string;
+  handoff_url?: string;
+}
+
+export interface ListCronJobRunsQuery {
+  severity?: TriageSeverity | "";
+  status?: TriageRunStatus | "";
+  limit?: number;
+  offset?: number;
+}
 
 export type SkillSource = "builtin" | "custom" | "imported";
 
@@ -2199,6 +2421,131 @@ export const api = {
       const filename = filenameMatch?.[1]?.trim() || safeFallback;
       return { filename, content };
     },
+  },
+
+  notifications: {
+    listChannels: (signal?: AbortSignal) =>
+      request<NotificationChannelListResponse>(
+        "/api/v1/notifications/channels",
+        { signal }
+      ),
+
+    createChannel: (payload: CreateNotificationChannelRequest) =>
+      request<NotificationChannelDTO>("/api/v1/notifications/channels", {
+        method: "POST",
+        body: payload,
+      }),
+
+    updateChannel: (id: string, payload: UpdateNotificationChannelRequest) =>
+      request<NotificationChannelDTO>(
+        `/api/v1/notifications/channels/${encodeURIComponent(id)}`,
+        {
+          method: "PUT",
+          body: payload,
+        }
+      ),
+
+    setChannelEnabled: (id: string, enabled: boolean) =>
+      request<NotificationChannelDTO>(
+        `/api/v1/notifications/channels/${encodeURIComponent(id)}/enabled`,
+        {
+          method: "PATCH",
+          body: { enabled },
+        }
+      ),
+
+    deleteChannel: (id: string) =>
+      request<DeleteNotificationChannelResponse>(
+        `/api/v1/notifications/channels/${encodeURIComponent(id)}`,
+        {
+          method: "DELETE",
+        }
+      ),
+
+    testChannel: (id: string) =>
+      request<NotificationDeliveryResult>(
+        `/api/v1/notifications/channels/${encodeURIComponent(id)}/test`,
+        {
+          method: "POST",
+          body: {},
+        }
+      ),
+
+    listDeliveries: (
+      query?: ListNotificationDeliveriesQuery,
+      signal?: AbortSignal
+    ) =>
+      request<NotificationDeliveryListResponse>(
+        "/api/v1/notifications/deliveries",
+        {
+          query: query as Record<string, string | number | undefined>,
+          signal,
+        }
+      ),
+  },
+
+  cronJobs: {
+    list: (query?: ListCronJobsQuery, signal?: AbortSignal) =>
+      request<CronJobListResponse>("/api/v1/cron-jobs", {
+        query: query as Record<string, string | number | boolean | undefined>,
+        signal,
+      }),
+
+    get: (id: string, signal?: AbortSignal) =>
+      request<CronJobDTO>(`/api/v1/cron-jobs/${encodeURIComponent(id)}`, {
+        signal,
+      }),
+
+    create: (payload: CreateCronJobRequest) =>
+      request<CronJobDTO>("/api/v1/cron-jobs", {
+        method: "POST",
+        body: payload,
+      }),
+
+    update: (id: string, payload: UpdateCronJobRequest) =>
+      request<CronJobDTO>(`/api/v1/cron-jobs/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: payload,
+      }),
+
+    setEnabled: (id: string, enabled: boolean) =>
+      request<CronJobDTO>(
+        `/api/v1/cron-jobs/${encodeURIComponent(id)}/enabled`,
+        {
+          method: "PATCH",
+          body: { enabled },
+        }
+      ),
+
+    delete: (id: string) =>
+      request<DeleteCronJobResponse>(
+        `/api/v1/cron-jobs/${encodeURIComponent(id)}`,
+        {
+          method: "DELETE",
+        }
+      ),
+
+    trigger: (id: string) =>
+      request<TriggerCronJobResponse>(
+        `/api/v1/cron-jobs/${encodeURIComponent(id)}/trigger`,
+        {
+          method: "POST",
+          body: {},
+        }
+      ),
+
+    listRuns: (
+      id: string,
+      query?: ListCronJobRunsQuery,
+      signal?: AbortSignal
+    ) =>
+      request<TriageRunListResponse>(
+        `/api/v1/cron-jobs/${encodeURIComponent(id)}/runs`,
+        {
+          query: query as Record<string, string | number | undefined>,
+          signal,
+        }
+      ),
   },
 };
 
