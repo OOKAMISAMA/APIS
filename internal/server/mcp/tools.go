@@ -26,6 +26,8 @@ const (
 	ToolNameDelegateTriage  = "apis_delegate_triage"
 	ToolNameGetTriageStatus = "apis_get_triage_status"
 	ToolNameCancelTriage    = "apis_cancel_triage"
+	ToolNameListCronJobs    = "apis_list_cron_jobs"
+	ToolNameListCronRuns    = "apis_list_cron_runs"
 )
 
 var allToolDefinitions = []ToolDefinition{
@@ -244,6 +246,45 @@ var allToolDefinitions = []ToolDefinition{
 		},
 	},
 	{
+		Name:        ToolNameListCronJobs,
+		Description: "List scheduled read-only cron triage jobs whose target nodes are strictly a subset of the current service token's node_scope_ids.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"enabled_only": map[string]any{
+					"type":        "boolean",
+					"description": "Optional flag to return only currently enabled cron triage jobs.",
+				},
+			},
+			"additionalProperties": false,
+		},
+	},
+	{
+		Name:        ToolNameListCronRuns,
+		Description: "List historical scheduled cron triage runs whose target nodes are strictly a subset of the current service token's node_scope_ids.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"cron_job_id": map[string]any{
+					"type":        "string",
+					"description": "Optional cron job ID (crn_...) filter. Out-of-scope or unknown IDs uniformly return an empty list.",
+				},
+				"severity": map[string]any{
+					"type":        "string",
+					"enum":        []string{"healthy", "warning", "critical"},
+					"description": "Optional severity filter (healthy, warning, or critical).",
+				},
+				"limit": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"maximum":     20,
+					"description": "Optional maximum number of runs to return (1..20, default 10).",
+				},
+			},
+			"additionalProperties": false,
+		},
+	},
+	{
 		Name:        ToolNameListNodes,
 		Description: "List managed nodes within the current service token's node_scope_ids along with live status, OS/Arch, tags, metrics, agent version, and last heartbeat.",
 		InputSchema: map[string]any{
@@ -317,6 +358,7 @@ func VisibleToolsForToken(tok *store.ServiceToken) []ToolDefinition {
 	hasHistorySearch := tok.HasCapability(store.ServiceTokenCapHistorySearch)
 	hasSkillsRead := tok.HasCapability(store.ServiceTokenCapSkillsRead)
 	hasTriageDelegate := tok.HasCapability(store.ServiceTokenCapTriageDelegate)
+	hasCronRead := tok.HasCapability(store.ServiceTokenCapCronRead)
 	allowMutate := hasExecPropose && tok.MaxRiskLevel == store.RiskLevelL2
 
 	out := make([]ToolDefinition, 0, len(allToolDefinitions))
@@ -352,6 +394,10 @@ func VisibleToolsForToken(tok *store.ServiceToken) []ToolDefinition {
 			}
 		case ToolNameGetTriageStatus:
 			if !hasTriageDelegate && !hasAuditRead {
+				continue
+			}
+		case ToolNameListCronJobs, ToolNameListCronRuns:
+			if !hasCronRead && !hasAuditRead {
 				continue
 			}
 		default:
@@ -400,7 +446,9 @@ func isKnownToolName(name string) bool {
 		ToolNameGetSkill,
 		ToolNameDelegateTriage,
 		ToolNameGetTriageStatus,
-		ToolNameCancelTriage:
+		ToolNameCancelTriage,
+		ToolNameListCronJobs,
+		ToolNameListCronRuns:
 		return true
 	default:
 		return false
@@ -459,6 +507,16 @@ func requireToolCapability(tok *store.ServiceToken, toolName string) error {
 				Code:       CodeCapabilityForbidden,
 				Message:    "service token lacks required capability (triage:delegate or audit:read)",
 				Hint:       "Grant triage:delegate or audit:read to this service token.",
+			}
+		}
+		return nil
+	case ToolNameListCronJobs, ToolNameListCronRuns:
+		if tok == nil || (!tok.HasCapability(store.ServiceTokenCapCronRead) && !tok.HasCapability(store.ServiceTokenCapAuditRead)) {
+			return &ServiceError{
+				HTTPStatus: http.StatusForbidden,
+				Code:       CodeCapabilityForbidden,
+				Message:    "service token lacks required capability (cron:read or audit:read)",
+				Hint:       "Grant cron:read or audit:read to this service token.",
 			}
 		}
 		return nil
@@ -571,6 +629,22 @@ func (h *Handler) invokeTool(
 			return nil, true, derr
 		}
 		res, serr := h.service.CancelTriage(ctx, tok, args.TriageID)
+		return res, false, serr
+
+	case ToolNameListCronJobs:
+		var args ListCronJobsInput
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.ListCronJobs(ctx, tok, args)
+		return res, false, serr
+
+	case ToolNameListCronRuns:
+		var args ListCronRunsInput
+		if derr := decodeToolArgs(rawArgs, &args); derr != nil {
+			return nil, true, derr
+		}
+		res, serr := h.service.ListCronRuns(ctx, tok, args)
 		return res, false, serr
 
 	default:

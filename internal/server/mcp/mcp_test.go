@@ -36,15 +36,17 @@ func TestVisibleToolsForTokenPruningAndASCIISort(t *testing.T) {
 				ToolNameExecReadonly,
 				ToolNameGetExecStatus,
 				ToolNameGetTriageStatus,
+				ToolNameListCronJobs,
+				ToolNameListCronRuns,
 				ToolNameListNodes,
 				ToolNameSearchHistory,
 			},
 		},
 		{
-			name: "full L2 token with skills:read and triage:delegate exposes all 11 tools in ASCII order",
+			name: "full L2 token with skills:read, triage:delegate, and cron:read exposes all 13 tools in ASCII order",
 			tok: &store.ServiceToken{
 				MaxRiskLevel:     store.RiskLevelL2,
-				CapabilitiesJSON: `["history:search","nodes:read","exec:propose","audit:read","skills:read","triage:delegate"]`,
+				CapabilitiesJSON: `["history:search","nodes:read","exec:propose","audit:read","skills:read","triage:delegate","cron:read"]`,
 			},
 			want: []string{
 				ToolNameCancelExec,
@@ -55,9 +57,22 @@ func TestVisibleToolsForTokenPruningAndASCIISort(t *testing.T) {
 				ToolNameGetExecStatus,
 				ToolNameGetSkill,
 				ToolNameGetTriageStatus,
+				ToolNameListCronJobs,
+				ToolNameListCronRuns,
 				ToolNameListNodes,
 				ToolNameListSkills,
 				ToolNameSearchHistory,
+			},
+		},
+		{
+			name: "cron:read only exposes apis_list_cron_jobs and apis_list_cron_runs",
+			tok: &store.ServiceToken{
+				MaxRiskLevel:     store.RiskLevelL1,
+				CapabilitiesJSON: `["cron:read"]`,
+			},
+			want: []string{
+				ToolNameListCronJobs,
+				ToolNameListCronRuns,
 			},
 		},
 		{
@@ -94,12 +109,14 @@ func TestVisibleToolsForTokenPruningAndASCIISort(t *testing.T) {
 				ToolNameExecReadonly,
 				ToolNameGetExecStatus,
 				ToolNameGetTriageStatus,
+				ToolNameListCronJobs,
+				ToolNameListCronRuns,
 				ToolNameListNodes,
 				ToolNameSearchHistory,
 			},
 		},
 		{
-			name: "audit:read only exposes get_exec_status and get_triage_status",
+			name: "audit:read only exposes get_exec_status, get_triage_status, and cron read tools",
 			tok: &store.ServiceToken{
 				MaxRiskLevel:     store.RiskLevelL2,
 				CapabilitiesJSON: `["audit:read"]`,
@@ -107,6 +124,8 @@ func TestVisibleToolsForTokenPruningAndASCIISort(t *testing.T) {
 			want: []string{
 				ToolNameGetExecStatus,
 				ToolNameGetTriageStatus,
+				ToolNameListCronJobs,
+				ToolNameListCronRuns,
 			},
 		},
 		{
@@ -512,6 +531,230 @@ func TestMCPTriageToolsCapabilityFirstAndOwnership(t *testing.T) {
 	wantURL := "https://apis.internal.example/audit?tab=triage&run=trg_owned_by_a"
 	if dto.TriageURL != wantURL {
 		t.Fatalf("triage_url = %q, want %q", dto.TriageURL, wantURL)
+	}
+}
+
+func TestMCPCronToolsCapabilityPrecheckAndScopeFiltering(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	nextRun := now.Add(time.Hour)
+	for _, job := range []*store.CronTriageJob{
+		{
+			ID:                "crn_in_scope",
+			Name:              "In Scope Job",
+			CronExpr:          "0 * * * *",
+			Timezone:          "Asia/Shanghai",
+			NodeIDsJSON:       `["node_a"]`,
+			SkillSlugsJSON:    `[]`,
+			Objective:         "Check node_a disk",
+			MaxSteps:          6,
+			TimeoutSec:        120,
+			NotifyMinSeverity: store.CronNotifyMinWarning,
+			Enabled:           true,
+			LastRunStatus:     "completed",
+			LastSeverity:      "warning",
+			NextRunAt:         &nextRun,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		},
+		{
+			ID:                "crn_partial_cross_scope",
+			Name:              "Mixed Scope Job",
+			CronExpr:          "0 * * * *",
+			Timezone:          "Asia/Shanghai",
+			NodeIDsJSON:       `["node_a","node_b"]`,
+			SkillSlugsJSON:    `[]`,
+			Objective:         "Check node_a and node_b",
+			MaxSteps:          6,
+			TimeoutSec:        120,
+			NotifyMinSeverity: store.CronNotifyMinWarning,
+			Enabled:           true,
+			NextRunAt:         &nextRun,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		},
+		{
+			ID:                "crn_disabled_in_scope",
+			Name:              "Disabled In Scope",
+			CronExpr:          "0 * * * *",
+			Timezone:          "Asia/Shanghai",
+			NodeIDsJSON:       `["node_a"]`,
+			SkillSlugsJSON:    `[]`,
+			Objective:         "Disabled check",
+			MaxSteps:          6,
+			TimeoutSec:        120,
+			NotifyMinSeverity: store.CronNotifyMinWarning,
+			Enabled:           false,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		},
+	} {
+		if err := st.CronJobs().Create(ctx, job); err != nil {
+			t.Fatalf("create cron job %s: %v", job.ID, err)
+		}
+	}
+
+	finishedAt := now
+	for _, run := range []*store.TriageRun{
+		{
+			ID:                   "trg_cron_in_scope",
+			OriginKind:           store.TriageOriginCron,
+			ActorLabel:           "cron:In Scope Job",
+			CronJobID:            "crn_in_scope",
+			Severity:             store.TriageSeverityWarning,
+			NodeIDsJSON:          `["node_a"]`,
+			SkillSlugsJSON:       `[]`,
+			Objective:            "Check node_a disk",
+			Status:               store.TriageRunStatusCompleted,
+			MaxSteps:             6,
+			SummaryMarkdown:      "Disk at 85% on node_a",
+			SuggestedActionsJSON: `[]`,
+			StartedAt:            now,
+			FinishedAt:           &finishedAt,
+			CreatedAt:            now,
+		},
+		{
+			ID:                   "trg_cron_cross_scope",
+			OriginKind:           store.TriageOriginCron,
+			ActorLabel:           "cron:Mixed Scope Job",
+			CronJobID:            "crn_partial_cross_scope",
+			Severity:             store.TriageSeverityCritical,
+			NodeIDsJSON:          `["node_a","node_b"]`,
+			SkillSlugsJSON:       `[]`,
+			Objective:            "Check node_a and node_b",
+			Status:               store.TriageRunStatusCompleted,
+			MaxSteps:             6,
+			SummaryMarkdown:      "Secret node_b detail",
+			SuggestedActionsJSON: `[]`,
+			StartedAt:            now,
+			FinishedAt:           &finishedAt,
+			CreatedAt:            now,
+		},
+	} {
+		if err := st.Triage().CreateRun(ctx, run); err != nil {
+			t.Fatalf("create cron triage run %s: %v", run.ID, err)
+		}
+	}
+
+	svc, err := NewService(ServiceConfig{
+		Store: st,
+		ApprovalBaseURL: func(context.Context) string {
+			return "https://apis.internal.example"
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var activeTok *store.ServiceToken
+	h, err := NewHandler(svc, func(context.Context) (*store.ServiceToken, bool) {
+		return activeTok, activeTok != nil
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	call := func(body string) JSONRPCResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HTTP status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp JSONRPCResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal jsonrpc: %v", err)
+		}
+		return resp
+	}
+
+	// 1. Missing cron:read and audit:read MUST return CAPABILITY_FORBIDDEN BEFORE JSON decoding even on malformed args.
+	activeTok = &store.ServiceToken{
+		ID:               "st_no_cron",
+		NodeScopeJSON:    `["node_a"]`,
+		MaxRiskLevel:     store.RiskLevelL1,
+		CapabilitiesJSON: `["nodes:read","exec:propose"]`,
+	}
+	for _, reqBody := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apis_list_cron_jobs","arguments":["malformed"]}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apis_list_cron_jobs","arguments":{"unknown":1}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"apis_list_cron_runs","arguments":"not-an-object"}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"apis_list_cron_runs","arguments":{"limit":"bad"}}}`,
+	} {
+		resp := call(reqBody)
+		if resp.Error != nil {
+			t.Fatalf("expected tool CAPABILITY_FORBIDDEN (not rpc error), got %+v for %s", resp.Error, reqBody)
+		}
+		rawRes, _ := json.Marshal(resp.Result)
+		var cr CallToolResult
+		if err := json.Unmarshal(rawRes, &cr); err != nil || !cr.IsError {
+			t.Fatalf("expected IsError=true, got %+v", cr)
+		}
+		rawErr, _ := json.Marshal(cr.StructuredContent)
+		var payload ToolErrorPayload
+		_ = json.Unmarshal(rawErr, &payload)
+		if payload.ErrorCode != CodeCapabilityForbidden {
+			t.Fatalf("error_code = %q, want %q for %s", payload.ErrorCode, CodeCapabilityForbidden, reqBody)
+		}
+	}
+
+	// 2. Token with cron:read and scope [node_a] sees ONLY strict subset jobs & runs;
+	// cross-scope cron_job_id returns empty list (anti-enumeration).
+	activeTok = &store.ServiceToken{
+		ID:               "st_cron_node_a",
+		NodeScopeJSON:    `["node_a"]`,
+		MaxRiskLevel:     store.RiskLevelL1,
+		CapabilitiesJSON: `["cron:read"]`,
+	}
+
+	jobsResp := call(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"apis_list_cron_jobs","arguments":{"enabled_only":true}}}`)
+	rawJobs, _ := json.Marshal(jobsResp.Result)
+	var jobsCR CallToolResult
+	if err := json.Unmarshal(rawJobs, &jobsCR); err != nil || jobsCR.IsError {
+		t.Fatalf("list cron jobs failed: %+v", jobsCR)
+	}
+	rawJobsData, _ := json.Marshal(jobsCR.StructuredContent)
+	var jobsOut ListCronJobsResult
+	if err := json.Unmarshal(rawJobsData, &jobsOut); err != nil {
+		t.Fatalf("decode ListCronJobsResult: %v", err)
+	}
+	if len(jobsOut.Jobs) != 1 || jobsOut.Jobs[0].ID != "crn_in_scope" {
+		t.Fatalf("expected only crn_in_scope, got %+v", jobsOut.Jobs)
+	}
+
+	runsResp := call(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"apis_list_cron_runs","arguments":{}}}`)
+	rawRuns, _ := json.Marshal(runsResp.Result)
+	var runsCR CallToolResult
+	if err := json.Unmarshal(rawRuns, &runsCR); err != nil || runsCR.IsError {
+		t.Fatalf("list cron runs failed: %+v", runsCR)
+	}
+	rawRunsData, _ := json.Marshal(runsCR.StructuredContent)
+	var runsOut ListCronRunsResult
+	if err := json.Unmarshal(rawRunsData, &runsOut); err != nil {
+		t.Fatalf("decode ListCronRunsResult: %v", err)
+	}
+	if len(runsOut.Runs) != 1 || runsOut.Runs[0].TriageID != "trg_cron_in_scope" {
+		t.Fatalf("expected only trg_cron_in_scope, got %+v", runsOut.Runs)
+	}
+	if runsOut.Runs[0].TriageURL != "https://apis.internal.example/audit?tab=triage&run=trg_cron_in_scope" {
+		t.Fatalf("unexpected triage_url: %q", runsOut.Runs[0].TriageURL)
+	}
+
+	// Out-of-scope cron_job_id returns empty list identically to non-existent ID.
+	crossResp := call(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"apis_list_cron_runs","arguments":{"cron_job_id":"crn_partial_cross_scope"}}}`)
+	missingResp := call(`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"apis_list_cron_runs","arguments":{"cron_job_id":"crn_nonexistent"}}}`)
+	rawCross, _ := json.Marshal(crossResp.Result)
+	rawMissing, _ := json.Marshal(missingResp.Result)
+	if !bytes.Equal(rawCross, rawMissing) {
+		t.Fatalf("cross-scope vs missing cron_job_id responses differ:\ncross  =%s\nmissing=%s", rawCross, rawMissing)
 	}
 }
 

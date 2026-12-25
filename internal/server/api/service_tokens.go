@@ -364,16 +364,7 @@ func (s *Server) handleRevokeServiceToken(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) deriveExternalBaseURL(ctx context.Context) string {
-	if saved, err := loadPersistedAgentServerURL(ctx, s.store); err == nil && saved != "" {
-		return saved
-	}
-	if envOrigin := deriveEnvDefaultAgentServerURL(
-		s.cfg.RegisterConfig.DefaultServerURL,
-		s.cfg.RegisterConfig.DefaultServerAddr,
-	); envOrigin != "" {
-		return envOrigin
-	}
-	return ""
+	return NewTrustedBaseURLResolver(s.store, s.cfg.RegisterConfig)(ctx)
 }
 
 func (s *Server) deriveMCPEndpoint(ctx context.Context) string {

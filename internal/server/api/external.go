@@ -322,6 +322,86 @@ func (s *Server) handleExternalCancelTriage(w http.ResponseWriter, r *http.Reque
 	writeAPIJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleExternalListCronJobs(w http.ResponseWriter, r *http.Request) {
+	tok, ok := ServiceTokenFromContext(r.Context())
+	if !ok {
+		writeAPIErrorCode(w, http.StatusUnauthorized, errCodeServiceTokenRequired, "service token authentication is required")
+		return
+	}
+	// Check capability BEFORE parsing query parameters to prevent parameter-oracle probing.
+	if !tok.HasCapability(store.ServiceTokenCapCronRead) && !tok.HasCapability(store.ServiceTokenCapAuditRead) {
+		writeExternalServiceError(w, &mcp.ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       mcp.CodeCapabilityForbidden,
+			Message:    "service token lacks required capability (cron:read or audit:read)",
+			Hint:       "Grant cron:read or audit:read to this service token.",
+		})
+		return
+	}
+
+	enabledOnly := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("enabled_only")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "true", "1":
+			enabledOnly = true
+		case "false", "0":
+			enabledOnly = false
+		default:
+			writeAPIErrorCode(w, http.StatusBadRequest, mcp.CodeInvalidRequest, "enabled_only must be true or false")
+			return
+		}
+	}
+
+	res, err := s.externalSvc.ListCronJobs(r.Context(), tok, mcp.ListCronJobsInput{
+		EnabledOnly: enabledOnly,
+	})
+	if err != nil {
+		writeExternalServiceError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleExternalListCronRuns(w http.ResponseWriter, r *http.Request) {
+	tok, ok := ServiceTokenFromContext(r.Context())
+	if !ok {
+		writeAPIErrorCode(w, http.StatusUnauthorized, errCodeServiceTokenRequired, "service token authentication is required")
+		return
+	}
+	// Check capability BEFORE parsing query parameters to prevent parameter-oracle probing.
+	if !tok.HasCapability(store.ServiceTokenCapCronRead) && !tok.HasCapability(store.ServiceTokenCapAuditRead) {
+		writeExternalServiceError(w, &mcp.ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       mcp.CodeCapabilityForbidden,
+			Message:    "service token lacks required capability (cron:read or audit:read)",
+			Hint:       "Grant cron:read or audit:read to this service token.",
+		})
+		return
+	}
+
+	q := r.URL.Query()
+	limit := 0
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 {
+			writeAPIErrorCode(w, http.StatusBadRequest, mcp.CodeInvalidRequest, "limit must be a positive integer")
+			return
+		}
+		limit = parsed
+	}
+
+	res, err := s.externalSvc.ListCronRuns(r.Context(), tok, mcp.ListCronRunsInput{
+		CronJobID: strings.TrimSpace(q.Get("cron_job_id")),
+		Severity:  strings.TrimSpace(q.Get("severity")),
+		Limit:     limit,
+	})
+	if err != nil {
+		writeExternalServiceError(w, err)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, res)
+}
+
 func decodeExternalJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
 	if r.Body == nil {
 		if allowEmpty {

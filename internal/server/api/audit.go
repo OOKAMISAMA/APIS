@@ -226,7 +226,7 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Triage executions (web_subagent, external_mcp_triage, external_rest_triage)
+		// Triage executions (web_subagent, external_mcp_triage, external_rest_triage, cron_triage)
 		// are ordered by (created_at DESC, id DESC) directly in SQLite.
 		if origin == auditOriginAll && s.store.Triage() != nil {
 			triageFilter, match := buildTriageAuditFilter(sessionID, triageRunID, nodeID, riskLevel, triggerType, status, cmdQuery, fromTime, toTime, need, 0)

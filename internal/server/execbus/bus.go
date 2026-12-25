@@ -47,6 +47,7 @@ type Bus struct {
 	defaultApprovalTTL time.Duration
 	reaperInterval     time.Duration
 	onApprovalChanged  func(ctx context.Context, execID string)
+	onApprovalPending  func(ctx context.Context, exec *store.ExternalExecution)
 	nowFn              func() time.Time
 	logger             *slog.Logger
 
@@ -105,6 +106,7 @@ func New(cfg Config) (*Bus, error) {
 		defaultApprovalTTL: approvalTTL,
 		reaperInterval:     reaperInterval,
 		onApprovalChanged:  cfg.OnApprovalChanged,
+		onApprovalPending:  cfg.OnApprovalPending,
 		nowFn:              nowFn,
 		logger:             logger,
 		baseCtx:            baseCtx,
@@ -333,6 +335,7 @@ func (b *Bus) ProposeExternal(ctx context.Context, req ProposeExternalRequest) (
 			b.recordPendingTimeout(execRec.ID, timeoutSec, *execRec.ApprovalExpiresAt)
 		}
 		b.notifyApprovalChanged(ctx, execRec.ID)
+		b.notifyApprovalPending(ctx, execRec)
 		return execRec, nil
 	}
 
@@ -891,6 +894,24 @@ func (b *Bus) notifyApprovalChanged(ctx context.Context, execID string) {
 		ctx = b.baseCtx
 	}
 	b.onApprovalChanged(ctx, execID)
+}
+
+func (b *Bus) notifyApprovalPending(ctx context.Context, exec *store.ExternalExecution) {
+	if b.onApprovalPending == nil || exec == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = b.baseCtx
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			b.logger.Error("panic recovered in execbus OnApprovalPending hook",
+				"exec_id", exec.ID,
+				"panic", r,
+			)
+		}
+	}()
+	b.onApprovalPending(ctx, cloneExternalExecution(exec))
 }
 
 func (b *Bus) recordPendingTimeout(execID string, timeoutSec int, expiresAt time.Time) {

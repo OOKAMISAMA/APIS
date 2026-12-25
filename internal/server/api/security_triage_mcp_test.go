@@ -886,11 +886,11 @@ func TestSecurity_P2B04_MCPCapabilityPreCheckAndOwnershipAntiEnumeration(t *test
 		t.Fatalf("REST malformed body without cap got status=%d body=%s, want 403 CAPABILITY_FORBIDDEN", badREST.Code, badREST.Body.String())
 	}
 
-	// 3. audit:read only exposes apis_get_triage_status (hides delegate/cancel).
+	// 3. audit:read exposes read-only status and cron insight tools (hides delegate/cancel).
 	auditOnlyCaps := []string{store.ServiceTokenCapAuditRead}
 	tokAudit := h.createToken(t, "p4-audit", "dsh:aud", []string{"node_p4"}, &auditOnlyCaps, store.RiskLevelL1, "")
 	auditTools := listToolNames(tokAudit.RawToken)
-	if strings.Join(auditTools, ",") != "apis_get_exec_status,apis_get_triage_status" {
+	if strings.Join(auditTools, ",") != "apis_get_exec_status,apis_get_triage_status,apis_list_cron_jobs,apis_list_cron_runs" {
 		t.Fatalf("audit:read tools=%v", auditTools)
 	}
 

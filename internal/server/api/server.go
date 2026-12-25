@@ -16,10 +16,12 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
+	"github.com/OOKAMISAMA/APIS/internal/server/cron"
 	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/mcp"
+	"github.com/OOKAMISAMA/APIS/internal/server/notify"
 	"github.com/OOKAMISAMA/APIS/internal/server/releases"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 	"github.com/OOKAMISAMA/APIS/internal/server/triage"
@@ -47,13 +49,15 @@ var _ CodexOAuthService = (*oauth.CodexOAuthManager)(nil)
 
 // ServerConfig configures the APIS HTTP REST API and unified SSE gateway.
 type ServerConfig struct {
-	Store        store.Store
-	Hub          *hub.Hub
-	Guard        *guard.Engine
-	Orchestrator *ai.Orchestrator
-	ExecBus      *execbus.Bus
-	TriageEngine *triage.Engine
-	SSEBroker    *SSEBroker
+	Store            store.Store
+	Hub              *hub.Hub
+	Guard            *guard.Engine
+	Orchestrator     *ai.Orchestrator
+	ExecBus          *execbus.Bus
+	TriageEngine     *triage.Engine
+	NotifyDispatcher *notify.Dispatcher
+	CronScheduler    *cron.Scheduler
+	SSEBroker        *SSEBroker
 
 	// RegistrationService may be injected; if nil, NewServer initializes one using Store, Hub, and RegisterConfig.
 	RegistrationService *RegistrationService
@@ -137,9 +141,13 @@ type Server struct {
 	ownsSSE          bool
 	execBus          *execbus.Bus
 	ownsExecBus      bool
-	triageEngine     *triage.Engine
-	ownsTriageEngine bool
-	externalSvc      *mcp.Service
+	triageEngine         *triage.Engine
+	ownsTriageEngine     bool
+	notifyDispatcher     *notify.Dispatcher
+	ownsNotifyDispatcher bool
+	cronScheduler        *cron.Scheduler
+	ownsCronScheduler    bool
+	externalSvc          *mcp.Service
 	mcpHandler       *mcp.Handler
 	approvalChangedFn func(ctx context.Context, execID string)
 	attachments      attachments.AttachmentStore
@@ -372,6 +380,30 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	approvalChangedFn := newExternalApprovalChangeHandlerWithClock(cfg.Store, broker, nowFn)
+	baseURLResolver := NewTrustedBaseURLResolver(cfg.Store, cfg.RegisterConfig)
+
+	notifyDispatcher := cfg.NotifyDispatcher
+	ownsNotifyDispatcher := false
+	if notifyDispatcher == nil && enc != nil && cfg.Store != nil {
+		notifyDispatcher, err = notify.NewDispatcher(notify.DispatcherConfig{
+			Store:           cfg.Store,
+			Encryptor:       enc,
+			BaseURLResolver: baseURLResolver,
+			Now:             nowFn,
+		})
+		if err != nil {
+			if ownsUpgrades && upgradeMgr != nil {
+				_ = upgradeMgr.Close()
+			}
+			if ownedAttDir != "" {
+				_ = os.RemoveAll(ownedAttDir)
+			}
+			cleanupOnErrFull()
+			return nil, fmt.Errorf("new api server init notify dispatcher: %w", err)
+		}
+		ownsNotifyDispatcher = true
+		notifyDispatcher.Start(baseCtx)
+	}
 
 	execBus := cfg.ExecBus
 	ownsExecBus := false
@@ -381,9 +413,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			Dispatcher:        execbus.NewHubDispatcher(cfg.Hub),
 			Guard:             guardEngine,
 			OnApprovalChanged: approvalChangedFn,
+			OnApprovalPending: NewExternalApprovalPendingNotifyHandler(cfg.Store, notifyDispatcher),
 			Now:               nowFn,
 		})
 		if err != nil {
+			if ownsNotifyDispatcher && notifyDispatcher != nil {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = notifyDispatcher.Shutdown(shutCtx)
+				shutCancel()
+			}
 			if ownsUpgrades && upgradeMgr != nil {
 				_ = upgradeMgr.Close()
 			}
@@ -411,6 +449,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			if ownsExecBus && execBus != nil {
 				_ = execBus.Close()
 			}
+			if ownsNotifyDispatcher && notifyDispatcher != nil {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = notifyDispatcher.Shutdown(shutCtx)
+				shutCancel()
+			}
 			if ownsUpgrades && upgradeMgr != nil {
 				_ = upgradeMgr.Close()
 			}
@@ -421,6 +464,46 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			return nil, fmt.Errorf("new api server init triage engine: %w", err)
 		}
 		ownsTriageEngine = true
+	}
+
+	cronScheduler := cfg.CronScheduler
+	ownsCronScheduler := false
+	if cronScheduler == nil && triageEngine != nil && cfg.Store != nil {
+		var nodeStates cron.NodeStateProvider
+		if cfg.Hub != nil {
+			nodeStates = cfg.Hub
+		}
+		cronScheduler, err = cron.NewScheduler(cron.Config{
+			Store:           cfg.Store,
+			Engine:          triageEngine,
+			NodeStates:      nodeStates,
+			Notifier:        notifyDispatcher,
+			BaseURLResolver: baseURLResolver,
+			Now:             nowFn,
+		})
+		if err != nil {
+			if ownsTriageEngine && triageEngine != nil {
+				_ = triageEngine.Close()
+			}
+			if ownsExecBus && execBus != nil {
+				_ = execBus.Close()
+			}
+			if ownsNotifyDispatcher && notifyDispatcher != nil {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = notifyDispatcher.Shutdown(shutCtx)
+				shutCancel()
+			}
+			if ownsUpgrades && upgradeMgr != nil {
+				_ = upgradeMgr.Close()
+			}
+			if ownedAttDir != "" {
+				_ = os.RemoveAll(ownedAttDir)
+			}
+			cleanupOnErrFull()
+			return nil, fmt.Errorf("new api server init cron scheduler: %w", err)
+		}
+		ownsCronScheduler = true
+		cronScheduler.Start(baseCtx)
 	}
 
 	// H-02: Wire POST /api/v1/nodes/{id}/revoke to fence and synchronously cancel
@@ -457,9 +540,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		ownsSSE:           ownsSSE,
 		execBus:           execBus,
 		ownsExecBus:       ownsExecBus,
-		triageEngine:      triageEngine,
-		ownsTriageEngine:  ownsTriageEngine,
-		approvalChangedFn: approvalChangedFn,
+		triageEngine:         triageEngine,
+		ownsTriageEngine:     ownsTriageEngine,
+		notifyDispatcher:     notifyDispatcher,
+		ownsNotifyDispatcher: ownsNotifyDispatcher,
+		cronScheduler:        cronScheduler,
+		ownsCronScheduler:    ownsCronScheduler,
+		approvalChangedFn:    approvalChangedFn,
 		attachments:       attStore,
 		ownedAttDir:       ownedAttDir,
 		uploadSem:         make(chan struct{}, uploadConc),
@@ -485,11 +572,21 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		Now:             nowFn,
 	})
 	if err != nil {
+		if ownsCronScheduler && cronScheduler != nil {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = cronScheduler.Shutdown(shutCtx)
+			shutCancel()
+		}
 		if ownsTriageEngine && triageEngine != nil {
 			_ = triageEngine.Close()
 		}
 		if ownsExecBus && execBus != nil {
 			_ = execBus.Close()
+		}
+		if ownsNotifyDispatcher && notifyDispatcher != nil {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = notifyDispatcher.Shutdown(shutCtx)
+			shutCancel()
 		}
 		if ownsUpgrades && upgradeMgr != nil {
 			_ = upgradeMgr.Close()
@@ -502,11 +599,21 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	mcpHandler, err := mcp.NewHandler(externalSvc, ServiceTokenFromContext)
 	if err != nil {
+		if ownsCronScheduler && cronScheduler != nil {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = cronScheduler.Shutdown(shutCtx)
+			shutCancel()
+		}
 		if ownsTriageEngine && triageEngine != nil {
 			_ = triageEngine.Close()
 		}
 		if ownsExecBus && execBus != nil {
 			_ = execBus.Close()
+		}
+		if ownsNotifyDispatcher && notifyDispatcher != nil {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = notifyDispatcher.Shutdown(shutCtx)
+			shutCancel()
 		}
 		if ownsUpgrades && upgradeMgr != nil {
 			_ = upgradeMgr.Close()
@@ -527,11 +634,21 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	hydrateCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 	if err := s.hydrateGuardPolicy(hydrateCtx); err != nil {
+		if ownsCronScheduler && cronScheduler != nil {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = cronScheduler.Shutdown(shutCtx)
+			shutCancel()
+		}
 		if ownsTriageEngine && triageEngine != nil {
 			_ = triageEngine.Close()
 		}
 		if ownsExecBus && execBus != nil {
 			_ = execBus.Close()
+		}
+		if ownsNotifyDispatcher && notifyDispatcher != nil {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = notifyDispatcher.Shutdown(shutCtx)
+			shutCancel()
 		}
 		if ownsUpgrades && upgradeMgr != nil {
 			_ = upgradeMgr.Close()
@@ -766,6 +883,25 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/skills/{id}/reset-builtin", s.handleResetBuiltinSkill)
 	mux.HandleFunc("DELETE /api/v1/skills/{id}", s.handleDeleteSkill)
 
+	// 7c. Event notification channels & deliveries (Web Admin Domain)
+	mux.HandleFunc("GET /api/v1/notifications/channels", s.handleListNotificationChannels)
+	mux.HandleFunc("POST /api/v1/notifications/channels", s.handleCreateNotificationChannel)
+	mux.HandleFunc("PUT /api/v1/notifications/channels/{id}", s.handleUpdateNotificationChannel)
+	mux.HandleFunc("PATCH /api/v1/notifications/channels/{id}/enabled", s.handleSetNotificationChannelEnabled)
+	mux.HandleFunc("DELETE /api/v1/notifications/channels/{id}", s.handleDeleteNotificationChannel)
+	mux.HandleFunc("POST /api/v1/notifications/channels/{id}/test", s.handleTestNotificationChannel)
+	mux.HandleFunc("GET /api/v1/notifications/deliveries", s.handleListNotificationDeliveries)
+
+	// 7d. Scheduled read-only cron triage jobs (Web Admin Domain)
+	mux.HandleFunc("GET /api/v1/cron-jobs", s.handleListCronJobs)
+	mux.HandleFunc("POST /api/v1/cron-jobs", s.handleCreateCronJob)
+	mux.HandleFunc("GET /api/v1/cron-jobs/{id}", s.handleGetCronJob)
+	mux.HandleFunc("PUT /api/v1/cron-jobs/{id}", s.handleUpdateCronJob)
+	mux.HandleFunc("PATCH /api/v1/cron-jobs/{id}/enabled", s.handleSetCronJobEnabled)
+	mux.HandleFunc("DELETE /api/v1/cron-jobs/{id}", s.handleDeleteCronJob)
+	mux.HandleFunc("POST /api/v1/cron-jobs/{id}/trigger", s.handleTriggerCronJob)
+	mux.HandleFunc("GET /api/v1/cron-jobs/{id}/runs", s.handleListCronJobRuns)
+
 	// 8. Unified SSE event stream
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 
@@ -784,6 +920,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/external/triages", s.handleExternalDelegateTriage)
 	mux.HandleFunc("GET /api/v1/external/triages/{id}", s.handleExternalGetTriageStatus)
 	mux.HandleFunc("POST /api/v1/external/triages/{id}/cancel", s.handleExternalCancelTriage)
+	mux.HandleFunc("GET /api/v1/external/cron-jobs", s.handleExternalListCronJobs)
+	mux.HandleFunc("GET /api/v1/external/cron-runs", s.handleExternalListCronRuns)
 }
 
 // AuthMiddleware wraps h with APIS route-domain isolation:
@@ -818,11 +956,21 @@ func (s *Server) Close() error {
 	s.runsMu.Unlock()
 
 	s.baseCancel()
+	if s.ownsCronScheduler && s.cronScheduler != nil {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.cronScheduler.Shutdown(shutCtx)
+		shutCancel()
+	}
 	if s.ownsTriageEngine && s.triageEngine != nil {
 		_ = s.triageEngine.Close()
 	}
 	if s.ownsExecBus && s.execBus != nil {
 		_ = s.execBus.Close()
+	}
+	if s.ownsNotifyDispatcher && s.notifyDispatcher != nil {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.notifyDispatcher.Shutdown(shutCtx)
+		shutCancel()
 	}
 	if s.serviceTokenAuth != nil {
 		s.serviceTokenAuth.close()

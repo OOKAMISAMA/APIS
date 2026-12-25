@@ -1151,13 +1151,20 @@ func TestSecurityM08_DelegatedToolsPruningAndIdempotency(t *testing.T) {
 	}
 	assertNamesEqual(listToolNames(tokFullL2.RawToken), []string{
 		"apis_cancel_exec", "apis_exec_mutate", "apis_exec_readonly",
-		"apis_get_exec_status", "apis_get_triage_status", "apis_list_nodes", "apis_search_history",
+		"apis_get_exec_status", "apis_get_triage_status",
+		"apis_list_cron_jobs", "apis_list_cron_runs",
+		"apis_list_nodes", "apis_search_history",
 	})
 	assertNamesEqual(listToolNames(tokL1AllCaps.RawToken), []string{
 		"apis_cancel_exec", "apis_exec_readonly",
-		"apis_get_exec_status", "apis_get_triage_status", "apis_list_nodes", "apis_search_history",
+		"apis_get_exec_status", "apis_get_triage_status",
+		"apis_list_cron_jobs", "apis_list_cron_runs",
+		"apis_list_nodes", "apis_search_history",
 	})
-	assertNamesEqual(listToolNames(tokAuditOnly.RawToken), []string{"apis_get_exec_status", "apis_get_triage_status"})
+	assertNamesEqual(listToolNames(tokAuditOnly.RawToken), []string{
+		"apis_get_exec_status", "apis_get_triage_status",
+		"apis_list_cron_jobs", "apis_list_cron_runs",
+	})
 	assertNamesEqual(listToolNames(tokNodesOnly.RawToken), []string{"apis_list_nodes"})
 
 	// 3. L1 Token hard-calling apis_exec_mutate (even with an L1 command!) MUST fail upfront with RISK_CEILING_EXCEEDED.

@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,9 +36,11 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/api"
 	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
+	"github.com/OOKAMISAMA/APIS/internal/server/cron"
 	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/notify"
 	"github.com/OOKAMISAMA/APIS/internal/server/releases"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 	"github.com/OOKAMISAMA/APIS/internal/server/triage"
@@ -197,6 +200,15 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		"allow_legacy_v1_fallback", allowLegacyUpgradeSigV1,
 	)
 
+	registerCfg := api.RegisterConfig{
+		DefaultServerAddr: strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_ADDR")),
+		DefaultServerURL:  strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_URL")),
+		ServerPublicKeys:  serverPubKeys,
+	}
+	baseURLResolver := api.NewTrustedBaseURLResolver(st, registerCfg)
+
+	var onNodeStatusNotify atomic.Pointer[func(hub.NodeStatusEvent)]
+
 	h, err := hub.New(st, hub.Config{
 		DisableLegacyUpgradeSigV1: !allowLegacyUpgradeSigV1,
 		SigningPrivateKey:         signingPrivKey,
@@ -209,6 +221,9 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 				"reason", ev.Reason,
 			)
 			broker.PublishNodeStatus(ev)
+			if fnPtr := onNodeStatusNotify.Load(); fnPtr != nil && *fnPtr != nil {
+				(*fnPtr)(ev)
+			}
 		},
 	})
 	if err != nil {
@@ -219,6 +234,30 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 			logger.Warn("close agent hub failed", "err", cerr)
 		}
 	}()
+
+	notifyDispatcher, err := notify.NewDispatcher(notify.DispatcherConfig{
+		Store:           st,
+		Encryptor:       encryptor,
+		BaseURLResolver: baseURLResolver,
+		Logger:          logger.With("component", "notify"),
+	})
+	if err != nil {
+		return fmt.Errorf("init notification dispatcher: %w", err)
+	}
+	// Run with a dedicated shutdown lifecycle controlled strictly by Shutdown()
+	// so in-flight triage/execbus shutdown steps can still enqueue before Dispatcher
+	// drains and exits ahead of Hub and SQLiteStore.
+	notifyDispatcher.Start(context.Background())
+	defer func() {
+		onNodeStatusNotify.Store(nil)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if cerr := notifyDispatcher.Shutdown(shutCtx); cerr != nil {
+			logger.Warn("shutdown notification dispatcher failed", "err", cerr)
+		}
+	}()
+	nodeNotifyFn := api.NewNodeStatusNotifyHandler(st, notifyDispatcher)
+	onNodeStatusNotify.Store(&nodeNotifyFn)
 
 	guardEngine := guard.NewDefault()
 
@@ -397,6 +436,7 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		Dispatcher:        execbus.NewHubDispatcher(h),
 		Guard:             guardEngine,
 		OnApprovalChanged: api.NewExternalApprovalChangeHandler(st, broker),
+		OnApprovalPending: api.NewExternalApprovalPendingNotifyHandler(st, notifyDispatcher),
 		Logger:            logger.With("component", "execbus"),
 	})
 	if err != nil {
@@ -414,24 +454,42 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 	}
 	execBus.StartReaper(ctx)
 
+	cronScheduler, err := cron.NewScheduler(cron.Config{
+		Store:           st,
+		Engine:          triageEngine,
+		NodeStates:      h,
+		Notifier:        notifyDispatcher,
+		BaseURLResolver: baseURLResolver,
+		Logger:          logger.With("component", "cron"),
+	})
+	if err != nil {
+		return fmt.Errorf("init cron triage scheduler: %w", err)
+	}
+	cronScheduler.Start(context.Background())
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if cerr := cronScheduler.Shutdown(shutCtx); cerr != nil {
+			logger.Warn("shutdown cron triage scheduler failed", "err", cerr)
+		}
+	}()
+
 	apiSrv, err := api.NewServer(api.ServerConfig{
-		Store:          st,
-		Hub:            h,
-		Guard:          guardEngine,
-		Orchestrator:   orch,
-		ExecBus:        execBus,
-		TriageEngine:   triageEngine,
-		SSEBroker:      broker,
-		Attachments:    attCfg,
-		ReleaseCatalog: releaseCatalog,
-		ReleaseSyncer:  releaseSyncer,
-		UpgradeManager: upgradeMgr,
-		StartedAt:      serverStartedAt,
-		RegisterConfig: api.RegisterConfig{
-			DefaultServerAddr: strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_ADDR")),
-			DefaultServerURL:  strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_URL")),
-			ServerPublicKeys:  serverPubKeys,
-		},
+		Store:            st,
+		Hub:              h,
+		Guard:            guardEngine,
+		Orchestrator:     orch,
+		ExecBus:          execBus,
+		TriageEngine:     triageEngine,
+		NotifyDispatcher: notifyDispatcher,
+		CronScheduler:    cronScheduler,
+		SSEBroker:        broker,
+		Attachments:      attCfg,
+		ReleaseCatalog:   releaseCatalog,
+		ReleaseSyncer:    releaseSyncer,
+		UpgradeManager:   upgradeMgr,
+		StartedAt:        serverStartedAt,
+		RegisterConfig:   registerCfg,
 		MasterKey:             masterKey,
 		Encryptor:             encryptor,
 		NetGuardConfig:        llmNetCfg,
@@ -500,6 +558,9 @@ func run(logger *slog.Logger, opts serverRunOptions) error {
 		defer cancel()
 		if serr := httpSrv.Shutdown(shutdownCtx); serr != nil {
 			logger.Warn("http server graceful shutdown error", "err", serr)
+		}
+		if cerr := cronScheduler.Shutdown(shutdownCtx); cerr != nil {
+			logger.Warn("cron scheduler graceful shutdown error", "err", cerr)
 		}
 		return nil
 	case serr := <-errCh:

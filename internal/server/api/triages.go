@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
-	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 	"github.com/OOKAMISAMA/APIS/internal/server/triage"
 )
@@ -25,7 +24,7 @@ const (
 	// TriageHandoffMetaKind tags the structured metadata JSON stored on a
 	// system handoff context message so the Workbench frontend can render it
 	// without trusting free-form text prefixes (anti-spoofing).
-	TriageHandoffMetaKind = "triage_handoff"
+	TriageHandoffMetaKind = triage.HandoffMetaKind
 )
 
 type triageSubagentRunnerAdapter struct {
@@ -175,6 +174,8 @@ type TriageRunDTO struct {
 	ParentToolCallID string                   `json:"parent_tool_call_id,omitempty"`
 	ServiceTokenID   string                   `json:"service_token_id,omitempty"`
 	ActorLabel       string                   `json:"actor_label,omitempty"`
+	CronJobID        string                   `json:"cron_job_id,omitempty"`
+	Severity         store.TriageSeverity     `json:"severity,omitempty"`
 	NodeIDs          []string                 `json:"node_ids"`
 	SkillSlugs       []string                 `json:"skill_slugs"`
 	Objective        string                   `json:"objective"`
@@ -233,26 +234,9 @@ type TriageRunDetailResponse struct {
 	ServerTime      time.Time            `json:"server_time"`
 }
 
-// TriageHandoffContextMeta is persisted as structured metadata on the pre-populated
-// system message created by POST /api/v1/triages/{id}/handoff so the frontend can
-// render a verified, unforgeable handoff context card without parsing free text.
-type TriageHandoffContextMeta struct {
-	Kind             string                   `json:"kind"`
-	TriageID         string                   `json:"triage_id"`
-	OriginKind       store.TriageOriginKind   `json:"origin_kind"`
-	ActorLabel       string                   `json:"actor_label,omitempty"`
-	Status           store.TriageRunStatus    `json:"status"`
-	Objective        string                   `json:"objective"`
-	NodeIDs          []string                 `json:"node_ids"`
-	BoundNodeIDs     []string                 `json:"bound_node_ids"`
-	MissingNodeIDs   []string                 `json:"missing_node_ids,omitempty"`
-	SummaryMarkdown  string                   `json:"summary_markdown"`
-	EvidenceExecIDs  []string                 `json:"evidence_exec_ids"`
-	SuggestedActions []triage.SuggestedAction `json:"suggested_actions"`
-	StepsUsed        int                      `json:"steps_used"`
-	MaxSteps         int                      `json:"max_steps"`
-	DurationMS       int64                    `json:"duration_ms"`
-}
+// TriageHandoffContextMeta aliases triage.HandoffContextMeta so Web manual
+// handoff and Cron critical auto-handoff share a 100% isomorphic schema.
+type TriageHandoffContextMeta = triage.HandoffContextMeta
 
 // TriageHandoffResponse is returned by POST /api/v1/triages/{id}/handoff.
 type TriageHandoffResponse struct {
@@ -337,6 +321,8 @@ func toTriageRunDTO(run *store.TriageRun) TriageRunDTO {
 		ParentToolCallID: run.ParentToolCallID,
 		ServiceTokenID:   serviceTokenID,
 		ActorLabel:       run.ActorLabel,
+		CronJobID:        run.CronJobID,
+		Severity:         run.Severity,
 		NodeIDs:          run.NodeIDs(),
 		SkillSlugs:       run.SkillSlugs(),
 		Objective:        run.Objective,
@@ -409,6 +395,17 @@ func (s *Server) handleListTriages(w http.ResponseWriter, r *http.Request) {
 		statusFilter = cand
 	}
 
+	var severityFilter store.TriageSeverity
+	if rawSeverity := strings.TrimSpace(q.Get("severity")); rawSeverity != "" {
+		cand := store.TriageSeverity(strings.ToLower(rawSeverity))
+		if !cand.IsNonEmptyValid() {
+			writeAPIError(w, http.StatusBadRequest, "invalid severity parameter")
+			return
+		}
+		severityFilter = cand
+	}
+	cronJobID := strings.TrimSpace(q.Get("cron_job_id"))
+
 	limit := defaultTriageListLimit
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
 		parsed, err := strconv.Atoi(rawLimit)
@@ -457,6 +454,8 @@ func (s *Server) handleListTriages(w http.ResponseWriter, r *http.Request) {
 	runs, total, err := s.store.Triage().ListRuns(r.Context(), store.TriageRunFilter{
 		OriginKind: originKind,
 		Status:     statusFilter,
+		CronJobID:  cronJobID,
+		Severity:   severityFilter,
 		NodeID:     strings.TrimSpace(q.Get("node_id")),
 		Query:      strings.TrimSpace(q.Get("q")),
 		From:       fromTime,
@@ -610,94 +609,14 @@ func (s *Server) handleHandoffTriage(w http.ResponseWriter, r *http.Request) {
 	// M-03: Perform status validation, existing-session liveness check, node
 	// filtering, session + node bindings + handoff system message creation, and
 	// handoff_session_id write-back atomically inside a single SQLite write tx.
-	// Option A strictly forbids triggering automatic LLM inference on handoff.
+	// Reuses triage.NewHandoffPayloadBuilder so Web manual handoff and Cron
+	// critical auto-handoff emit 100% isomorphic messages with 0 AI inference.
 	now := s.now()
 	res, err := s.store.Triage().HandoffRun(r.Context(), store.TriageHandoffParams{
 		TriageRunID:     id,
 		ForceNew:        req.ForceNew,
 		MaxSessionNodes: MaxSessionNodes,
-		BuildPayload: func(
-			run *store.TriageRun,
-			origNodeIDs []string,
-			validNodeIDs []string,
-			missingNodeIDs []string,
-			evidenceIDs []string,
-		) (*store.Session, []*store.SessionNode, *store.Message, error) {
-			sessID, genErr := generateResourceID("sess")
-			if genErr != nil {
-				return nil, nil, nil, fmt.Errorf("generate session id: %w", genErr)
-			}
-			msgID, genErr := generateResourceID("msg")
-			if genErr != nil {
-				return nil, nil, nil, fmt.Errorf("generate handoff message id: %w", genErr)
-			}
-
-			sess := &store.Session{
-				ID:          sessID,
-				Title:       buildHandoffSessionTitle(run.Objective, run.ID),
-				TitleSource: store.SessionTitleSourceManual,
-				CreatedAt:   now,
-				UpdatedAt:   now,
-			}
-
-			var bindings []*store.SessionNode
-			if len(validNodeIDs) > 0 {
-				usedColors := make(map[string]bool, len(validNodeIDs))
-				bindings = make([]*store.SessionNode, 0, len(validNodeIDs))
-				for _, nid := range validNodeIDs {
-					bindings = append(bindings, &store.SessionNode{
-						SessionID:  sessID,
-						NodeID:     nid,
-						ColorToken: pickNextColorToken(usedColors),
-						AddedAt:    now,
-					})
-				}
-			}
-
-			handoffMeta := TriageHandoffContextMeta{
-				Kind:             TriageHandoffMetaKind,
-				TriageID:         run.ID,
-				OriginKind:       run.OriginKind,
-				ActorLabel:       run.ActorLabel,
-				Status:           run.Status,
-				Objective:        run.Objective,
-				NodeIDs:          origNodeIDs,
-				BoundNodeIDs:     validNodeIDs,
-				MissingNodeIDs:   missingNodeIDs,
-				SummaryMarkdown:  run.SummaryMarkdown,
-				EvidenceExecIDs:  evidenceIDs,
-				SuggestedActions: decodeTriageSuggestedActions(run.SuggestedActionsJSON),
-				StepsUsed:        run.StepsUsed,
-				MaxSteps:         run.MaxSteps,
-				DurationMS:       run.DurationMS,
-			}
-			metaRaw, mErr := json.Marshal(handoffMeta)
-			if mErr != nil {
-				return nil, nil, nil, fmt.Errorf("encode handoff metadata: %w", mErr)
-			}
-
-			content := formatHandoffContextMarkdown(handoffMeta)
-			blocksRaw, bErr := json.Marshal(wire.MessageBlocksEnvelope{
-				Version: 1,
-				Blocks: []wire.ContentBlock{
-					{Type: wire.BlockTypeText, Text: content},
-				},
-			})
-			if bErr != nil {
-				return nil, nil, nil, fmt.Errorf("encode handoff message blocks: %w", bErr)
-			}
-
-			msg := &store.Message{
-				ID:            msgID,
-				SessionID:     sessID,
-				Role:          store.RoleSystem,
-				Content:       content,
-				ToolCallsJSON: string(metaRaw),
-				BlocksJSON:    string(blocksRaw),
-				CreatedAt:     now,
-			}
-			return sess, bindings, msg, nil
-		},
+		BuildPayload:    triage.NewHandoffPayloadBuilder(now),
 	})
 	if err != nil {
 		switch {
@@ -744,61 +663,4 @@ func (s *Server) handleHandoffTriage(w http.ResponseWriter, r *http.Request) {
 		MissingNodeIDs: res.MissingNodeIDs,
 		Notice:         notice,
 	})
-}
-
-func buildHandoffSessionTitle(objective, triageID string) string {
-	clean := strings.Join(strings.Fields(strings.TrimSpace(objective)), " ")
-	if clean == "" {
-		return "排障交接: " + triageID
-	}
-	runes := []rune(clean)
-	if len(runes) > 48 {
-		clean = string(runes[:48]) + "…"
-	}
-	return "排障交接: " + clean
-}
-
-func formatHandoffContextMarkdown(meta TriageHandoffContextMeta) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "### 来源：自主排障 `%s`（%s）\n\n", meta.TriageID, meta.Status)
-	fmt.Fprintf(&b, "**排障目标**：%s\n", meta.Objective)
-	if len(meta.BoundNodeIDs) > 0 {
-		fmt.Fprintf(&b, "**已绑定节点**：%s\n", strings.Join(meta.BoundNodeIDs, ", "))
-	} else {
-		b.WriteString("**已绑定节点**：无（原节点已删除，请手动添加节点）\n")
-	}
-	if len(meta.MissingNodeIDs) > 0 {
-		fmt.Fprintf(&b, "**已跳过不存在节点**：%s\n", strings.Join(meta.MissingNodeIDs, ", "))
-	}
-
-	summary := strings.TrimSpace(meta.SummaryMarkdown)
-	if summary != "" {
-		b.WriteString("\n#### 根因诊断摘要\n")
-		b.WriteString(summary)
-		b.WriteByte('\n')
-	}
-
-	if len(meta.EvidenceExecIDs) > 0 {
-		b.WriteString("\n#### 只读证据索引 (`evidence_exec_ids`)\n")
-		for _, id := range meta.EvidenceExecIDs {
-			fmt.Fprintf(&b, "- `%s`\n", id)
-		}
-	}
-
-	if len(meta.SuggestedActions) > 0 {
-		b.WriteString("\n#### 建议修复操作清单（只读参考，未自动执行）\n")
-		for _, act := range meta.SuggestedActions {
-			fmt.Fprintf(&b, "- 节点 `%s`：`%s`", act.NodeID, act.Command)
-			if strings.TrimSpace(act.RiskHint) != "" {
-				fmt.Fprintf(&b, " [%s]", strings.TrimSpace(act.RiskHint))
-			}
-			if strings.TrimSpace(act.Reason) != "" {
-				fmt.Fprintf(&b, " — %s", strings.TrimSpace(act.Reason))
-			}
-			b.WriteByte('\n')
-		}
-	}
-
-	b.WriteString("\n> 以上为自主排障交接的只读上下文。请审阅后按需发出修复指令，所有 L2/L3 变更均需经人工审批。")
-	return strings.TrimSpace(b.String())
 }

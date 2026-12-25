@@ -133,6 +133,7 @@ type Config struct {
 	DefaultApprovalTTL time.Duration
 	ReaperInterval     time.Duration
 	OnApprovalChanged  func(ctx context.Context, execID string)
+	OnApprovalPending  func(ctx context.Context, exec *store.ExternalExecution)
 	Now                func() time.Time
 	Logger             *slog.Logger
 }

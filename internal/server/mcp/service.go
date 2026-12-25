@@ -22,6 +22,10 @@ import (
 const (
 	defaultSearchHistoryLimit = 10
 	maxSearchHistoryLimit     = 20
+	defaultCronRunsLimit      = 10
+	maxCronRunsLimit          = 20
+	cronRunsScanPageSize      = 50
+	maxCronRunsScanPages      = 10
 	maxSearchQueryRunes       = 200
 	maxSearchQueryTerms       = 8
 	maxSkillFilterTagRunes    = 64
@@ -279,6 +283,59 @@ type TriageRunResultDTO struct {
 	StartedAt        time.Time                `json:"started_at"`
 	FinishedAt       *time.Time               `json:"finished_at,omitempty"`
 	CreatedAt        time.Time                `json:"created_at"`
+}
+
+// ListCronJobsInput carries parameters for apis_list_cron_jobs and
+// GET /api/v1/external/cron-jobs.
+type ListCronJobsInput struct {
+	EnabledOnly bool `json:"enabled_only,omitempty"`
+}
+
+// ExternalCronJobDTO is the scope-filtered read-only metadata view returned by
+// apis_list_cron_jobs and GET /api/v1/external/cron-jobs.
+type ExternalCronJobDTO struct {
+	ID            string     `json:"id"`
+	Name          string     `json:"name"`
+	CronExpr      string     `json:"cron_expr"`
+	Timezone      string     `json:"timezone"`
+	NodeIDs       []string   `json:"node_ids"`
+	Enabled       bool       `json:"enabled"`
+	LastRunStatus string     `json:"last_run_status,omitempty"`
+	LastSeverity  string     `json:"last_severity,omitempty"`
+	LastRunAt     *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt     *time.Time `json:"next_run_at,omitempty"`
+}
+
+// ListCronJobsResult is returned by apis_list_cron_jobs and GET /api/v1/external/cron-jobs.
+type ListCronJobsResult struct {
+	Jobs []ExternalCronJobDTO `json:"jobs"`
+}
+
+// ListCronRunsInput carries parameters for apis_list_cron_runs and
+// GET /api/v1/external/cron-runs.
+type ListCronRunsInput struct {
+	CronJobID string `json:"cron_job_id,omitempty"`
+	Severity  string `json:"severity,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+}
+
+// ExternalCronRunDTO is the scope-filtered read-only run summary returned by
+// apis_list_cron_runs and GET /api/v1/external/cron-runs.
+type ExternalCronRunDTO struct {
+	TriageID         string                   `json:"triage_id"`
+	CronJobID        string                   `json:"cron_job_id"`
+	Status           store.TriageRunStatus    `json:"status"`
+	Severity         store.TriageSeverity     `json:"severity,omitempty"`
+	NodeIDs          []string                 `json:"node_ids"`
+	SummaryMarkdown  string                   `json:"summary_markdown"`
+	SuggestedActions []triage.SuggestedAction `json:"suggested_actions"`
+	TriageURL        string                   `json:"triage_url"`
+	CreatedAt        time.Time                `json:"created_at"`
+}
+
+// ListCronRunsResult is returned by apis_list_cron_runs and GET /api/v1/external/cron-runs.
+type ListCronRunsResult struct {
+	Runs []ExternalCronRunDTO `json:"runs"`
 }
 
 // ServiceConfig configures the shared headless external execution service.
@@ -1227,6 +1284,215 @@ func (s *Service) CancelTriage(
 		return nil, s.mapTriageError(err)
 	}
 	return s.toTriageRunResultDTO(ctx, updated), nil
+}
+
+// ListCronJobs implements apis_list_cron_jobs and GET /api/v1/external/cron-jobs.
+// It strictly returns only cron triage jobs whose non-empty target node_ids are
+// a complete subset of the service token's node_scope_ids.
+func (s *Service) ListCronJobs(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	in ListCronJobsInput,
+) (*ListCronJobsResult, error) {
+	if err := requireCronReadCapability(tok); err != nil {
+		return nil, err
+	}
+
+	allowed := makeNodeScopeSet(tok)
+	if len(allowed) == 0 || s.store.CronJobs() == nil {
+		return &ListCronJobsResult{Jobs: []ExternalCronJobDTO{}}, nil
+	}
+
+	jobs, err := s.store.CronJobs().List(ctx, in.EnabledOnly)
+	if err != nil {
+		return nil, fmt.Errorf("list cron triage jobs: %w", err)
+	}
+
+	out := make([]ExternalCronJobDTO, 0, len(jobs))
+	for _, job := range jobs {
+		if job == nil {
+			continue
+		}
+		nodeIDs := job.NodeIDs()
+		if !isNonEmptySubsetOfScope(nodeIDs, allowed) {
+			continue
+		}
+		out = append(out, ExternalCronJobDTO{
+			ID:            job.ID,
+			Name:          job.Name,
+			CronExpr:      job.CronExpr,
+			Timezone:      job.Timezone,
+			NodeIDs:       nodeIDs,
+			Enabled:       job.Enabled,
+			LastRunStatus: job.LastRunStatus,
+			LastSeverity:  job.LastSeverity,
+			LastRunAt:     job.LastRunAt,
+			NextRunAt:     job.NextRunAt,
+		})
+	}
+	return &ListCronJobsResult{Jobs: out}, nil
+}
+
+// ListCronRuns implements apis_list_cron_runs and GET /api/v1/external/cron-runs.
+// It strictly returns only cron_triage runs whose non-empty node_ids are a
+// complete subset of the service token's node_scope_ids. Querying an out-of-scope
+// or unknown cron_job_id uniformly returns an empty list to prevent enumeration.
+func (s *Service) ListCronRuns(
+	ctx context.Context,
+	tok *store.ServiceToken,
+	in ListCronRunsInput,
+) (*ListCronRunsResult, error) {
+	if err := requireCronReadCapability(tok); err != nil {
+		return nil, err
+	}
+
+	if strings.ContainsRune(in.CronJobID, '\x00') || strings.ContainsRune(in.Severity, '\x00') {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "cron_job_id and severity must not contain NUL bytes",
+		}
+	}
+
+	var sevFilter store.TriageSeverity
+	if rawSev := strings.TrimSpace(in.Severity); rawSev != "" {
+		cand := store.TriageSeverity(strings.ToLower(rawSev))
+		if !cand.IsNonEmptyValid() {
+			return nil, &ServiceError{
+				HTTPStatus: http.StatusBadRequest,
+				Code:       CodeInvalidRequest,
+				Message:    "severity must be healthy, warning, or critical",
+			}
+		}
+		sevFilter = cand
+	}
+
+	limit := in.Limit
+	if limit == 0 {
+		limit = defaultCronRunsLimit
+	}
+	if limit < 0 {
+		return nil, &ServiceError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       CodeInvalidRequest,
+			Message:    "limit must be between 1 and 20",
+		}
+	}
+	if limit > maxCronRunsLimit {
+		limit = maxCronRunsLimit
+	}
+
+	allowed := makeNodeScopeSet(tok)
+	if len(allowed) == 0 || s.store.Triage() == nil {
+		return &ListCronRunsResult{Runs: []ExternalCronRunDTO{}}, nil
+	}
+
+	cronJobID := strings.TrimSpace(in.CronJobID)
+	// If the requested cron_job_id currently exists in cron_triage_jobs and its
+	// active node set is not a subset of allowed, return an empty list immediately
+	// without disclosing whether the job exists (anti-enumeration).
+	if cronJobID != "" && s.store.CronJobs() != nil {
+		if job, err := s.store.CronJobs().GetByID(ctx, cronJobID); err == nil && job != nil {
+			if !isNonEmptySubsetOfScope(job.NodeIDs(), allowed) {
+				return &ListCronRunsResult{Runs: []ExternalCronRunDTO{}}, nil
+			}
+		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("lookup cron job %q for scope check: %w", cronJobID, err)
+		}
+	}
+
+	out := make([]ExternalCronRunDTO, 0, limit)
+	for pageIdx := 0; pageIdx < maxCronRunsScanPages && len(out) < limit; pageIdx++ {
+		runs, total, err := s.store.Triage().ListRuns(ctx, store.TriageRunFilter{
+			OriginKind: store.TriageOriginCron,
+			CronJobID:  cronJobID,
+			Severity:   sevFilter,
+			Limit:      cronRunsScanPageSize,
+			Offset:     pageIdx * cronRunsScanPageSize,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list cron triage runs: %w", err)
+		}
+		if len(runs) == 0 {
+			break
+		}
+
+		for _, run := range runs {
+			if len(out) >= limit {
+				break
+			}
+			if run == nil {
+				continue
+			}
+			nodeIDs := run.NodeIDs()
+			if !isNonEmptySubsetOfScope(nodeIDs, allowed) {
+				continue
+			}
+			var actions []triage.SuggestedAction
+			if err := json.Unmarshal([]byte(run.SuggestedActionsJSON), &actions); err != nil || actions == nil {
+				actions = []triage.SuggestedAction{}
+			}
+			out = append(out, ExternalCronRunDTO{
+				TriageID:         run.ID,
+				CronJobID:        run.CronJobID,
+				Status:           run.Status,
+				Severity:         run.Severity,
+				NodeIDs:          nodeIDs,
+				SummaryMarkdown:  run.SummaryMarkdown,
+				SuggestedActions: actions,
+				TriageURL:        s.BuildTriageURL(ctx, run.ID),
+				CreatedAt:        run.CreatedAt,
+			})
+		}
+
+		if (pageIdx+1)*cronRunsScanPageSize >= total {
+			break
+		}
+	}
+
+	return &ListCronRunsResult{Runs: out}, nil
+}
+
+func requireCronReadCapability(tok *store.ServiceToken) error {
+	if tok == nil || (!tok.HasCapability(store.ServiceTokenCapCronRead) && !tok.HasCapability(store.ServiceTokenCapAuditRead)) {
+		return &ServiceError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       CodeCapabilityForbidden,
+			Message:    "service token lacks required capability (cron:read or audit:read)",
+			Hint:       "Grant cron:read or audit:read to this service token.",
+		}
+	}
+	return nil
+}
+
+func makeNodeScopeSet(tok *store.ServiceToken) map[string]struct{} {
+	scopeIDs := tok.NodeScopeIDs()
+	if len(scopeIDs) == 0 {
+		return nil
+	}
+	allowed := make(map[string]struct{}, len(scopeIDs))
+	for _, raw := range scopeIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			allowed[id] = struct{}{}
+		}
+	}
+	return allowed
+}
+
+func isNonEmptySubsetOfScope(nodeIDs []string, allowed map[string]struct{}) bool {
+	if len(nodeIDs) == 0 || len(allowed) == 0 {
+		return false
+	}
+	for _, raw := range nodeIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return false
+		}
+		if _, ok := allowed[id]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func triageNotFoundError(cause error) *ServiceError {
