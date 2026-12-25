@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,10 +13,11 @@ import (
 )
 
 type migration struct {
-	version int
-	name    string
-	stmts   []string
-	afterFn func(ctx context.Context, tx *sql.Tx) error
+	version            int
+	name               string
+	disableForeignKeys bool
+	stmts              []string
+	afterFn            func(ctx context.Context, tx *sql.Tx) error
 }
 
 var schemaMigrations = []migration{
@@ -669,6 +671,140 @@ var schemaMigrations = []migration{
 				ON triage_executions(created_at DESC);`,
 		},
 	},
+	{
+		version:            17,
+		name:               "017_notifications_and_cron_triage",
+		disableForeignKeys: true,
+		stmts: []string{
+			`CREATE TABLE triage_runs_new (
+				id                     TEXT PRIMARY KEY,
+				origin_kind            TEXT NOT NULL CHECK (origin_kind IN (
+				                           'web_subagent', 'external_mcp_triage', 'external_rest_triage', 'cron_triage'
+				                       )),
+				parent_session_id      TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+				parent_tool_call_id    TEXT NOT NULL DEFAULT '',
+				service_token_id       TEXT REFERENCES service_tokens(id),
+				actor_label            TEXT NOT NULL DEFAULT '',
+				idempotency_key        TEXT NOT NULL DEFAULT '',
+				cron_job_id            TEXT NOT NULL DEFAULT '',
+				severity               TEXT NOT NULL DEFAULT '' CHECK (severity IN ('', 'healthy', 'warning', 'critical')),
+				node_ids_json          TEXT NOT NULL,
+				skill_slugs_json       TEXT NOT NULL DEFAULT '[]',
+				objective              TEXT NOT NULL,
+				status                 TEXT NOT NULL CHECK (status IN (
+				                           'running', 'completed', 'partial', 'failed', 'canceled'
+				                       )),
+				steps_used             INTEGER NOT NULL DEFAULT 0,
+				max_steps              INTEGER NOT NULL,
+				provider_id            TEXT NOT NULL DEFAULT '',
+				model_id               TEXT NOT NULL DEFAULT '',
+				prompt_tokens          INTEGER NOT NULL DEFAULT 0,
+				completion_tokens      INTEGER NOT NULL DEFAULT 0,
+				cached_tokens          INTEGER NOT NULL DEFAULT 0,
+				summary_markdown       TEXT NOT NULL DEFAULT '',
+				suggested_actions_json TEXT NOT NULL DEFAULT '[]',
+				error_message          TEXT NOT NULL DEFAULT '',
+				handoff_session_id     TEXT NOT NULL DEFAULT '',
+				duration_ms            INTEGER NOT NULL DEFAULT 0,
+				started_at             INTEGER NOT NULL,
+				finished_at            INTEGER,
+				created_at             INTEGER NOT NULL
+			);`,
+			`INSERT INTO triage_runs_new (
+				id, origin_kind, parent_session_id, parent_tool_call_id, service_token_id,
+				actor_label, idempotency_key, cron_job_id, severity,
+				node_ids_json, skill_slugs_json, objective, status, steps_used, max_steps,
+				provider_id, model_id, prompt_tokens, completion_tokens, cached_tokens,
+				summary_markdown, suggested_actions_json, error_message, handoff_session_id,
+				duration_ms, started_at, finished_at, created_at
+			)
+			SELECT
+				id, origin_kind, parent_session_id, parent_tool_call_id, service_token_id,
+				actor_label, idempotency_key, '', '',
+				node_ids_json, skill_slugs_json, objective, status, steps_used, max_steps,
+				provider_id, model_id, prompt_tokens, completion_tokens, cached_tokens,
+				summary_markdown, suggested_actions_json, error_message, handoff_session_id,
+				duration_ms, started_at, finished_at, created_at
+			FROM triage_runs;`,
+			`DROP TABLE triage_runs;`,
+			`ALTER TABLE triage_runs_new RENAME TO triage_runs;`,
+			`CREATE INDEX IF NOT EXISTS idx_triage_runs_status_created
+				ON triage_runs(status, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_triage_runs_session_created
+				ON triage_runs(parent_session_id, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_triage_runs_token_created
+				ON triage_runs(service_token_id, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_triage_runs_cron_created
+				ON triage_runs(cron_job_id, created_at DESC)
+				WHERE cron_job_id != '';`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_triage_runs_idempotency
+				ON triage_runs(service_token_id, idempotency_key)
+				WHERE service_token_id IS NOT NULL AND idempotency_key != '';`,
+			`CREATE TABLE IF NOT EXISTS notification_channels (
+				id                    TEXT PRIMARY KEY,
+				name                  TEXT NOT NULL,
+				channel_type          TEXT NOT NULL CHECK (channel_type IN (
+				                          'generic_webhook', 'bark', 'feishu', 'dingtalk', 'telegram'
+				                      )),
+				target_encrypted      TEXT NOT NULL,
+				target_masked         TEXT NOT NULL DEFAULT '',
+				secret_encrypted      TEXT NOT NULL DEFAULT '',
+				has_secret            INTEGER NOT NULL DEFAULT 0 CHECK (has_secret IN (0, 1)),
+				extra_config_json     TEXT NOT NULL DEFAULT '{}',
+				events_json           TEXT NOT NULL DEFAULT '[]',
+				allowed_private_cidrs TEXT NOT NULL DEFAULT '',
+				debounce_sec          INTEGER NOT NULL DEFAULT 300 CHECK (debounce_sec >= 0),
+				enabled               INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+				last_delivery_status  TEXT NOT NULL DEFAULT '',
+				last_delivery_at      INTEGER,
+				last_delivery_error   TEXT NOT NULL DEFAULT '',
+				created_at            INTEGER NOT NULL,
+				updated_at            INTEGER NOT NULL
+			);`,
+			`CREATE TABLE IF NOT EXISTS notification_deliveries (
+				id            TEXT PRIMARY KEY,
+				channel_id    TEXT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+				channel_name  TEXT NOT NULL DEFAULT '',
+				event_type    TEXT NOT NULL,
+				entity_id     TEXT NOT NULL DEFAULT '',
+				status        TEXT NOT NULL CHECK (status IN ('success', 'failed', 'suppressed')),
+				attempts      INTEGER NOT NULL DEFAULT 1,
+				http_status   INTEGER NOT NULL DEFAULT 0,
+				error_message TEXT NOT NULL DEFAULT '',
+				duration_ms   INTEGER NOT NULL DEFAULT 0,
+				created_at    INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_notify_deliveries_created
+				ON notification_deliveries(created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_notify_deliveries_channel_created
+				ON notification_deliveries(channel_id, created_at DESC);`,
+			`CREATE TABLE IF NOT EXISTS cron_triage_jobs (
+				id                       TEXT PRIMARY KEY,
+				name                     TEXT NOT NULL,
+				cron_expr                TEXT NOT NULL,
+				timezone                 TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+				node_ids_json            TEXT NOT NULL,
+				skill_slugs_json         TEXT NOT NULL DEFAULT '[]',
+				objective                TEXT NOT NULL,
+				max_steps                INTEGER NOT NULL DEFAULT 6 CHECK (max_steps BETWEEN 1 AND 10),
+				timeout_sec              INTEGER NOT NULL DEFAULT 120 CHECK (timeout_sec BETWEEN 15 AND 180),
+				notify_min_severity      TEXT NOT NULL DEFAULT 'warning' CHECK (notify_min_severity IN ('warning', 'critical', 'none')),
+				auto_handoff_on_critical INTEGER NOT NULL DEFAULT 0 CHECK (auto_handoff_on_critical IN (0, 1)),
+				enabled                  INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+				consecutive_failures     INTEGER NOT NULL DEFAULT 0,
+				last_run_id              TEXT NOT NULL DEFAULT '',
+				last_run_status          TEXT NOT NULL DEFAULT '',
+				last_severity            TEXT NOT NULL DEFAULT '',
+				last_error               TEXT NOT NULL DEFAULT '',
+				last_run_at              INTEGER,
+				next_run_at              INTEGER,
+				created_at               INTEGER NOT NULL,
+				updated_at               INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_cron_jobs_enabled_next
+				ON cron_triage_jobs(enabled, next_run_at);`,
+		},
+	},
 }
 
 func seedBuiltinSkillsTx(ctx context.Context, tx *sql.Tx) error {
@@ -734,33 +870,132 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 			continue
 		}
 
-		err = s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			for i, stmt := range m.stmts {
-				if _, execErr := tx.ExecContext(ctx, stmt); execErr != nil {
-					return fmt.Errorf("execute statement %d: %w", i, execErr)
-				}
-			}
-			if m.afterFn != nil {
-				if afterErr := m.afterFn(ctx, tx); afterErr != nil {
-					return fmt.Errorf("post-migration hook: %w", afterErr)
-				}
-			}
-			_, insertErr := tx.ExecContext(
-				ctx,
-				`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
-				m.version,
-				m.name,
-				time.Now().UTC().UnixMilli(),
-			)
-			if insertErr != nil {
-				return fmt.Errorf("record migration %d: %w", m.version, insertErr)
-			}
-			return nil
-		})
+		if m.disableForeignKeys {
+			err = s.applyMigrationWithoutForeignKeys(ctx, m)
+		} else {
+			err = s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				return execMigrationTx(ctx, tx, m)
+			})
+		}
 		if err != nil {
 			return fmt.Errorf("apply migration %d (%s): %w", m.version, m.name, err)
 		}
 	}
 
+	return nil
+}
+
+func execMigrationTx(ctx context.Context, tx *sql.Tx, m migration) error {
+	for i, stmt := range m.stmts {
+		if _, execErr := tx.ExecContext(ctx, stmt); execErr != nil {
+			return fmt.Errorf("execute statement %d: %w", i, execErr)
+		}
+	}
+	if m.afterFn != nil {
+		if afterErr := m.afterFn(ctx, tx); afterErr != nil {
+			return fmt.Errorf("post-migration hook: %w", afterErr)
+		}
+	}
+	_, insertErr := tx.ExecContext(
+		ctx,
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+		m.version,
+		m.name,
+		time.Now().UTC().UnixMilli(),
+	)
+	if insertErr != nil {
+		return fmt.Errorf("record migration %d: %w", m.version, insertErr)
+	}
+	return nil
+}
+
+// applyMigrationWithoutForeignKeys runs a table-rebuild migration safely on a single
+// pinned sql.Conn: PRAGMA foreign_keys = OFF is executed outside the transaction,
+// PRAGMA foreign_key_check is verified to return 0 rows inside the transaction before
+// commit, and PRAGMA foreign_keys = ON is unconditionally restored before the connection
+// is returned to the pool.
+func (s *SQLiteStore) applyMigrationWithoutForeignKeys(ctx context.Context, m migration) (retErr error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire dedicated sqlite conn: %w", err)
+	}
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close dedicated sqlite conn: %w", closeErr))
+		}
+	}()
+
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF;"); err != nil {
+		return fmt.Errorf("disable pragma foreign_keys: %w", err)
+	}
+	defer func() {
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, restoreErr := conn.ExecContext(restoreCtx, "PRAGMA foreign_keys = ON;"); restoreErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("restore pragma foreign_keys=ON: %w", restoreErr))
+		}
+	}()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	for i, stmt := range m.stmts {
+		if _, execErr := tx.ExecContext(ctx, stmt); execErr != nil {
+			return fmt.Errorf("execute statement %d: %w", i, execErr)
+		}
+	}
+	if m.afterFn != nil {
+		if afterErr := m.afterFn(ctx, tx); afterErr != nil {
+			return fmt.Errorf("post-migration hook: %w", afterErr)
+		}
+	}
+
+	fkRows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check;")
+	if err != nil {
+		return fmt.Errorf("pragma foreign_key_check: %w", err)
+	}
+	var violations []string
+	for fkRows.Next() {
+		var (
+			table  string
+			rowid  sql.NullInt64
+			parent string
+			fkid   int
+		)
+		if scanErr := fkRows.Scan(&table, &rowid, &parent, &fkid); scanErr != nil {
+			_ = fkRows.Close()
+			return fmt.Errorf("scan foreign_key_check violation: %w", scanErr)
+		}
+		violations = append(violations, fmt.Sprintf("table=%s rowid=%d parent=%s fkid=%d", table, rowid.Int64, parent, fkid))
+	}
+	if rowsErr := fkRows.Err(); rowsErr != nil {
+		_ = fkRows.Close()
+		return fmt.Errorf("iterate foreign_key_check: %w", rowsErr)
+	}
+	if closeErr := fkRows.Close(); closeErr != nil {
+		return fmt.Errorf("close foreign_key_check rows: %w", closeErr)
+	}
+	if len(violations) > 0 {
+		return fmt.Errorf("foreign_key_check failed with %d violation(s): %s", len(violations), strings.Join(violations, "; "))
+	}
+
+	if _, insertErr := tx.ExecContext(
+		ctx,
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+		m.version,
+		m.name,
+		time.Now().UTC().UnixMilli(),
+	); insertErr != nil {
+		return fmt.Errorf("record migration %d: %w", m.version, insertErr)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration tx: %w", err)
+	}
 	return nil
 }

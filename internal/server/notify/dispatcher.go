@@ -1,0 +1,643 @@
+package notify
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
+)
+
+// DispatcherConfig configures an asynchronous notification Dispatcher.
+type DispatcherConfig struct {
+	Store              store.Store
+	Encryptor          *store.Encryptor
+	Sender             *Sender
+	QueueCapacity      int
+	RetryDelays        []time.Duration
+	DeliveryRetention  time.Duration
+	DeliveryMaxRows    int
+	DeliveryGCInterval time.Duration
+	BaseURLResolver    func(ctx context.Context) string
+	Now                func() time.Time
+	Logger             *slog.Logger
+}
+
+type debounceKey struct {
+	channelID string
+	nodeID    string
+	newStatus string
+}
+
+// Dispatcher consumes notification events asynchronously from a bounded in-memory
+// queue, renders channel templates, enforces node status alert debouncing, retries
+// transient delivery failures with exponential backoff, and persists sanitized audit logs.
+type Dispatcher struct {
+	store              store.Store
+	encryptor          *store.Encryptor
+	sender             *Sender
+	queue              chan Event
+	retryDelays        []time.Duration
+	deliveryRetention  time.Duration
+	deliveryMaxRows    int
+	deliveryGCInterval time.Duration
+	baseURLResolver    func(ctx context.Context) string
+	nowFn              func() time.Time
+	logger             *slog.Logger
+
+	stateMu     sync.Mutex
+	started     bool
+	stopped     bool
+	cancelFn    context.CancelFunc
+	wg          sync.WaitGroup
+
+	debounceMu  sync.Mutex
+	debounceMap map[debounceKey]time.Time
+}
+
+// NewDispatcher constructs a Dispatcher. Call Start(ctx) to launch the background worker.
+func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("new notify dispatcher: nil store: %w", store.ErrInvalidInput)
+	}
+	if cfg.Encryptor == nil {
+		return nil, fmt.Errorf("new notify dispatcher: %w", ErrMissingEncryptor)
+	}
+
+	sender := cfg.Sender
+	if sender == nil {
+		sender = NewSender()
+	}
+	queueCap := cfg.QueueCapacity
+	if queueCap <= 0 {
+		queueCap = DefaultQueueCapacity
+	}
+	retryDelays := cfg.RetryDelays
+	if retryDelays == nil {
+		retryDelays = append([]time.Duration(nil), DefaultRetryDelays...)
+	}
+	retention := cfg.DeliveryRetention
+	if retention <= 0 {
+		retention = DefaultDeliveryRetention
+	}
+	maxRows := cfg.DeliveryMaxRows
+	if maxRows <= 0 {
+		maxRows = DefaultDeliveryMaxRows
+	}
+	gcInterval := cfg.DeliveryGCInterval
+	if gcInterval <= 0 {
+		gcInterval = DefaultDeliveryGCInterval
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	return &Dispatcher{
+		store:              cfg.Store,
+		encryptor:          cfg.Encryptor,
+		sender:             sender,
+		queue:              make(chan Event, queueCap),
+		retryDelays:        retryDelays,
+		deliveryRetention:  retention,
+		deliveryMaxRows:    maxRows,
+		deliveryGCInterval: gcInterval,
+		baseURLResolver:    cfg.BaseURLResolver,
+		nowFn:              nowFn,
+		logger:             logger,
+		debounceMap:        make(map[debounceKey]time.Time),
+	}, nil
+}
+
+// Start launches the background notification worker goroutine. Calling Start more
+// than once on the same Dispatcher is a safe no-op.
+func (d *Dispatcher) Start(ctx context.Context) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	if d.started || d.stopped {
+		return
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	d.cancelFn = cancel
+	d.started = true
+	d.wg.Add(1)
+	go d.runWorker(workerCtx)
+}
+
+// Shutdown cancels the background worker and waits for it to exit cleanly or until
+// ctx expires. Safe to call multiple times or even if Start was never invoked.
+func (d *Dispatcher) Shutdown(ctx context.Context) error {
+	d.stateMu.Lock()
+	d.stopped = true
+	cancel := d.cancelFn
+	d.stateMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Emit enqueues ev into the bounded memory queue without blocking. When the queue
+// is full or the dispatcher has stopped, the event is dropped with a warning log.
+func (d *Dispatcher) Emit(ev Event) bool {
+	if d == nil {
+		return false
+	}
+	d.stateMu.Lock()
+	stopped := d.stopped
+	d.stateMu.Unlock()
+	if stopped {
+		return false
+	}
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = d.nowFn()
+	}
+
+	select {
+	case d.queue <- ev:
+		return true
+	default:
+		d.logger.Warn("notify queue full; dropping event",
+			"event_type", ev.EventType,
+			"entity_id", ev.EntityID,
+			"queue_capacity", cap(d.queue),
+		)
+		return false
+	}
+}
+
+// EmitExternalApprovalPending enqueues an external_approval.pending event non-blockingly.
+func (d *Dispatcher) EmitExternalApprovalPending(ctx context.Context, payload ExternalApprovalPayload) bool {
+	if payload.ApprovalURL == "" && payload.ExecID != "" && d.baseURLResolver != nil {
+		if base := strings.TrimRight(strings.TrimSpace(d.baseURLResolver(ctx)), "/"); base != "" {
+			payload.ApprovalURL = base + "/audit?tab=external-approvals&approval=" + payload.ExecID
+		}
+	}
+	return d.Emit(Event{
+		EventType:        EventExternalApprovalPending,
+		EntityID:         payload.ExecID,
+		OccurredAt:       d.nowFn(),
+		Severity:         "warning",
+		DeepLink:         payload.ApprovalURL,
+		ExternalApproval: &payload,
+	})
+}
+
+// EmitCronTriageAlert enqueues a cron_triage.alert event non-blockingly.
+func (d *Dispatcher) EmitCronTriageAlert(ctx context.Context, payload CronTriageAlertPayload) bool {
+	if d.baseURLResolver != nil {
+		if base := strings.TrimRight(strings.TrimSpace(d.baseURLResolver(ctx)), "/"); base != "" {
+			if payload.TriageURL == "" && payload.TriageID != "" {
+				payload.TriageURL = base + "/audit?tab=triage&run=" + payload.TriageID
+			}
+		}
+	}
+	entityID := payload.TriageID
+	if entityID == "" {
+		entityID = payload.CronJobID
+	}
+	deepLink := payload.HandoffURL
+	if deepLink == "" {
+		deepLink = payload.TriageURL
+	}
+	return d.Emit(Event{
+		EventType:       EventCronTriageAlert,
+		EntityID:        entityID,
+		OccurredAt:      d.nowFn(),
+		Severity:        payload.Severity,
+		DeepLink:        deepLink,
+		CronTriageAlert: &payload,
+	})
+}
+
+// EmitNodeStatusAlert enqueues a node.status_alert event non-blockingly.
+// Metadata-only refreshes where OldStatus == NewStatus are ignored to avoid false alerts.
+func (d *Dispatcher) EmitNodeStatusAlert(ctx context.Context, payload NodeStatusAlertPayload) bool {
+	if strings.TrimSpace(payload.OldStatus) == strings.TrimSpace(payload.NewStatus) {
+		return false
+	}
+	if payload.NodesURL == "" && d.baseURLResolver != nil {
+		if base := strings.TrimRight(strings.TrimSpace(d.baseURLResolver(ctx)), "/"); base != "" {
+			payload.NodesURL = base + "/nodes"
+		}
+	}
+	return d.Emit(Event{
+		EventType:       EventNodeStatusAlert,
+		EntityID:        payload.NodeID,
+		OccurredAt:      d.nowFn(),
+		DeepLink:        payload.NodesURL,
+		NodeStatusAlert: &payload,
+	})
+}
+
+// TestChannel executes a single synchronous test delivery (no retries, 10s timeout)
+// against the channel identified by channelID, records the delivery outcome, and
+// returns a fully redacted DeliveryResult.
+func (d *Dispatcher) TestChannel(ctx context.Context, channelID string) (*DeliveryResult, error) {
+	ch, err := d.store.Notifications().GetChannelByID(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+
+	now := d.nowFn()
+	deliveryID := newDeliveryID()
+	ev := Event{
+		EventType:  EventTestPing,
+		EntityID:   ch.ID,
+		OccurredAt: now,
+		Severity:   "info",
+		Title:      "[APIS] 通知渠道测试",
+		Summary:    fmt.Sprintf("渠道「%s」连通性验证消息（发送时间 %s）", ch.Name, now.Format(time.RFC3339)),
+	}
+	if d.baseURLResolver != nil {
+		if base := strings.TrimRight(strings.TrimSpace(d.baseURLResolver(ctx)), "/"); base != "" {
+			ev.DeepLink = base + "/settings?tab=notifications"
+		}
+	}
+
+	target, secret, err := d.decryptChannelSecrets(ch)
+	if err != nil {
+		errMsg := RedactError(err)
+		res := &DeliveryResult{
+			DeliveryID:   deliveryID,
+			ChannelID:    ch.ID,
+			ChannelName:  ch.Name,
+			Status:       store.NotificationDeliveryFailed,
+			Attempts:     1,
+			ErrorMessage: errMsg,
+		}
+		_ = d.persistDelivery(ctx, ch, ev, res, now)
+		return res, nil
+	}
+
+	rendered, err := RenderTemplate(ch, target, secret, ev, deliveryID, now)
+	if err != nil {
+		errMsg := RedactError(err, target, secret)
+		res := &DeliveryResult{
+			DeliveryID:   deliveryID,
+			ChannelID:    ch.ID,
+			ChannelName:  ch.Name,
+			Status:       store.NotificationDeliveryFailed,
+			Attempts:     1,
+			ErrorMessage: errMsg,
+		}
+		_ = d.persistDelivery(ctx, ch, ev, res, now)
+		return res, nil
+	}
+
+	cidrs, cidrErr := ParseAllowedPrivateCIDRs(ch.AllowedPrivateCIDRs)
+	if cidrErr != nil {
+		errMsg := RedactError(cidrErr, rendered.RedactSecrets...)
+		res := &DeliveryResult{
+			DeliveryID:   deliveryID,
+			ChannelID:    ch.ID,
+			ChannelName:  ch.Name,
+			Status:       store.NotificationDeliveryFailed,
+			Attempts:     1,
+			ErrorMessage: errMsg,
+		}
+		_ = d.persistDelivery(ctx, ch, ev, res, now)
+		return res, nil
+	}
+
+	// Single synchronous outbound attempt — no locks or SQLite transactions held.
+	outcome := d.sender.Send(ctx, rendered, cidrs)
+	status := store.NotificationDeliveryFailed
+	if outcome.Success {
+		status = store.NotificationDeliverySuccess
+	}
+	res := &DeliveryResult{
+		DeliveryID:   deliveryID,
+		ChannelID:    ch.ID,
+		ChannelName:  ch.Name,
+		Status:       status,
+		Attempts:     1,
+		HTTPStatus:   outcome.HTTPStatus,
+		ErrorMessage: outcome.ErrorMessage,
+		DurationMS:   outcome.DurationMS,
+	}
+	if persistErr := d.persistDelivery(ctx, ch, ev, res, d.nowFn()); persistErr != nil {
+		d.logger.Warn("failed to persist test notification delivery", "channel_id", ch.ID, "error", persistErr)
+	}
+	return res, nil
+}
+
+// RunDeliveryGC removes expired (> retention) and excess (> maxRows) delivery log rows
+// and sweeps stale in-memory debounce entries.
+func (d *Dispatcher) RunDeliveryGC(ctx context.Context) (int64, error) {
+	now := d.nowFn()
+	cutoff := now.Add(-d.deliveryRetention)
+	deleted, err := d.store.Notifications().PruneDeliveries(ctx, cutoff, d.deliveryMaxRows)
+	d.sweepDebounceMap(now)
+	return deleted, err
+}
+
+func (d *Dispatcher) runWorker(ctx context.Context) {
+	defer d.wg.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			d.logger.Error("notify worker top-level panic recovered",
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+		}
+	}()
+
+	gcTicker := time.NewTicker(d.deliveryGCInterval)
+	defer gcTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-d.queue:
+			d.safeHandleEvent(ctx, ev)
+		case <-gcTicker.C:
+			d.safeRunGC(ctx)
+		}
+	}
+}
+
+func (d *Dispatcher) safeHandleEvent(ctx context.Context, ev Event) {
+	defer func() {
+		if r := recover(); r != nil {
+			d.logger.Error("notify event handler panic recovered",
+				"event_type", ev.EventType,
+				"entity_id", ev.EntityID,
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+		}
+	}()
+	d.handleEvent(ctx, ev)
+}
+
+func (d *Dispatcher) safeRunGC(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			d.logger.Error("notify delivery gc panic recovered",
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+		}
+	}()
+	if _, err := d.RunDeliveryGC(ctx); err != nil && ctx.Err() == nil {
+		d.logger.Warn("notify delivery gc failed", "error", err)
+	}
+}
+
+func (d *Dispatcher) handleEvent(ctx context.Context, ev Event) {
+	if ctx.Err() != nil {
+		return
+	}
+	channels, err := d.store.Notifications().ListEnabledChannelsByEvent(ctx, ev.EventType)
+	if err != nil {
+		if ctx.Err() == nil {
+			d.logger.Warn("load subscribed notification channels failed", "event_type", ev.EventType, "error", err)
+		}
+		return
+	}
+	if len(channels) == 0 {
+		return
+	}
+
+	for _, ch := range channels {
+		if ctx.Err() != nil {
+			return
+		}
+		d.deliverToChannel(ctx, ch, ev)
+	}
+}
+
+func (d *Dispatcher) deliverToChannel(ctx context.Context, ch *store.NotificationChannel, ev Event) {
+	now := d.nowFn()
+	deliveryID := newDeliveryID()
+
+	// Node status alert debounce check (memory lock held ONLY for map lookup).
+	if ev.EventType == EventNodeStatusAlert && ev.NodeStatusAlert != nil && ch.DebounceSec > 0 {
+		key := debounceKey{
+			channelID: ch.ID,
+			nodeID:    ev.NodeStatusAlert.NodeID,
+			newStatus: ev.NodeStatusAlert.NewStatus,
+		}
+		window := time.Duration(ch.DebounceSec) * time.Second
+		if d.isDebounced(key, now, window) {
+			res := &DeliveryResult{
+				DeliveryID:  deliveryID,
+				ChannelID:   ch.ID,
+				ChannelName: ch.Name,
+				Status:      store.NotificationDeliverySuppressed,
+				Attempts:    0,
+			}
+			if err := d.persistDelivery(ctx, ch, ev, res, now); err != nil && ctx.Err() == nil {
+				d.logger.Warn("persist suppressed notification delivery failed", "channel_id", ch.ID, "error", err)
+			}
+			return
+		}
+	}
+
+	target, secret, err := d.decryptChannelSecrets(ch)
+	if err != nil {
+		res := &DeliveryResult{
+			DeliveryID:   deliveryID,
+			ChannelID:    ch.ID,
+			ChannelName:  ch.Name,
+			Status:       store.NotificationDeliveryFailed,
+			Attempts:     1,
+			ErrorMessage: RedactError(err),
+		}
+		_ = d.persistDelivery(ctx, ch, ev, res, now)
+		return
+	}
+
+	cidrs, cidrErr := ParseAllowedPrivateCIDRs(ch.AllowedPrivateCIDRs)
+	if cidrErr != nil {
+		res := &DeliveryResult{
+			DeliveryID:   deliveryID,
+			ChannelID:    ch.ID,
+			ChannelName:  ch.Name,
+			Status:       store.NotificationDeliveryFailed,
+			Attempts:     1,
+			ErrorMessage: RedactError(cidrErr, target, secret),
+		}
+		_ = d.persistDelivery(ctx, ch, ev, res, now)
+		return
+	}
+
+	maxAttempts := 1 + len(d.retryDelays)
+	var (
+		lastOutcome SendOutcome
+		attempts    int
+		totalStart  = time.Now()
+	)
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		attempts = attempt
+
+		rendered, renderErr := RenderTemplate(ch, target, secret, ev, deliveryID, d.nowFn())
+		if renderErr != nil {
+			lastOutcome = SendOutcome{
+				Success:      false,
+				Retryable:    false,
+				ErrorMessage: RedactError(renderErr, target, secret),
+			}
+			break
+		}
+
+		// Outbound HTTP I/O executes strictly outside any mutex or SQLite transaction.
+		lastOutcome = d.sender.Send(ctx, rendered, cidrs)
+		if lastOutcome.Success || !lastOutcome.Retryable || attempt == maxAttempts {
+			break
+		}
+
+		delay := d.retryDelays[attempt-1]
+		if !sleepWithContext(ctx, delay) {
+			return
+		}
+	}
+
+	status := store.NotificationDeliveryFailed
+	if lastOutcome.Success {
+		status = store.NotificationDeliverySuccess
+		if ev.EventType == EventNodeStatusAlert && ev.NodeStatusAlert != nil && ch.DebounceSec > 0 {
+			d.markDebounced(debounceKey{
+				channelID: ch.ID,
+				nodeID:    ev.NodeStatusAlert.NodeID,
+				newStatus: ev.NodeStatusAlert.NewStatus,
+			}, d.nowFn())
+		}
+	}
+
+	res := &DeliveryResult{
+		DeliveryID:   deliveryID,
+		ChannelID:    ch.ID,
+		ChannelName:  ch.Name,
+		Status:       status,
+		Attempts:     attempts,
+		HTTPStatus:   lastOutcome.HTTPStatus,
+		ErrorMessage: lastOutcome.ErrorMessage,
+		DurationMS:   time.Since(totalStart).Milliseconds(),
+	}
+	if err := d.persistDelivery(ctx, ch, ev, res, d.nowFn()); err != nil && ctx.Err() == nil {
+		d.logger.Warn("persist notification delivery failed",
+			"channel_id", ch.ID,
+			"event_type", ev.EventType,
+			"status", res.Status,
+			"error", err,
+		)
+	}
+}
+
+func (d *Dispatcher) decryptChannelSecrets(ch *store.NotificationChannel) (string, string, error) {
+	target, err := d.encryptor.Decrypt(ch.TargetEncrypted)
+	if err != nil {
+		return "", "", fmt.Errorf("decrypt channel target: %w", err)
+	}
+	var secret string
+	if strings.TrimSpace(ch.SecretEncrypted) != "" {
+		secret, err = d.encryptor.Decrypt(ch.SecretEncrypted)
+		if err != nil {
+			return "", "", fmt.Errorf("decrypt channel secret: %w", err)
+		}
+	}
+	return target, secret, nil
+}
+
+func (d *Dispatcher) persistDelivery(
+	ctx context.Context,
+	ch *store.NotificationChannel,
+	ev Event,
+	res *DeliveryResult,
+	createdAt time.Time,
+) error {
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return d.store.Notifications().RecordDeliveryResult(persistCtx, &store.NotificationDelivery{
+		ID:           res.DeliveryID,
+		ChannelID:    ch.ID,
+		ChannelName:  ch.Name,
+		EventType:    ev.EventType,
+		EntityID:     ev.EntityID,
+		Status:       res.Status,
+		Attempts:     res.Attempts,
+		HTTPStatus:   res.HTTPStatus,
+		ErrorMessage: res.ErrorMessage,
+		DurationMS:   res.DurationMS,
+		CreatedAt:    createdAt,
+	})
+}
+
+func (d *Dispatcher) isDebounced(key debounceKey, now time.Time, window time.Duration) bool {
+	d.debounceMu.Lock()
+	defer d.debounceMu.Unlock()
+	last, ok := d.debounceMap[key]
+	if !ok {
+		return false
+	}
+	return now.Sub(last) < window
+}
+
+func (d *Dispatcher) markDebounced(key debounceKey, now time.Time) {
+	d.debounceMu.Lock()
+	d.debounceMap[key] = now
+	d.debounceMu.Unlock()
+}
+
+func (d *Dispatcher) sweepDebounceMap(now time.Time) {
+	maxAge := time.Duration(MaxDebounceSec) * time.Second
+	d.debounceMu.Lock()
+	for k, ts := range d.debounceMap {
+		if now.Sub(ts) > maxAge {
+			delete(d.debounceMap, k)
+		}
+	}
+	d.debounceMu.Unlock()
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func newDeliveryID() string {
+	var buf [12]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("%s%d", store.NotificationDeliveryIDPrefix, time.Now().UTC().UnixNano())
+	}
+	return store.NotificationDeliveryIDPrefix + hex.EncodeToString(buf[:])
+}

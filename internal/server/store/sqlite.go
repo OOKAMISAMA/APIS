@@ -27,6 +27,8 @@ type SQLiteStore struct {
 	externalExecutions *sqliteExternalExecutionRepo
 	skills             *sqliteSkillRepo
 	triage             *sqliteTriageRepo
+	notifications      *sqliteNotificationRepo
+	cronJobs           *sqliteCronJobRepo
 }
 
 var _ Store = (*SQLiteStore)(nil)
@@ -81,6 +83,8 @@ func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 	s.externalExecutions = &sqliteExternalExecutionRepo{store: s}
 	s.skills = &sqliteSkillRepo{store: s}
 	s.triage = &sqliteTriageRepo{store: s}
+	s.notifications = &sqliteNotificationRepo{store: s}
+	s.cronJobs = &sqliteCronJobRepo{store: s}
 
 	if err := s.Migrate(ctx); err != nil {
 		_ = db.Close()
@@ -154,6 +158,12 @@ func (s *SQLiteStore) Skills() SkillRepository { return s.skills }
 
 // Triage returns the TriageRepository.
 func (s *SQLiteStore) Triage() TriageRepository { return s.triage }
+
+// Notifications returns the NotificationRepository.
+func (s *SQLiteStore) Notifications() NotificationRepository { return s.notifications }
+
+// CronJobs returns the CronJobRepository.
+func (s *SQLiteStore) CronJobs() CronJobRepository { return s.cronJobs }
 
 // WithTx executes fn inside an explicit database transaction, rolling back on
 // any error or panic before Commit succeeds.

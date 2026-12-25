@@ -17,7 +17,7 @@ var _ TriageRepository = (*sqliteTriageRepo)(nil)
 
 const triageRunSelectColumns = `
 	id, origin_kind, parent_session_id, parent_tool_call_id,
-	service_token_id, actor_label, idempotency_key,
+	service_token_id, actor_label, idempotency_key, cron_job_id, severity,
 	node_ids_json, skill_slugs_json, objective, status,
 	steps_used, max_steps, provider_id, model_id,
 	prompt_tokens, completion_tokens, cached_tokens,
@@ -37,6 +37,7 @@ func scanTriageRun(scanner rowScanner) (*TriageRun, error) {
 		originKind      string
 		parentSessionID sql.NullString
 		serviceTokenID  sql.NullString
+		severity        string
 		status          string
 		startedAt       int64
 		finishedAt      sql.NullInt64
@@ -50,6 +51,8 @@ func scanTriageRun(scanner rowScanner) (*TriageRun, error) {
 		&serviceTokenID,
 		&run.ActorLabel,
 		&run.IdempotencyKey,
+		&run.CronJobID,
+		&severity,
 		&run.NodeIDsJSON,
 		&run.SkillSlugsJSON,
 		&run.Objective,
@@ -75,6 +78,7 @@ func scanTriageRun(scanner rowScanner) (*TriageRun, error) {
 	run.OriginKind = TriageOriginKind(originKind)
 	run.ParentSessionID = nullableStringFromSQL(parentSessionID)
 	run.ServiceTokenID = nullableStringFromSQL(serviceTokenID)
+	run.Severity = TriageSeverity(severity)
 	run.Status = TriageRunStatus(status)
 	run.StartedAt = time.UnixMilli(startedAt).UTC()
 	run.FinishedAt = nullableTimeFromSQL(finishedAt)
@@ -167,6 +171,7 @@ func (r *sqliteTriageRepo) CreateRunWithIdempotencyWindow(
 	if run == nil ||
 		strings.TrimSpace(run.ID) == "" ||
 		!run.OriginKind.IsValid() ||
+		!run.Severity.IsValid() ||
 		strings.TrimSpace(run.Objective) == "" ||
 		run.MaxSteps <= 0 ||
 		!run.Status.IsValid() {
@@ -223,13 +228,13 @@ func (r *sqliteTriageRepo) CreateRunWithIdempotencyWindow(
 			ctx,
 			`INSERT INTO triage_runs (
 				id, origin_kind, parent_session_id, parent_tool_call_id,
-				service_token_id, actor_label, idempotency_key,
+				service_token_id, actor_label, idempotency_key, cron_job_id, severity,
 				node_ids_json, skill_slugs_json, objective, status,
 				steps_used, max_steps, provider_id, model_id,
 				prompt_tokens, completion_tokens, cached_tokens,
 				summary_markdown, suggested_actions_json, error_message,
 				handoff_session_id, duration_ms, started_at, finished_at, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			run.ID,
 			string(run.OriginKind),
 			nullableStringToSQL(run.ParentSessionID),
@@ -237,6 +242,8 @@ func (r *sqliteTriageRepo) CreateRunWithIdempotencyWindow(
 			nullableStringToSQL(run.ServiceTokenID),
 			run.ActorLabel,
 			run.IdempotencyKey,
+			strings.TrimSpace(run.CronJobID),
+			string(run.Severity),
 			nodeIDsJSON,
 			skillSlugsJSON,
 			run.Objective,
@@ -333,6 +340,14 @@ func (r *sqliteTriageRepo) ListRuns(ctx context.Context, filter TriageRunFilter)
 	if v := strings.TrimSpace(filter.ServiceTokenID); v != "" {
 		clauses = append(clauses, "service_token_id = ?")
 		args = append(args, v)
+	}
+	if v := strings.TrimSpace(filter.CronJobID); v != "" {
+		clauses = append(clauses, "cron_job_id = ?")
+		args = append(args, v)
+	}
+	if filter.Severity != "" {
+		clauses = append(clauses, "severity = ?")
+		args = append(args, string(filter.Severity))
 	}
 	if v := strings.TrimSpace(filter.NodeID); v != "" {
 		clauses = append(clauses, "EXISTS (SELECT 1 FROM json_each(triage_runs.node_ids_json) WHERE json_each.value = ?)")
@@ -447,7 +462,7 @@ func (r *sqliteTriageRepo) UpdateRunProgress(ctx context.Context, id string, upd
 
 func (r *sqliteTriageRepo) FinishRun(ctx context.Context, id string, params TriageRunFinishParams) (*TriageRun, error) {
 	id = strings.TrimSpace(id)
-	if id == "" || !params.Status.IsTerminal() {
+	if id == "" || !params.Status.IsTerminal() || !params.Severity.IsValid() {
 		return nil, fmt.Errorf("finish triage run: %w", ErrInvalidInput)
 	}
 
@@ -467,6 +482,7 @@ func (r *sqliteTriageRepo) FinishRun(ctx context.Context, id string, params Tria
 			ctx,
 			`UPDATE triage_runs
 			 SET status = ?,
+			     severity = CASE WHEN ? != '' THEN ? ELSE severity END,
 			     steps_used = CASE WHEN ? > steps_used THEN ? ELSE steps_used END,
 			     prompt_tokens = CASE WHEN ? > prompt_tokens THEN ? ELSE prompt_tokens END,
 			     completion_tokens = CASE WHEN ? > completion_tokens THEN ? ELSE completion_tokens END,
@@ -480,6 +496,8 @@ func (r *sqliteTriageRepo) FinishRun(ctx context.Context, id string, params Tria
 			     finished_at = ?
 			 WHERE id = ? AND status = 'running'`,
 			string(params.Status),
+			string(params.Severity),
+			string(params.Severity),
 			params.StepsUsed,
 			params.StepsUsed,
 			params.PromptTokens,
@@ -871,6 +889,72 @@ func (r *sqliteTriageRepo) MarkOrphanedRunningAsFailed(ctx context.Context, reas
 		return 0, err
 	}
 	return affectedRuns, nil
+}
+
+// PruneHealthyCronRuns removes aged or over-quota healthy cron_triage runs
+// (cascading to triage_executions via ON DELETE CASCADE). Warning, critical,
+// running, and handoff-linked runs are strictly preserved.
+func (r *sqliteTriageRepo) PruneHealthyCronRuns(ctx context.Context, olderThan time.Time, maxKeepPerJob int) (int64, error) {
+	if olderThan.IsZero() && maxKeepPerJob <= 0 {
+		return 0, nil
+	}
+
+	var totalDeleted int64
+	err := r.store.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if !olderThan.IsZero() {
+			res, err := tx.ExecContext(
+				ctx,
+				`DELETE FROM triage_runs
+				 WHERE origin_kind = 'cron_triage'
+				   AND severity = 'healthy'
+				   AND status != 'running'
+				   AND handoff_session_id = ''
+				   AND created_at < ?`,
+				olderThan.UTC().UnixMilli(),
+			)
+			if err != nil {
+				return fmt.Errorf("prune aged healthy cron triage runs: %w", err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("prune aged healthy cron triage runs rows affected: %w", err)
+			}
+			totalDeleted += n
+		}
+
+		if maxKeepPerJob > 0 {
+			res, err := tx.ExecContext(
+				ctx,
+				`DELETE FROM triage_runs
+				 WHERE id IN (
+					SELECT id FROM (
+						SELECT id,
+							ROW_NUMBER() OVER (PARTITION BY cron_job_id ORDER BY created_at DESC, id DESC) AS rn
+						FROM triage_runs
+						WHERE origin_kind = 'cron_triage'
+						  AND severity = 'healthy'
+						  AND status != 'running'
+						  AND handoff_session_id = ''
+					) ranked
+					WHERE ranked.rn > ?
+				 )`,
+				maxKeepPerJob,
+			)
+			if err != nil {
+				return fmt.Errorf("prune excess healthy cron triage runs: %w", err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("prune excess healthy cron triage runs rows affected: %w", err)
+			}
+			totalDeleted += n
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return totalDeleted, nil
 }
 
 func (r *sqliteTriageRepo) CreateExecution(ctx context.Context, exec *TriageExecution) error {

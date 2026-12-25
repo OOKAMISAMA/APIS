@@ -20,6 +20,8 @@ type Store interface {
 	ExternalExecutions() ExternalExecutionRepository
 	Skills() SkillRepository
 	Triage() TriageRepository
+	Notifications() NotificationRepository
+	CronJobs() CronJobRepository
 	WithReadTx(ctx context.Context, fn func(ctx context.Context) error) error
 	Close() error
 }
@@ -208,10 +210,41 @@ type TriageRepository interface {
 	SetHandoffSessionID(ctx context.Context, id, handoffSessionID string) error
 	HandoffRun(ctx context.Context, params TriageHandoffParams) (*TriageHandoffResult, error)
 	MarkOrphanedRunningAsFailed(ctx context.Context, reason string, now time.Time) (int64, error)
+	PruneHealthyCronRuns(ctx context.Context, olderThan time.Time, maxKeepPerJob int) (int64, error)
 
 	CreateExecution(ctx context.Context, exec *TriageExecution) error
 	GetExecutionByID(ctx context.Context, id string) (*TriageExecution, error)
 	ListExecutionsByRun(ctx context.Context, triageRunID string) ([]*TriageExecution, error)
 	ListExecutionsForAudit(ctx context.Context, filter TriageExecutionAuditFilter) ([]*TriageExecution, error)
 	FinishExecution(ctx context.Context, id string, params TriageExecutionFinishParams) (*TriageExecution, error)
+}
+
+// NotificationRepository manages encrypted notification channel configurations and
+// sanitized delivery audit logs.
+type NotificationRepository interface {
+	CreateChannel(ctx context.Context, ch *NotificationChannel) error
+	GetChannelByID(ctx context.Context, id string) (*NotificationChannel, error)
+	ListChannels(ctx context.Context) ([]*NotificationChannel, error)
+	ListEnabledChannelsByEvent(ctx context.Context, eventType string) ([]*NotificationChannel, error)
+	UpdateChannel(ctx context.Context, ch *NotificationChannel) error
+	SetChannelEnabled(ctx context.Context, id string, enabled bool, updatedAt time.Time) error
+	UpdateChannelDeliveryStatus(ctx context.Context, id string, status NotificationDeliveryStatus, deliveredAt time.Time, errMsg string) error
+	DeleteChannel(ctx context.Context, id string) error
+
+	CreateDelivery(ctx context.Context, delivery *NotificationDelivery) error
+	RecordDeliveryResult(ctx context.Context, delivery *NotificationDelivery) error
+	ListDeliveries(ctx context.Context, filter NotificationDeliveryFilter) ([]*NotificationDelivery, int, error)
+	PruneDeliveries(ctx context.Context, olderThan time.Time, keepMax int) (int64, error)
+}
+
+// CronJobRepository manages scheduled read-only L1 cron triage job definitions and runtime state.
+type CronJobRepository interface {
+	Create(ctx context.Context, job *CronTriageJob) error
+	GetByID(ctx context.Context, id string) (*CronTriageJob, error)
+	List(ctx context.Context, enabledOnly bool) ([]*CronTriageJob, error)
+	ListDue(ctx context.Context, now time.Time) ([]*CronTriageJob, error)
+	Update(ctx context.Context, job *CronTriageJob) error
+	SetEnabled(ctx context.Context, id string, enabled bool, nextRunAt *time.Time, resetFailures bool, updatedAt time.Time) (*CronTriageJob, error)
+	UpdateRunState(ctx context.Context, id string, state CronJobRunStateUpdate) (*CronTriageJob, error)
+	Delete(ctx context.Context, id string) error
 }

@@ -822,12 +822,16 @@ type AgentUpgradeFilter struct {
 	Offset  int
 }
 
-// Resource ID prefixes for external service tokens, executions, and triage records.
+// Resource ID prefixes for external service tokens, executions, triage records,
+// notification channels/deliveries, and cron triage jobs.
 const (
-	ServiceTokenIDPrefix      = "st_"
-	ExternalExecutionIDPrefix = "ext_"
-	TriageRunIDPrefix         = "trg_"
-	TriageExecutionIDPrefix   = "tex_"
+	ServiceTokenIDPrefix         = "st_"
+	ExternalExecutionIDPrefix    = "ext_"
+	TriageRunIDPrefix            = "trg_"
+	TriageExecutionIDPrefix      = "tex_"
+	NotificationChannelIDPrefix  = "nch_"
+	NotificationDeliveryIDPrefix = "ndl_"
+	CronJobIDPrefix              = "crn_"
 )
 
 // Well-known capabilities permitted on Agent Service Tokens.
@@ -839,6 +843,7 @@ const (
 	ServiceTokenCapHistorySearch  = "history:search"
 	ServiceTokenCapSkillsRead     = "skills:read"
 	ServiceTokenCapTriageDelegate = "triage:delegate"
+	ServiceTokenCapCronRead       = "cron:read"
 )
 
 // IsValidServiceTokenCapability reports whether cap is in the strict allowlist of
@@ -850,7 +855,8 @@ func IsValidServiceTokenCapability(cap string) bool {
 		ServiceTokenCapAuditRead,
 		ServiceTokenCapHistorySearch,
 		ServiceTokenCapSkillsRead,
-		ServiceTokenCapTriageDelegate:
+		ServiceTokenCapTriageDelegate,
+		ServiceTokenCapCronRead:
 		return true
 	default:
 		return false
@@ -1199,12 +1205,43 @@ const (
 	TriageOriginWebSubagent  TriageOriginKind = "web_subagent"
 	TriageOriginExternalMCP  TriageOriginKind = "external_mcp_triage"
 	TriageOriginExternalREST TriageOriginKind = "external_rest_triage"
+	TriageOriginCron         TriageOriginKind = "cron_triage"
 )
 
 // IsValid reports whether o is one of the recognized TriageOriginKind values.
 func (o TriageOriginKind) IsValid() bool {
 	switch o {
-	case TriageOriginWebSubagent, TriageOriginExternalMCP, TriageOriginExternalREST:
+	case TriageOriginWebSubagent, TriageOriginExternalMCP, TriageOriginExternalREST, TriageOriginCron:
+		return true
+	default:
+		return false
+	}
+}
+
+// TriageSeverity classifies the outcome severity of a scheduled cron triage run.
+type TriageSeverity string
+
+const (
+	TriageSeverityNone     TriageSeverity = ""
+	TriageSeverityHealthy  TriageSeverity = "healthy"
+	TriageSeverityWarning  TriageSeverity = "warning"
+	TriageSeverityCritical TriageSeverity = "critical"
+)
+
+// IsValid reports whether s is allowed in triage_runs.severity (including empty for non-cron runs).
+func (s TriageSeverity) IsValid() bool {
+	switch s {
+	case TriageSeverityNone, TriageSeverityHealthy, TriageSeverityWarning, TriageSeverityCritical:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsNonEmptyValid reports whether s is one of healthy, warning, or critical.
+func (s TriageSeverity) IsNonEmptyValid() bool {
+	switch s {
+	case TriageSeverityHealthy, TriageSeverityWarning, TriageSeverityCritical:
 		return true
 	default:
 		return false
@@ -1296,6 +1333,8 @@ type TriageRun struct {
 	ServiceTokenID       *string
 	ActorLabel           string
 	IdempotencyKey       string
+	CronJobID            string
+	Severity             TriageSeverity
 	NodeIDsJSON          string
 	SkillSlugsJSON       string
 	Objective            string
@@ -1340,6 +1379,8 @@ type TriageRunFilter struct {
 	Statuses        []TriageRunStatus
 	ParentSessionID string
 	ServiceTokenID  string
+	CronJobID       string
+	Severity        TriageSeverity
 	NodeID          string
 	Query           string
 	From            *time.Time
@@ -1363,6 +1404,7 @@ type TriageRunProgressUpdate struct {
 // TriageRepository.FinishRun (CAS running -> terminal).
 type TriageRunFinishParams struct {
 	Status               TriageRunStatus
+	Severity             TriageSeverity
 	StepsUsed            int
 	PromptTokens         int
 	CompletionTokens     int
@@ -1459,4 +1501,205 @@ type TriageHandoffResult struct {
 	OrigNodeIDs    []string
 	BoundNodeIDs   []string
 	MissingNodeIDs []string
+}
+
+// NotificationChannelType identifies one of the 5 built-in SDK-free notification channel templates.
+type NotificationChannelType string
+
+const (
+	NotificationChannelGenericWebhook NotificationChannelType = "generic_webhook"
+	NotificationChannelBark           NotificationChannelType = "bark"
+	NotificationChannelFeishu         NotificationChannelType = "feishu"
+	NotificationChannelDingTalk       NotificationChannelType = "dingtalk"
+	NotificationChannelTelegram       NotificationChannelType = "telegram"
+)
+
+// IsValid reports whether t is one of the 5 supported NotificationChannelType values.
+func (t NotificationChannelType) IsValid() bool {
+	switch t {
+	case NotificationChannelGenericWebhook,
+		NotificationChannelBark,
+		NotificationChannelFeishu,
+		NotificationChannelDingTalk,
+		NotificationChannelTelegram:
+		return true
+	default:
+		return false
+	}
+}
+
+// NotificationDeliveryStatus classifies the outcome of a notification delivery attempt.
+type NotificationDeliveryStatus string
+
+const (
+	NotificationDeliverySuccess    NotificationDeliveryStatus = "success"
+	NotificationDeliveryFailed     NotificationDeliveryStatus = "failed"
+	NotificationDeliverySuppressed NotificationDeliveryStatus = "suppressed"
+)
+
+// IsValid reports whether s is one of the 3 supported NotificationDeliveryStatus values.
+func (s NotificationDeliveryStatus) IsValid() bool {
+	switch s {
+	case NotificationDeliverySuccess, NotificationDeliveryFailed, NotificationDeliverySuppressed:
+		return true
+	default:
+		return false
+	}
+}
+
+// NotificationChannel maps to the `notification_channels` table.
+// TargetEncrypted and SecretEncrypted hold AES-256-GCM ciphertexts with "v1:" prefix.
+type NotificationChannel struct {
+	ID                  string
+	Name                string
+	ChannelType         NotificationChannelType
+	TargetEncrypted     string
+	TargetMasked        string
+	SecretEncrypted     string
+	HasSecret           bool
+	ExtraConfigJSON     string
+	EventsJSON          string
+	AllowedPrivateCIDRs string
+	DebounceSec         int
+	Enabled             bool
+	LastDeliveryStatus  string
+	LastDeliveryAt      *time.Time
+	LastDeliveryError   string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+// Events decodes EventsJSON into a slice of subscribed event type strings.
+func (c *NotificationChannel) Events() []string {
+	if c == nil {
+		return []string{}
+	}
+	return decodeStringSliceJSON(c.EventsJSON)
+}
+
+// SubscribesTo reports whether the channel is subscribed to eventType.
+func (c *NotificationChannel) SubscribesTo(eventType string) bool {
+	eventType = strings.TrimSpace(eventType)
+	if eventType == "" {
+		return false
+	}
+	for _, ev := range c.Events() {
+		if ev == eventType {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowedPrivateCIDRList splits comma-separated AllowedPrivateCIDRs into a clean slice.
+func (c *NotificationChannel) AllowedPrivateCIDRList() []string {
+	if c == nil || strings.TrimSpace(c.AllowedPrivateCIDRs) == "" {
+		return []string{}
+	}
+	parts := strings.Split(c.AllowedPrivateCIDRs, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// NotificationDelivery maps to the `notification_deliveries` audit table.
+type NotificationDelivery struct {
+	ID           string
+	ChannelID    string
+	ChannelName  string
+	EventType    string
+	EntityID     string
+	Status       NotificationDeliveryStatus
+	Attempts     int
+	HTTPStatus   int
+	ErrorMessage string
+	DurationMS   int64
+	CreatedAt    time.Time
+}
+
+// NotificationDeliveryFilter specifies filtering and pagination for NotificationRepository.ListDeliveries.
+type NotificationDeliveryFilter struct {
+	ChannelID string
+	EventType string
+	Status    NotificationDeliveryStatus
+	Limit     int
+	Offset    int
+}
+
+// CronNotifyMinSeverity controls the minimum cron triage severity that triggers alert notifications.
+type CronNotifyMinSeverity string
+
+const (
+	CronNotifyMinWarning  CronNotifyMinSeverity = "warning"
+	CronNotifyMinCritical CronNotifyMinSeverity = "critical"
+	CronNotifyMinNone     CronNotifyMinSeverity = "none"
+)
+
+// IsValid reports whether s is a valid notify_min_severity value.
+func (s CronNotifyMinSeverity) IsValid() bool {
+	switch s {
+	case CronNotifyMinWarning, CronNotifyMinCritical, CronNotifyMinNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// CronTriageJob maps to the `cron_triage_jobs` table.
+type CronTriageJob struct {
+	ID                    string
+	Name                  string
+	CronExpr              string
+	Timezone              string
+	NodeIDsJSON           string
+	SkillSlugsJSON        string
+	Objective             string
+	MaxSteps              int
+	TimeoutSec            int
+	NotifyMinSeverity     CronNotifyMinSeverity
+	AutoHandoffOnCritical bool
+	Enabled               bool
+	ConsecutiveFailures   int
+	LastRunID             string
+	LastRunStatus         string
+	LastSeverity          string
+	LastError             string
+	LastRunAt             *time.Time
+	NextRunAt             *time.Time
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+}
+
+// NodeIDs decodes NodeIDsJSON into a slice of target node IDs.
+func (j *CronTriageJob) NodeIDs() []string {
+	if j == nil {
+		return []string{}
+	}
+	return decodeStringSliceJSON(j.NodeIDsJSON)
+}
+
+// SkillSlugs decodes SkillSlugsJSON into a slice of preloaded Ops Skill slugs.
+func (j *CronTriageJob) SkillSlugs() []string {
+	if j == nil {
+		return []string{}
+	}
+	return decodeStringSliceJSON(j.SkillSlugsJSON)
+}
+
+// CronJobRunStateUpdate carries scheduler state transitions persisted after a cron tick or run.
+type CronJobRunStateUpdate struct {
+	Enabled             *bool
+	ConsecutiveFailures int
+	LastRunID           string
+	LastRunStatus       string
+	LastSeverity        string
+	LastError           string
+	LastRunAt           *time.Time
+	NextRunAt           *time.Time
+	UpdateNextRunAt     bool
+	UpdatedAt           time.Time
 }

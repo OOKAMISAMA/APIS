@@ -408,6 +408,10 @@ func (r *sqliteNodeRepo) Delete(ctx context.Context, id string) error {
 		}
 
 		nowMS := time.Now().UTC().UnixMilli()
+		if _, err := pruneNodeFromCronTriageJobsTx(ctx, tx, id, nowMS); err != nil {
+			return fmt.Errorf("prune deleted node from cron triage jobs: %w", err)
+		}
+
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE external_executions
