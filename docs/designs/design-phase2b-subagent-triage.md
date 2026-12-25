@@ -5,8 +5,8 @@
 | 项目代号 | APIS |
 | 目标版本 | v1.9.0（Phase 2B：受控 L1 只读 Subagent \+ DSH Agent 级委托排障） |
 | 前置基线 | APIS v1.8.5（Schema Migration 015\_ops\_skills、internal/server/skills/、internal/server/execbus/、ai/tool\_registry.go 过滤机制、Streamable HTTP MCP 网关） |
-| 建议仓库落盘路径 | docs/design-phase2b-subagent-triage.md |
-| 更新日期 | 2026-12-24 |
+| 建议仓库落盘路径 | docs/designs/design-phase2b-subagent-triage.md |
+| 更新日期 | 2026-12-25 |
 | 适用范围 | internal/server/triage/、internal/server/store/、internal/server/ai/、internal/server/mcp/、internal/server/api/、cmd/server/、web/src/ |
 
 # **1\. 背景、目标与已锁定产品决策**
@@ -394,7 +394,7 @@ type PromptSnapshotMeta struct {
 
 #### 二轮复审收口修订（H-02 / L-08 / L-04 / L-05）
 
-针对二轮红队复审报告（`docs/security-audit-phase2b-v1.9.0_2.md`）中仅剩的 1 项 High 阻断项（H-02）与 3 项 Low 残留项（L-08、L-04、L-05），完成以下精准微补丁收口并固化端到端自动化回归：
+针对二轮红队复审报告（`docs/audits/phase2b-v1.9.0/security-audit-phase2b-v1.9.0_2.md`）中仅剩的 1 项 High 阻断项（H-02）与 3 项 Low 残留项（L-08、L-04、L-05），完成以下精准微补丁收口并固化端到端自动化回归：
 
 1. **H-02 彻底闭合（同步写出确认 + 禁止静默吞错 + 封堵 `/nodes/{id}/revoke` 旁路）**：
    * **Hub 层同步写出确认**（`internal/server/hub/ws.go`、`dispatch.go`、`hub.go`、`longpoll.go`、`types.go`）：`wsSession` 出站消息队列升级为 `wsOutbound{env, written}`，`wsWriteLoop` 在 `conn.Write` 完成后立即回传写结果，`wsSession.close()` 提前终止时排空队列返回 `ErrNodeOffline`；新增 `Hub.CancelCommandAndWait(ctx, nodeID, taskID)`（`CancelCommand` 保持兼容签名并委托其实现），严格在 `h.mu` 外执行上限 2s 有界等待。WSS 模式等待真实 `conn.Write` 完成，Long-Poll 模式在 `RevokeNode` 清空 `pollQueue` 前优先向活跃 `pollWaiters` 投递待发 `EXEC_CANCEL`，无活跃 waiter 或超时返回 `ErrCancelUndelivered`。
