@@ -5,6 +5,7 @@ import {
   Bot,
   ChevronDown,
   ChevronUp,
+  GitBranch,
   ImageOff,
   Loader2,
   RotateCcw,
@@ -21,6 +22,7 @@ import type {
   SessionRollupStateDTO,
   TriageHandoffContextMeta,
 } from "@/lib/api";
+import type { ForkAnchorTarget } from "@/pages/workbench/components/ForkSessionModal";
 import type { LightboxImageItem } from "@/pages/workbench/components/ImageLightbox";
 import { ReasoningPanel } from "@/pages/workbench/components/ReasoningPanel";
 import { StepLimitCard } from "@/pages/workbench/components/StepLimitCard";
@@ -70,6 +72,12 @@ interface ChatStreamProps {
   onContinueSteps: () => void;
   onSummarizeNow: () => void;
   onQuickPrompt: (prompt: string) => void;
+  forkableMessageIds?: Set<string>;
+  toolGroupBoundaryByGroupKey?: Record<string, string>;
+  messageCountByBoundaryId?: Record<string, number>;
+  forkDisabled?: boolean;
+  forkDisabledReason?: string;
+  onRequestFork?: (anchor: ForkAnchorTarget) => void;
 }
 
 const QUICK_PROMPTS = [
@@ -242,6 +250,12 @@ interface ChatMessageBubbleProps {
   isStreaming?: boolean;
   isError?: boolean;
   errorMessage?: string;
+  createdAt?: string;
+  canFork?: boolean;
+  forkMessageCount?: number;
+  forkDisabled?: boolean;
+  forkDisabledReason?: string;
+  onRequestFork?: (anchor: ForkAnchorTarget) => void;
 }
 
 /**
@@ -268,10 +282,45 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
     isStreaming,
     isError,
     errorMessage,
+    createdAt,
+    canFork = false,
+    forkMessageCount,
+    forkDisabled = false,
+    forkDisabledReason,
+    onRequestFork,
   }) => {
     const handleToggleReasoning = useCallback(() => {
       onToggleReasoning?.(id);
     }, [id, onToggleReasoning]);
+
+    const showForkButton = Boolean(canFork && !isStreaming && onRequestFork);
+
+    const handleTriggerFork = useCallback(() => {
+      if (!showForkButton || forkDisabled || !onRequestFork) return;
+      const preview =
+        content.trim() ||
+        (attachments && attachments.length > 0
+          ? `[${attachments.length} 张排障截图]`
+          : reasoningContent?.trim() || "(系统消息)");
+      onRequestFork({
+        messageId: id,
+        role,
+        previewText: preview,
+        messageCount: forkMessageCount,
+        createdAt,
+      });
+    }, [
+      attachments,
+      content,
+      createdAt,
+      forkDisabled,
+      forkMessageCount,
+      id,
+      onRequestFork,
+      reasoningContent,
+      role,
+      showForkButton,
+    ]);
 
     const handleOpenAttachment = useCallback(
       (index: number) => {
@@ -300,22 +349,60 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
       });
       if (verifiedHandoff) {
         return (
-          <TriageHandoffCard
-            handoff={verifiedHandoff}
-            nodeById={nodeById ?? {}}
-            onOpenEvidenceExecId={onOpenEvidenceExecId}
-          />
+          <div className="space-y-1.5">
+            <TriageHandoffCard
+              handoff={verifiedHandoff}
+              nodeById={nodeById ?? {}}
+              onOpenEvidenceExecId={onOpenEvidenceExecId}
+            />
+            {showForkButton && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={forkDisabled}
+                  onClick={handleTriggerFork}
+                  title={
+                    forkDisabled
+                      ? forkDisabledReason || "当前状态暂不可分叉"
+                      : "从此交接消息处分叉新会话"
+                  }
+                  data-testid={`fork-message-btn-${id}`}
+                  className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border border-border/80 bg-background/80 px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 md:min-h-[26px] md:px-2 md:text-[11px]"
+                >
+                  <GitBranch className="h-3.5 w-3.5 shrink-0 md:h-3 md:w-3" />
+                  <span>分叉</span>
+                </button>
+              </div>
+            )}
+          </div>
         );
       }
       return (
         <div
           data-testid="system-scope-divider"
-          className="flex items-center justify-center gap-3 py-1"
+          className="flex flex-wrap items-center justify-center gap-2 py-1"
         >
           <span className="h-px flex-1 bg-border/80" />
           <span className="text-center font-mono text-[11px] text-muted-foreground">
             {content}
           </span>
+          {showForkButton && (
+            <button
+              type="button"
+              disabled={forkDisabled}
+              onClick={handleTriggerFork}
+              title={
+                forkDisabled
+                  ? forkDisabledReason || "当前状态暂不可分叉"
+                  : "从此系统边界分叉新会话"
+              }
+              data-testid={`fork-message-btn-${id}`}
+              className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border border-border/80 bg-background/80 px-2 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 md:min-h-[24px] md:px-1.5 md:text-[10px]"
+            >
+              <GitBranch className="h-3 w-3 shrink-0" />
+              <span>分叉</span>
+            </button>
+          )}
           <span className="h-px flex-1 bg-border/80" />
         </div>
       );
@@ -333,42 +420,61 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
           data-message-id={id}
           data-testid={`chat-user-turn-${id}`}
           data-turn-highlighted={isHighlighted ? "true" : "false"}
-          className="flex min-w-0 scroll-mt-5 items-start justify-end gap-2.5"
+          className="group/msg flex min-w-0 scroll-mt-5 items-start justify-end gap-2.5"
         >
-          <div
-            className={cn(
-              "min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 text-sm leading-relaxed text-foreground transition-shadow duration-300",
-              hasAttachments && !hasText ? "p-2" : "space-y-2 px-3.5 py-2.5",
-              isHighlighted && "apis-turn-highlight"
-            )}
-          >
-            {hasAttachments && attachments && (
-              <div
-                data-testid={`chat-user-attachments-${id}`}
-                className={cn(
-                  attCount === 1
-                    ? "max-w-full"
-                    : attCount === 2
-                      ? "grid w-[340px] max-w-full grid-cols-2 gap-1.5"
-                      : "grid w-[380px] max-w-full grid-cols-2 gap-1.5"
-                )}
+          <div className="flex min-w-0 max-w-[85%] flex-col items-end gap-1">
+            <div
+              className={cn(
+                "min-w-0 max-w-full rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 text-sm leading-relaxed text-foreground transition-shadow duration-300",
+                hasAttachments && !hasText ? "p-2" : "space-y-2 px-3.5 py-2.5",
+                isHighlighted && "apis-turn-highlight"
+              )}
+            >
+              {hasAttachments && attachments && (
+                <div
+                  data-testid={`chat-user-attachments-${id}`}
+                  className={cn(
+                    attCount === 1
+                      ? "max-w-full"
+                      : attCount === 2
+                        ? "grid w-[340px] max-w-full grid-cols-2 gap-1.5"
+                        : "grid w-[380px] max-w-full grid-cols-2 gap-1.5"
+                  )}
+                >
+                  {attachments.map((att, idx) => (
+                    <AttachmentTile
+                      key={att.id}
+                      attachment={att}
+                      localPreviewUrl={localPreviewUrlByAttachmentId?.[att.id]}
+                      isSingle={attCount === 1}
+                      onRemoteLoaded={onRemotePreviewLoaded}
+                      onClick={() => handleOpenAttachment(idx)}
+                    />
+                  ))}
+                </div>
+              )}
+              {hasText && (
+                <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                  {content}
+                </div>
+              )}
+            </div>
+            {showForkButton && (
+              <button
+                type="button"
+                disabled={forkDisabled}
+                onClick={handleTriggerFork}
+                title={
+                  forkDisabled
+                    ? forkDisabledReason || "当前状态暂不可分叉"
+                    : "从此消息处分叉新会话"
+                }
+                data-testid={`fork-message-btn-${id}`}
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border border-border/70 bg-background/80 px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 md:min-h-[26px] md:border-transparent md:bg-transparent md:px-2 md:text-[11px] md:opacity-75 md:hover:border-border/80 md:hover:bg-accent md:group-hover/msg:opacity-100"
               >
-                {attachments.map((att, idx) => (
-                  <AttachmentTile
-                    key={att.id}
-                    attachment={att}
-                    localPreviewUrl={localPreviewUrlByAttachmentId?.[att.id]}
-                    isSingle={attCount === 1}
-                    onRemoteLoaded={onRemotePreviewLoaded}
-                    onClick={() => handleOpenAttachment(idx)}
-                  />
-                ))}
-              </div>
-            )}
-            {hasText && (
-              <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                {content}
-              </div>
+                <GitBranch className="h-3.5 w-3.5 shrink-0 md:h-3 md:w-3" />
+                <span>分叉</span>
+              </button>
             )}
           </div>
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-muted-foreground">
@@ -401,7 +507,7 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
               ? "assistant-reasoning-only-bubble"
               : "assistant-message-bubble"
         }
-        className="flex min-w-0 scroll-mt-5 items-start gap-2.5"
+        className="group/msg flex min-w-0 scroll-mt-5 items-start gap-2.5"
       >
         <div
           className={
@@ -412,41 +518,62 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
         >
           <Bot className="h-3.5 w-3.5" />
         </div>
-        <div
-          className={cn(
-            "min-w-0 flex-1 space-y-2 rounded-2xl rounded-tl-sm border bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground transition-shadow duration-300",
-            isError ? "border-rose-500/40" : "border-border",
-            isHighlighted && "apis-message-highlight"
-          )}
-        >
-          {hasReasoning && (
-            <ReasoningPanel
-              id={id}
-              content={reasoningContent!}
-              isThinking={isThinkingActive}
-              expanded={reasoningExpanded}
-              onToggle={onToggleReasoning ? handleToggleReasoning : undefined}
-            />
-          )}
-          {(hasContent || (isStreaming && !hasReasoning)) && (
-            <SafeMarkdown
-              content={content}
-              size="sm"
-              highlightWarnings={false}
-              streaming={isStreaming}
-            />
-          )}
-          {isError && (
-            <div
-              role="alert"
-              data-testid="assistant-stream-error-notice"
-              className="flex items-start gap-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300"
-            >
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span className="min-w-0 break-words">
-                生成因异常中断，已保留上述已输出内容
-                {errorMessage ? `：${errorMessage}` : ""}
-              </span>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div
+            className={cn(
+              "min-w-0 space-y-2 rounded-2xl rounded-tl-sm border bg-card/85 px-3.5 py-2.5 text-sm leading-relaxed text-foreground transition-shadow duration-300",
+              isError ? "border-rose-500/40" : "border-border",
+              isHighlighted && "apis-message-highlight"
+            )}
+          >
+            {hasReasoning && (
+              <ReasoningPanel
+                id={id}
+                content={reasoningContent!}
+                isThinking={isThinkingActive}
+                expanded={reasoningExpanded}
+                onToggle={onToggleReasoning ? handleToggleReasoning : undefined}
+              />
+            )}
+            {(hasContent || (isStreaming && !hasReasoning)) && (
+              <SafeMarkdown
+                content={content}
+                size="sm"
+                highlightWarnings={false}
+                streaming={isStreaming}
+              />
+            )}
+            {isError && (
+              <div
+                role="alert"
+                data-testid="assistant-stream-error-notice"
+                className="flex items-start gap-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span className="min-w-0 break-words">
+                  生成因异常中断，已保留上述已输出内容
+                  {errorMessage ? `：${errorMessage}` : ""}
+                </span>
+              </div>
+            )}
+          </div>
+          {showForkButton && (
+            <div className="flex items-center justify-start">
+              <button
+                type="button"
+                disabled={forkDisabled}
+                onClick={handleTriggerFork}
+                title={
+                  forkDisabled
+                    ? forkDisabledReason || "当前状态暂不可分叉"
+                    : "从此回复处分叉新会话"
+                }
+                data-testid={`fork-message-btn-${id}`}
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border border-border/70 bg-background/80 px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 md:min-h-[26px] md:border-transparent md:bg-transparent md:px-2 md:text-[11px] md:opacity-75 md:hover:border-border/80 md:hover:bg-accent md:group-hover/msg:opacity-100"
+              >
+                <GitBranch className="h-3.5 w-3.5 shrink-0 md:h-3 md:w-3" />
+                <span>从此处分叉</span>
+              </button>
             </div>
           )}
         </div>
@@ -484,6 +611,12 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   onContinueSteps,
   onSummarizeNow,
   onQuickPrompt,
+  forkableMessageIds,
+  toolGroupBoundaryByGroupKey,
+  messageCountByBoundaryId,
+  forkDisabled = false,
+  forkDisabledReason,
+  onRequestFork,
 }) => {
   const [rollupExpanded, setRollupExpanded] = useState(false);
   const rollupAnchorId = rollupState?.anchor_message_id || "";
@@ -531,6 +664,8 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
         ) : (
           timeline.map((item) => {
             if (item.kind === "tool_group") {
+              const groupForkBoundaryId =
+                toolGroupBoundaryByGroupKey?.[item.groupKey];
               return (
                 <ToolCallGroup
                   key={item.id}
@@ -544,6 +679,15 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   onSubmitBatchL2={onSubmitBatchL2}
                   onCancelTask={onCancelTask}
                   onOpenExecutionSnapshot={onOpenExecutionSnapshot}
+                  forkBoundaryMessageId={groupForkBoundaryId}
+                  forkMessageCount={
+                    groupForkBoundaryId
+                      ? messageCountByBoundaryId?.[groupForkBoundaryId]
+                      : undefined
+                  }
+                  forkDisabled={forkDisabled}
+                  forkDisabledReason={forkDisabledReason}
+                  onRequestFork={onRequestFork}
                 />
               );
             }
@@ -563,7 +707,7 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                     onClick={() => setRollupExpanded((prev) => !prev)}
                     aria-expanded={rollupExpanded}
                     data-testid="rollup-checkpoint-toggle"
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-border bg-muted/60 px-3 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-accent hover:text-foreground sm:min-h-[30px] sm:py-1"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-border bg-muted/60 px-3 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-accent hover:text-foreground md:min-h-[30px] md:py-1"
                   >
                     <Archive className="h-3.5 w-3.5 shrink-0 text-primary" />
                     <span>
@@ -632,6 +776,12 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   isStreaming={item.isStreaming}
                   isError={item.isError}
                   errorMessage={item.errorMessage}
+                  createdAt={item.createdAt}
+                  canFork={Boolean(forkableMessageIds?.has(item.id))}
+                  forkMessageCount={messageCountByBoundaryId?.[item.id]}
+                  forkDisabled={forkDisabled}
+                  forkDisabledReason={forkDisabledReason}
+                  onRequestFork={onRequestFork}
                 />
               </React.Fragment>
             );

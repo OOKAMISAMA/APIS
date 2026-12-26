@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
+  Activity,
   AlertTriangle,
   Check,
   ChevronDown,
   Cpu,
   Eye,
+  GitBranch,
   History,
   PanelRightClose,
   PanelRightOpen,
@@ -52,6 +54,10 @@ function formatCountdown(sec: number): string {
 interface WorkbenchTopBarProps {
   sessionId?: string | null;
   sessionTitle: string;
+  forkedFromSessionId?: string;
+  forkedFromTitle?: string;
+  onSelectSession?: (sessionId: string) => void;
+  onOpenDiagnostics?: () => void;
   onRenameSession: (title: string) => void;
   allNodes: NodeDTO[];
   boundNodes: WorkbenchNode[];
@@ -88,6 +94,10 @@ interface WorkbenchTopBarProps {
 export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   sessionId,
   sessionTitle,
+  forkedFromSessionId,
+  forkedFromTitle,
+  onSelectSession,
+  onOpenDiagnostics,
   onRenameSession,
   allNodes,
   boundNodes,
@@ -334,12 +344,43 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
             onClick={onOpenMobileNodes}
             data-testid="mobile-nodes-sheet-trigger"
             aria-label="查看当前会话节点状态与备忘"
-            className="inline-flex min-h-[38px] shrink-0 items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground hover:bg-accent lg:hidden"
+            className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground hover:bg-accent lg:hidden"
           >
             <Server className="h-3.5 w-3.5 text-emerald-400" />
             <span className="font-mono">{boundNodes.length}</span>
           </button>
         </div>
+
+        {/* Fork Lineage Capsule (Parent Alive Clickable / Parent Deleted Muted) */}
+        {(forkedFromSessionId || forkedFromTitle) && (
+          <div className="flex min-w-0 items-center">
+            {forkedFromSessionId && onSelectSession ? (
+              <button
+                type="button"
+                onClick={() => onSelectSession(forkedFromSessionId)}
+                data-testid="topbar-fork-parent-link"
+                title={`点击跳转到父会话：${forkedFromTitle || forkedFromSessionId}`}
+                className="inline-flex min-h-[44px] max-w-full items-center gap-1.5 rounded-full border border-primary/35 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/20 dark:text-blue-200 md:min-h-[26px] md:max-w-[220px] md:py-0.5 md:text-[11px]"
+              >
+                <GitBranch className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  分叉自 · {forkedFromTitle || forkedFromSessionId}
+                </span>
+              </button>
+            ) : (
+              <span
+                data-testid="topbar-fork-parent-deleted"
+                title={`分叉自原会话「${forkedFromTitle || "原会话"}」（原会话已删除）`}
+                className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border bg-muted/70 px-2.5 py-1 text-[11px] font-medium text-muted-foreground md:max-w-[240px] md:py-0.5"
+              >
+                <GitBranch className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+                <span className="truncate">
+                  分叉自 · {forkedFromTitle || "原会话"}（原会话已删除）
+                </span>
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Bound Node Capsules + Scope Picker (horizontally scrollable single-line on mobile, wraps cleanly on desktop) */}
         <div
@@ -598,8 +639,33 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
         </div>
       </div>
 
-      {/* Right Controls: Cache Affinity Badge + Model Switcher + Auto Mode Toggle + Right Panel Toggle */}
-      <div className="flex shrink-0 items-center justify-between gap-2 lg:justify-end">
+      {/* Right Controls: Diagnostics + Cache Affinity Badge + Model Switcher + Auto Mode Toggle + Right Panel Toggle */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 lg:flex-nowrap lg:justify-end">
+        {/* Session Diagnostics Drawer Trigger */}
+        {onOpenDiagnostics && (
+          <button
+            type="button"
+            disabled={!sessionId}
+            onClick={() => {
+              setScopeOpen(false);
+              setModelOpen(false);
+              setAutoPopoverOpen(false);
+              setCacheCloseSignal((n) => n + 1);
+              onOpenDiagnostics();
+            }}
+            data-testid="workbench-diagnostics-btn"
+            aria-label="打开会话排障诊断抽屉"
+            title="查看会话缓存效能、慢命令、Subagent 汇总与分叉谱系"
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50 md:min-h-[36px]"
+          >
+            <Activity
+              className="h-3.5 w-3.5 shrink-0 text-primary"
+              aria-hidden="true"
+            />
+            <span className="whitespace-nowrap">诊断</span>
+          </button>
+        )}
+
         {/* Session Cache & Channel Affinity Badge */}
         <CacheAffinityBadge
           affinityEpoch={affinityEpoch}
@@ -641,7 +707,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
             aria-haspopup="menu"
             data-testid="model-switcher-btn"
             className={cn(
-              "inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent",
+              "inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent md:min-h-[36px]",
               activeCodexNeedsAuth
                 ? "border-amber-500/60"
                 : "border-border"
@@ -839,7 +905,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
             data-testid="auto-mode-toggle-btn"
             data-auto-active={isAutoModeActive ? "true" : "false"}
             className={cn(
-              "inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors",
+              "inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors md:min-h-[36px]",
               isAutoModeActive
                 ? "border-rose-500/70 bg-rose-500/20 text-rose-700 hover:bg-rose-500/30 dark:text-rose-300"
                 : "border-border bg-background text-muted-foreground hover:border-amber-500/50 hover:text-foreground"

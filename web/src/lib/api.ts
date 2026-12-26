@@ -644,11 +644,144 @@ export interface SessionDTO {
   cache_stats?: SessionCacheStatsDTO | null;
   context_budget?: ContextBudgetDTO | null;
   rollup_state?: SessionRollupStateDTO | null;
+  forked_from_session_id?: string;
+  forked_from_message_id?: string;
+  forked_from_title?: string;
   created_at: string;
   updated_at: string;
   nodes?: SessionNodeBinding[];
   pending_approvals_count?: number;
   is_running?: boolean;
+}
+
+export interface ForkSessionRequest {
+  up_to_message_id: string;
+  title?: string;
+}
+
+export interface ForkSessionResponse {
+  session: SessionDTO;
+  redirect_url: string;
+  copied_message_count: number;
+  copied_attachment_count: number;
+  omitted_attachment_count: number;
+  retained_node_ids: string[];
+  dropped_node_ids: string[];
+  rollup_preserved: boolean;
+}
+
+export interface SessionDiagnosticsCacheContextDTO {
+  prompt_frozen: boolean;
+  affinity_epoch: number;
+  rollup_active: boolean;
+  rollup_anchor_message_id?: string;
+  rollup_cutoff_message_id?: string;
+  skills_tool_enabled: boolean;
+  subagent_tool_enabled: boolean;
+  known_node_count: number;
+  requests: number;
+  cache_hit_requests: number;
+  total_input_tokens: number;
+  total_cache_read_tokens: number;
+  total_cache_write_tokens: number;
+  total_output_tokens: number;
+  total_prompt_tokens: number;
+  cache_hit_rate: number;
+  last_hit_rate: number;
+  last_context_tokens: number;
+  rollup_count: number;
+  warming_count: number;
+  last_provider_type?: string;
+  last_model_id?: string;
+  cache_stats: SessionCacheStatsDTO;
+}
+
+export interface SessionDiagnosticsSlowCommandDTO {
+  id: string;
+  node_id: string;
+  original_command: string;
+  final_command: string;
+  risk_level: RiskLevel;
+  trigger_type: TriggerType;
+  status: string;
+  exit_code?: number | null;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface SessionDiagnosticsCommandsDTO {
+  total_count: number;
+  l1_count: number;
+  l2_count: number;
+  l3_count: number;
+  by_status: Record<string, number>;
+  finished_count: number;
+  total_duration_ms: number;
+  avg_duration_ms: number;
+  p95_duration_ms: number;
+  slowest_commands: SessionDiagnosticsSlowCommandDTO[];
+}
+
+export interface SessionDiagnosticsSubagentSummaryDTO {
+  id: string;
+  origin_kind: TriageOriginKind;
+  objective: string;
+  status: TriageRunStatus;
+  steps_used: number;
+  max_steps: number;
+  node_ids: string[];
+  model_id?: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  duration_ms: number;
+  started_at: string;
+  finished_at?: string | null;
+  created_at: string;
+}
+
+export interface SessionDiagnosticsSubagentsDTO {
+  total_runs: number;
+  by_status: Record<string, number>;
+  total_steps: number;
+  total_duration_ms: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_cached_tokens: number;
+  cache_hit_rate: number;
+  recent_runs: SessionDiagnosticsSubagentSummaryDTO[];
+}
+
+export interface SessionForkSummaryDTO {
+  id: string;
+  title: string;
+  forked_from_message_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SessionDiagnosticsLineageDTO {
+  has_parent: boolean;
+  parent_exists: boolean;
+  parent_deleted: boolean;
+  parent_session_id?: string;
+  parent_title?: string;
+  forked_from_message_id?: string;
+  forked_from_title?: string;
+  child_forks: SessionForkSummaryDTO[];
+  total_child_forks: number;
+}
+
+export interface SessionDiagnosticsResponse {
+  session_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+  cache_and_context: SessionDiagnosticsCacheContextDTO;
+  commands: SessionDiagnosticsCommandsDTO;
+  subagents: SessionDiagnosticsSubagentsDTO;
+  lineage: SessionDiagnosticsLineageDTO;
 }
 
 export interface ListSessionsQuery {
@@ -2006,6 +2139,26 @@ export const api = {
         {
           method: "POST",
         }
+      ),
+
+    fork: (
+      id: string,
+      payload: ForkSessionRequest,
+      signal?: AbortSignal
+    ) =>
+      request<ForkSessionResponse>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/fork`,
+        {
+          method: "POST",
+          body: payload,
+          signal,
+        }
+      ),
+
+    diagnostics: (id: string, signal?: AbortSignal) =>
+      request<SessionDiagnosticsResponse>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/diagnostics`,
+        { signal }
       ),
   },
 

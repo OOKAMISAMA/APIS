@@ -5,10 +5,12 @@ import {
   APIError,
   formatAttachmentAPIError,
   type ApprovalDecisionRequest,
+  type ForkSessionResponse,
   type LLMProviderDTO,
   type ListSessionsQuery,
   type MessageAttachment,
   type NodeDTO,
+  type SessionDiagnosticsResponse,
   type SessionDTO,
   type SessionSearchHitDTO,
   type SessionSearchQuery,
@@ -62,6 +64,10 @@ import {
   mergeLoadedSessionTitle,
 } from "@/pages/workbench/sessionTitle";
 import { createSessionListFetchCoordinator } from "@/pages/workbench/sessionListFetch";
+import {
+  analyzeForkBoundaries,
+  buildForkSuccessToast,
+} from "@/pages/workbench/sessionForkHelpers";
 import {
   MAX_ATTACHMENTS_PER_MESSAGE,
   prepareImageForUpload,
@@ -148,6 +154,9 @@ function normalizeSessionItem(s: SessionDTO): WorkbenchSessionItem {
     cacheStats: s.cache_stats ?? null,
     contextBudget: s.context_budget ?? null,
     rollupState: s.rollup_state ?? null,
+    forkedFromSessionId: s.forked_from_session_id || undefined,
+    forkedFromMessageId: s.forked_from_message_id || undefined,
+    forkedFromTitle: s.forked_from_title || undefined,
     createdAt: s.created_at,
     updatedAt: s.updated_at,
     pendingApprovalsCount: s.pending_approvals_count ?? 0,
@@ -3680,6 +3689,284 @@ export function useWorkbenchController() {
     return assembleWorkbenchTimeline(messages, toolCards, streamingDraft);
   }, [messages, streamingDraft, toolCards]);
 
+  const forkBoundaryAnalysis = useMemo(
+    () => analyzeForkBoundaries(messages),
+    [messages]
+  );
+
+  const forkSession = useCallback(
+    async (
+      sourceSessionId: string,
+      upToMessageId: string,
+      title: string,
+      signal: AbortSignal
+    ): Promise<ForkSessionResponse> => {
+      if (isDemoMode && demoRef.current) {
+        const ds = demoRef.current;
+        const srcMessages = ds.messagesBySession[sourceSessionId] ?? [];
+        const boundaryIdx = srcMessages.findIndex(
+          (m) => m.id === upToMessageId
+        );
+        if (boundaryIdx < 0) {
+          throw new APIError("boundary message not found", 404, {
+            code: "NOT_FOUND",
+          });
+        }
+        const srcSess =
+          ds.sessions.find((s) => s.id === sourceSessionId) ?? null;
+        const nowIso = new Date().toISOString();
+        const newId = `sess_demo_fork_${Date.now()}`;
+        const copiedSlice = srcMessages.slice(0, boundaryIdx + 1).map((m, i) => ({
+          ...m,
+          id: `msg_fork_${Date.now()}_${i + 1}`,
+          session_id: newId,
+        }));
+        const srcBindings = ds.sessionNodesBySession[sourceSessionId] ?? [];
+        const copiedBindings = srcBindings.map((b) => ({
+          ...b,
+          session_id: newId,
+        }));
+        const newSessionDTO: SessionDTO = {
+          id: newId,
+          title,
+          title_source: "manual",
+          llm_provider_id: srcSess?.llm_provider_id ?? null,
+          auto_mode_until: null,
+          affinity_epoch: 0,
+          affinity_key: `${newId}-e0`,
+          supports_affinity_routing: true,
+          prompt_frozen: true,
+          cache_stats: null,
+          context_budget: srcSess?.context_budget ?? null,
+          rollup_state: null,
+          forked_from_session_id: sourceSessionId,
+          forked_from_message_id: upToMessageId,
+          forked_from_title: srcSess?.title || "演示会话",
+          created_at: nowIso,
+          updated_at: nowIso,
+          nodes: copiedBindings,
+          pending_approvals_count: 0,
+          is_running: false,
+        };
+        ds.sessions.unshift(newSessionDTO);
+        ds.sessionNodesBySession[newId] = copiedBindings;
+        ds.messagesBySession[newId] = copiedSlice;
+        ds.executionsBySession[newId] = [];
+        ds.approvalsBySession[newId] = [];
+        return {
+          session: newSessionDTO,
+          redirect_url: `/workbench?session=${encodeURIComponent(newId)}`,
+          copied_message_count: copiedSlice.length,
+          copied_attachment_count: 0,
+          omitted_attachment_count: 0,
+          retained_node_ids: copiedBindings.map((b) => b.node_id),
+          dropped_node_ids: [],
+          rollup_preserved: false,
+        };
+      }
+
+      return api.sessions.fork(
+        sourceSessionId,
+        { up_to_message_id: upToMessageId, title },
+        signal
+      );
+    },
+    [isDemoMode]
+  );
+
+  const completeForkSession = useCallback(
+    async (res: ForkSessionResponse) => {
+      const newItem = normalizeSessionItem(res.session);
+      const newId = newItem.id;
+
+      // Advance list fetch guard & refresh sidebar cleanly so the new branch appears immediately.
+      if (countActiveSessionFilters(sessionFiltersRef.current) > 0) {
+        const cleared = { ...DEFAULT_SESSION_LIST_FILTERS };
+        sessionFiltersRef.current = cleared;
+        setSessionFilters(cleared);
+        await fetchSessionsPage(cleared, { offset: 0, append: false, silent: true });
+      } else {
+        setSessions((prev) => {
+          const { next, added } = promoteSessionToTop(prev, newItem);
+          if (added) {
+            setSessionsTotal((t) => Math.max(next.length, t + 1));
+          }
+          return next;
+        });
+        await fetchSessionsPage(sessionFiltersRef.current, {
+          offset: 0,
+          append: false,
+          silent: true,
+        });
+      }
+
+      detachedActiveSessionRef.current = null;
+      setDetachedActiveSession(null);
+      setPendingDeepLink(null);
+      activeSessionIdRef.current = newId;
+      setActiveSessionId(newId);
+      setReasoningExpandedById({});
+      syncUrlParams({ sessionId: newId }, { replace: false });
+      await loadSessionDetail(newId);
+
+      const toastInfo = buildForkSuccessToast(res);
+      showToast(toastInfo.message, toastInfo.tone, { durationMs: 6500 });
+    },
+    [fetchSessionsPage, loadSessionDetail, showToast, syncUrlParams]
+  );
+
+  const fetchSessionDiagnostics = useCallback(
+    async (
+      sessionId: string,
+      signal: AbortSignal
+    ): Promise<SessionDiagnosticsResponse> => {
+      if (isDemoMode && demoRef.current) {
+        const ds = demoRef.current;
+        const sess =
+          ds.sessions.find((s) => s.id === sessionId) ?? ds.sessions[0];
+        const msgs = ds.messagesBySession[sessionId] ?? [];
+        const execs = ds.executionsBySession[sessionId] ?? [];
+        const sortedExecs = [...execs]
+          .sort((a, b) => (b.duration_ms || 0) - (a.duration_ms || 0))
+          .slice(0, 10);
+        const l1 = execs.filter((e) => e.risk_level === "L1").length;
+        const l2 = execs.filter((e) => e.risk_level === "L2").length;
+        const l3 = execs.filter((e) => e.risk_level === "L3").length;
+        const totalDur = execs.reduce((acc, e) => acc + (e.duration_ms || 0), 0);
+        const avgDur = execs.length > 0 ? Math.round(totalDur / execs.length) : 0;
+        const p95Dur =
+          sortedExecs.length > 0 ? sortedExecs[0].duration_ms || 0 : 0;
+        const byStatus: Record<string, number> = {};
+        for (const e of execs) {
+          byStatus[e.status] = (byStatus[e.status] ?? 0) + 1;
+        }
+        const parentId = sess?.forked_from_session_id || "";
+        const parentSess = parentId
+          ? ds.sessions.find((s) => s.id === parentId)
+          : undefined;
+        const hasParent = Boolean(parentId || sess?.forked_from_title);
+        const childForks = ds.sessions
+          .filter((s) => s.forked_from_session_id === sessionId)
+          .map((c) => ({
+            id: c.id,
+            title: c.title,
+            forked_from_message_id: c.forked_from_message_id || "",
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+          }));
+        return {
+          session_id: sessionId,
+          title: sess?.title || "演示会话",
+          created_at: sess?.created_at || new Date().toISOString(),
+          updated_at: sess?.updated_at || new Date().toISOString(),
+          message_count: msgs.length,
+          cache_and_context: {
+            prompt_frozen: true,
+            affinity_epoch: sess?.affinity_epoch ?? 1,
+            rollup_active: Boolean(sess?.rollup_state?.anchor_message_id),
+            rollup_anchor_message_id: sess?.rollup_state?.anchor_message_id,
+            skills_tool_enabled: true,
+            subagent_tool_enabled: true,
+            known_node_count: (ds.sessionNodesBySession[sessionId] ?? []).length,
+            requests: 6,
+            cache_hit_requests: 5,
+            total_input_tokens: 9200,
+            total_cache_read_tokens: 34800,
+            total_cache_write_tokens: 4100,
+            total_output_tokens: 4200,
+            total_prompt_tokens: 48100,
+            cache_hit_rate: 34800 / 48100,
+            last_hit_rate: 0.78,
+            last_context_tokens: 12400,
+            rollup_count: sess?.rollup_state?.rollup_count ?? 0,
+            warming_count: 1,
+            last_provider_type: "deepseek",
+            last_model_id: "deepseek-chat",
+            cache_stats: {
+              requests: 6,
+              cache_hit_requests: 5,
+              total_input_tokens: 9200,
+              total_cache_read_tokens: 34800,
+              total_cache_write_tokens: 4100,
+              total_output_tokens: 4200,
+              last_input_tokens: 1800,
+              last_cache_read_tokens: 6400,
+              last_cache_write_tokens: 0,
+              last_context_tokens: 12400,
+              last_hit_rate: 0.78,
+              avg_hit_rate: 34800 / 48100,
+            },
+          },
+          commands: {
+            total_count: execs.length,
+            l1_count: l1,
+            l2_count: l2,
+            l3_count: l3,
+            by_status: byStatus,
+            finished_count: execs.length,
+            total_duration_ms: totalDur,
+            avg_duration_ms: avgDur,
+            p95_duration_ms: p95Dur,
+            slowest_commands: sortedExecs.map((e) => ({
+              id: e.id,
+              node_id: e.node_id,
+              original_command: e.original_command,
+              final_command: e.final_command,
+              risk_level: e.risk_level,
+              trigger_type: e.trigger_type,
+              status: e.status,
+              exit_code: e.exit_code ?? null,
+              duration_ms: e.duration_ms || 0,
+              created_at: e.created_at,
+            })),
+          },
+          subagents: {
+            total_runs: 1,
+            by_status: { completed: 1 },
+            total_steps: 4,
+            total_duration_ms: 6800,
+            total_prompt_tokens: 14200,
+            total_completion_tokens: 1950,
+            total_cached_tokens: 7100,
+            cache_hit_rate: 0.5,
+            recent_runs: [
+              {
+                id: "trg_demo_01",
+                origin_kind: "web_subagent",
+                objective: "排查 app-01 与 db-01 5432 端口连通性及 pg_hba.conf 认证拒绝",
+                status: "completed",
+                steps_used: 4,
+                max_steps: 8,
+                node_ids: ["node_app01", "node_db01"],
+                model_id: "deepseek-chat",
+                prompt_tokens: 14200,
+                completion_tokens: 1950,
+                cached_tokens: 7100,
+                duration_ms: 6800,
+                started_at: new Date(Date.now() - 600_000).toISOString(),
+                finished_at: new Date(Date.now() - 593_200).toISOString(),
+                created_at: new Date(Date.now() - 600_000).toISOString(),
+              },
+            ],
+          },
+          lineage: {
+            has_parent: hasParent,
+            parent_exists: Boolean(parentSess),
+            parent_deleted: hasParent && !parentSess,
+            parent_session_id: parentSess?.id,
+            parent_title: parentSess?.title,
+            forked_from_message_id: sess?.forked_from_message_id,
+            forked_from_title: sess?.forked_from_title,
+            child_forks: childForks,
+            total_child_forks: childForks.length,
+          },
+        };
+      }
+      return api.sessions.diagnostics(sessionId, signal);
+    },
+    [isDemoMode]
+  );
+
   return {
     isDemoMode,
     loading,
@@ -3715,6 +4002,12 @@ export function useWorkbenchController() {
     boundNodeById,
     providers,
     timeline,
+    forkableMessageIds: forkBoundaryAnalysis.forkableMessageIds,
+    toolGroupBoundaryByGroupKey: forkBoundaryAnalysis.toolGroupBoundaryByGroupKey,
+    messageCountByBoundaryId: forkBoundaryAnalysis.messageCountByBoundaryId,
+    forkSession,
+    completeForkSession,
+    fetchSessionDiagnostics,
     draftAttachments: activeDraftAttachments,
     localPreviewUrlByAttachmentId,
     isSendingMessage,

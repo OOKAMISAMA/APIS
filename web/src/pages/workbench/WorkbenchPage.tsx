@@ -8,12 +8,17 @@ import { ChatComposer } from "@/pages/workbench/components/ChatComposer";
 import { ChatStream } from "@/pages/workbench/components/ChatStream";
 import { ConversationTimeline } from "@/pages/workbench/components/ConversationTimeline";
 import {
+  ForkSessionModal,
+  type ForkAnchorTarget,
+} from "@/pages/workbench/components/ForkSessionModal";
+import {
   ImageLightbox,
   type LightboxImageItem,
 } from "@/pages/workbench/components/ImageLightbox";
 import { MobilePendingBar } from "@/pages/workbench/components/MobilePendingBar";
 import { NodeContextPanel } from "@/pages/workbench/components/NodeContextPanel";
 import { ScrollToBottomButton } from "@/pages/workbench/components/ScrollToBottomButton";
+import { SessionDiagnosticsDrawer } from "@/pages/workbench/components/SessionDiagnosticsDrawer";
 import { SessionSearchModal } from "@/pages/workbench/components/SessionSearchModal";
 import { SessionSidebar } from "@/pages/workbench/components/SessionSidebar";
 import { WorkbenchTopBar } from "@/pages/workbench/components/WorkbenchTopBar";
@@ -40,6 +45,22 @@ export const WorkbenchPage: React.FC = () => {
     executionId: string | null;
     initialItem: CommandExecutionDTO | null;
   }>({ executionId: null, initialItem: null });
+  const [diagnosticsDrawerOpen, setDiagnosticsDrawerOpen] = useState(false);
+  const [forkModalAnchor, setForkModalAnchor] =
+    useState<ForkAnchorTarget | null>(null);
+
+  const forkDisabled =
+    ctrl.isRunning || ctrl.pendingApprovalCards.length > 0;
+  const forkDisabledReason = ctrl.pendingApprovalCards.length > 0
+    ? "当前会话存在待审批命令，请先处理审批后再分叉"
+    : ctrl.isRunning
+      ? "会话正在推理运行中，暂不可分叉"
+      : undefined;
+
+  // Close fork modal automatically if active session switches underneath it
+  useEffect(() => {
+    setForkModalAnchor(null);
+  }, [ctrl.activeSessionId]);
 
   const allNodesMap = useMemo(() => {
     const map: Record<string, NodeDTO> = {};
@@ -87,14 +108,14 @@ export const WorkbenchPage: React.FC = () => {
       if (e.isComposing || e.altKey || e.shiftKey) return;
       if (!(e.ctrlKey || e.metaKey)) return;
       if (e.key.toLowerCase() !== "k") return;
-      if (lightboxState.open) return;
+      if (lightboxState.open || forkModalAnchor) return;
       e.preventDefault();
       setSearchInitialQuery(undefined);
       setSearchModalOpen((prev) => !prev);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [lightboxState.open]);
+  }, [lightboxState.open, forkModalAnchor]);
 
   const handleOpenLightbox = useCallback(
     (items: LightboxImageItem[], initialIndex: number) => {
@@ -214,6 +235,10 @@ export const WorkbenchPage: React.FC = () => {
       <WorkbenchTopBar
         sessionId={ctrl.activeSessionId}
         sessionTitle={ctrl.activeSession?.title || "AI 排障工作台"}
+        forkedFromSessionId={ctrl.activeSession?.forkedFromSessionId}
+        forkedFromTitle={ctrl.activeSession?.forkedFromTitle}
+        onSelectSession={(id) => void ctrl.selectSession(id)}
+        onOpenDiagnostics={() => setDiagnosticsDrawerOpen(true)}
         onRenameSession={(title) => void ctrl.renameSession(title)}
         allNodes={ctrl.allNodes}
         boundNodes={ctrl.boundNodes}
@@ -392,6 +417,12 @@ export const WorkbenchPage: React.FC = () => {
                     nav.notifyUserSentMessage();
                     void ctrl.sendMessage(prompt);
                   }}
+                  forkableMessageIds={ctrl.forkableMessageIds}
+                  toolGroupBoundaryByGroupKey={ctrl.toolGroupBoundaryByGroupKey}
+                  messageCountByBoundaryId={ctrl.messageCountByBoundaryId}
+                  forkDisabled={forkDisabled}
+                  forkDisabledReason={forkDisabledReason}
+                  onRequestFork={setForkModalAnchor}
                 />
 
                 {/* Right-side Multi-Turn Conversation Timeline (DeepSeek-style) */}
@@ -478,7 +509,32 @@ export const WorkbenchPage: React.FC = () => {
           void ctrl.navigateToSearchHit(hit);
         }}
       />
-      {/* Execution Snapshot Drawer for Subagent Step Commands & Handoff Evidence */}
+      {/* Session Fork Modal (Portal, z-50) */}
+      <ForkSessionModal
+        open={Boolean(forkModalAnchor)}
+        sessionId={ctrl.activeSessionId}
+        sourceTitle={ctrl.activeSession?.title || "新排障会话"}
+        anchor={forkModalAnchor}
+        onClose={() => setForkModalAnchor(null)}
+        onSubmitFork={ctrl.forkSession}
+        onForkSuccess={async (res) => {
+          setForkModalAnchor(null);
+          await ctrl.completeForkSession(res);
+        }}
+      />
+      {/* Session Diagnostics Drawer (z-40, below z-50 ExecutionSnapshotDrawer) */}
+      <SessionDiagnosticsDrawer
+        open={diagnosticsDrawerOpen}
+        sessionId={ctrl.activeSessionId}
+        sessionTitle={ctrl.activeSession?.title}
+        nodesMap={allNodesMap}
+        isChildDrawerOpen={Boolean(snapshotDrawerState.executionId)}
+        fetchDiagnostics={ctrl.fetchSessionDiagnostics}
+        onClose={() => setDiagnosticsDrawerOpen(false)}
+        onOpenExecutionSnapshot={handleOpenExecutionSnapshot}
+        onSelectSession={(id) => void ctrl.selectSession(id)}
+      />
+      {/* Execution Snapshot Drawer for Subagent Step Commands, Slow Commands & Handoff Evidence (z-50) */}
       <ExecutionSnapshotDrawer
         executionId={snapshotDrawerState.executionId}
         initialItem={snapshotDrawerState.initialItem}

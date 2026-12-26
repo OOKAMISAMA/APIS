@@ -4,12 +4,14 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronRight,
+  GitBranch,
   Layers,
   XCircle,
 } from "lucide-react";
 import type { ApprovalDecisionRequest, CommandExecutionDTO } from "@/lib/api";
 import { getNodeColorCapsule } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
+import type { ForkAnchorTarget } from "@/pages/workbench/components/ForkSessionModal";
 import { ToolCallCard } from "@/pages/workbench/components/ToolCallCard";
 import { isSkillLoadCard } from "@/pages/workbench/skillToolCard";
 import { isSubagentRunCard } from "@/pages/workbench/subagentToolCard";
@@ -37,6 +39,12 @@ interface ToolCallGroupProps {
   ) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void>;
   onOpenExecutionSnapshot?: (exec: CommandExecutionDTO) => void;
+  /** Closing `role === "tool"` message ID for this batch when fully closed & forkable. */
+  forkBoundaryMessageId?: string;
+  forkMessageCount?: number;
+  forkDisabled?: boolean;
+  forkDisabledReason?: string;
+  onRequestFork?: (anchor: ForkAnchorTarget) => void;
 }
 
 /**
@@ -57,6 +65,11 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
   onSubmitBatchL2,
   onCancelTask,
   onOpenExecutionSnapshot,
+  forkBoundaryMessageId,
+  forkMessageCount,
+  forkDisabled = false,
+  forkDisabledReason,
+  onRequestFork,
 }) => {
   const [batchBusy, setBatchBusy] = useState(false);
   const [expandedRowIds, setExpandedRowIds] = useState<Record<string, boolean>>(
@@ -123,7 +136,32 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
     }
   };
 
-  return (
+      const pendingCardExists = cards.some((c) => c.status === "pending");
+      const effectiveForkDisabled = forkDisabled || pendingCardExists;
+      const effectiveForkReason =
+        forkDisabledReason ||
+        (pendingCardExists ? "该工具批处理存在待审批命令，暂不可分叉" : undefined);
+
+      const handleRequestGroupFork = () => {
+        if (!forkBoundaryMessageId || !onRequestFork || effectiveForkDisabled) {
+          return;
+        }
+        const summaryParts = cards.slice(0, 3).map((c) => {
+          if (c.skillLoad) return `load_skill(${c.skillLoad.slug})`;
+          if (c.subagentRun) return `subagent(${c.subagentRun.triageId || "triage"})`;
+          return c.finalCommand || c.originalCommand || c.toolName || "command";
+        });
+        const suffix = cards.length > 3 ? ` 等共 ${cards.length} 项工具调用` : "";
+        onRequestFork({
+          messageId: forkBoundaryMessageId,
+          role: "tool",
+          previewText: `${summaryParts.join(" ; ")}${suffix}`,
+          messageCount: forkMessageCount,
+          createdAt: cards[cards.length - 1]?.createdAt,
+        });
+      };
+
+      return (
     <div
       data-testid={`tool-group-${groupId}`}
       data-layout-mode={
@@ -380,6 +418,27 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
               </button>
             );
           })}
+        </div>
+      )}
+
+      {/* Closed Tool Batch Fork Action Bar */}
+      {forkBoundaryMessageId && onRequestFork && (
+        <div className="flex items-center justify-end pt-0.5">
+          <button
+            type="button"
+            disabled={effectiveForkDisabled}
+            onClick={handleRequestGroupFork}
+            title={
+              effectiveForkDisabled
+                ? effectiveForkReason || "当前状态暂不可分叉"
+                : "从此已闭环工具批次后分叉新会话"
+            }
+            data-testid={`fork-tool-group-btn-${groupId}`}
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-border/80 bg-background/80 px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 md:min-h-[28px] md:px-2 md:text-[11px]"
+          >
+            <GitBranch className="h-3.5 w-3.5 shrink-0 md:h-3 md:w-3" />
+            <span>从此处分叉</span>
+          </button>
         </div>
       )}
     </div>

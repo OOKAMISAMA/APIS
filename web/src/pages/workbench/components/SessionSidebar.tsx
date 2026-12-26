@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Clock,
+  GitBranch,
   Loader2,
   MessageSquare,
   Pencil,
@@ -568,6 +569,24 @@ function SidebarContent({
                               <span className="min-w-0 flex-1 truncate">
                                 {session.title}
                               </span>
+                              {(session.forkedFromSessionId ||
+                                session.forkedFromTitle) && (
+                                <span
+                                  data-testid={`session-fork-badge-${session.id}`}
+                                  title={
+                                    session.forkedFromSessionId
+                                      ? `分叉自：${session.forkedFromTitle || session.forkedFromSessionId}`
+                                      : `分叉自：${session.forkedFromTitle || "原会话"}（原会话已删除）`
+                                  }
+                                  className="inline-flex shrink-0 items-center gap-0.5 rounded border border-primary/30 bg-primary/10 px-1 py-0.5 text-[10px] font-medium leading-none text-primary dark:text-blue-300"
+                                >
+                                  <GitBranch
+                                    className="h-2.5 w-2.5 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                  <span>分支</span>
+                                </span>
+                              )}
                               {session.pendingApprovalsCount > 0 && (
                                 <span
                                   title={`${session.pendingApprovalsCount} 条待审批命令`}

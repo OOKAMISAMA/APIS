@@ -155,6 +155,9 @@ export interface WorkbenchSessionItem {
   cacheStats: SessionCacheStatsDTO | null;
   contextBudget: ContextBudgetDTO | null;
   rollupState: SessionRollupStateDTO | null;
+  forkedFromSessionId?: string;
+  forkedFromMessageId?: string;
+  forkedFromTitle?: string;
   createdAt: string;
   updatedAt: string;
   pendingApprovalsCount: number;
