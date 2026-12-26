@@ -76,6 +76,9 @@ type SessionResponse struct {
 	CacheStats              store.SessionCacheStats  `json:"cache_stats"`
 	ContextBudget           *providers.ContextBudget `json:"context_budget,omitempty"`
 	RollupState             *SessionRollupState      `json:"rollup_state,omitempty"`
+	ForkedFromSessionID     string                   `json:"forked_from_session_id,omitempty"`
+	ForkedFromMessageID     string                   `json:"forked_from_message_id,omitempty"`
+	ForkedFromTitle         string                   `json:"forked_from_title,omitempty"`
 	CreatedAt               time.Time                `json:"created_at"`
 	UpdatedAt               time.Time                `json:"updated_at"`
 	Nodes                   []SessionNodeItem        `json:"nodes"`
@@ -429,6 +432,9 @@ func (s *Server) buildSessionResponseFromParts(
 		CacheStats:              stats,
 		ContextBudget:           &budget,
 		RollupState:             rollupState,
+		ForkedFromSessionID:     sess.ForkedFromSessionID,
+		ForkedFromMessageID:     sess.ForkedFromMessageID,
+		ForkedFromTitle:         sess.ForkedFromTitle,
 		CreatedAt:               sess.CreatedAt,
 		UpdatedAt:               sess.UpdatedAt,
 		Nodes:                   nodes,

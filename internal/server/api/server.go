@@ -829,6 +829,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sessions/{id}/auto-mode", s.handleSessionAutoMode)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/affinity/rotate", s.handleRotateSessionAffinity)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/compact", s.handleCompactSession)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/fork", s.handleForkSession)
+	mux.HandleFunc("GET /api/v1/sessions/{id}/diagnostics", s.handleGetSessionDiagnostics)
 
 	// 5. Approvals (Web Admin Domain)
 	mux.HandleFunc("GET /api/v1/approvals", s.handleListApprovals)
