@@ -252,6 +252,9 @@ type Session struct {
 	RollupSummaryText      string
 	ScopeGeneration        int64
 	NodeHistoryComplete    bool
+	ForkedFromSessionID    string
+	ForkedFromMessageID    string
+	ForkedFromTitle        string
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
 }
@@ -1716,4 +1719,149 @@ type CronJobRunStateUpdate struct {
 	NextRunAt           *time.Time
 	UpdateNextRunAt     bool
 	UpdatedAt           time.Time
+}
+
+// ForkSessionParams carries all inputs required by SessionRepository.ForkSession
+// to atomically persist a forked session, its valid node bindings, renumbered
+// message prefix, and cloned attachment metadata inside a single SQLite write
+// transaction.
+type ForkSessionParams struct {
+	SourceSessionID          string
+	UpToMessageID            string
+	ExpectedMessageCount     int
+	ExpectedSourceMessageIDs []string
+	NewSession               *Session
+	// SourceNodes optionally supplies candidate node bindings to filter against
+	// the live nodes table. When nil/empty, ForkSession reads the source
+	// session's current session_nodes bindings inside the transaction and also
+	// reports any previously bound nodes deleted from nodes (via session_node_history)
+	// in DroppedNodeIDs.
+	SourceNodes []*SessionNode
+	Messages    []*Message
+	Attachments []*SessionAttachment
+}
+
+// ForkSessionResult summarizes the committed result of SessionRepository.ForkSession.
+type ForkSessionResult struct {
+	Session               *Session
+	CopiedMessageCount    int
+	CopiedAttachmentCount int
+	RetainedNodeIDs       []string
+	DroppedNodeIDs        []string
+}
+
+// SessionForkSummary is a compact lineage record for a child fork session.
+type SessionForkSummary struct {
+	ID                  string
+	Title               string
+	ForkedFromMessageID string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+// SessionDiagnosticsCacheContext summarizes prompt snapshot, rollup, affinity
+// epoch, and token/cache accounting for a single session.
+type SessionDiagnosticsCacheContext struct {
+	PromptFrozen           bool
+	PromptSnapshotMetaJSON string
+	AffinityEpoch          int
+	RollupActive           bool
+	RollupAnchorMessageID  string
+	RollupCutoffMessageID  string
+	SkillsToolEnabled      bool
+	SubagentToolEnabled    bool
+	KnownNodeCount         int
+	CacheStats             SessionCacheStats
+	TotalPromptTokens      int64
+	AvgHitRate             float64
+}
+
+// SessionDiagnosticsSlowCommand captures one entry in a session's Top 10
+// slowest command executions.
+type SessionDiagnosticsSlowCommand struct {
+	ID              string
+	NodeID          string
+	OriginalCommand string
+	FinalCommand    string
+	RiskLevel       RiskLevel
+	TriggerType     TriggerType
+	Status          string
+	ExitCode        *int
+	DurationMS      int64
+	CreatedAt       time.Time
+}
+
+// SessionDiagnosticsCommands summarizes command_executions metrics for a session.
+type SessionDiagnosticsCommands struct {
+	TotalCount      int
+	L1Count         int
+	L2Count         int
+	L3Count         int
+	ByStatus        map[string]int
+	FinishedCount   int
+	TotalDurationMS int64
+	AvgDurationMS   int64
+	P95DurationMS   int64
+	SlowestCommands []SessionDiagnosticsSlowCommand
+}
+
+// SessionDiagnosticsSubagentSummary captures one recent subagent triage run
+// spawned from a parent troubleshooting session.
+type SessionDiagnosticsSubagentSummary struct {
+	ID               string
+	OriginKind       TriageOriginKind
+	Objective        string
+	Status           TriageRunStatus
+	StepsUsed        int
+	MaxSteps         int
+	NodeIDs          []string
+	ModelID          string
+	PromptTokens     int
+	CompletionTokens int
+	CachedTokens     int
+	DurationMS       int64
+	StartedAt        time.Time
+	FinishedAt       *time.Time
+	CreatedAt        time.Time
+}
+
+// SessionDiagnosticsSubagents summarizes triage_runs spawned by a session.
+type SessionDiagnosticsSubagents struct {
+	TotalRuns             int
+	ByStatus              map[string]int
+	TotalSteps            int
+	TotalDurationMS       int64
+	TotalPromptTokens     int64
+	TotalCompletionTokens int64
+	TotalCachedTokens     int64
+	RecentRuns            []SessionDiagnosticsSubagentSummary
+}
+
+// SessionDiagnosticsLineage describes the fork ancestry (parent existence state)
+// and child forks of a session.
+type SessionDiagnosticsLineage struct {
+	HasParent           bool
+	ParentExists        bool
+	ParentDeleted       bool
+	ParentSessionID     string
+	ParentTitle         string
+	ForkedFromMessageID string
+	ForkedFromTitle     string
+	ChildForks          []SessionForkSummary
+	TotalChildForks     int
+}
+
+// SessionDiagnostics aggregates a consistent read-only point-in-time snapshot
+// of a session's context/cache health, command profile, subagent usage, and
+// fork lineage.
+type SessionDiagnostics struct {
+	SessionID       string
+	Title           string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	MessageCount    int
+	CacheAndContext SessionDiagnosticsCacheContext
+	Commands        SessionDiagnosticsCommands
+	Subagents       SessionDiagnosticsSubagents
+	Lineage         SessionDiagnosticsLineage
 }

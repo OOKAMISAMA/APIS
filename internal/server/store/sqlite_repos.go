@@ -438,7 +438,9 @@ const sessionSelectColumns = `
 	id, title, title_source, llm_provider_id, auto_mode_until,
 	system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
 	cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
-	scope_generation, node_history_complete, created_at, updated_at`
+	scope_generation, node_history_complete,
+	forked_from_session_id, forked_from_message_id, forked_from_title,
+	created_at, updated_at`
 
 func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error {
 	if session == nil || session.ID == "" {
@@ -476,8 +478,9 @@ func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error 
 			id, title, title_source, llm_provider_id, auto_mode_until,
 			system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
 			cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
+			forked_from_session_id, forked_from_message_id, forked_from_title,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID,
 		session.Title,
 		string(titleSource),
@@ -489,6 +492,9 @@ func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error 
 		defaultIfEmpty(session.CacheStatsJSON, "{}"),
 		session.RollupAnchorMessageID,
 		session.RollupSummaryText,
+		nullableNonEmptyStringToSQL(session.ForkedFromSessionID),
+		session.ForkedFromMessageID,
+		session.ForkedFromTitle,
 		createdAt,
 		updatedAt,
 	)
@@ -506,6 +512,7 @@ func scanSession(scanner rowScanner) (*Session, error) {
 		llmProviderID       sql.NullString
 		autoModeUntil       sql.NullInt64
 		nodeHistoryComplete int
+		forkedFromSessionID sql.NullString
 		createdAt           int64
 		updatedAt           int64
 	)
@@ -523,6 +530,9 @@ func scanSession(scanner rowScanner) (*Session, error) {
 		&s.RollupSummaryText,
 		&s.ScopeGeneration,
 		&nodeHistoryComplete,
+		&forkedFromSessionID,
+		&s.ForkedFromMessageID,
+		&s.ForkedFromTitle,
 		&createdAt,
 		&updatedAt,
 	)
@@ -535,6 +545,9 @@ func scanSession(scanner rowScanner) (*Session, error) {
 	s.PromptSnapshotMetaJSON = defaultIfEmpty(s.PromptSnapshotMetaJSON, "{}")
 	s.CacheStatsJSON = defaultIfEmpty(s.CacheStatsJSON, "{}")
 	s.NodeHistoryComplete = nodeHistoryComplete != 0
+	if forkedFromSessionID.Valid {
+		s.ForkedFromSessionID = forkedFromSessionID.String
+	}
 	s.CreatedAt = time.UnixMilli(createdAt).UTC()
 	s.UpdatedAt = time.UnixMilli(updatedAt).UTC()
 	return &s, nil
@@ -583,7 +596,9 @@ const sessionListSelectColumns = `
 	CASE WHEN TRIM(s.system_prompt_snapshot) != '' THEN 1 ELSE 0 END AS prompt_frozen,
 	s.prompt_snapshot_meta_json, s.affinity_epoch,
 	s.cache_stats_json, s.rollup_anchor_message_id, s.rollup_summary_text,
-	s.scope_generation, s.node_history_complete, s.created_at, s.updated_at`
+	s.scope_generation, s.node_history_complete,
+	s.forked_from_session_id, s.forked_from_message_id, s.forked_from_title,
+	s.created_at, s.updated_at`
 
 func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 	var (
@@ -593,6 +608,7 @@ func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 		autoModeUntil       sql.NullInt64
 		promptFrozen        int
 		nodeHistoryComplete int
+		forkedFromSessionID sql.NullString
 		createdAt           int64
 		updatedAt           int64
 	)
@@ -610,6 +626,9 @@ func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 		&s.RollupSummaryText,
 		&s.ScopeGeneration,
 		&nodeHistoryComplete,
+		&forkedFromSessionID,
+		&s.ForkedFromMessageID,
+		&s.ForkedFromTitle,
 		&createdAt,
 		&updatedAt,
 	)
@@ -622,6 +641,9 @@ func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 	s.PromptSnapshotMetaJSON = defaultIfEmpty(s.PromptSnapshotMetaJSON, "{}")
 	s.CacheStatsJSON = defaultIfEmpty(s.CacheStatsJSON, "{}")
 	s.NodeHistoryComplete = nodeHistoryComplete != 0
+	if forkedFromSessionID.Valid {
+		s.ForkedFromSessionID = forkedFromSessionID.String
+	}
 	s.CreatedAt = time.UnixMilli(createdAt).UTC()
 	s.UpdatedAt = time.UnixMilli(updatedAt).UTC()
 	return &SessionListRow{

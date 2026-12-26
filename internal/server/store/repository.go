@@ -64,6 +64,9 @@ type SessionRepository interface {
 	ListHistoricalNodeIDsBySessionIDs(ctx context.Context, sessionIDs []string) (map[string]SessionNodeHistorySnapshot, error)
 	ListIDsByNode(ctx context.Context, nodeID string) ([]string, error)
 	ReplaceNodes(ctx context.Context, sessionID string, nodes []*SessionNode) error
+	ForkSession(ctx context.Context, params ForkSessionParams) (*ForkSessionResult, error)
+	ListChildForks(ctx context.Context, parentSessionID string, limit int) ([]SessionForkSummary, int, error)
+	GetSessionDiagnostics(ctx context.Context, sessionID string) (*SessionDiagnostics, error)
 }
 
 // MessageRepository manages conversation messages within sessions.

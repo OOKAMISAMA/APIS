@@ -805,6 +805,77 @@ var schemaMigrations = []migration{
 				ON cron_triage_jobs(enabled, next_run_at);`,
 		},
 	},
+	{
+		version: 18,
+		name:    "018_session_fork_lineage",
+		afterFn: ensureSessionForkLineageSchemaTx,
+	},
+}
+
+func ensureSessionForkLineageSchemaTx(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(sessions);`)
+	if err != nil {
+		return fmt.Errorf("inspect sessions table_info: %w", err)
+	}
+	existingCols := make(map[string]struct{})
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan sessions table_info: %w", scanErr)
+		}
+		existingCols[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate sessions table_info: %w", rowsErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return fmt.Errorf("close sessions table_info: %w", closeErr)
+	}
+
+	columns := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "forked_from_session_id",
+			stmt: `ALTER TABLE sessions ADD COLUMN forked_from_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL;`,
+		},
+		{
+			name: "forked_from_message_id",
+			stmt: `ALTER TABLE sessions ADD COLUMN forked_from_message_id TEXT NOT NULL DEFAULT '';`,
+		},
+		{
+			name: "forked_from_title",
+			stmt: `ALTER TABLE sessions ADD COLUMN forked_from_title TEXT NOT NULL DEFAULT '';`,
+		},
+	}
+	for _, col := range columns {
+		if _, exists := existingCols[col.name]; exists {
+			continue
+		}
+		if _, execErr := tx.ExecContext(ctx, col.stmt); execErr != nil {
+			return fmt.Errorf("add sessions.%s column: %w", col.name, execErr)
+		}
+	}
+
+	if _, execErr := tx.ExecContext(
+		ctx,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_forked_from
+			ON sessions(forked_from_session_id, created_at DESC)
+			WHERE forked_from_session_id IS NOT NULL;`,
+	); execErr != nil {
+		return fmt.Errorf("create idx_sessions_forked_from: %w", execErr)
+	}
+	return nil
 }
 
 func seedBuiltinSkillsTx(ctx context.Context, tx *sql.Tx) error {
