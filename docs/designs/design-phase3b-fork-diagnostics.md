@@ -5,8 +5,8 @@
 | 项目代号 | APIS |
 | 目标版本 | v1.11.0（Phase 3B：会话分叉 Session Fork \+ 工作台排障诊断抽屉） |
 | 前置基线 | APIS v1.10.0（提交 3ef8a063b0a3432c5a6604fffed1af91cdd8c114，Schema Migration 017\_notifications\_and\_cron\_triage） |
-| 建议仓库落盘路径 | docs/design-phase3b-fork-diagnostics.md |
-| 更新日期 | 2026-12-25 |
+| 建议仓库落盘路径 | docs/designs/design-phase3b-fork-diagnostics.md |
+| 更新日期 | 2026-12-27 |
 | 适用范围 | internal/server/store/、internal/server/ai/、internal/server/api/、web/src/ |
 
 # **1\. 背景、目标与已锁定产品决策**
@@ -177,61 +177,51 @@ CREATE INDEX IF NOT EXISTS idx_sessions_forked_from
 
 完成 Phase 3B（v1.11.0）后，APIS 个人单租户 AI Ops Harness 的全部核心演进路线（Phase 1～3）即告圆满收官。下一阶段大版本（v2.0.0）将在零技术债基线上平滑切入多用户 / 分组 RBAC 权限模型与 PostgreSQL 双引擎兼容演进。
 
-## 9. 与 v1.10.0 代码基线对齐注记
+# **9\. 与 v1.10.0 代码基线对齐注记**
 
-本节记录 Phase 3B（v1.11.0）落盘前对仓库真实 v1.10.0 基线的只读符号核对结果（当前 `HEAD` 为 `f8d951361579f8f7c2cef4bb1b468c4ad419fbed`，其父提交即为代码基线 `3ef8a063b0a3432c5a6604fffed1af91cdd8c114`，两者之间仅包含 Phase 3A 文档整理与发版说明，Go/TS 业务代码完全一致）。以下映射仅明确真实代码标识符、表名、列名与挂载点，**不改变第 1～8 节的任何业务与安全语义**，作为 Lane 1～3 的统一实现基准：
+本节记录 Phase 3B（v1.11.0）在落地前与 v1.10.0（签发标的 3ef8a063b0a3432c5a6604fffed1af91cdd8c114；基线对齐提交 f8d951361579f8f7c2cef4bb1b468c4ad419fbed，仅含 Phase 3A 文档整理与发版说明差异，业务代码一致）真实代码基线核对产生的符号与接口映射。凡与第 1～8 节原始描述存在细微口径之处，以本节及第 10 节最终锁定口径为准。
 
-### 9.1 SQLite Schema、迁移与 FTS5 索引（`internal/server/store/migrations.go`）
+* Schema 迁移与既有触发器联动（internal/server/store/migrations.go）：  
+  * 紧接 version: 17（017\_notifications\_and\_cron\_triage）追加 version: 18（018\_session\_fork\_lineage），经 ensureSessionForkLineageSchemaTx 在单事务内幂等新增 forked\_from\_session\_id、forked\_from\_message\_id、forked\_from\_title 三列及局部索引 idx\_sessions\_forked\_from（兼顾历史迁移回滚重跑测试，version 1..17 零改动）。  
+  * FTS5 真实表名为 search\_documents 与 search\_documents\_fts，并已由触发器 trg\_sessions\_search\_ai / trg\_messages\_search\_ai 自动维护；session\_node\_history 已由触发器 trg\_session\_nodes\_history\_ai 自动维护。ForkSession 插入新会话时显式置 node\_history\_complete \= 1、空 ForkedFromSessionID 写 SQL NULL，严禁手动重复写入 FTS 或节点历史表。  
+  * messages 真实排序为 ORDER BY created\_at ASC, seq ASC, rowid ASC（对应 idx\_messages\_session\_created\_seq）；session\_attachments 物理路径列名为 storage\_key（格式 \<sessionID\>/\<attachmentID\>\<ext\>）。  
+* Store 全路径列投影与单快照只读聚合（models.go、sqlite\_repos.go、sqlite\_session\_fork.go、sqlite\_session\_diagnostics.go）：  
+  * Session 扩展 ForkedFromSessionID、ForkedFromMessageID、ForkedFromTitle，同步更新 sessionSelectColumns/scanSession（GetByID、List）与 sessionListSelectColumns/scanSessionListRow（分页 ListFiltered）。  
+  * GetSessionDiagnostics 在单次 WithReadTx 内统一通过 r.store.queryer(txCtx) 执行全部多表聚合查询（无 r.store.db 逃逸、零写库副作用），严格对齐 SessionCacheStats 真实字段（v、requests、cache\_hit\_requests、total\_input\_tokens、total\_cache\_read\_tokens、total\_cache\_write\_tokens、total\_output\_tokens、last\_context\_tokens、last\_hit\_rate、avg\_hit\_rate、rollup\_count 等）、nearest-rank P95 耗时及 Top 10 慢命令榜。  
+* AI 运行态、未决审批与消息块映射（orchestrator.go、context.go、types.go）：  
+  * 直接复用现网 (\*Orchestrator).IsSessionRunning(sessionID)、(\*Server).isAsyncSessionRunning(sessionID) 与 ListPendingApprovals(sessionID)。Web 会话待审批命令驻留于 Orchestrator 内存 o.pending（并防御性兼容 DB pending\_approval 行），冲突判定顺序严格先查 ListPendingApprovals（409 / SESSION\_PENDING\_APPROVAL\_CANNOT\_FORK）再查活跃运行态（409 / SESSION\_RUNNING\_CANNOT\_FORK）。  
+  * messages.blocks\_json 采用 wire.MessageBlocksEnvelope，图片块为 wire.BlockTypeImage（"image"）+ attachment\_id，磁盘源附件缺失时优雅降级为只读 wire.BlockTypeText 占位块。  
+* API DTO、附件存储与路由域隔离（sessions.go、session\_fork.go、session\_diagnostics.go、server.go、auth\_service\_token.go）：  
+  * 后端会话 DTO 真实类型为 api.SessionResponse（统一覆盖分页列表项、详情、创建、更新与分叉响应），向后兼容输出谱系字段。  
+  * 附件由 Server.attachments（\*attachments.LocalStore）管理，失败路径通过 defer DeleteSessionDir 确保零磁盘孤儿。  
+  * middlewareWithServiceToken 通过 isExternalAgentAPIPath 自动将 POST /api/v1/sessions/{id}/fork 与 GET /api/v1/sessions/{id}/diagnostics 归入 Web 管理域，携带 apis\_st\_ 统一返回 403 / SERVICE\_TOKEN\_FORBIDDEN\_ON\_ADMIN\_ROUTE。  
+* 前端工作台消息归组与抽屉分层（web/src/pages/workbench/）：  
+  * tool 角色消息在前端归入 ToolCallGroup，分叉入口同步挂载于 ChatStream（普通边界消息气泡）与已闭环 ToolCallGroup 底部。  
+  * SessionDiagnosticsDrawer（z-40）通过 isChildDrawerOpen 检测顶层 ExecutionSnapshotDrawer（z-50）打开态，确保第 1 次按 Esc 仅关闭快照抽屉、第 2 次按 Esc 才关闭诊断抽屉。
 
-* **最新迁移版本**：`schemaMigrations` 当前最新为 `version: 17`（`017_notifications_and_cron_triage`），Phase 3B 追加 `version: 18`（`018_session_fork_lineage`）无缝衔接；且 `internal/guard/l3/` 与 `internal/server/ai/prefix_stability_test.go` 真实路径与 §1.3 禁改清单完全一致。
-* **FTS5 真实表名与触发器自动同步**：规范 §2.6、§3.2 中提及的 `session_search_index（FTS5）` 在代码中对应 Migration 009 名称 `009_session_search_index`，其真实表名为 **`search_documents`**（`doc_id`, `entity_type`, `entity_id`, `session_id`, `node_id`, `created_at`，具 `UNIQUE(entity_type, entity_id)`）与 **`search_documents_fts`**（FTS5 虚表 `body`，`tokenize='trigram case_sensitive 0'`）。Migration 009 已建 `AFTER INSERT` 触发器 **`trg_sessions_search_ai`** 与 **`trg_messages_search_ai`**，因此 `ForkSession` 在 `WithTx` 内正常 `INSERT INTO sessions` 与 `INSERT INTO messages` 即可自动完成 FTS5 索引写入，**切勿手动重复插入 `search_documents` / `search_documents_fts`**。
-* **`sessions` 与 `session_node_history` 联动**：`sessions` 当前已有列为 `id`, `title`, `llm_provider_id`, `auto_mode_until`, `created_at`, `updated_at`, `system_prompt_snapshot`, `prompt_snapshot_meta_json`, `affinity_epoch`, `cache_stats_json`, `rollup_anchor_message_id`, `rollup_summary_text`, `title_source`, `scope_generation`, `node_history_complete`。新分叉会话写入时应保持 `node_history_complete = 1`；插入有效 `session_nodes` 时，Migration 014 触发器 **`trg_session_nodes_history_ai`** 会自动同步写入 `session_node_history`。
-* **`messages` 真实排序与索引**：`sqliteMessageRepo.ListBySession` 实际排序为 `ORDER BY created_at ASC, seq ASC, rowid ASC`（对应索引 `idx_messages_session_created_seq ON messages(session_id, created_at ASC, seq ASC)`）。Lane 1/Lane 2 处理分叉消息切片时应遵循 `ListBySession` 既有顺序，并在新会话落库时按切片顺序分配单调连续 `seq = 1..N`（保留原 `created_at` 或保持非递减时间戳），保证前后端与重放顺序完全一致。
-* **`session_attachments` 真实存储路径字段**：表内真实列名为 **`storage_key`**（`TEXT NOT NULL UNIQUE`，格式 `<sessionID>/<attachmentID><ext>`，其余列为 `id`, `session_id`, `message_id`, `kind`, `mime_type`, `original_filename`, `size_bytes`, `width`, `height`, `sha256`, `created_at`, `bound_at`）。分叉克隆必须为每个附件生成全新 `att_...` ID 及独立 `storage_key`（`<newSessionID>/<newAttID><ext>`）。
+# **10\. 两轮红队安全审计修订与终审签发注记**
 
-### 9.2 Store 模型、仓储接口与只读快照事务（`models.go`、`repository.go`、`sqlite.go`、`sqlite_repos.go`）
+本节记录 Phase 3B（v1.11.0）发版前两轮 DSH 独立红队审计的完整闭环记录。一轮审计（对象 HEAD \= 9952e9fe084b37a1bb2dc2b547fd8d4dff662370，裁决 BLOCK）共发现 6 项问题（Critical 0 / High 2 / Medium 2 / Low 2）；整改提交后经二轮定点复审（对象 main 分支 HEAD \= d41dca69509955341eb473b45b6bd9206da88379，审计日期 2026-12-27），6/6 发现项与 P3B-01～P3B-08（8/8）全部 CLOSED，二轮新增缺陷 0 项，终审裁决 PASS — 正式签发 v1.11.0。
 
-* **`Session` 结构体与全部投影查询点**：`Session` 新增 `ForkedFromSessionID`（空串入库须写 `NULL`，避免违反自引用外键 `REFERENCES sessions(id) ON DELETE SET NULL`）、`ForkedFromMessageID`、`ForkedFromTitle` 后，需同步更新：
-  1. `sessionSelectColumns` + `scanSession`（覆盖 `GetByID`、`List`）；
-  2. **`sessionListSelectColumns` + `scanSessionListRow`**（覆盖分页列表方法 **`ListFiltered`**，返回 `[]*SessionListRow`；注：`Search` 返回 `SessionSearchPage` 聚合结构而非 `Session` 行）。
-* **`WithReadTx` 只读快照纪律**：`Store` 接口已暴露 `WithReadTx(ctx, func(ctx context.Context) error)`，内部通过 `s.queryer(ctx)` 复用同一只读 `*sql.Tx`。因 `sqliteSessionRepo` 与 `sqliteCommandExecutionRepo.ListBySession` 等既有方法默认使用 `r.store.db`，`GetSessionDiagnostics`（`sqlite_session_diagnostics.go`）在 `WithReadTx` 内执行多表聚合查询时，必须统一通过 `r.store.queryer(txCtx)`（避免混用 `r.store.db` 跳出快照事务）。
-* **`cache_stats_json` 真实 JSON 结构**：由 `store.SessionCacheStats`（`models.go`）定义：`v`, `requests`, `cache_hit_requests`, `total_input_tokens`（非缓存输入）, `total_cache_read_tokens`, `total_cache_write_tokens`, `total_output_tokens`, `last_input_tokens`, `last_cache_read_tokens`, `last_cache_write_tokens`, `last_context_tokens`, `last_hit_rate`, `avg_hit_rate`, `last_provider_type`, `last_model_id`, `last_epoch_bump_reason`, `last_epoch_bumped_at`, `rollup_count`, `last_rollup_at`, `warming_count`。主会话总输入口径为 `total_input_tokens + total_cache_read_tokens + total_cache_write_tokens`。
+## **10.1 一轮 6 项发现全量闭环修订（9952e9f \-\> d41dca6）**
 
-### 9.3 AI 编排运行态、未决审批与块结构（`context.go`、`orchestrator.go`、`rollup.go`、`wire/types.go`）
+* H-01（高危，CLOSED — 全前缀工具调用边界完整性）：internal/server/ai/fork.go 的 ValidateForkBoundary 取消仅检查边界消息的限制，改为对前缀 0..boundaryIdx 内每一条 assistant 与 tool 消息无条件校验：拒绝 assistant 重复声明相同 tool\_call\_id、拒绝任意 tool 消息空 ID（含 blocks\_json 中空 ID tool\_result 块）、未声明 ID 或对已闭环 ID 重复提交结果；一旦前缀污染，该消息及之后所有边界均确定性返回 ErrInvalidForkBoundary（409 / INVALID\_FORK\_BOUNDARY）。前端 analyzeForkBoundaries 同步引入单调污染态 prefixTainted。  
+* H-02（高危，CLOSED — 双层原子分叉围栏消除运行态 TOCTOU）：  
+  * Orchestrator 在 o.mu 短锁下新增 forkingSessions map\[string\]int、导出哨兵错误（ErrSessionForking / ErrSessionPendingApproval / ErrSessionRunning）及 AcquireForkGuard(sessionID)（按「o.pending 待审批优先 \-\> activeRuns 活跃运行」原子校验并递增计数后立即释锁，返回 sync.Once 保护的幂等 release()）；acquireSessionRun 在围栏激活期间确定性返回 ErrSessionForking。  
+  * api.Server 在 runsMu 短锁下同步新增 forkingSessions 与 acquireSessionForkFence，拦截围栏激活期内的 tryStartAsyncSessionRun / reserveAsyncSessionSlot / ReserveSessionRun（HTTP 409）。  
+  * handleForkSession 在事务外磁盘克隆附件完成后、调用 ForkSession 之前获取 API \+ Orchestrator 双层围栏并复核 DB pending\_approval，严禁持锁跨越磁盘 I/O 或 SQLite WithTx；经正反向并发竞态探针实测，提交窗口内并发 RunTurn 与 POST /messages 均被确定性拦截且 LLM 0 调用，失败路径 defer DeleteSessionDir 保证 0 孤儿，释锁后正常 RunTurn 即刻恢复。  
+* M-01（中危，CLOSED — React StrictMode 生命周期兼容）：sessionForkHelpers.ts 新增 mountLatestRequestGuard，将 ForkSessionModal.tsx 与 SessionDiagnosticsDrawer.tsx 的 createLatestRequestGuard() 生命周期绑定至 useEffect（每次 setup 新建独立活跃 guard 并恢复 mountedRef / isOpenRef / currentSessionIdRef，cleanup 仅 dispose() 当次局部 guard），100% 兼容 React StrictMode 双挂载并保留真实卸载后的永久 dispose() 防回写语义。  
+* M-02（中危，CLOSED — 排障复盘简报凭据全量脱敏）：sessionForkHelpers.ts 新增纯函数 redactDiagnosticsSensitiveText，在 buildDiagnosticsMarkdownReport 执行 Markdown 转义与截断之前对慢命令、Subagent objective、会话标题与父子分支标题全量脱敏（覆盖 Authorization: Bearer/Basic、独立 Bearer/Basic、apis\_st\_、sk-、gh\[pousr\]\_、glpat-、AIza、AKIA、xox\[baprs\]-、JWT、URL userinfo 与敏感 query 参数、CLI 敏感参数、环境变量键值赋值及 PEM 私钥片段）。独立探针测试 21 组合成敏感明文 0 泄露，且保留完整 HTML/Markdown 安全转义。  
+* L-01（低危，CLOSED — 前后端 blocks\_json 解析对齐）：ForkableMessageLike 扩展 blocks\_json 与 tool\_call\_id，前端 analyzeForkBoundaries 对齐后端优先解析 blocks\_json 中的 tool\_call / tool\_result 块，仅缺失或无对应块时回退解析 tool\_calls\_json / tool\_call\_id。  
+* L-02（低危，CLOSED — 内核级附件防跟随）：依托现网 go.mod（go 1.26.0，零改动 go.mod），openSafeLocalSourceAttachment 升级为标准库 os.OpenRoot(realRoot) 受控根目录句柄 \+ 逐级 root.Lstat 拒绝符号链接与非常规文件 \+ root.Open(relPath) \+ f.Stat().Mode().IsRegular() \+ os.SameFile(lstatInfo, fstatInfo)，在内核层闭合打开期符号链接替换 TOCTOU；web/package.json 补充 "engines": { "node": "\>=22.18.0" }（无依赖与 lockfile 变更）。
 
-* **`PromptSnapshotMeta` 对齐**：`internal/server/ai/context.go` 中字段 `Version`, `GlobalContextHash`, `KnownNodes`, `SkillsIndexHash`, `SkillsToolEnabled`, `SubagentToolEnabled`, `RollupCutoffMessageID` 与规范完全一致；`rollup.go` 在 Rollup 完成后会将 `RollupCutoffMessageID` 置为保留尾段最后一条消息 ID，常规窗口分叉时按 `oldToNewMsgID` 重映射，回溯分叉时清零。
-* **活跃运行态检查已存在**：`internal/server/ai/orchestrator.go` **已导出** `(*Orchestrator).IsSessionRunning(sessionID string) bool`（加 `o.mu` 锁查 `o.activeRuns`），同时 `internal/server/api/sessions.go` 提供 `(*Server).isAsyncSessionRunning(sessionID string) bool`（联合检查 `s.sessionRuns` 与 `s.orchestrator.IsSessionRunning`）。Lane 2 分叉端点应直接复用 `s.isAsyncSessionRunning(id)`，无需在 `ai` 包重复定义同名方法。
-* **未决审批真实判定点（重要）**：v1.10.0 中 Web 会话的待审批命令驻留在 Orchestrator 内存 **`o.pending`**，通过 **`o.ListPendingApprovals(sessionID)`** 查询（`command_executions` 表仅在批准后写入 `running` 或拒绝后写入 `rejected`，`'pending_approval'` 状态目前仅用于 `external_executions`）。因此分叉端点拦截未决审批（`409 / SESSION_PENDING_APPROVAL_CANNOT_FORK`）必须优先检查 `s.orchestrator != nil && len(s.orchestrator.ListPendingApprovals(sessionID)) > 0`，并同时防御性检查 `command_executions` 中是否存在 `status = 'pending_approval'` 记录；且先于 `SESSION_RUNNING_CANNOT_FORK` 判定，保证两类 409 错误码均可稳定区分。
-* **消息附件块结构**：`messages.blocks_json` 使用 `wire.MessageBlocksEnvelope` 包装 `[]wire.ContentBlock`；图片块为 `Type == wire.BlockTypeImage`（`"image"`），引用字段为 `AttachmentID`（JSON 键 `"attachment_id"`）。附件克隆落库时按此结构重映射 `AttachmentID`；源物理文件缺失时将对应 `BlockTypeImage` 降级替换为 `BlockTypeText` 只读缺失提示块。
+## **10.2 二轮终审门禁实测留痕（HEAD \= d41dca69509955341eb473b45b6bd9206da88379）**
 
-### 9.4 API DTO、附件存储抽象与路由域隔离（`sessions.go`、`attachments.go`、`auth.go`、`auth_service_token.go`、`internal/server/attachments/store.go`）
-
-* **HTTP DTO 真实命名**：后端 Go 会话响应结构体名为 **`api.SessionResponse`**（`internal/server/api/sessions.go`，非 `SessionDTO`）；前端 TypeScript 类型名为 **`SessionDTO`**（`web/src/lib/api.ts`），工作台状态模型为 **`WorkbenchSessionItem`**（`web/src/pages/workbench/types.ts`）。三处同步向后兼容扩展 `forked_from_session_id`、`forked_from_message_id`、`forked_from_title`。
-* **附件存储目录与符号链接安全校验**：附件目录由 `ServerConfig.Attachments.Dir` / `ServerConfig.Attachments.Store` 配置，经 `Server.attachments`（`attachments.AttachmentStore` 接口，默认 `*attachments.LocalStore`，提供 `RootDir()`、`Save`、`Open`、`Delete`、`DeleteSessionDir`）管理。因 `LocalStore.Open` 当前仅做 `resolveSafeKey` 路径规范化与 `filepath.Rel` 校验、尚未显式调用 `os.Lstat` 拦截符号链接，Lane 2 附件预检克隆阶段应对 `*attachments.LocalStore`（或其安全克隆辅助）显式补充父目录与目标文件的 `os.Lstat`（拒绝 `os.ModeSymlink`）及根路径包含校验，流式拷贝复用 `Save` + `io.LimitReader`，失败 `defer` 调用 `DeleteSessionDir(context.Background(), newSessionID)` 保证零孤儿残留。
-* **路由域物理隔离**：`internal/server/api/auth.go` 的 `middlewareWithServiceToken` 经 `isExternalAgentAPIPath` 仅放行 `/api/v1/mcp*` 与 `/api/v1/external/*` 至 Service Token 鉴权域；新增 `POST /api/v1/sessions/{id}/fork` 与 `GET /api/v1/sessions/{id}/diagnostics` 归属 `/api/v1/sessions/*` Web 管理域，携带 `Authorization: Bearer apis_st_...` 会自动命中 `isServiceTokenBearer(r)` 并返回 `403` + `errCodeServiceTokenForbiddenOnAdminRoute`（`"SERVICE_TOKEN_FORBIDDEN_ON_ADMIN_ROUTE"`）。
-
-### 9.5 前端工作台组件与复盘抽屉复用（`web/src/pages/workbench/`、`web/src/pages/audit/`）
-
-* **消息流渲染组件与工具组边界**：消息流主组件为 `web/src/pages/workbench/components/ChatStream.tsx`（`ChatMessageBubble` 渲染 `user`/`assistant`/`system`，`ToolCallGroup` 渲染 `kind: "tool_group"`）。由于 `tool` 角色消息在前端归入 `ToolCallGroup`，对于工具批处理末条 `tool` 消息的合法分叉点，前端需同时在 `ChatMessageBubble` 与 `ToolCallGroup` 底部挂载「从此处分叉」入口（统一由 `sessionForkHelpers.ts` 的 `getForkableMessageIds` 判定），移动端 `<768px` 严格遵守 `min-h-[44px] md:min-h-0`（0 处 `sm:min-h`）。
-* **`createLatestRequestGuard` 签名**：位于 `web/src/pages/audit/triageHelpers.ts`，导出 `LatestRequestGuard`（`start()`、`isCurrent(seq, signal)`、`cancelAll()`、`dispose()`、`isDisposed()`），与规范完全一致，可直接导入复用。
-* **`ExecutionSnapshotDrawer` 复用与 `Esc` 层级协调**：位于 `web/src/pages/audit/ExecutionSnapshotDrawer.tsx`（`z-50`，已在 `WorkbenchPage.tsx` 挂载），Props 为 `{ executionId, initialItem, nodesMap, onClose, onNavigateToTriageRun? }`。因该抽屉内部监听 `window` 的 `Escape` 事件关闭自身，新建 `SessionDiagnosticsDrawer`（`z-40`）监听 `Escape` 时必须判断顶层 `ExecutionSnapshotDrawer` 当前未打开，确保按 `Esc` 仅关闭顶层快照抽屉而不误关诊断抽屉。
-
-## 10. 一轮红队审计整改修订注记
-
-本节记录针对一轮红队安全审计报告（[`docs/security-audit-phase3b-v1.11.0.md`](security-audit-phase3b-v1.11.0.md)，基线 `HEAD = 9952e9fe084b37a1bb2dc2b547fd8d4dff662370`）中全部 6 项发现（**H-01、H-02、M-01、M-02、L-01、L-02**）的精准收口修订与自动化回归固化：
-
-* **H-01（全前缀工具调用严苛校验，P3B-01）**：
-  * 后端 `internal/server/ai/fork.go#ValidateForkBoundary` 取消 `i == boundaryIdx` 局部校验限制，改为对 `0..boundaryIdx` 范围内的**每一条** `assistant`/`tool` 消息执行无条件校验：禁止 `assistant` 重复声明相同 `tool_call_id`；禁止 `tool` 消息缺失 `tool_call_id`（含 `blocks_json` 中空 ID 的 `tool_result` 块）、引用未声明 `tool_call_id` 或对已闭环 `tool_call_id` 重复提交结果；一旦前缀任意位置出现污染，该消息及之后所有 `user`/`assistant`/`tool`/`system` 消息均确定性返回 `ErrInvalidForkBoundary`（HTTP `409 INVALID_FORK_BOUNDARY`）。
-  * 前端 `web/src/pages/workbench/sessionForkHelpers.ts#analyzeForkBoundaries` 同步引入单调不可逆污染状态 `prefixTainted`，确保 UI 边界判定与后端完全一致。
-* **L-01（前后端 `blocks_json` 解析对齐，P3B-01）**：
-  * `sessionForkHelpers.ts` 扩展 `ForkableMessageLike`（支持 `blocks_json` 与 `tool_call_id`），提取工具调用与结果 ID 时与后端保持一致，优先解析 `blocks_json`（`MessageBlocksEnvelope` 中的 `tool_call` / `tool_result` 块），仅在缺失或无对应块时回退解析 `tool_calls_json` / `tool_call_id`。
-* **H-02（会话级双层原子分叉围栏消除运行态 TOCTOU，P3B-01）**：
-  * 编排层 `internal/server/ai/types.go` 与 `internal/server/ai/orchestrator.go` 新增哨兵错误 `ErrSessionForking` / `ErrSessionPendingApproval` / `ErrSessionRunning`、短锁计数表 `forkingSessions map[string]int` 与 `AcquireForkGuard(sessionID)`（在 `o.mu` 短锁内按「待审批优先 → 活跃运行态」原子判定并递增计数后立即释锁，返回 `sync.Once` 保护的幂等 `release()`）；`acquireSessionRun` 在同一短锁内检查 `forkingSessions[sessionID] > 0` 并以 `ErrSessionForking` 确定性拒绝分叉窗口内的新 Turn 启动。
-  * API 层 `internal/server/api/server.go`、`sessions.go` 与 `session_fork.go` 在 `runsMu` 短锁下同步维护 `forkingSessions map[string]int` 与 `acquireSessionForkFence(sessionID)`：`tryStartAsyncSessionRun` / `reserveAsyncSessionSlot` 在注册 `sessionRuns` 前检查分叉围栏并映射 `409 Conflict`；`handleForkSession` 保持「附件克隆前快速预检 → 事务外磁盘克隆 → **双层原子围栏（API `acquireSessionForkFence` + Orchestrator `AcquireForkGuard`） + DB `pending_approval` 复核 + `ForkSession` 原子提交**」流程，任何冲突均自动释锁并通过 `defer DeleteSessionDir` 保障 0 孤儿附件。
-* **M-01（React `StrictMode` 生命周期完整兼容，P3B-08）**：
-  * 新增 `mountLatestRequestGuard`（`sessionForkHelpers.ts`）并在 `ForkSessionModal.tsx` 与 `SessionDiagnosticsDrawer.tsx` 的 `useEffect` 中按次创建全新活跃 guard 写入 ref（同步恢复 `mountedRef` / `isOpenRef` / `currentSessionIdRef`），cleanup 仅 `dispose()` 当次 setup 创建的局部 guard 实例，确保开发态 `StrictMode`（`setup → cleanup → setup`）下诊断加载与分叉提交 100% 正常，真实卸载后仍永久阻断过期回调。
-* **M-02（排障复盘简报凭据全量脱敏，P3B-08 / §2.7）**：
-  * `sessionForkHelpers.ts` 新增纯函数 `redactDiagnosticsSensitiveText`，在 `buildDiagnosticsMarkdownReport` 执行 Markdown 转义与截断前对慢命令、Subagent `objective`、会话与父子分支标题全量脱敏（覆盖 `Authorization: Bearer/Basic`、独立 `Bearer`/`Basic`、`apis_st_`、`sk-`、`gh[pousr]_`、`glpat-`、`AIza`、`AKIA`、`xox[baprs]-`、JWT、URL `user:pass@` 与敏感 query 参数、CLI 敏感参数、环境变量键值赋值及 PEM 私钥片段），并保持既有 Markdown / HTML 转义不退化。
-* **L-02（本机附件安全打开消除符号链接 TOCTOU，P3B-04 加固）**：
-  * 基于 `go.mod` 基线 `go 1.26.0`（零改动 `go.mod`），`internal/server/api/session_fork.go#openSafeLocalSourceAttachment` 升级为标准库 `os.OpenRoot(realRoot)` 受控根目录句柄打开，逐级 `root.Lstat` 校验非符号链接与常规文件后经 `root.Open(relPath)` 打开，并复核 `f.Stat().Mode().IsRegular()` 与 `os.SameFile(lstatInfo, fstatInfo)`，在内核层阻断路径穿越与打开期符号链接替换。
-  * 顺手在 `web/package.json` 补充 `"engines": { "node": ">=22.18.0" }`（不改动依赖与 lockfile）。
+* 干净基线与禁改核验：报告落盘前 git status \--short 为空；相对 v1.10.0，go.mod、go.sum、internal/protocol/、cmd/agent/、internal/agent/、internal/guard/l3/、internal/server/ai/prefix\_stability\_test.go 全部 0 改动；migrations.go 相对一轮基线 9952e9f 0 改动；AGENTS.md 三项静态红线 0 命中；Phase 3B 改动全部 7 个 .tsx 文件 sm:min-h 为 0 命中。  
+* 双端实测门禁（基于 git archive HEAD 600 个文件导出的 WSL2 Linux ext4 隔离副本）：  
+  * go test \-race \-count=1 ./...：27 个测试包 PASS，0 FAIL / 0 DATA RACE；  
+  * 定向竞态压测（-race \-count=10，覆盖边界校验、快照计算、P3B、H-01 与 H-02）：internal/server/ai（1.313s）与 internal/server/api（147.640s）全部 PASS，0 FAIL / 0 DATA RACE；  
+  * cd web && npm test && npm run build（Node v22.24.0）：235/235 tests（61 suites）PASS，tsc \--noEmit && vite build 通过；  
+  * Chromium 159 Headless \+ Playwright 真实浏览器实测：Vite dev（StrictMode 开启）诊断抽屉 4 区块与分叉弹窗提交跳转正常、0 报错；生产构建 640px 与 767px 视口 0 水平溢出、核心控件全部 \>= 44px、2 步 Esc 分层退栈正常；  
+  * CGO\_ENABLED=0 go build \-tags embed\_web ./cmd/server & CGO\_ENABLED=0 go build ./cmd/agent（含 linux/amd64 与 linux/arm64）：全静态 ELF 通过，web/dist 与内嵌 FS 逐文件 SHA-256 校验 DIST\_FILES=3 EMBED\_FILES=3 MISMATCH=0。  
+* 终审签发裁决：6/6 发现项全量 CLOSED，P3B-01～P3B-08（8/8）全量 CLOSED，正式签发 v1.11.0。

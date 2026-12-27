@@ -43,6 +43,7 @@
 | [design-phase2a-ops-skills.md](./designs/design-phase2a-ops-skills.md) | Phase 2A（v1.8.5）Ops Skills 渐进式披露体系与 MCP 知识共享设计（含红队审计修订注记） |
 | [design-phase2b-subagent-triage.md](./designs/design-phase2b-subagent-triage.md) | Phase 2B（v1.9.0）受控 L1 只读 Subagent 与 DSH 委托排障设计（含红队两轮复审修订注记） |
 | [design-phase3a-notify-cron.md](./designs/design-phase3a-notify-cron.md) | Phase 3A（v1.10.0）Webhook 事件通知总线、Cron 定时只读巡检与 MCP 巡检只读洞察设计（含红队三轮审计修订注记） |
+| [design-phase3b-fork-diagnostics.md](./designs/design-phase3b-fork-diagnostics.md) | Phase 3B（v1.11.0）会话分叉（Session Fork）与工作台排障诊断抽屉设计（含两轮红队审计与终审签发注记） |
 
 ---
 
@@ -58,9 +59,10 @@
 | [phase2a-v1.8.5/security-audit-phase2-v1.8.5.md](./audits/phase2a-v1.8.5/security-audit-phase2-v1.8.5.md) | Phase 2A（`v1.8.5`）发版前红队审计报告（所有阻断与改进项 `H-01`、`M-01..M-03`、`L-01`、`L-03..L-06` 已于 `eb1f994` 全部闭环修复） |
 | [phase2b-v1.9.0/security-audit-phase2b-v1.9.0_2.md](./audits/phase2b-v1.9.0/security-audit-phase2b-v1.9.0_2.md) | Phase 2B（`v1.9.0`）发版前两轮红队审计与复审归档（[R1](./audits/phase2b-v1.9.0/security-audit-phase2b-v1.9.0.md) / R2；全部阻断与改进项 `H-01`/`H-02`、`M-01..M-04`、`L-01..L-08` 已于 `14ecc23` 闭环修复并通过终审放行） |
 | [phase3a-v1.10.0/security-audit-phase3a-v1.10.0_3.md](./audits/phase3a-v1.10.0/security-audit-phase3a-v1.10.0_3.md) | Phase 3A（`v1.10.0`）发版前三轮红队审计与终审签发归档（[R1](./audits/phase3a-v1.10.0/security-audit-phase3a-v1.10.0.md) / [R2](./audits/phase3a-v1.10.0/security-audit-phase3a-v1.10.0_2.md) / R3；19/19 发现项 `C-01`、`H-01..H-03`、`M-01..M-07`、`L-01..L-08` 与 `P3A-01..P3A-08` 已于 `c8bb0e6`、`3ef8a06` 全部闭环修复并通过终审放行） |
+| [phase3b-v1.11.0/security-audit-phase3b-v1.11.0_2.md](./audits/phase3b-v1.11.0/security-audit-phase3b-v1.11.0_2.md) | Phase 3B（`v1.11.0`）发版前两轮红队审计与终审签发归档（[R1](./audits/phase3b-v1.11.0/security-audit-phase3b-v1.11.0.md) / R2；6/6 发现项 `H-01`/`H-02`、`M-01`/`M-02`、`L-01`/`L-02` 与 `P3B-01..P3B-08` 已于 `d41dca6` 全部闭环修复并通过终审放行） |
 
 ---
 
 ## 4. 版本发布记录（`releases/`）
 
-- [v1.10.0](./releases/v1.10.0.md) · [v1.9.0](./releases/v1.9.0.md) · [v1.8.5](./releases/v1.8.5.md) · [v1.8.0](./releases/v1.8.0.md) · [v1.7.0](./releases/v1.7.0.md) · [v1.6.0](./releases/v1.6.0.md) · [v1.5.0](./releases/v1.5.0.md) · [v1.4.0](./releases/v1.4.0.md) · [v1.3.4](./releases/v1.3.4.md) · [v1.3.3](./releases/v1.3.3.md) · [v1.3.2](./releases/v1.3.2.md) · [v1.3.1](./releases/v1.3.1.md) · [v1.3.0](./releases/v1.3.0.md) · [v1.2.1](./releases/v1.2.1.md) · [v1.2.0](./releases/v1.2.0.md)
+- [v1.11.0](./releases/v1.11.0.md) · [v1.10.0](./releases/v1.10.0.md) · [v1.9.0](./releases/v1.9.0.md) · [v1.8.5](./releases/v1.8.5.md) · [v1.8.0](./releases/v1.8.0.md) · [v1.7.0](./releases/v1.7.0.md) · [v1.6.0](./releases/v1.6.0.md) · [v1.5.0](./releases/v1.5.0.md) · [v1.4.0](./releases/v1.4.0.md) · [v1.3.4](./releases/v1.3.4.md) · [v1.3.3](./releases/v1.3.3.md) · [v1.3.2](./releases/v1.3.2.md) · [v1.3.1](./releases/v1.3.1.md) · [v1.3.0](./releases/v1.3.0.md) · [v1.2.1](./releases/v1.2.1.md) · [v1.2.0](./releases/v1.2.0.md)

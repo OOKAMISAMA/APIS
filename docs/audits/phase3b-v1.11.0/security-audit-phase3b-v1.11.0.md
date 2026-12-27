@@ -5,7 +5,7 @@
 | 审计日期 | 2026-12-27 |
 | 审计对象 | `HEAD` = `9952e9fe084b37a1bb2dc2b547fd8d4dff662370` |
 | 目标版本 | v1.11.0（Session Fork 与工作台诊断抽屉） |
-| 审计依据 | [design-phase3b-fork-diagnostics.md](design-phase3b-fork-diagnostics.md)（含 §9 基线对齐注记）、[AGENTS.md](../AGENTS.md)、[.agents/rules/go-backend.md](../.agents/rules/go-backend.md)、[.agents/rules/web-frontend.md](../.agents/rules/web-frontend.md) |
+| 审计依据 | [design-phase3b-fork-diagnostics.md](../../designs/design-phase3b-fork-diagnostics.md)（含 §9 基线对齐注记）、[AGENTS.md](../../../AGENTS.md)、[.agents/rules/go-backend.md](../../../.agents/rules/go-backend.md)、[.agents/rules/web-frontend.md](../../../.agents/rules/web-frontend.md) |
 | 审计方式 | 只读审计 + `git archive HEAD` 导出至 WSL2 Linux ext4 隔离副本执行门禁与红队探针 |
 | 写入报告前工作树 | `git status --short` 为空（0 行） |
 | **签发裁决** | **BLOCK — 不可签发 v1.11.0** |
@@ -27,7 +27,7 @@
 | 报告落盘前 `git status --short` | **0 行** |
 | 设计文档已纳入 `HEAD` | `git cat-file -e HEAD:docs/design-phase3b-fork-diagnostics.md` 退出码 **0** |
 | 禁改路径 diff | `git diff --name-only v1.10.0...HEAD -- go.mod go.sum internal/protocol cmd/agent internal/agent internal/guard/l3 internal/server/ai/prefix_stability_test.go` 输出 **0 行** |
-| 历史迁移 version 1..17 | [migrations.go](../internal/server/store/migrations.go#L808-L879) 相对 v1.10.0 为 **71 行新增、0 行删除**；仅追加 version 18 与 `ensureSessionForkLineageSchemaTx`，历史 version 1..17 零改动 |
+| 历史迁移 version 1..17 | [migrations.go](../../../internal/server/store/migrations.go#L808-L879) 相对 v1.10.0 为 **71 行新增、0 行删除**；仅追加 version 18 与 `ensureSessionForkLineageSchemaTx`，历史 version 1..17 零改动 |
 | `guard` 禁 `regexp` | `git grep -n regexp HEAD -- internal/server/guard/ internal/guard/` **0 命中** |
 | `relay` 非测试代码禁 `crypto/tls` / `net/http` | 指定路径与 `:!internal/agent/relay/*_test.go` **0 命中** |
 | `web/src` 禁 `dangerouslySetInnerHTML` | **0 命中** |
@@ -45,9 +45,9 @@
 
 **位置：**
 
-- [internal/server/ai/fork.go:96–121](../internal/server/ai/fork.go#L96-L121)
-- [web/src/pages/workbench/sessionForkHelpers.ts:284–312](../web/src/pages/workbench/sessionForkHelpers.ts#L284-L312)
-- 既有测试只覆盖“孤立消息恰好作为边界”的情况：[internal/server/ai/fork_test.go:224–255](../internal/server/ai/fork_test.go#L224-L255)
+- [internal/server/ai/fork.go:96–121](../../../internal/server/ai/fork.go#L96-L121)
+- [web/src/pages/workbench/sessionForkHelpers.ts:284–312](../../../web/src/pages/workbench/sessionForkHelpers.ts#L284-L312)
+- 既有测试只覆盖“孤立消息恰好作为边界”的情况：[internal/server/ai/fork_test.go:224–255](../../../internal/server/ai/fork_test.go#L224-L255)
 
 **缺陷原因：**
 
@@ -82,10 +82,10 @@ DUPLICATE_ALREADY_CLOSED_TOOL_AT_BOUNDARY status=201
 
 **位置：**
 
-- [internal/server/api/session_fork.go:127–151](../internal/server/api/session_fork.go#L127-L151)
-- [internal/server/api/session_fork.go:684–717](../internal/server/api/session_fork.go#L684-L717)
-- [internal/server/store/sqlite_session_fork.go:53–130](../internal/server/store/sqlite_session_fork.go#L53-L130)
-- 运行态获取点：[internal/server/ai/orchestrator.go:2936–2958](../internal/server/ai/orchestrator.go#L2936-L2958)、[internal/server/api/sessions.go:1797–1808](../internal/server/api/sessions.go#L1797-L1808)
+- [internal/server/api/session_fork.go:127–151](../../../internal/server/api/session_fork.go#L127-L151)
+- [internal/server/api/session_fork.go:684–717](../../../internal/server/api/session_fork.go#L684-L717)
+- [internal/server/store/sqlite_session_fork.go:53–130](../../../internal/server/store/sqlite_session_fork.go#L53-L130)
+- 运行态获取点：[internal/server/ai/orchestrator.go:2936–2958](../../../internal/server/ai/orchestrator.go#L2936-L2958)、[internal/server/api/sessions.go:1797–1808](../../../internal/server/api/sessions.go#L1797-L1808)
 
 **缺陷原因：**
 
@@ -121,9 +121,9 @@ copied_message_count=1
 
 **位置：**
 
-- [web/src/main.tsx:6–9](../web/src/main.tsx#L6-L9)：应用启用了 `StrictMode`
-- [ForkSessionModal.tsx:73–86](../web/src/pages/workbench/components/ForkSessionModal.tsx#L73-L86)、[ForkSessionModal.tsx:134–146](../web/src/pages/workbench/components/ForkSessionModal.tsx#L134-L146)
-- [SessionDiagnosticsDrawer.tsx:95–130](../web/src/pages/workbench/components/SessionDiagnosticsDrawer.tsx#L95-L130)、[SessionDiagnosticsDrawer.tsx:172–192](../web/src/pages/workbench/components/SessionDiagnosticsDrawer.tsx#L172-L192)
+- [web/src/main.tsx:6–9](../../../web/src/main.tsx#L6-L9)：应用启用了 `StrictMode`
+- [ForkSessionModal.tsx:73–86](../../../web/src/pages/workbench/components/ForkSessionModal.tsx#L73-L86)、[ForkSessionModal.tsx:134–146](../../../web/src/pages/workbench/components/ForkSessionModal.tsx#L134-L146)
+- [SessionDiagnosticsDrawer.tsx:95–130](../../../web/src/pages/workbench/components/SessionDiagnosticsDrawer.tsx#L95-L130)、[SessionDiagnosticsDrawer.tsx:172–192](../../../web/src/pages/workbench/components/SessionDiagnosticsDrawer.tsx#L172-L192)
 
 **缺陷原因：**
 
@@ -155,9 +155,9 @@ fork.errorText=""
 
 **位置：**
 
-- [sessionForkHelpers.ts:583–596](../web/src/pages/workbench/sessionForkHelpers.ts#L583-L596)：慢命令原文进入 Markdown 表格
-- [sessionForkHelpers.ts:611–616](../web/src/pages/workbench/sessionForkHelpers.ts#L611-L616)：Subagent objective 进入 Markdown 表格
-- 硬不变量：[design-phase3b-fork-diagnostics.md:47](design-phase3b-fork-diagnostics.md#L47)
+- [sessionForkHelpers.ts:583–596](../../../web/src/pages/workbench/sessionForkHelpers.ts#L583-L596)：慢命令原文进入 Markdown 表格
+- [sessionForkHelpers.ts:611–616](../../../web/src/pages/workbench/sessionForkHelpers.ts#L611-L616)：Subagent objective 进入 Markdown 表格
+- 硬不变量：[design-phase3b-fork-diagnostics.md:47](../../designs/design-phase3b-fork-diagnostics.md#L47)
 
 **实测证据：**
 
@@ -187,8 +187,8 @@ Markdown 转义本身有效（`<img ...>` 被转义，不会形成原始 HTML；
 
 **位置：**
 
-- 前端仅解析 `tool_calls_json`：[sessionForkHelpers.ts:169–198](../web/src/pages/workbench/sessionForkHelpers.ts#L169-L198)
-- 后端优先解析 `blocks_json`：[internal/server/ai/fork.go:230–251](../internal/server/ai/fork.go#L230-L251)
+- 前端仅解析 `tool_calls_json`：[sessionForkHelpers.ts:169–198](../../../web/src/pages/workbench/sessionForkHelpers.ts#L169-L198)
+- 后端优先解析 `blocks_json`：[internal/server/ai/fork.go:230–251](../../../internal/server/ai/fork.go#L230-L251)
 
 当历史消息的 tool call 仅存在于 `blocks_json` 而 `tool_calls_json` 为空时，前端可能展示“从此处分叉”，后端会返回 409。后端是最终 fail-closed 防线，因此不构成本次阻断，但会造成 UI 与 API 语义不一致。
 
@@ -196,7 +196,7 @@ Markdown 转义本身有效（`<img ...>` 被转义，不会形成原始 HTML；
 
 #### L-02｜本机附件路径检查与 `os.Open` 之间仍存在理论上的符号链接替换窗口
 
-**位置：** [internal/server/api/session_fork.go:255–300](../internal/server/api/session_fork.go#L255-L300)
+**位置：** [internal/server/api/session_fork.go:255–300](../../../internal/server/api/session_fork.go#L255-L300)
 
 静态检查确认 `os.Lstat` 逐段拒绝符号链接、`EvalSymlinks + filepath.Rel` 做包含校验，且隔离探针实测文件符号链接、目录符号链接与 `../` 均被阻断。但 `Lstat/EvalSymlinks` 与最终 `os.Open(realTarget)` 之间仍是路径字符串检查，若本机攻击者可在检查后、打开前替换目标文件为符号链接，存在 TOCTOU 加固空间。此利用需要本地附件目录写权限，未在本次动态探针中复现。
 
@@ -204,21 +204,21 @@ Markdown 转义本身有效（`<img ...>` 被转义，不会形成原始 HTML；
 
 ### 3.5 建议项
 
-1. **锁定 Node 工具链版本**：`npm test` 直接运行 `.ts` 测试文件，Node 22.16.0 因未默认启用 TypeScript type stripping 导致 34 个测试文件全部报 `ERR_UNKNOWN_FILE_EXTENSION`；Node **22.24.0** 则 231/231 PASS。建议在 [web/package.json](../web/package.json) 增加 `engines` 或 CI 固定 Node >=22.18，避免发版门禁因环境差异误判。
+1. **锁定 Node 工具链版本**：`npm test` 直接运行 `.ts` 测试文件，Node 22.16.0 因未默认启用 TypeScript type stripping 导致 34 个测试文件全部报 `ERR_UNKNOWN_FILE_EXTENSION`；Node **22.24.0** 则 231/231 PASS。建议在 [web/package.json](../../../web/package.json) 增加 `engines` 或 CI 固定 Node >=22.18，避免发版门禁因环境差异误判。
 2. **把新组件测试提升为真实 React StrictMode 集成测试**：当前 P3B-08 的前端测试主要覆盖纯 helper，未覆盖 modal/drawer 的 effect 生命周期，导致 M-01 未被现有 231 个测试捕获。
 
 ## 4. P3B-01 ～ P3B-08 闭合矩阵
 
 | 门禁 | 状态 | 实测结论与关键证据 |
 |---|---|---|
-| **P3B-01** 边界原子性与运行态互斥 | **未闭合（阻断）** | 已确认：直接分叉 `assistant(tool_calls)`、多工具中间 tool、孤立 tool 本身均 409；pending 优先于 running；普通分叉 0 次 LLM 调用；事务内并发插入/删除前缀分别返回 `ErrConflict`/`ErrNotFound`；前缀长度/ID 校验通过。**未闭合：H-01 孤立/重复 tool 结果穿透；H-02 二次复核后启动活跃运行仍 201。** 证据：[fork.go](../internal/server/ai/fork.go#L54-L141)、[session_fork.go](../internal/server/api/session_fork.go#L684-L717)、[security_fork_diagnostics_test.go](../internal/server/api/security_fork_diagnostics_test.go#L410-L692) |
-| **P3B-02** 安全态不继承与审计账本零污染 | **闭合** | 新会话强制 `auto_mode_until=NULL`、`scope_generation=0`、`affinity_epoch=0`、`cache_stats_json='{}'`、`title_source='manual'`、`node_history_complete=1`；已删除节点进入 `dropped_node_ids`；`command_executions`、`external_executions`、`triage_runs`、`triage_executions` 零新增。测试 PASS。证据：[sqlite_session_fork.go](../internal/server/store/sqlite_session_fork.go#L157-L278)、[migration_018_test.go](../internal/server/store/migration_018_test.go#L332-L662) |
-| **P3B-03** Rollup 一致性与回溯防泄露 | **闭合** | Rollup 锚点后分叉精确重映射 `rollup_anchor_message_id` 与 `RollupCutoffMessageID`，不残留源消息 ID，`rollup_preserved=true`；回溯至锚点前清空锚点、摘要与 cutoff，`rollup_preserved=false`；同时重置缓存统计与 affinity。测试 PASS。证据：[fork.go](../internal/server/ai/fork.go#L161-L223)、[security_fork_diagnostics_test.go](../internal/server/api/security_fork_diagnostics_test.go#L843-L976) |
-| **P3B-04** 附件两阶段克隆与零孤儿 | **闭合** | 克隆在 SQLite 写事务外；目录/文件符号链接与 `../` 阻断，实测目录符号链接 `400 INVALID_ATTACHMENT_PATH` 且附件根目录条目前后一致；51 个附件及伪造 DB 小尺寸但磁盘 102 MiB 均 `422` 且 0 孤儿；事务失败清理、源文件缺失降级、删源后分叉图片可读均 PASS。证据：[session_fork.go](../internal/server/api/session_fork.go#L498-L717)、[security_fork_diagnostics_test.go](../internal/server/api/security_fork_diagnostics_test.go#L986-L1409) |
-| **P3B-05** Migration 018、谱系与 FTS5 | **闭合** | v17 预置数据升级零丢数；强制删掉 migration 18 记录后重跑迁移：`sessions 2->2`、`messages 4->4`、`search_documents 6->6`、`fts 6->6`；空 `ForkedFromSessionID` 写 SQL `NULL`；删源触发 `ON DELETE SET NULL` 且保留标题；FTS 计数 `title_docs=1 message_docs=2 fts_rows=3`，无重复写入并可命中新分支。证据：[migrations.go](../internal/server/store/migrations.go#L808-L879)、[migration_018_test.go](../internal/server/store/migration_018_test.go#L79-L321) |
-| **P3B-06** 单快照只读诊断 | **闭合** | `GetSessionDiagnostics` 在单次只读 `WithReadTx` 内执行，全部查询经 `r.store.queryer(txCtx)`，无直接 `r.store.db` 逃逸；主会话/Subagent 命中率、L1/L2/L3、P95、Top 10、`parent_deleted`、最近 20 条子分支限额及总计数均 PASS；零写库副作用。证据：[sqlite_session_diagnostics.go](../internal/server/store/sqlite_session_diagnostics.go#L72-L160)、[sqlite.go](../internal/server/store/sqlite.go#L198-L224)、[migration_018_test.go](../internal/server/store/migration_018_test.go#L669-L1013) |
-| **P3B-07** 路由域隔离与输入校验 | **闭合** | `apis_st_` 访问 `POST /sessions/{id}/fork` 与 `GET /sessions/{id}/diagnostics` 均 `403 SERVICE_TOKEN_FORBIDDEN_ON_ADMIN_ROUTE`；超 120 runes、空白、NUL、控制字符均 `400`；省略 title 时超长中文源标题截断后仍为合法 UTF-8 且带 ` (分支)` 后缀；不存在会话 `404`。测试 PASS。证据：[server.go](../internal/server/api/server.go#L829-L833)、[auth.go](../internal/server/api/auth.go#L1506-L1513)、[security_fork_diagnostics_test.go](../internal/server/api/security_fork_diagnostics_test.go#L1681-L1795) |
-| **P3B-08** 前端竞态、触控底线与安全转义 | **未闭合（阻断）** | 生产构建下 640px/767px 实测核心控件均为 **44px**（诊断、复制、刷新、关闭、慢命令、Subagent、分叉标题/提交/取消/关闭），页面无水平溢出；Esc 首次仅关闭 z-50 快照并保留诊断抽屉，再次 Esc 关闭诊断抽屉；7 个改动 `.tsx` 中 `sm:min-h` **0 命中**；XSS 转义测试通过。**未闭合：M-01 StrictMode 下新组件失效；M-02 简报凭据未脱敏。** 证据：[main.tsx](../web/src/main.tsx#L6-L9)、[SessionDiagnosticsDrawer.tsx](../web/src/pages/workbench/components/SessionDiagnosticsDrawer.tsx#L194-L213)、[sessionForkHelpers.ts](../web/src/pages/workbench/sessionForkHelpers.ts#L531-L652) |
+| **P3B-01** 边界原子性与运行态互斥 | **未闭合（阻断）** | 已确认：直接分叉 `assistant(tool_calls)`、多工具中间 tool、孤立 tool 本身均 409；pending 优先于 running；普通分叉 0 次 LLM 调用；事务内并发插入/删除前缀分别返回 `ErrConflict`/`ErrNotFound`；前缀长度/ID 校验通过。**未闭合：H-01 孤立/重复 tool 结果穿透；H-02 二次复核后启动活跃运行仍 201。** 证据：[fork.go](../../../internal/server/ai/fork.go#L54-L141)、[session_fork.go](../../../internal/server/api/session_fork.go#L684-L717)、[security_fork_diagnostics_test.go](../../../internal/server/api/security_fork_diagnostics_test.go#L410-L692) |
+| **P3B-02** 安全态不继承与审计账本零污染 | **闭合** | 新会话强制 `auto_mode_until=NULL`、`scope_generation=0`、`affinity_epoch=0`、`cache_stats_json='{}'`、`title_source='manual'`、`node_history_complete=1`；已删除节点进入 `dropped_node_ids`；`command_executions`、`external_executions`、`triage_runs`、`triage_executions` 零新增。测试 PASS。证据：[sqlite_session_fork.go](../../../internal/server/store/sqlite_session_fork.go#L157-L278)、[migration_018_test.go](../../../internal/server/store/migration_018_test.go#L332-L662) |
+| **P3B-03** Rollup 一致性与回溯防泄露 | **闭合** | Rollup 锚点后分叉精确重映射 `rollup_anchor_message_id` 与 `RollupCutoffMessageID`，不残留源消息 ID，`rollup_preserved=true`；回溯至锚点前清空锚点、摘要与 cutoff，`rollup_preserved=false`；同时重置缓存统计与 affinity。测试 PASS。证据：[fork.go](../../../internal/server/ai/fork.go#L161-L223)、[security_fork_diagnostics_test.go](../../../internal/server/api/security_fork_diagnostics_test.go#L843-L976) |
+| **P3B-04** 附件两阶段克隆与零孤儿 | **闭合** | 克隆在 SQLite 写事务外；目录/文件符号链接与 `../` 阻断，实测目录符号链接 `400 INVALID_ATTACHMENT_PATH` 且附件根目录条目前后一致；51 个附件及伪造 DB 小尺寸但磁盘 102 MiB 均 `422` 且 0 孤儿；事务失败清理、源文件缺失降级、删源后分叉图片可读均 PASS。证据：[session_fork.go](../../../internal/server/api/session_fork.go#L498-L717)、[security_fork_diagnostics_test.go](../../../internal/server/api/security_fork_diagnostics_test.go#L986-L1409) |
+| **P3B-05** Migration 018、谱系与 FTS5 | **闭合** | v17 预置数据升级零丢数；强制删掉 migration 18 记录后重跑迁移：`sessions 2->2`、`messages 4->4`、`search_documents 6->6`、`fts 6->6`；空 `ForkedFromSessionID` 写 SQL `NULL`；删源触发 `ON DELETE SET NULL` 且保留标题；FTS 计数 `title_docs=1 message_docs=2 fts_rows=3`，无重复写入并可命中新分支。证据：[migrations.go](../../../internal/server/store/migrations.go#L808-L879)、[migration_018_test.go](../../../internal/server/store/migration_018_test.go#L79-L321) |
+| **P3B-06** 单快照只读诊断 | **闭合** | `GetSessionDiagnostics` 在单次只读 `WithReadTx` 内执行，全部查询经 `r.store.queryer(txCtx)`，无直接 `r.store.db` 逃逸；主会话/Subagent 命中率、L1/L2/L3、P95、Top 10、`parent_deleted`、最近 20 条子分支限额及总计数均 PASS；零写库副作用。证据：[sqlite_session_diagnostics.go](../../../internal/server/store/sqlite_session_diagnostics.go#L72-L160)、[sqlite.go](../../../internal/server/store/sqlite.go#L198-L224)、[migration_018_test.go](../../../internal/server/store/migration_018_test.go#L669-L1013) |
+| **P3B-07** 路由域隔离与输入校验 | **闭合** | `apis_st_` 访问 `POST /sessions/{id}/fork` 与 `GET /sessions/{id}/diagnostics` 均 `403 SERVICE_TOKEN_FORBIDDEN_ON_ADMIN_ROUTE`；超 120 runes、空白、NUL、控制字符均 `400`；省略 title 时超长中文源标题截断后仍为合法 UTF-8 且带 ` (分支)` 后缀；不存在会话 `404`。测试 PASS。证据：[server.go](../../../internal/server/api/server.go#L829-L833)、[auth.go](../../../internal/server/api/auth.go#L1506-L1513)、[security_fork_diagnostics_test.go](../../../internal/server/api/security_fork_diagnostics_test.go#L1681-L1795) |
+| **P3B-08** 前端竞态、触控底线与安全转义 | **未闭合（阻断）** | 生产构建下 640px/767px 实测核心控件均为 **44px**（诊断、复制、刷新、关闭、慢命令、Subagent、分叉标题/提交/取消/关闭），页面无水平溢出；Esc 首次仅关闭 z-50 快照并保留诊断抽屉，再次 Esc 关闭诊断抽屉；7 个改动 `.tsx` 中 `sm:min-h` **0 命中**；XSS 转义测试通过。**未闭合：M-01 StrictMode 下新组件失效；M-02 简报凭据未脱敏。** 证据：[main.tsx](../../../web/src/main.tsx#L6-L9)、[SessionDiagnosticsDrawer.tsx](../../../web/src/pages/workbench/components/SessionDiagnosticsDrawer.tsx#L194-L213)、[sessionForkHelpers.ts](../../../web/src/pages/workbench/sessionForkHelpers.ts#L531-L652) |
 
 ## 5. 双端最终门禁复测
 
