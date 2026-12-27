@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
@@ -1252,11 +1253,46 @@ func (s *Server) handleListSessionMessages(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+func (s *Server) acquireSessionForkFence(sessionID string) (func(), error) {
+	sessionID = strings.TrimSpace(sessionID)
+	s.runsMu.Lock()
+	if s.closing {
+		s.runsMu.Unlock()
+		return nil, ai.ErrAborted
+	}
+	if _, busy := s.sessionRuns[sessionID]; busy {
+		s.runsMu.Unlock()
+		return nil, ai.ErrSessionRunning
+	}
+	if s.forkingSessions == nil {
+		s.forkingSessions = make(map[string]int)
+	}
+	s.forkingSessions[sessionID]++
+	s.runsMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.runsMu.Lock()
+			if s.forkingSessions[sessionID] <= 1 {
+				delete(s.forkingSessions, sessionID)
+			} else {
+				s.forkingSessions[sessionID]--
+			}
+			s.runsMu.Unlock()
+		})
+	}, nil
+}
+
 func (s *Server) tryStartAsyncSessionRun(sessionID string, fn func(ctx context.Context)) error {
 	s.runsMu.Lock()
 	if s.closing {
 		s.runsMu.Unlock()
 		return ai.ErrAborted
+	}
+	if s.forkingSessions[sessionID] > 0 {
+		s.runsMu.Unlock()
+		return ai.ErrSessionForking
 	}
 	if _, busy := s.sessionRuns[sessionID]; busy {
 		s.runsMu.Unlock()
@@ -1293,6 +1329,10 @@ func (s *Server) reserveAsyncSessionSlot(sessionID string) (*ai.SessionRunReserv
 	if s.closing {
 		s.runsMu.Unlock()
 		return nil, ai.ErrAborted
+	}
+	if s.forkingSessions[sessionID] > 0 {
+		s.runsMu.Unlock()
+		return nil, ai.ErrSessionForking
 	}
 	if _, busy := s.sessionRuns[sessionID]; busy {
 		s.runsMu.Unlock()
@@ -1420,11 +1460,14 @@ func (s *Server) handlePostSessionMessage(w http.ResponseWriter, r *http.Request
 	// Step 1: Atomically reserve the session execution slot BEFORE any DB write.
 	reservation, err := s.reserveAsyncSessionSlot(id)
 	if err != nil {
-		if errors.Is(err, ai.ErrSessionBusy) {
+		switch {
+		case errors.Is(err, ai.ErrSessionForking):
+			writeAPIError(w, http.StatusConflict, "session is currently being forked")
+		case errors.Is(err, ai.ErrSessionBusy):
 			writeAPIError(w, http.StatusConflict, "session already has an active run")
-			return
+		default:
+			writeAPIError(w, http.StatusServiceUnavailable, "server is shutting down")
 		}
-		writeAPIError(w, http.StatusServiceUnavailable, "server is shutting down")
 		return
 	}
 	handedOff := false
@@ -1549,11 +1592,14 @@ func (s *Server) handleContinueSession(w http.ResponseWriter, r *http.Request) {
 		s.publishPreLoopRunError(id, runErr)
 	})
 	if err != nil {
-		if errors.Is(err, ai.ErrSessionBusy) {
+		switch {
+		case errors.Is(err, ai.ErrSessionForking):
+			writeAPIError(w, http.StatusConflict, "session is currently being forked")
+		case errors.Is(err, ai.ErrSessionBusy):
 			writeAPIError(w, http.StatusConflict, "session already has an active run")
-			return
+		default:
+			writeAPIError(w, http.StatusServiceUnavailable, "server is shutting down")
 		}
-		writeAPIError(w, http.StatusServiceUnavailable, "server is shutting down")
 		return
 	}
 
@@ -1598,11 +1644,14 @@ func (s *Server) handleSummarizeSession(w http.ResponseWriter, r *http.Request) 
 		s.publishPreLoopRunError(id, runErr)
 	})
 	if err != nil {
-		if errors.Is(err, ai.ErrSessionBusy) {
+		switch {
+		case errors.Is(err, ai.ErrSessionForking):
+			writeAPIError(w, http.StatusConflict, "session is currently being forked")
+		case errors.Is(err, ai.ErrSessionBusy):
 			writeAPIError(w, http.StatusConflict, "session already has an active run")
-			return
+		default:
+			writeAPIError(w, http.StatusServiceUnavailable, "server is shutting down")
 		}
-		writeAPIError(w, http.StatusServiceUnavailable, "server is shutting down")
 		return
 	}
 

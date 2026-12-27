@@ -347,6 +347,7 @@ type Orchestrator struct {
 	mu                sync.Mutex
 	closed            bool
 	activeRuns        map[string]*activeSessionRun
+	forkingSessions   map[string]int
 	pending           map[string]*pendingEntry
 	autoTimers        map[string]*autoTimerEntry
 	autoModeLocks     map[string]*sync.Mutex
@@ -485,6 +486,7 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		baseCtx:                  baseCtx,
 		baseCancel:               baseCancel,
 		activeRuns:               make(map[string]*activeSessionRun),
+		forkingSessions:          make(map[string]int),
 		pending:                  make(map[string]*pendingEntry),
 		autoTimers:               make(map[string]*autoTimerEntry),
 		autoModeLocks:            make(map[string]*sync.Mutex),
@@ -2933,6 +2935,60 @@ func (o *Orchestrator) onAutoModeTimerFired(sessionID string, gen uint64, until 
 	})
 }
 
+// AcquireForkGuard atomically verifies under the orchestrator's short leaf lock
+// that sessionID has neither pending command approvals nor an active run, then
+// increments the session's fork fence counter and immediately releases the lock
+// (never holding o.mu across SQLite transactions or disk I/O). While the fence
+// is active, acquireSessionRun deterministically rejects new turns with
+// ErrSessionForking.
+//
+// Pending approvals are always checked before active runs to preserve exact 409
+// error-code precedence (Design §9.3). The returned release callback is
+// idempotent and safe to invoke via defer.
+func (o *Orchestrator) AcquireForkGuard(sessionID string) (func(), error) {
+	if o == nil {
+		return func() {}, nil
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, fmt.Errorf("acquire fork guard: empty session_id: %w", ErrInvalidConfig)
+	}
+
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return nil, ErrAborted
+	}
+	for _, entry := range o.pending {
+		if entry != nil && entry.info.SessionID == sessionID {
+			o.mu.Unlock()
+			return nil, fmt.Errorf("session %q: %w", sessionID, ErrSessionPendingApproval)
+		}
+	}
+	if _, busy := o.activeRuns[sessionID]; busy {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("session %q: %w", sessionID, ErrSessionRunning)
+	}
+	if o.forkingSessions == nil {
+		o.forkingSessions = make(map[string]int)
+	}
+	o.forkingSessions[sessionID]++
+	o.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			o.mu.Lock()
+			if o.forkingSessions[sessionID] <= 1 {
+				delete(o.forkingSessions, sessionID)
+			} else {
+				o.forkingSessions[sessionID]--
+			}
+			o.mu.Unlock()
+		})
+	}, nil
+}
+
 func (o *Orchestrator) acquireSessionRun(ctx context.Context, sessionID string) (*activeSessionRun, context.Context, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	run := &activeSessionRun{
@@ -2948,6 +3004,10 @@ func (o *Orchestrator) acquireSessionRun(ctx context.Context, sessionID string) 
 	if o.closed {
 		cancel()
 		return nil, nil, ErrAborted
+	}
+	if o.forkingSessions[sessionID] > 0 {
+		cancel()
+		return nil, nil, fmt.Errorf("session %q: %w", sessionID, ErrSessionForking)
 	}
 	if _, busy := o.activeRuns[sessionID]; busy {
 		cancel()

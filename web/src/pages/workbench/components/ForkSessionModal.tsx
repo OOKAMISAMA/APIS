@@ -16,6 +16,7 @@ import {
   buildDefaultForkTitle,
   formatForkAPIError,
   MAX_FORK_TITLE_RUNES,
+  mountLatestRequestGuard,
   validateForkTitleInput,
 } from "@/pages/workbench/sessionForkHelpers";
 
@@ -75,15 +76,21 @@ export const ForkSessionModal: React.FC<ForkSessionModalProps> = ({
   const requestGuardRef = useRef(createLatestRequestGuard());
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    const guard = requestGuardRef.current;
-    return () => {
-      mountedRef.current = false;
-      submittingRef.current = false;
-      guard.dispose();
-    };
-  }, []);
+  useEffect(
+    () =>
+      mountLatestRequestGuard(
+        requestGuardRef,
+        () => {
+          mountedRef.current = true;
+          submittingRef.current = false;
+        },
+        () => {
+          mountedRef.current = false;
+          submittingRef.current = false;
+        }
+      ),
+    []
+  );
 
   useEffect(() => {
     if (!open) {

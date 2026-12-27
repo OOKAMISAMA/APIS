@@ -20,9 +20,11 @@ import {
   formatDurationMs,
 } from "../audit/auditUtils.ts";
 import {
+  createLatestRequestGuard,
   formatCompactTokens,
   getTriageOriginMeta,
   getTriageStatusMeta,
+  type LatestRequestGuard,
 } from "../audit/triageHelpers.ts";
 
 export const MAX_FORK_TITLE_RUNES = 120;
@@ -37,7 +39,9 @@ const FORBIDDEN_TITLE_CONTROL_GLOBAL_RE = /[\u0000-\u001f\u007f-\u009f]/g;
 export interface ForkableMessageLike {
   id: string;
   role: "user" | "assistant" | "tool" | "system" | string;
+  blocks_json?: string | null;
   tool_calls_json?: string | null;
+  tool_call_id?: string | null;
   isOptimistic?: boolean;
   isError?: boolean;
 }
@@ -166,8 +170,59 @@ interface ParsedCallIdsResult {
   malformed: boolean;
 }
 
-function parseAssistantToolCallIds(raw?: string | null): ParsedCallIdsResult {
-  const trimmed = (raw ?? "").trim();
+function parseBlockEnvelopeToolIds(
+  rawBlocks: string | null | undefined,
+  targetBlockType: "tool_call" | "tool_result"
+): ParsedCallIdsResult | null {
+  const trimmed = (rawBlocks ?? "").trim();
+  if (!trimmed) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return null;
+  }
+  const blocks = (parsed as { blocks?: unknown }).blocks;
+  if (!Array.isArray(blocks) || blocks.length === 0) {
+    return null;
+  }
+  const ids: string[] = [];
+  for (const blk of blocks) {
+    if (!blk || typeof blk !== "object") {
+      continue;
+    }
+    if ((blk as { type?: unknown }).type !== targetBlockType) {
+      continue;
+    }
+    const id =
+      typeof (blk as { tool_call_id?: unknown }).tool_call_id === "string"
+        ? (blk as { tool_call_id: string }).tool_call_id.trim()
+        : "";
+    if (!id) {
+      return { ids: [], malformed: true };
+    }
+    ids.push(id);
+  }
+  if (ids.length > 0) {
+    return { ids, malformed: false };
+  }
+  return null;
+}
+
+function parseAssistantToolCallIds(
+  msg: ForkableMessageLike
+): ParsedCallIdsResult {
+  const fromBlocks = parseBlockEnvelopeToolIds(msg.blocks_json, "tool_call");
+  if (fromBlocks !== null) {
+    return fromBlocks;
+  }
+
+  const trimmed = (msg.tool_calls_json ?? "").trim();
   if (!trimmed || trimmed === "[]" || trimmed === "null") {
     return { ids: [], malformed: false };
   }
@@ -197,38 +252,56 @@ function parseAssistantToolCallIds(raw?: string | null): ParsedCallIdsResult {
   return { ids, malformed: false };
 }
 
-function parseToolResultCallIds(raw?: string | null): ParsedCallIdsResult {
-  const trimmed = (raw ?? "").trim();
-  if (!trimmed || trimmed === "[]" || trimmed === "{}" || trimmed === "null") {
-    return { ids: [], malformed: false };
+function parseToolResultCallIds(msg: ForkableMessageLike): ParsedCallIdsResult {
+  const fromBlocks = parseBlockEnvelopeToolIds(msg.blocks_json, "tool_result");
+  if (fromBlocks !== null) {
+    return fromBlocks;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return { ids: [], malformed: true };
-  }
-  if (Array.isArray(parsed)) {
-    const ids: string[] = [];
-    for (const item of parsed) {
-      if (item && typeof item === "object") {
+
+  const trimmed = (msg.tool_calls_json ?? "").trim();
+  if (trimmed && trimmed !== "[]" && trimmed !== "{}" && trimmed !== "null") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { ids: [], malformed: true };
+    }
+    if (Array.isArray(parsed)) {
+      const ids: string[] = [];
+      for (const item of parsed) {
+        if (!item || typeof item !== "object") {
+          return { ids: [], malformed: true };
+        }
         const id =
           typeof (item as { tool_call_id?: unknown }).tool_call_id === "string"
             ? (item as { tool_call_id: string }).tool_call_id.trim()
             : "";
-        if (id) ids.push(id);
+        if (!id) {
+          return { ids: [], malformed: true };
+        }
+        ids.push(id);
       }
+      if (ids.length > 0) {
+        return { ids, malformed: false };
+      }
+    } else if (parsed && typeof parsed === "object") {
+      const id =
+        typeof (parsed as { tool_call_id?: unknown }).tool_call_id === "string"
+          ? (parsed as { tool_call_id: string }).tool_call_id.trim()
+          : "";
+      if (id) {
+        return { ids: [id], malformed: false };
+      }
+    } else {
+      return { ids: [], malformed: true };
     }
-    return { ids, malformed: false };
   }
-  if (parsed && typeof parsed === "object") {
-    const id =
-      typeof (parsed as { tool_call_id?: unknown }).tool_call_id === "string"
-        ? (parsed as { tool_call_id: string }).tool_call_id.trim()
-        : "";
-    return { ids: id ? [id] : [], malformed: false };
+
+  const directId = (msg.tool_call_id ?? "").trim();
+  if (directId) {
+    return { ids: [directId], malformed: false };
   }
-  return { ids: [], malformed: true };
+  return { ids: [], malformed: false };
 }
 
 /**
@@ -236,11 +309,12 @@ function parseToolResultCallIds(raw?: string | null): ParsedCallIdsResult {
  * (keyed by originating assistant message ID) to their closing `tool` message ID.
  *
  * Strictly mirrors `internal/server/ai/fork.go#ValidateForkBoundary`:
- * - Assistant messages declaring tool_calls are NOT forkable themselves.
+ * - Prefers `blocks_json` (MessageBlocksEnvelope) and falls back to `tool_calls_json` / `tool_call_id`.
+ * - Assistant messages declaring tool_calls (or duplicate tool_call_ids) are NOT forkable themselves.
  * - Intermediate tool results while sibling tool_call_ids remain open are NOT forkable.
- * - Orphaned/corrupted tool messages referencing undeclared call IDs are NOT forkable.
- * - Malformed JSON in earlier tool_calls/tool metadata poisons subsequent boundaries
- *   so the UI never presents a fork button that the backend will deterministically 409.
+ * - Any tool message with missing, undeclared, or already-closed duplicate tool_call_id
+ *   immediately taints the prefix (`prefixTainted = true`), blocking that message and
+ *   every subsequent message from forking.
  */
 export function analyzeForkBoundaries(
   messages: readonly ForkableMessageLike[]
@@ -252,7 +326,7 @@ export function analyzeForkBoundaries(
   const declaredCalls = new Set<string>();
   const openToolCalls = new Map<string, number>();
   const assistantByCallId = new Map<string, string>();
-  let prefixCorrupted = false;
+  let prefixTainted = false;
   let persistedCount = 0;
 
   for (const msg of messages) {
@@ -264,17 +338,21 @@ export function analyzeForkBoundaries(
     const msgId = msg.id.trim();
 
     if (msg.role === "assistant") {
-      const { ids, malformed } = parseAssistantToolCallIds(msg.tool_calls_json);
+      const { ids, malformed } = parseAssistantToolCallIds(msg);
       if (malformed) {
-        prefixCorrupted = true;
+        prefixTainted = true;
         continue;
       }
       for (const callId of ids) {
+        if (declaredCalls.has(callId)) {
+          prefixTainted = true;
+          continue;
+        }
         declaredCalls.add(callId);
         openToolCalls.set(callId, (openToolCalls.get(callId) ?? 0) + 1);
         assistantByCallId.set(callId, msgId);
       }
-      if (!prefixCorrupted && openToolCalls.size === 0) {
+      if (!prefixTainted && openToolCalls.size === 0) {
         forkableMessageIds.add(msgId);
         messageCountByBoundaryId[msgId] = persistedCount;
       }
@@ -282,17 +360,21 @@ export function analyzeForkBoundaries(
     }
 
     if (msg.role === "tool") {
-      const { ids, malformed } = parseToolResultCallIds(msg.tool_calls_json);
-      if (malformed) {
-        prefixCorrupted = true;
+      const { ids, malformed } = parseToolResultCallIds(msg);
+      if (malformed || ids.length === 0) {
+        prefixTainted = true;
         continue;
       }
       let ownerGroupKey: string | undefined;
       for (const callId of ids) {
         const cur = openToolCalls.get(callId) ?? 0;
+        if (cur <= 0) {
+          prefixTainted = true;
+          continue;
+        }
         if (cur > 1) {
           openToolCalls.set(callId, cur - 1);
-        } else if (cur === 1) {
+        } else {
           openToolCalls.delete(callId);
         }
         const owner = assistantByCallId.get(callId);
@@ -301,9 +383,7 @@ export function analyzeForkBoundaries(
         }
       }
 
-      const allDeclared =
-        ids.length > 0 && ids.every((callId) => declaredCalls.has(callId));
-      if (!prefixCorrupted && allDeclared && openToolCalls.size === 0) {
+      if (!prefixTainted && openToolCalls.size === 0) {
         forkableMessageIds.add(msgId);
         messageCountByBoundaryId[msgId] = persistedCount;
         if (ownerGroupKey) {
@@ -313,8 +393,9 @@ export function analyzeForkBoundaries(
       continue;
     }
 
-    // user / system messages are valid boundaries when no tool call is left open.
-    if (!prefixCorrupted && openToolCalls.size === 0) {
+    // user / system messages are valid boundaries only when prefix is untainted
+    // and no tool call is left open.
+    if (!prefixTainted && openToolCalls.size === 0) {
       forkableMessageIds.add(msgId);
       messageCountByBoundaryId[msgId] = persistedCount;
     }
@@ -415,6 +496,26 @@ export function resolveDiagnosticsForSession(
   const target = (sessionId ?? "").trim();
   if (!diag || !target) return null;
   return diag.session_id === target ? diag : null;
+}
+
+/**
+ * Binds a `LatestRequestGuard` instance to a `useEffect` mount/unmount cycle so
+ * React `StrictMode` double-invocation (`setup -> cleanup -> setup`) creates a
+ * fresh active guard on each setup and only disposes the local guard created by
+ * that setup on cleanup, preserving permanent post-unmount disposal semantics.
+ */
+export function mountLatestRequestGuard(
+  guardRef: { current: LatestRequestGuard },
+  onSetup?: () => void,
+  onCleanup?: () => void
+): () => void {
+  const guard = createLatestRequestGuard();
+  guardRef.current = guard;
+  onSetup?.();
+  return () => {
+    guard.dispose();
+    onCleanup?.();
+  };
 }
 
 /**
@@ -524,6 +625,63 @@ export interface DiagnosticsReportOptions {
   nodeNameById?: Record<string, string>;
 }
 
+const REDACTED_MARKER = "[REDACTED]";
+const REDACTED_PRIVATE_KEY_MARKER = "[REDACTED_PRIVATE_KEY]";
+
+const PEM_PRIVATE_KEY_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PEM_PRIVATE_KEY_HEADER_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
+const URL_USERINFO_CRED_RE =
+  /(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s:@"'`<>|;]+):([^@\s"'`<>|;]+)@/gi;
+const URL_SENSITIVE_QUERY_RE =
+  /([?&](?:token|access_token|api_key|apikey|secret|password|passwd|sig|signature|auth|key)=)([^&\s"'`#<>|;]+)/gi;
+const AUTH_HEADER_CRED_RE =
+  /(\bAuthorization\s*[:=]\s*)(Bearer|Basic|Token)\s+([^\s"'`<>|;]+)/gi;
+const CLI_FLAG_CRED_RE =
+  /(--(?:password|passwd|token|access-token|auth-token|api-key|apikey|secret|client-secret|private-key)(?:\s*=\s*|\s+))(?:"[^"]*"|'[^']*'|[^\s"'`<>|;]+)/gi;
+const KV_CRED_ASSIGN_RE =
+  /(\b[A-Za-z0-9_]*(?:api_?key|auth_?token|access_?token|refresh_?token|client_?secret|private_?key|token|secret|password|passwd)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"'`<>|;&]+)/gi;
+const STANDALONE_BEARER_RE =
+  /(\bBearer\s+)(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{6,})/gi;
+const STANDALONE_BASIC_RE =
+  /(\bBasic\s+)(?!\[REDACTED\])([A-Za-z0-9+/=]{8,})/g;
+const APIS_SERVICE_TOKEN_RE = /\bapis_st_[A-Za-z0-9_.-]+/g;
+const SK_KEY_RE = /\bsk-[A-Za-z0-9_.-]{8,}/g;
+const GITHUB_TOKEN_RE = /\bgh[pousr]_[A-Za-z0-9]{12,}/g;
+const GITLAB_TOKEN_RE = /\bglpat-[A-Za-z0-9_-]{12,}/g;
+const GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z_-]{16,}/g;
+const AWS_ACCESS_KEY_RE = /\bAKIA[0-9A-Z]{16}\b/g;
+const SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{10,}/g;
+const JWT_TOKEN_RE =
+  /\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g;
+
+/**
+ * Redacts credentials, tokens, URL secrets, CLI secret flags, env assignments,
+ * and PEM private key markers from untrusted command/objective/title strings
+ * before Markdown escaping or truncation (M-02 / Design §2.7).
+ */
+export function redactDiagnosticsSensitiveText(input: string): string {
+  if (!input) return "";
+  return input
+    .replace(PEM_PRIVATE_KEY_BLOCK_RE, REDACTED_PRIVATE_KEY_MARKER)
+    .replace(PEM_PRIVATE_KEY_HEADER_RE, REDACTED_PRIVATE_KEY_MARKER)
+    .replace(URL_USERINFO_CRED_RE, `$1$2:${REDACTED_MARKER}@`)
+    .replace(URL_SENSITIVE_QUERY_RE, `$1${REDACTED_MARKER}`)
+    .replace(AUTH_HEADER_CRED_RE, `$1$2 ${REDACTED_MARKER}`)
+    .replace(CLI_FLAG_CRED_RE, `$1${REDACTED_MARKER}`)
+    .replace(KV_CRED_ASSIGN_RE, `$1${REDACTED_MARKER}`)
+    .replace(STANDALONE_BEARER_RE, `$1${REDACTED_MARKER}`)
+    .replace(STANDALONE_BASIC_RE, `$1${REDACTED_MARKER}`)
+    .replace(APIS_SERVICE_TOKEN_RE, REDACTED_MARKER)
+    .replace(SK_KEY_RE, REDACTED_MARKER)
+    .replace(GITHUB_TOKEN_RE, REDACTED_MARKER)
+    .replace(GITLAB_TOKEN_RE, REDACTED_MARKER)
+    .replace(GOOGLE_API_KEY_RE, REDACTED_MARKER)
+    .replace(AWS_ACCESS_KEY_RE, REDACTED_MARKER)
+    .replace(SLACK_TOKEN_RE, REDACTED_MARKER)
+    .replace(JWT_TOKEN_RE, REDACTED_MARKER);
+}
+
 /**
  * Pure frontend generator for a clean, safely escaped, secret-free Markdown
  * troubleshooting postmortem report from GET /api/v1/sessions/{id}/diagnostics.
@@ -540,7 +698,9 @@ export function buildDiagnosticsMarkdownReport(
 
   const lines: string[] = [];
 
-  lines.push(`# APIS 排障复盘简报：${escapeMarkdownInline(diag.title) || "未命名会话"}`);
+  lines.push(
+    `# APIS 排障复盘简报：${escapeMarkdownInline(redactDiagnosticsSensitiveText(diag.title || "")) || "未命名会话"}`
+  );
   lines.push("");
   lines.push("## 1. 会话概览");
   lines.push(`- **会话 ID**: ${escapeMarkdownCodeSpan(diag.session_id)}`);
@@ -587,10 +747,14 @@ export function buildDiagnosticsMarkdownReport(
     lines.push("| # | 节点 | 风险 | 状态 | 耗时 | 命令 |");
     lines.push("| --- | --- | --- | --- | --- | --- |");
     cmds.slowest_commands.slice(0, 10).forEach((sc, idx) => {
-      const nodeLabel = nodeNameById[sc.node_id] || sc.node_id || "--";
+      const nodeLabel = redactDiagnosticsSensitiveText(
+        nodeNameById[sc.node_id] || sc.node_id || "--"
+      );
       const exitStr =
         typeof sc.exit_code === "number" ? ` (exit ${sc.exit_code})` : "";
-      const cmdText = sc.final_command || sc.original_command || "";
+      const cmdText = redactDiagnosticsSensitiveText(
+        sc.final_command || sc.original_command || ""
+      );
       lines.push(
         `| ${idx + 1} | ${escapeMarkdownInline(nodeLabel)} | ${escapeMarkdownInline(sc.risk_level)} | ${escapeMarkdownInline(sc.status)}${exitStr} | ${formatDurationMs(sc.duration_ms)} | ${escapeMarkdownCodeSpan(cmdText, 100)} |`
       );
@@ -611,8 +775,9 @@ export function buildDiagnosticsMarkdownReport(
     for (const run of subs.recent_runs) {
       const statusMeta = getTriageStatusMeta(run.status);
       const originMeta = getTriageOriginMeta(run.origin_kind);
+      const safeObjective = redactDiagnosticsSensitiveText(run.objective || "--");
       lines.push(
-        `| ${escapeMarkdownCodeSpan(run.id)} | ${escapeMarkdownInline(originMeta.shortLabel)} | ${escapeMarkdownInline(statusMeta.label)} | ${run.steps_used}/${run.max_steps} | ${formatDurationMs(run.duration_ms)} | ${escapeMarkdownInline(truncateCodePoints(run.objective || "--", 90))} |`
+        `| ${escapeMarkdownCodeSpan(run.id)} | ${escapeMarkdownInline(originMeta.shortLabel)} | ${escapeMarkdownInline(statusMeta.label)} | ${run.steps_used}/${run.max_steps} | ${formatDurationMs(run.duration_ms)} | ${escapeMarkdownInline(truncateCodePoints(safeObjective, 90))} |`
       );
     }
   } else {
@@ -625,7 +790,9 @@ export function buildDiagnosticsMarkdownReport(
     lines.push("- **父会话**: 无（原始根会话）");
   } else if (lin.parent_exists && lin.parent_session_id) {
     const pTitle = escapeMarkdownInline(
-      lin.parent_title || lin.forked_from_title || lin.parent_session_id
+      redactDiagnosticsSensitiveText(
+        lin.parent_title || lin.forked_from_title || lin.parent_session_id
+      )
     );
     const anchor = lin.forked_from_message_id
       ? `（锚点消息 ${escapeMarkdownCodeSpan(lin.forked_from_message_id)}）`
@@ -635,7 +802,9 @@ export function buildDiagnosticsMarkdownReport(
     );
   } else {
     const deletedTitle = escapeMarkdownInline(
-      lin.forked_from_title || lin.parent_title || "原会话"
+      redactDiagnosticsSensitiveText(
+        lin.forked_from_title || lin.parent_title || "原会话"
+      )
     );
     lines.push(`- **父会话**: ${deletedTitle}（原会话已删除）`);
   }
@@ -644,7 +813,7 @@ export function buildDiagnosticsMarkdownReport(
   if (lin.child_forks.length > 0) {
     for (const child of lin.child_forks) {
       lines.push(
-        `  - ${escapeMarkdownInline(child.title)} (${escapeMarkdownCodeSpan(child.id)}) · 分叉于 ${formatAuditTimestamp(child.created_at)}`
+        `  - ${escapeMarkdownInline(redactDiagnosticsSensitiveText(child.title || ""))} (${escapeMarkdownCodeSpan(child.id)}) · 分叉于 ${formatAuditTimestamp(child.created_at)}`
       );
     }
   }

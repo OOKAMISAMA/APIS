@@ -1793,3 +1793,409 @@ func TestSecurity_P3B07_RouteDomainIsolationAndInputValidation(t *testing.T) {
 		t.Fatalf("default title missing suffix: %q", autoResp.Session.Title)
 	}
 }
+
+// TestSecurity_H01_OrphanAndDuplicateToolPrefixRejected verifies H-01:
+//   - An orphaned tool result earlier in the prefix poisons ALL subsequent boundaries
+//     (e.g., a later plain user message MUST return 409 INVALID_FORK_BOUNDARY).
+//   - A duplicate tool result for an already-closed tool_call_id MUST return
+//     409 INVALID_FORK_BOUNDARY both as the boundary itself and on subsequent messages.
+func TestSecurity_H01_OrphanAndDuplicateToolPrefixRejected(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("orphan_tool_followed_by_plain_user_returns_409", func(t *testing.T) {
+		h := newP3BHarness(t, p3bHarnessOpts{})
+		if err := h.store.Sessions().Create(ctx, &store.Session{
+			ID:        "sess_h01_orphan",
+			Title:     "Orphan Prefix Probe",
+			CreatedAt: h.now,
+			UpdatedAt: h.now,
+		}); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		msgs := []*store.Message{
+			{ID: "m_u1", SessionID: "sess_h01_orphan", Role: store.RoleUser, Content: "hello", Seq: 1, CreatedAt: h.now},
+			{ID: "m_t_orphan", SessionID: "sess_h01_orphan", Role: store.RoleTool, Content: "ghost", ToolCallsJSON: `{"tool_call_id":"call_ghost","name":"execute_command"}`, Seq: 2, CreatedAt: h.now.Add(time.Second)},
+			{ID: "m_u2_after", SessionID: "sess_h01_orphan", Role: store.RoleUser, Content: "continue please", Seq: 3, CreatedAt: h.now.Add(2 * time.Second)},
+		}
+		for _, m := range msgs {
+			if err := h.store.Messages().Create(ctx, m); err != nil {
+				t.Fatalf("seed message %s: %v", m.ID, err)
+			}
+		}
+
+		recOrphan := h.doAdminJSON(http.MethodPost, "/api/v1/sessions/sess_h01_orphan/fork", map[string]any{
+			"up_to_message_id": "m_t_orphan",
+		})
+		if recOrphan.Code != http.StatusConflict {
+			t.Fatalf("orphan tool boundary status=%d, want 409; body=%s", recOrphan.Code, recOrphan.Body.String())
+		}
+		if code, _ := mustDecodeAPIError(t, recOrphan); code != errCodeInvalidForkBoundary {
+			t.Fatalf("orphan tool boundary code=%q, want %q", code, errCodeInvalidForkBoundary)
+		}
+
+		recLaterUser := h.doAdminJSON(http.MethodPost, "/api/v1/sessions/sess_h01_orphan/fork", map[string]any{
+			"up_to_message_id": "m_u2_after",
+		})
+		if recLaterUser.Code != http.StatusConflict {
+			t.Fatalf("user after orphan tool status=%d, want 409; body=%s", recLaterUser.Code, recLaterUser.Body.String())
+		}
+		if code, _ := mustDecodeAPIError(t, recLaterUser); code != errCodeInvalidForkBoundary {
+			t.Fatalf("user after orphan tool code=%q, want %q", code, errCodeInvalidForkBoundary)
+		}
+	})
+
+	t.Run("duplicate_closed_tool_result_returns_409", func(t *testing.T) {
+		h := newP3BHarness(t, p3bHarnessOpts{})
+		if err := h.store.Sessions().Create(ctx, &store.Session{
+			ID:        "sess_h01_dup",
+			Title:     "Duplicate Tool Probe",
+			CreatedAt: h.now,
+			UpdatedAt: h.now,
+		}); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		msgs := []*store.Message{
+			{ID: "m_u1", SessionID: "sess_h01_dup", Role: store.RoleUser, Content: "check uptime", Seq: 1, CreatedAt: h.now},
+			{
+				ID:            "m_a1",
+				SessionID:     "sess_h01_dup",
+				Role:          store.RoleAssistant,
+				ToolCallsJSON: `[{"id":"tc_dup_1","type":"function","function":{"name":"execute_command","arguments":"{}"}}]`,
+				BlocksJSON: mustMarshalBlocksEnvelope(t, []wire.ContentBlock{
+					{Type: wire.BlockTypeToolCall, ToolCallID: "tc_dup_1", ToolName: ai.ExecuteCommandToolName, Arguments: `{}`},
+				}),
+				Seq:       2,
+				CreatedAt: h.now.Add(time.Second),
+			},
+			{
+				ID:            "m_t1_ok",
+				SessionID:     "sess_h01_dup",
+				Role:          store.RoleTool,
+				Content:       "up 5 days",
+				ToolCallsJSON: `{"tool_call_id":"tc_dup_1","name":"execute_command"}`,
+				BlocksJSON: mustMarshalBlocksEnvelope(t, []wire.ContentBlock{
+					{Type: wire.BlockTypeToolResult, ToolCallID: "tc_dup_1", ToolName: ai.ExecuteCommandToolName, ToolResultText: "up 5 days"},
+				}),
+				Seq:       3,
+				CreatedAt: h.now.Add(2 * time.Second),
+			},
+			{
+				ID:            "m_t2_dup",
+				SessionID:     "sess_h01_dup",
+				Role:          store.RoleTool,
+				Content:       "duplicate result",
+				ToolCallsJSON: `{"tool_call_id":"tc_dup_1","name":"execute_command"}`,
+				BlocksJSON: mustMarshalBlocksEnvelope(t, []wire.ContentBlock{
+					{Type: wire.BlockTypeToolResult, ToolCallID: "tc_dup_1", ToolName: ai.ExecuteCommandToolName, ToolResultText: "duplicate result"},
+				}),
+				Seq:       4,
+				CreatedAt: h.now.Add(3 * time.Second),
+			},
+			{ID: "m_u2_after_dup", SessionID: "sess_h01_dup", Role: store.RoleUser, Content: "next question", Seq: 5, CreatedAt: h.now.Add(4 * time.Second)},
+		}
+		for _, m := range msgs {
+			if err := h.store.Messages().Create(ctx, m); err != nil {
+				t.Fatalf("seed message %s: %v", m.ID, err)
+			}
+		}
+
+		// Valid first closing tool still succeeds.
+		recValid := h.doAdminJSON(http.MethodPost, "/api/v1/sessions/sess_h01_dup/fork", map[string]any{
+			"up_to_message_id": "m_t1_ok",
+		})
+		if recValid.Code != http.StatusCreated {
+			t.Fatalf("first valid closing tool status=%d, want 201; body=%s", recValid.Code, recValid.Body.String())
+		}
+
+		// Duplicate already-closed tool boundary -> 409 INVALID_FORK_BOUNDARY.
+		recDup := h.doAdminJSON(http.MethodPost, "/api/v1/sessions/sess_h01_dup/fork", map[string]any{
+			"up_to_message_id": "m_t2_dup",
+		})
+		if recDup.Code != http.StatusConflict {
+			t.Fatalf("duplicate closed tool status=%d, want 409; body=%s", recDup.Code, recDup.Body.String())
+		}
+		if code, _ := mustDecodeAPIError(t, recDup); code != errCodeInvalidForkBoundary {
+			t.Fatalf("duplicate closed tool code=%q, want %q", code, errCodeInvalidForkBoundary)
+		}
+
+		// Later user after duplicate tool -> 409 INVALID_FORK_BOUNDARY.
+		recAfterDup := h.doAdminJSON(http.MethodPost, "/api/v1/sessions/sess_h01_dup/fork", map[string]any{
+			"up_to_message_id": "m_u2_after_dup",
+		})
+		if recAfterDup.Code != http.StatusConflict {
+			t.Fatalf("user after duplicate tool status=%d, want 409; body=%s", recAfterDup.Code, recAfterDup.Body.String())
+		}
+		if code, _ := mustDecodeAPIError(t, recAfterDup); code != errCodeInvalidForkBoundary {
+			t.Fatalf("user after duplicate tool code=%q, want %q", code, errCodeInvalidForkBoundary)
+		}
+	})
+}
+
+// TestSecurity_H02_AtomicForkFenceEliminatesRuntimeTOCTOU reproduces the DSH
+// red-team concurrency probe (H-02) and asserts strict mutual exclusion between
+// POST /api/v1/sessions/{id}/fork and concurrent RunTurn / POST /messages:
+//   - Inside the ForkSession commit window (while the dual-layer fork barrier is held),
+//     both orch.RunTurn and HTTP POST /messages are deterministically rejected with
+//     ai.ErrSessionForking / 409 Conflict (0 LLM calls).
+//   - When RunTurn races against Fork on a session with image attachments, an active
+//     LLM run and a 201 Fork commit NEVER overlap, failed forks leave 0 orphan
+//     attachment directories, and subsequent RunTurn works cleanly once fences release.
+func TestSecurity_H02_AtomicForkFenceEliminatesRuntimeTOCTOU(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("run_turn_and_http_message_blocked_inside_fork_commit_window", func(t *testing.T) {
+		enteredForkTx := make(chan struct{})
+		releaseForkTx := make(chan struct{})
+		var forkHookOnce sync.Once
+
+		h := newP3BHarness(t, p3bHarnessOpts{
+			wrapStore: func(base *store.SQLiteStore) store.Store {
+				return &faultInjectStore{
+					Store: base,
+					sessRepo: &faultInjectSessionRepo{
+						SessionRepository: base.Sessions(),
+						beforeFork: func(_ store.ForkSessionParams) error {
+							forkHookOnce.Do(func() { close(enteredForkTx) })
+							<-releaseForkTx
+							return nil
+						},
+					},
+				}
+			},
+		})
+		h.seedNode("node_h02_a", "web-01")
+		if err := h.store.Sessions().Create(ctx, &store.Session{
+			ID:        "sess_h02_fence",
+			Title:     "Fence Commit Probe",
+			CreatedAt: h.now,
+			UpdatedAt: h.now,
+		}); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		_ = h.store.Sessions().AddNode(ctx, &store.SessionNode{
+			SessionID:  "sess_h02_fence",
+			NodeID:     "node_h02_a",
+			ColorToken: "blue",
+			AddedAt:    h.now,
+		})
+		if err := h.store.Messages().Create(ctx, &store.Message{
+			ID:        "msg_h02_1",
+			SessionID: "sess_h02_fence",
+			Role:      store.RoleUser,
+			Content:   "seed",
+			Seq:       1,
+			CreatedAt: h.now,
+		}); err != nil {
+			t.Fatalf("seed message: %v", err)
+		}
+
+		// Launch fork; it will pause right at ForkSession while holding both fences.
+		forkRecCh := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			forkRecCh <- h.doAdminJSON(http.MethodPost, "/api/v1/sessions/sess_h02_fence/fork", map[string]any{
+				"up_to_message_id": "msg_h02_1",
+			})
+		}()
+
+		select {
+		case <-enteredForkTx:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for fork to enter ForkSession commit window")
+		}
+
+		// DSH probe: attempt direct orch.RunTurn inside commit window -> MUST fail with ErrSessionForking.
+		_, runErr := h.orch.RunTurn(ctx, "sess_h02_fence", "concurrent run inside fork window", ai.RunOptions{})
+		if !errors.Is(runErr, ai.ErrSessionForking) {
+			close(releaseForkTx)
+			t.Fatalf("RunTurn inside fork commit window err=%v, want ai.ErrSessionForking", runErr)
+		}
+		if gotCalls := h.llm.calls.Load(); gotCalls != 0 {
+			close(releaseForkTx)
+			t.Fatalf("LLM was invoked %d times while fork fence was held, want 0", gotCalls)
+		}
+
+		// Also attempt HTTP POST /messages inside commit window -> MUST return 409 Conflict.
+		msgRec := h.doAdminJSON(http.MethodPost, "/api/v1/sessions/sess_h02_fence/messages", map[string]any{
+			"content": "concurrent http message during fork",
+		})
+		if msgRec.Code != http.StatusConflict {
+			close(releaseForkTx)
+			t.Fatalf("POST /messages during fork status=%d, want 409; body=%s", msgRec.Code, msgRec.Body.String())
+		}
+
+		// Release ForkSession -> fork MUST succeed with 201 Created.
+		close(releaseForkTx)
+		forkRec := <-forkRecCh
+		if forkRec.Code != http.StatusCreated {
+			t.Fatalf("fork status=%d, want 201; body=%s", forkRec.Code, forkRec.Body.String())
+		}
+
+		// Once fork completes and defers release both fences, subsequent RunTurn MUST succeed.
+		res, afterErr := h.orch.RunTurn(ctx, "sess_h02_fence", "post-fork run", ai.RunOptions{})
+		if afterErr != nil {
+			t.Fatalf("RunTurn after fork completed failed: %v", afterErr)
+		}
+		if res == nil || h.llm.calls.Load() != 1 {
+			t.Fatalf("expected post-fork RunTurn to execute cleanly (calls=%d)", h.llm.calls.Load())
+		}
+	})
+
+	t.Run("concurrent_fork_and_run_turn_strict_mutual_exclusion_and_zero_orphan_attachments", func(t *testing.T) {
+		var (
+			llmActive atomic.Int32
+			overlap   atomic.Bool
+			runGateMu sync.Mutex
+			llmDelay  = 15 * time.Millisecond
+		)
+
+		h := newP3BHarness(t, p3bHarnessOpts{
+			wrapStore: func(base *store.SQLiteStore) store.Store {
+				return &faultInjectStore{
+					Store: base,
+					sessRepo: &faultInjectSessionRepo{
+						SessionRepository: base.Sessions(),
+						beforeFork: func(_ store.ForkSessionParams) error {
+							if llmActive.Load() > 0 {
+								overlap.Store(true)
+							}
+							time.Sleep(5 * time.Millisecond)
+							if llmActive.Load() > 0 {
+								overlap.Store(true)
+							}
+							return nil
+						},
+					},
+				}
+			},
+			llmHandler: func(ctx context.Context, _ int, _ wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				llmActive.Add(1)
+				defer llmActive.Add(-1)
+				runGateMu.Lock()
+				d := llmDelay
+				runGateMu.Unlock()
+				select {
+				case <-time.After(d):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return &wire.ChatResponse{
+					Model:      "gpt-4o",
+					StopReason: wire.StopReasonStop,
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "ok"}},
+				}, nil
+			},
+		})
+		h.seedNode("node_h02_b", "api-02")
+		if err := h.store.Sessions().Create(ctx, &store.Session{
+			ID:        "sess_h02_race",
+			Title:     "Concurrent Race Session",
+			CreatedAt: h.now,
+			UpdatedAt: h.now,
+		}); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		_ = h.store.Sessions().AddNode(ctx, &store.SessionNode{
+			SessionID:  "sess_h02_race",
+			NodeID:     "node_h02_b",
+			ColorToken: "blue",
+			AddedAt:    h.now,
+		})
+
+		// Attach a real PNG so every rejected fork exercises attachment clone + orphan cleanup.
+		pngData := h.createTinyPNG(color.RGBA{R: 10, G: 120, B: 220, A: 255})
+		uploaded := h.uploadAttachment("sess_h02_race", "race.png", pngData)
+		msg := &store.Message{
+			ID:        "msg_h02_img",
+			SessionID: "sess_h02_race",
+			Role:      store.RoleUser,
+			Content:   "check screenshot",
+			BlocksJSON: mustMarshalBlocksEnvelope(t, []wire.ContentBlock{
+				{
+					Type:         wire.BlockTypeImage,
+					AttachmentID: uploaded.ID,
+					MIMEType:     uploaded.MIMEType,
+					Width:        uploaded.Width,
+					Height:       uploaded.Height,
+					SizeBytes:    uploaded.SizeBytes,
+					Filename:     uploaded.Filename,
+				},
+				{Type: wire.BlockTypeText, Text: "check screenshot"},
+			}),
+			Seq:       1,
+			CreatedAt: h.now,
+		}
+		if _, err := h.store.Attachments().CreateMessageWithAttachments(ctx, msg, []string{uploaded.ID}, h.now); err != nil {
+			t.Fatalf("bind attachment: %v", err)
+		}
+
+		expectedDirs := map[string]struct{}{"sess_h02_race": {}}
+
+		const rounds = 10
+		for i := 0; i < rounds; i++ {
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			var (
+				forkRec *httptest.ResponseRecorder
+				runErr  error
+			)
+
+			go func() {
+				defer wg.Done()
+				<-start
+				forkRec = h.doAdminJSON(http.MethodPost, "/api/v1/sessions/sess_h02_race/fork", map[string]any{
+					"up_to_message_id": "msg_h02_img",
+				})
+			}()
+
+			go func(round int) {
+				defer wg.Done()
+				<-start
+				_, runErr = h.orch.RunTurn(ctx, "sess_h02_race", fmt.Sprintf("probe-%d", round), ai.RunOptions{})
+			}(i)
+
+			close(start)
+			wg.Wait()
+
+			if overlap.Load() {
+				t.Fatalf("round %d: detected ForkSession overlapping with active LLM StreamChat!", i)
+			}
+
+			switch forkRec.Code {
+			case http.StatusCreated:
+				var resp ForkSessionResponse
+				if err := json.Unmarshal(forkRec.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("round %d: decode fork resp: %v", i, err)
+				}
+				expectedDirs[resp.Session.ID] = struct{}{}
+				if runErr != nil && !errors.Is(runErr, ai.ErrSessionForking) {
+					t.Fatalf("round %d: unexpected RunTurn error alongside 201 fork: %v", i, runErr)
+				}
+			case http.StatusConflict:
+				code, _ := mustDecodeAPIError(t, forkRec)
+				if code != errCodeSessionRunningCannotFork && code != errCodeSessionPendingApprovalCannotFork {
+					t.Fatalf("round %d: unexpected 409 fork code=%q", i, code)
+				}
+			default:
+				t.Fatalf("round %d: unexpected fork status=%d body=%s", i, forkRec.Code, forkRec.Body.String())
+			}
+
+			// Verify zero orphan attachment directories on disk after every round.
+			entries, err := os.ReadDir(h.attStore.RootDir())
+			if err != nil {
+				t.Fatalf("round %d: readdir attachments: %v", i, err)
+			}
+			for _, ent := range entries {
+				if _, ok := expectedDirs[ent.Name()]; !ok {
+					t.Fatalf("round %d: orphan attachment directory leaked on disk: %q", i, ent.Name())
+				}
+			}
+		}
+
+		// After all concurrent rounds settle, RunTurn MUST remain fully operational.
+		if _, err := h.orch.RunTurn(ctx, "sess_h02_race", "final health check", ai.RunOptions{}); err != nil {
+			t.Fatalf("final post-race RunTurn failed: %v", err)
+		}
+	})
+}

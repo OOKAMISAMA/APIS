@@ -45,6 +45,7 @@ import {
 import {
   buildDiagnosticsMarkdownReport,
   formatPercentRate,
+  mountLatestRequestGuard,
   resolveDiagnosticsForSession,
   shouldApplyDiagnosticsSideEffect,
   slowCommandToExecutionDTO,
@@ -94,10 +95,12 @@ export const SessionDiagnosticsDrawer: React.FC<
 
   const mountedRef = useRef(true);
   const detailGuardRef = useRef(createLatestRequestGuard());
+  const latestPropsRef = useRef({ open, sessionId });
   const currentSessionIdRef = useRef<string | null>(sessionId);
   const isOpenRef = useRef<boolean>(open);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  latestPropsRef.current = { open, sessionId };
   currentSessionIdRef.current = sessionId;
   isOpenRef.current = open;
 
@@ -108,21 +111,30 @@ export const SessionDiagnosticsDrawer: React.FC<
     }
   }, []);
 
-  // Permanent unmount dispose() latch + timer cleanup.
-  useEffect(() => {
-    mountedRef.current = true;
-    const guard = detailGuardRef.current;
-    return () => {
-      mountedRef.current = false;
-      isOpenRef.current = false;
-      currentSessionIdRef.current = null;
-      guard.dispose();
-      if (copyTimerRef.current) {
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
-    };
-  }, []);
+  // StrictMode-safe mount/unmount guard lifecycle + timer cleanup:
+  // each effect setup creates a fresh active guard and restores live refs,
+  // while cleanup disposes only that setup's local guard instance.
+  useEffect(
+    () =>
+      mountLatestRequestGuard(
+        detailGuardRef,
+        () => {
+          mountedRef.current = true;
+          isOpenRef.current = latestPropsRef.current.open;
+          currentSessionIdRef.current = latestPropsRef.current.sessionId;
+        },
+        () => {
+          mountedRef.current = false;
+          isOpenRef.current = false;
+          currentSessionIdRef.current = null;
+          if (copyTimerRef.current) {
+            clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = null;
+          }
+        }
+      ),
+    []
+  );
 
   const loadDiagnostics = useCallback(
     async (targetSessionId: string) => {

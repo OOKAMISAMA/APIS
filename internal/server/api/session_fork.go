@@ -124,23 +124,32 @@ func buildDefaultForkTitle(sourceTitle string) string {
 	return base + forkDefaultTitleSuffix
 }
 
-func (s *Server) checkForkRuntimeConflict(ctx context.Context, sessionID string) (status int, code, msg string, conflict bool, err error) {
-	// Strictly check pending approvals BEFORE running state so both 409 error
-	// codes are deterministically distinguishable (Design §9.3).
+func (s *Server) hasForkPendingApproval(ctx context.Context, sessionID string) (bool, error) {
 	if s.orchestrator != nil && len(s.orchestrator.ListPendingApprovals(sessionID)) > 0 {
-		return http.StatusConflict, errCodeSessionPendingApprovalCannotFork,
-			"session has pending approval command(s) and cannot be forked", true, nil
+		return true, nil
 	}
-
 	execs, listErr := s.store.CommandExecutions().ListBySession(ctx, sessionID)
 	if listErr != nil {
-		return 0, "", "", false, fmt.Errorf("check pending approval executions: %w", listErr)
+		return false, fmt.Errorf("check pending approval executions: %w", listErr)
 	}
 	for _, ex := range execs {
 		if ex != nil && strings.EqualFold(strings.TrimSpace(ex.Status), "pending_approval") {
-			return http.StatusConflict, errCodeSessionPendingApprovalCannotFork,
-				"session has pending approval command(s) and cannot be forked", true, nil
+			return true, nil
 		}
+	}
+	return false, nil
+}
+
+func (s *Server) checkForkRuntimeConflict(ctx context.Context, sessionID string) (status int, code, msg string, conflict bool, err error) {
+	// Strictly check pending approvals BEFORE running state so both 409 error
+	// codes are deterministically distinguishable (Design §9.3).
+	hasPending, perr := s.hasForkPendingApproval(ctx, sessionID)
+	if perr != nil {
+		return 0, "", "", false, perr
+	}
+	if hasPending {
+		return http.StatusConflict, errCodeSessionPendingApprovalCannotFork,
+			"session has pending approval command(s) and cannot be forked", true, nil
 	}
 
 	if s.isAsyncSessionRunning(sessionID) {
@@ -222,8 +231,9 @@ func isStrictlyContained(rootDir, targetPath string) bool {
 	return true
 }
 
-// openSafeLocalSourceAttachment enforces strict path containment and symlink
-// rejection before reading a source attachment file from LocalStore.
+// openSafeLocalSourceAttachment enforces kernel-confined path containment via
+// os.OpenRoot, rejects symlinks at every segment, and verifies inode identity
+// via os.SameFile(lstatInfo, fstatInfo) to close symlink-swap TOCTOU windows (L-02).
 func openSafeLocalSourceAttachment(local *attachments.LocalStore, storageKey string) (*os.File, int64, error) {
 	if local == nil || strings.TrimSpace(local.RootDir()) == "" {
 		return nil, 0, fmt.Errorf("uninitialized local attachment store: %w", errUnsafeAttachmentPath)
@@ -232,13 +242,16 @@ func openSafeLocalSourceAttachment(local *attachments.LocalStore, storageKey str
 		return nil, 0, err
 	}
 
-	rootDir := filepath.Clean(local.RootDir())
-	candidate := filepath.Clean(filepath.Join(rootDir, filepath.FromSlash(storageKey)))
-	if !isStrictlyContained(rootDir, candidate) {
+	absBaseDir, err := filepath.Abs(filepath.Clean(local.RootDir()))
+	if err != nil {
+		return nil, 0, fmt.Errorf("resolve attachment root path: %w", errUnsafeAttachmentPath)
+	}
+	candidate := filepath.Clean(filepath.Join(absBaseDir, filepath.FromSlash(storageKey)))
+	if !isStrictlyContained(absBaseDir, candidate) {
 		return nil, 0, fmt.Errorf("attachment path escapes root: %w", errUnsafeAttachmentPath)
 	}
 
-	realRoot, err := filepath.EvalSymlinks(rootDir)
+	realRoot, err := filepath.EvalSymlinks(absBaseDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, 0, errSourceAttachmentMissing
@@ -247,67 +260,80 @@ func openSafeLocalSourceAttachment(local *attachments.LocalStore, storageKey str
 	}
 	realRoot = filepath.Clean(realRoot)
 
-	rel, err := filepath.Rel(rootDir, candidate)
-	if err != nil || !isStrictlyContained(rootDir, candidate) {
-		return nil, 0, fmt.Errorf("attachment relative path check failed: %w", errUnsafeAttachmentPath)
-	}
-
-	// Walk every path component under rootDir with os.Lstat to reject symlinks
-	// at either the session directory or target file level before opening.
-	segments := strings.Split(rel, string(filepath.Separator))
-	cur := rootDir
-	for i, seg := range segments {
-		cur = filepath.Join(cur, seg)
-		info, lerr := os.Lstat(cur)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				return nil, 0, errSourceAttachmentMissing
-			}
-			return nil, 0, fmt.Errorf("lstat source attachment component: %w", lerr)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, 0, fmt.Errorf("symlink detected in attachment path: %w", errUnsafeAttachmentPath)
-		}
-		if i < len(segments)-1 {
-			if !info.IsDir() {
-				return nil, 0, fmt.Errorf("non-directory intermediate path component: %w", errUnsafeAttachmentPath)
-			}
-		} else {
-			if !info.Mode().IsRegular() {
-				return nil, 0, fmt.Errorf("non-regular attachment file: %w", errUnsafeAttachmentPath)
-			}
-		}
-	}
-
-	realTarget, err := filepath.EvalSymlinks(candidate)
+	root, err := os.OpenRoot(realRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, 0, errSourceAttachmentMissing
 		}
-		return nil, 0, fmt.Errorf("eval symlinks on attachment target: %w", err)
+		return nil, 0, fmt.Errorf("open attachment root: %w", err)
 	}
-	realTarget = filepath.Clean(realTarget)
-	if !isStrictlyContained(realRoot, realTarget) {
-		return nil, 0, fmt.Errorf("resolved attachment path escapes root: %w", errUnsafeAttachmentPath)
+	defer func() { _ = root.Close() }()
+
+	parts := strings.Split(storageKey, "/")
+	sessionSeg := parts[0]
+	relPath := filepath.FromSlash(storageKey)
+
+	// Verify session directory segment via root.Lstat (never follows symlinks).
+	dirInfo, lerr := root.Lstat(sessionSeg)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil, 0, errSourceAttachmentMissing
+		}
+		if strings.Contains(lerr.Error(), "escapes from parent") {
+			return nil, 0, fmt.Errorf("attachment session directory escapes root: %w", errUnsafeAttachmentPath)
+		}
+		return nil, 0, fmt.Errorf("lstat source attachment directory: %w", lerr)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, 0, fmt.Errorf("symlink detected in attachment directory: %w", errUnsafeAttachmentPath)
+	}
+	if !dirInfo.IsDir() {
+		return nil, 0, fmt.Errorf("non-directory intermediate path component: %w", errUnsafeAttachmentPath)
 	}
 
-	f, err := os.Open(realTarget)
+	// Verify target file segment via root.Lstat before opening within root.
+	lstatInfo, lerr := root.Lstat(relPath)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil, 0, errSourceAttachmentMissing
+		}
+		if strings.Contains(lerr.Error(), "escapes from parent") {
+			return nil, 0, fmt.Errorf("attachment path escapes root: %w", errUnsafeAttachmentPath)
+		}
+		return nil, 0, fmt.Errorf("lstat source attachment file: %w", lerr)
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, 0, fmt.Errorf("symlink detected in attachment file: %w", errUnsafeAttachmentPath)
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("non-regular attachment file: %w", errUnsafeAttachmentPath)
+	}
+
+	// Open strictly relative to the confined root directory handle.
+	f, err := root.Open(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, 0, errSourceAttachmentMissing
+		}
+		if strings.Contains(err.Error(), "escapes from parent") {
+			return nil, 0, fmt.Errorf("attachment open escaped root: %w", errUnsafeAttachmentPath)
 		}
 		return nil, 0, fmt.Errorf("open source attachment: %w", err)
 	}
-	fi, err := f.Stat()
+	fstatInfo, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
 		return nil, 0, fmt.Errorf("stat opened source attachment: %w", err)
 	}
-	if !fi.Mode().IsRegular() {
+	if !fstatInfo.Mode().IsRegular() {
 		_ = f.Close()
 		return nil, 0, fmt.Errorf("opened attachment is not a regular file: %w", errUnsafeAttachmentPath)
 	}
-	return f, fi.Size(), nil
+	if !os.SameFile(lstatInfo, fstatInfo) {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("source attachment changed concurrently during open: %w", errUnsafeAttachmentPath)
+	}
+	return f, fstatInfo.Size(), nil
 }
 
 func formatMissingAttachmentPlaceholder(filename, attachmentID string) string {
@@ -681,13 +707,59 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Second runtime conflict check AFTER attachment disk cloning and BEFORE
-	// committing to SQLite to close TOCTOU windows.
-	if status, code, msg, conflict, cerr := s.checkForkRuntimeConflict(ctx, sourceSessionID); cerr != nil {
+	// Acquire dual-layer atomic session fork barrier AFTER disk attachment
+	// cloning and BEFORE DB pending re-check + ForkSession commit so no
+	// concurrent RunTurn / ReserveSessionRun can enter the commit window (H-02).
+	releaseAPIFence, fenceErr := s.acquireSessionForkFence(sourceSessionID)
+	if fenceErr != nil {
+		if errors.Is(fenceErr, ai.ErrAborted) {
+			writeAPIError(w, http.StatusServiceUnavailable, "server is shutting down")
+			return
+		}
+		// Preserve pending-approval priority over running state (Design §9.3).
+		if hasPending, perr := s.hasForkPendingApproval(ctx, sourceSessionID); perr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to re-verify session runtime state")
+			return
+		} else if hasPending {
+			writeAPIErrorCode(w, http.StatusConflict, errCodeSessionPendingApprovalCannotFork, "session has pending approval command(s) and cannot be forked")
+			return
+		}
+		writeAPIErrorCode(w, http.StatusConflict, errCodeSessionRunningCannotFork, "session is currently running and cannot be forked")
+		return
+	}
+	defer releaseAPIFence()
+
+	if s.orchestrator != nil {
+		releaseOrchGuard, guardErr := s.orchestrator.AcquireForkGuard(sourceSessionID)
+		if guardErr != nil {
+			switch {
+			case errors.Is(guardErr, ai.ErrAborted):
+				writeAPIError(w, http.StatusServiceUnavailable, "server is shutting down")
+			case errors.Is(guardErr, ai.ErrSessionPendingApproval):
+				writeAPIErrorCode(w, http.StatusConflict, errCodeSessionPendingApprovalCannotFork, "session has pending approval command(s) and cannot be forked")
+			case errors.Is(guardErr, ai.ErrSessionRunning):
+				if hasPending, perr := s.hasForkPendingApproval(ctx, sourceSessionID); perr != nil {
+					writeAPIError(w, http.StatusInternalServerError, "failed to re-verify session runtime state")
+					return
+				} else if hasPending {
+					writeAPIErrorCode(w, http.StatusConflict, errCodeSessionPendingApprovalCannotFork, "session has pending approval command(s) and cannot be forked")
+					return
+				}
+				writeAPIErrorCode(w, http.StatusConflict, errCodeSessionRunningCannotFork, "session is currently running and cannot be forked")
+			default:
+				writeAPIError(w, http.StatusInternalServerError, "failed to acquire session fork guard")
+			}
+			return
+		}
+		defer releaseOrchGuard()
+	}
+
+	// Re-verify DB pending_approval while holding both fork fences.
+	if hasPending, perr := s.hasForkPendingApproval(ctx, sourceSessionID); perr != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to re-verify session runtime state")
 		return
-	} else if conflict {
-		writeAPIErrorCode(w, status, code, msg)
+	} else if hasPending {
+		writeAPIErrorCode(w, http.StatusConflict, errCodeSessionPendingApprovalCannotFork, "session has pending approval command(s) and cannot be forked")
 		return
 	}
 

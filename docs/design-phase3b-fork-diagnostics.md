@@ -215,3 +215,23 @@ CREATE INDEX IF NOT EXISTS idx_sessions_forked_from
 * **消息流渲染组件与工具组边界**：消息流主组件为 `web/src/pages/workbench/components/ChatStream.tsx`（`ChatMessageBubble` 渲染 `user`/`assistant`/`system`，`ToolCallGroup` 渲染 `kind: "tool_group"`）。由于 `tool` 角色消息在前端归入 `ToolCallGroup`，对于工具批处理末条 `tool` 消息的合法分叉点，前端需同时在 `ChatMessageBubble` 与 `ToolCallGroup` 底部挂载「从此处分叉」入口（统一由 `sessionForkHelpers.ts` 的 `getForkableMessageIds` 判定），移动端 `<768px` 严格遵守 `min-h-[44px] md:min-h-0`（0 处 `sm:min-h`）。
 * **`createLatestRequestGuard` 签名**：位于 `web/src/pages/audit/triageHelpers.ts`，导出 `LatestRequestGuard`（`start()`、`isCurrent(seq, signal)`、`cancelAll()`、`dispose()`、`isDisposed()`），与规范完全一致，可直接导入复用。
 * **`ExecutionSnapshotDrawer` 复用与 `Esc` 层级协调**：位于 `web/src/pages/audit/ExecutionSnapshotDrawer.tsx`（`z-50`，已在 `WorkbenchPage.tsx` 挂载），Props 为 `{ executionId, initialItem, nodesMap, onClose, onNavigateToTriageRun? }`。因该抽屉内部监听 `window` 的 `Escape` 事件关闭自身，新建 `SessionDiagnosticsDrawer`（`z-40`）监听 `Escape` 时必须判断顶层 `ExecutionSnapshotDrawer` 当前未打开，确保按 `Esc` 仅关闭顶层快照抽屉而不误关诊断抽屉。
+
+## 10. 一轮红队审计整改修订注记
+
+本节记录针对一轮红队安全审计报告（[`docs/security-audit-phase3b-v1.11.0.md`](security-audit-phase3b-v1.11.0.md)，基线 `HEAD = 9952e9fe084b37a1bb2dc2b547fd8d4dff662370`）中全部 6 项发现（**H-01、H-02、M-01、M-02、L-01、L-02**）的精准收口修订与自动化回归固化：
+
+* **H-01（全前缀工具调用严苛校验，P3B-01）**：
+  * 后端 `internal/server/ai/fork.go#ValidateForkBoundary` 取消 `i == boundaryIdx` 局部校验限制，改为对 `0..boundaryIdx` 范围内的**每一条** `assistant`/`tool` 消息执行无条件校验：禁止 `assistant` 重复声明相同 `tool_call_id`；禁止 `tool` 消息缺失 `tool_call_id`（含 `blocks_json` 中空 ID 的 `tool_result` 块）、引用未声明 `tool_call_id` 或对已闭环 `tool_call_id` 重复提交结果；一旦前缀任意位置出现污染，该消息及之后所有 `user`/`assistant`/`tool`/`system` 消息均确定性返回 `ErrInvalidForkBoundary`（HTTP `409 INVALID_FORK_BOUNDARY`）。
+  * 前端 `web/src/pages/workbench/sessionForkHelpers.ts#analyzeForkBoundaries` 同步引入单调不可逆污染状态 `prefixTainted`，确保 UI 边界判定与后端完全一致。
+* **L-01（前后端 `blocks_json` 解析对齐，P3B-01）**：
+  * `sessionForkHelpers.ts` 扩展 `ForkableMessageLike`（支持 `blocks_json` 与 `tool_call_id`），提取工具调用与结果 ID 时与后端保持一致，优先解析 `blocks_json`（`MessageBlocksEnvelope` 中的 `tool_call` / `tool_result` 块），仅在缺失或无对应块时回退解析 `tool_calls_json` / `tool_call_id`。
+* **H-02（会话级双层原子分叉围栏消除运行态 TOCTOU，P3B-01）**：
+  * 编排层 `internal/server/ai/types.go` 与 `internal/server/ai/orchestrator.go` 新增哨兵错误 `ErrSessionForking` / `ErrSessionPendingApproval` / `ErrSessionRunning`、短锁计数表 `forkingSessions map[string]int` 与 `AcquireForkGuard(sessionID)`（在 `o.mu` 短锁内按「待审批优先 → 活跃运行态」原子判定并递增计数后立即释锁，返回 `sync.Once` 保护的幂等 `release()`）；`acquireSessionRun` 在同一短锁内检查 `forkingSessions[sessionID] > 0` 并以 `ErrSessionForking` 确定性拒绝分叉窗口内的新 Turn 启动。
+  * API 层 `internal/server/api/server.go`、`sessions.go` 与 `session_fork.go` 在 `runsMu` 短锁下同步维护 `forkingSessions map[string]int` 与 `acquireSessionForkFence(sessionID)`：`tryStartAsyncSessionRun` / `reserveAsyncSessionSlot` 在注册 `sessionRuns` 前检查分叉围栏并映射 `409 Conflict`；`handleForkSession` 保持「附件克隆前快速预检 → 事务外磁盘克隆 → **双层原子围栏（API `acquireSessionForkFence` + Orchestrator `AcquireForkGuard`） + DB `pending_approval` 复核 + `ForkSession` 原子提交**」流程，任何冲突均自动释锁并通过 `defer DeleteSessionDir` 保障 0 孤儿附件。
+* **M-01（React `StrictMode` 生命周期完整兼容，P3B-08）**：
+  * 新增 `mountLatestRequestGuard`（`sessionForkHelpers.ts`）并在 `ForkSessionModal.tsx` 与 `SessionDiagnosticsDrawer.tsx` 的 `useEffect` 中按次创建全新活跃 guard 写入 ref（同步恢复 `mountedRef` / `isOpenRef` / `currentSessionIdRef`），cleanup 仅 `dispose()` 当次 setup 创建的局部 guard 实例，确保开发态 `StrictMode`（`setup → cleanup → setup`）下诊断加载与分叉提交 100% 正常，真实卸载后仍永久阻断过期回调。
+* **M-02（排障复盘简报凭据全量脱敏，P3B-08 / §2.7）**：
+  * `sessionForkHelpers.ts` 新增纯函数 `redactDiagnosticsSensitiveText`，在 `buildDiagnosticsMarkdownReport` 执行 Markdown 转义与截断前对慢命令、Subagent `objective`、会话与父子分支标题全量脱敏（覆盖 `Authorization: Bearer/Basic`、独立 `Bearer`/`Basic`、`apis_st_`、`sk-`、`gh[pousr]_`、`glpat-`、`AIza`、`AKIA`、`xox[baprs]-`、JWT、URL `user:pass@` 与敏感 query 参数、CLI 敏感参数、环境变量键值赋值及 PEM 私钥片段），并保持既有 Markdown / HTML 转义不退化。
+* **L-02（本机附件安全打开消除符号链接 TOCTOU，P3B-04 加固）**：
+  * 基于 `go.mod` 基线 `go 1.26.0`（零改动 `go.mod`），`internal/server/api/session_fork.go#openSafeLocalSourceAttachment` 升级为标准库 `os.OpenRoot(realRoot)` 受控根目录句柄打开，逐级 `root.Lstat` 校验非符号链接与常规文件后经 `root.Open(relPath)` 打开，并复核 `f.Stat().Mode().IsRegular()` 与 `os.SameFile(lstatInfo, fstatInfo)`，在内核层阻断路径穿越与打开期符号链接替换。
+  * 顺手在 `web/package.json` 补充 `"engines": { "node": ">=22.18.0" }`（不改动依赖与 lockfile）。

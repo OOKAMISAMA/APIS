@@ -163,10 +163,11 @@ type Server struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	runsMu      sync.Mutex
-	closing     bool
-	sessionRuns map[string]struct{}
-	bgWG        sync.WaitGroup
+	runsMu          sync.Mutex
+	closing         bool
+	sessionRuns     map[string]struct{}
+	forkingSessions map[string]int
+	bgWG            sync.WaitGroup
 
 	// lastHeartbeats tracks last published heartbeat timestamp per node for Hub polling.
 	hbMu           sync.Mutex
@@ -559,6 +560,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		baseCtx:           baseCtx,
 		baseCancel:        baseCancel,
 		sessionRuns:       make(map[string]struct{}),
+		forkingSessions:   make(map[string]int),
 		lastHeartbeats:    make(map[string]time.Time),
 	}
 

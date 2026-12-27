@@ -90,6 +90,9 @@ func ValidateForkBoundary(messages []store.Message, upToMessageID string) (*Fork
 				return nil, fmt.Errorf("validate fork boundary: message %q malformed tool_calls: %w", msg.ID, ErrInvalidForkBoundary)
 			}
 			for _, id := range callIDs {
+				if _, dup := declaredCalls[id]; dup {
+					return nil, fmt.Errorf("validate fork boundary: message %q declares duplicate tool_call_id %q: %w", msg.ID, id, ErrInvalidForkBoundary)
+				}
 				declaredCalls[id] = struct{}{}
 				openToolCalls[id]++
 			}
@@ -98,25 +101,19 @@ func ValidateForkBoundary(messages []store.Message, upToMessageID string) (*Fork
 			if err != nil {
 				return nil, fmt.Errorf("validate fork boundary: message %q malformed tool result: %w", msg.ID, ErrInvalidForkBoundary)
 			}
-			for _, id := range resIDs {
-				if openToolCalls[id] > 0 {
-					openToolCalls[id]--
-					if openToolCalls[id] == 0 {
-						delete(openToolCalls, id)
-					}
-				}
+			if len(resIDs) == 0 {
+				return nil, fmt.Errorf("validate fork boundary: tool message %q missing tool_call_id: %w", msg.ID, ErrInvalidForkBoundary)
 			}
-			// If the boundary itself is a tool result message, it must carry
-			// at least one valid tool_call_id matching a previously declared
-			// assistant tool call (reject orphaned/corrupted tool boundaries).
-			if i == boundaryIdx {
-				if len(resIDs) == 0 {
-					return nil, fmt.Errorf("validate fork boundary: tool message %q missing tool_call_id: %w", msg.ID, ErrInvalidForkBoundary)
-				}
-				for _, id := range resIDs {
-					if _, ok := declaredCalls[id]; !ok {
-						return nil, fmt.Errorf("validate fork boundary: tool message %q references undeclared tool_call_id %q: %w", msg.ID, id, ErrInvalidForkBoundary)
+			for _, id := range resIDs {
+				if openToolCalls[id] <= 0 {
+					if _, declared := declaredCalls[id]; declared {
+						return nil, fmt.Errorf("validate fork boundary: tool message %q duplicates already-closed tool_call_id %q: %w", msg.ID, id, ErrInvalidForkBoundary)
 					}
+					return nil, fmt.Errorf("validate fork boundary: tool message %q references undeclared tool_call_id %q: %w", msg.ID, id, ErrInvalidForkBoundary)
+				}
+				openToolCalls[id]--
+				if openToolCalls[id] == 0 {
+					delete(openToolCalls, id)
 				}
 			}
 		}
@@ -287,9 +284,11 @@ func extractForkToolResultCallIDs(m *store.Message) ([]string, error) {
 				if blk.Type != wire.BlockTypeToolResult {
 					continue
 				}
-				if id := strings.TrimSpace(blk.ToolCallID); id != "" {
-					ids = append(ids, id)
+				id := strings.TrimSpace(blk.ToolCallID)
+				if id == "" {
+					return nil, errors.New("tool_result block missing tool_call_id")
 				}
+				ids = append(ids, id)
 			}
 			if len(ids) > 0 {
 				return ids, nil

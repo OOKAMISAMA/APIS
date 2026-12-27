@@ -252,6 +252,81 @@ func TestValidateForkBoundary_OrphanAndMalformedToolFailClosed(t *testing.T) {
 			t.Fatalf("got err=%v, want ErrInvalidForkBoundary", err)
 		}
 	})
+
+	t.Run("H-01: orphaned tool before later user/assistant boundary is rejected", func(t *testing.T) {
+		msgs := []store.Message{
+			{ID: "m1", Role: store.RoleUser, Content: "hi", Seq: 1, CreatedAt: base},
+			{ID: "m2_orphan", Role: store.RoleTool, Content: "orphan", ToolCallsJSON: marshalToolMessageMeta("call_ghost", ExecuteCommandToolName), Seq: 2, CreatedAt: base.Add(time.Second)},
+			{ID: "m3_user", Role: store.RoleUser, Content: "later normal user", Seq: 3, CreatedAt: base.Add(2 * time.Second)},
+			{ID: "m4_asst", Role: store.RoleAssistant, Content: "later normal assistant", ToolCallsJSON: "[]", Seq: 4, CreatedAt: base.Add(3 * time.Second)},
+		}
+		for _, target := range []string{"m2_orphan", "m3_user", "m4_asst"} {
+			if _, err := ValidateForkBoundary(msgs, target); !errors.Is(err, ErrInvalidForkBoundary) {
+				t.Fatalf("boundary %s: got err=%v, want ErrInvalidForkBoundary", target, err)
+			}
+		}
+	})
+
+	t.Run("H-01: duplicate tool result for already-closed tool_call_id is rejected at boundary and later messages", func(t *testing.T) {
+		msgs := []store.Message{
+			{ID: "m1_user", Role: store.RoleUser, Content: "check", Seq: 1, CreatedAt: base},
+			{ID: "m2_asst", Role: store.RoleAssistant, ToolCallsJSON: makeLegacyToolCallsJSON(t, "call_once"), Seq: 2, CreatedAt: base.Add(time.Second)},
+			{ID: "m3_tool_ok", Role: store.RoleTool, Content: "ok", ToolCallsJSON: marshalToolMessageMeta("call_once", ExecuteCommandToolName), Seq: 3, CreatedAt: base.Add(2 * time.Second)},
+			{ID: "m4_tool_dup", Role: store.RoleTool, Content: "dup", ToolCallsJSON: marshalToolMessageMeta("call_once", ExecuteCommandToolName), Seq: 4, CreatedAt: base.Add(3 * time.Second)},
+			{ID: "m5_user", Role: store.RoleUser, Content: "continue", Seq: 5, CreatedAt: base.Add(4 * time.Second)},
+		}
+		if _, err := ValidateForkBoundary(msgs, "m3_tool_ok"); err != nil {
+			t.Fatalf("first valid closing tool: unexpected err=%v", err)
+		}
+		if _, err := ValidateForkBoundary(msgs, "m4_tool_dup"); !errors.Is(err, ErrInvalidForkBoundary) {
+			t.Fatalf("duplicate closed tool boundary: got err=%v, want ErrInvalidForkBoundary", err)
+		}
+		if _, err := ValidateForkBoundary(msgs, "m5_user"); !errors.Is(err, ErrInvalidForkBoundary) {
+			t.Fatalf("user after duplicate closed tool: got err=%v, want ErrInvalidForkBoundary", err)
+		}
+	})
+
+	t.Run("H-01: tool message missing tool_call_id or empty tool_result block poisons prefix", func(t *testing.T) {
+		msgsMissingID := []store.Message{
+			{ID: "m1_user", Role: store.RoleUser, Content: "hi", Seq: 1, CreatedAt: base},
+			{ID: "m2_tool_empty", Role: store.RoleTool, Content: "no id", ToolCallsJSON: "{}", Seq: 2, CreatedAt: base.Add(time.Second)},
+			{ID: "m3_user", Role: store.RoleUser, Content: "after", Seq: 3, CreatedAt: base.Add(2 * time.Second)},
+		}
+		if _, err := ValidateForkBoundary(msgsMissingID, "m3_user"); !errors.Is(err, ErrInvalidForkBoundary) {
+			t.Fatalf("missing tool_call_id in prefix: got err=%v, want ErrInvalidForkBoundary", err)
+		}
+
+		msgsEmptyBlockID := []store.Message{
+			{ID: "m1_user", Role: store.RoleUser, Content: "hi", Seq: 1, CreatedAt: base},
+			{ID: "m2_asst", Role: store.RoleAssistant, ToolCallsJSON: makeLegacyToolCallsJSON(t, "call_1"), Seq: 2, CreatedAt: base.Add(time.Second)},
+			{
+				ID:   "m3_tool_bad_block",
+				Role: store.RoleTool,
+				BlocksJSON: makeTestBlocksJSON(t, []wire.ContentBlock{
+					{Type: wire.BlockTypeToolResult, ToolCallID: "call_1", ToolResultText: "ok"},
+					{Type: wire.BlockTypeToolResult, ToolCallID: "", ToolResultText: "empty id"},
+				}),
+				Seq:       3,
+				CreatedAt: base.Add(2 * time.Second),
+			},
+			{ID: "m4_user", Role: store.RoleUser, Content: "after", Seq: 4, CreatedAt: base.Add(3 * time.Second)},
+		}
+		if _, err := ValidateForkBoundary(msgsEmptyBlockID, "m4_user"); !errors.Is(err, ErrInvalidForkBoundary) {
+			t.Fatalf("empty tool_result block id: got err=%v, want ErrInvalidForkBoundary", err)
+		}
+	})
+
+	t.Run("H-01: assistant declaring duplicate tool_call_id is rejected", func(t *testing.T) {
+		msgs := []store.Message{
+			{ID: "m1_user", Role: store.RoleUser, Content: "hi", Seq: 1, CreatedAt: base},
+			{ID: "m2_asst_dup", Role: store.RoleAssistant, ToolCallsJSON: makeLegacyToolCallsJSON(t, "call_dup", "call_dup"), Seq: 2, CreatedAt: base.Add(time.Second)},
+			{ID: "m3_tool_1", Role: store.RoleTool, ToolCallsJSON: marshalToolMessageMeta("call_dup", ExecuteCommandToolName), Seq: 3, CreatedAt: base.Add(2 * time.Second)},
+			{ID: "m4_tool_2", Role: store.RoleTool, ToolCallsJSON: marshalToolMessageMeta("call_dup", ExecuteCommandToolName), Seq: 4, CreatedAt: base.Add(3 * time.Second)},
+		}
+		if _, err := ValidateForkBoundary(msgs, "m4_tool_2"); !errors.Is(err, ErrInvalidForkBoundary) {
+			t.Fatalf("duplicate assistant tool_call_id: got err=%v, want ErrInvalidForkBoundary", err)
+		}
+	})
 }
 
 func TestComputeForkSnapshotState(t *testing.T) {
