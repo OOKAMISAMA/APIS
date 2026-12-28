@@ -89,6 +89,13 @@ import {
   SPAWN_READONLY_SUBAGENT_TOOL_NAME,
   subagentModelToToolCard,
 } from "@/pages/workbench/subagentToolCard";
+import type { ApprovalActionResult } from "@/components/ApprovalDock";
+import { computeServerClockOffsetMs } from "@/pages/audit/externalApprovalHelpers";
+import {
+  isApprovalBoundToSession,
+  selectPendingSessionApprovals,
+  type PendingApprovalItem,
+} from "@/utils/approvalDockHelpers";
 import {
   approvalToToolCard,
   executionToToolCard,
@@ -497,6 +504,11 @@ export function useWorkbenchController() {
   });
 
   const [autoModeUntil, setAutoModeUntil] = useState<string | null>(null);
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
+  const [submittingApprovalIds, setSubmittingApprovalIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const submittingApprovalIdsRef = useRef<Set<string>>(new Set());
   const [nowMs, setNowMs] = useState(() => Date.now());
   const autoExpiredHandledRef = useRef<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
@@ -736,13 +748,21 @@ export function useWorkbenchController() {
     return map;
   }, [boundNodes]);
 
-  // Pending approvals in current session
+  // Pending approvals in current session (SSOT derived directly from toolCards)
   const pendingApprovalCards = useMemo(
     () =>
       toolCards.filter(
         (c) => !isSkillLoadCard(c) && !isSubagentRunCard(c) && c.status === "pending"
       ),
     [toolCards]
+  );
+
+  const pendingApprovals = useMemo<PendingApprovalItem[]>(
+    () =>
+      selectPendingSessionApprovals(activeSessionId, toolCards, {
+        nodeById: boundNodeById,
+      }),
+    [activeSessionId, toolCards, boundNodeById]
   );
 
   // Keep global nav workbench pending badge in sync in demo mode
@@ -981,8 +1001,14 @@ export function useWorkbenchController() {
         const parsedServerTime = detail.server_time
           ? Date.parse(detail.server_time)
           : Number.NaN;
+        const loadNowMs = Date.now();
+        if (detail.server_time) {
+          setServerClockOffsetMs(
+            computeServerClockOffsetMs(detail.server_time, loadNowMs)
+          );
+        }
         const anchorOptions = {
-          nowMs: Date.now(),
+          nowMs: loadNowMs,
           serverTimeMs: Number.isFinite(parsedServerTime)
             ? parsedServerTime
             : undefined,
@@ -3589,6 +3615,190 @@ export function useWorkbenchController() {
     ]
   );
 
+  const submitApprovalWithResult = useCallback(
+    async (
+      item: PendingApprovalItem,
+      decision: ApprovalDecisionRequest
+    ): Promise<ApprovalActionResult> => {
+      // SEC-02: Strict cross-session guard before dispatch
+      if (!isApprovalBoundToSession(item, activeSessionIdRef.current)) {
+        console.warn(
+          "[WorkbenchController] Blocked cross-session approval submission:",
+          item.approvalId,
+          item.sessionId,
+          "active:",
+          activeSessionIdRef.current
+        );
+        return {
+          ok: false,
+          errorMessage: "该审批项不属于当前活跃会话，已中止提交。",
+        };
+      }
+
+      const taskId = item.approvalId;
+      const targetCard = toolCardsRef.current.find((c) => c.taskId === taskId);
+      if (!targetCard) {
+        return {
+          ok: false,
+          errorMessage: "未找到对应的待审批命令，可能已被其他终端处理。",
+        };
+      }
+
+      // Hard safety guard on client side: L3 requires confirm_high_risk=true when approving/modifying
+      if (
+        targetCard.riskLevel === "L3" &&
+        decision.action !== "reject" &&
+        !decision.confirm_high_risk
+      ) {
+        return {
+          ok: false,
+          errorMessage: "L3 高危红线命令必须先勾选风险确认框才可批准执行",
+        };
+      }
+
+      // SEC-03: Synchronous submission mutex lock per approvalId
+      if (submittingApprovalIdsRef.current.has(taskId)) {
+        return { ok: false };
+      }
+      submittingApprovalIdsRef.current.add(taskId);
+      setSubmittingApprovalIds(new Set(submittingApprovalIdsRef.current));
+
+      try {
+        if (isDemoMode) {
+          if (decision.action === "reject") {
+            setToolCards((prev) =>
+              prev.map((c) =>
+                c.taskId === taskId
+                  ? {
+                      ...c,
+                      status: "rejected",
+                      triggerType: "rejected",
+                      rejectReason: decision.reject_reason || "人工拒绝执行",
+                      isPendingApproval: false,
+                    }
+                  : c
+              )
+            );
+            return { ok: true };
+          }
+
+          const cmdToRun =
+            decision.action === "modify" && decision.modified_command?.trim()
+              ? decision.modified_command
+              : targetCard.finalCommand;
+
+          setToolCards((prev) =>
+            prev.map((c) =>
+              c.taskId === taskId
+                ? {
+                    ...c,
+                    finalCommand: cmdToRun,
+                    triggerType:
+                      decision.action === "modify" ? "modified" : "approved",
+                    status: "running",
+                    startedAtMs: Date.now(),
+                    outputText: `\x1b[36m[exec]\x1b[0m Dispatching to ${boundNodeById[c.nodeId]?.name || c.nodeId}: ${cmdToRun}\n`,
+                    isPendingApproval: false,
+                  }
+                : c
+            )
+          );
+
+          setTimeout(() => {
+            setToolCards((prev) =>
+              prev.map((c) =>
+                c.taskId === taskId
+                  ? {
+                      ...c,
+                      status: "success",
+                      exitCode: 0,
+                      durationMs: 520,
+                      outputText:
+                        c.outputText +
+                        "\x1b[32m✓ Configuration reloaded cleanly (exit 0)\x1b[0m\n" +
+                        (decision.action === "modify"
+                          ? "\x1b[33m[APIS]\x1b[0m 已向 LLM 同步人工修改后的实际执行命令。\n"
+                          : ""),
+                    }
+                  : c
+              )
+            );
+          }, 700);
+          return { ok: true };
+        }
+
+        await api.approvals.submit(taskId, decision);
+        const now = Date.now();
+        sseTaskMutationTimeRef.current.set(taskId, now);
+        setToolCards((prev) =>
+          prev.map((c) => {
+            if (c.taskId !== taskId) return c;
+            if (decision.action === "reject") {
+              return {
+                ...c,
+                status: "rejected",
+                triggerType: "rejected",
+                rejectReason: decision.reject_reason,
+                isPendingApproval: false,
+              };
+            }
+            return {
+              ...c,
+              finalCommand:
+                decision.action === "modify" && decision.modified_command
+                  ? decision.modified_command
+                  : c.finalCommand,
+              triggerType:
+                decision.action === "modify" ? "modified" : "approved",
+              status: "running",
+              startedAtMs: c.startedAtMs ?? now,
+              isPendingApproval: false,
+            };
+          })
+        );
+        return { ok: true };
+      } catch (err) {
+        const errorMessage =
+          err instanceof Error ? err.message : "提交审批结果失败，请稍后重试";
+        return { ok: false, errorMessage };
+      } finally {
+        submittingApprovalIdsRef.current.delete(taskId);
+        setSubmittingApprovalIds(new Set(submittingApprovalIdsRef.current));
+      }
+    },
+    [boundNodeById, isDemoMode]
+  );
+
+  const approvePendingItem = useCallback(
+    (item: PendingApprovalItem): Promise<ApprovalActionResult> =>
+      submitApprovalWithResult(item, {
+        action: "approve",
+        confirm_high_risk: item.riskLevel === "L3" ? true : undefined,
+      }),
+    [submitApprovalWithResult]
+  );
+
+  const approveModifiedPendingItem = useCallback(
+    (
+      item: PendingApprovalItem,
+      modifiedCommand: string
+    ): Promise<ApprovalActionResult> =>
+      submitApprovalWithResult(item, {
+        action: "modify",
+        modified_command: modifiedCommand,
+        confirm_high_risk: item.riskLevel === "L3" ? true : undefined,
+      }),
+    [submitApprovalWithResult]
+  );
+
+  const rejectPendingItem = useCallback(
+    (item: PendingApprovalItem): Promise<ApprovalActionResult> =>
+      submitApprovalWithResult(item, {
+        action: "reject",
+      }),
+    [submitApprovalWithResult]
+  );
+
   const submitApproval = useCallback(
     async (taskId: string, decision: ApprovalDecisionRequest) => {
       const targetCard = toolCards.find((c) => c.taskId === taskId);
@@ -4135,6 +4345,7 @@ export function useWorkbenchController() {
     error,
     clearError: () => setError(null),
     toast,
+    showToast,
     dismissToast,
     sseStatus,
     sessions,
@@ -4175,6 +4386,12 @@ export function useWorkbenchController() {
     reasoningExpandedById,
     toggleReasoningPanel,
     pendingApprovalCards,
+    pendingApprovals,
+    submittingApprovalIds,
+    serverClockOffsetMs,
+    approvePendingItem,
+    approveModifiedPendingItem,
+    rejectPendingItem,
     isRunning,
     rotatingAffinity,
     compactingSession,

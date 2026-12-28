@@ -1,13 +1,11 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle,
-  CheckCheck,
   ChevronDown,
   ChevronRight,
   GitBranch,
   Layers,
-  XCircle,
 } from "lucide-react";
+import { InlineApprovalAnchor } from "@/components/InlineApprovalAnchor";
 import type { ApprovalDecisionRequest, CommandExecutionDTO } from "@/lib/api";
 import { getNodeColorCapsule } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
@@ -20,6 +18,7 @@ import type {
   ToolCardItem,
   WorkbenchNode,
 } from "@/pages/workbench/types";
+import type { PendingApprovalItem } from "@/utils/approvalDockHelpers";
 
 interface ToolCallGroupProps {
   groupId: string;
@@ -28,14 +27,12 @@ interface ToolCallGroupProps {
   highlightedTaskId?: string | null;
   highlightedTaskTone?: "primary" | "amber";
   forceExpandTask?: ForceExpandTaskSignal | null;
+  pendingApprovalById?: Record<string, PendingApprovalItem>;
+  selectedDockApprovalId?: string | null;
+  onFocusApprovalInDock?: (approvalId: string) => void;
   onSubmitApproval: (
     taskId: string,
     decision: ApprovalDecisionRequest
-  ) => Promise<void>;
-  onSubmitBatchL2: (
-    action: "approve" | "reject",
-    taskIds: string[],
-    rejectReason?: string
   ) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void>;
   onOpenExecutionSnapshot?: (exec: CommandExecutionDTO) => void;
@@ -48,11 +45,11 @@ interface ToolCallGroupProps {
 }
 
 /**
- * Multi-node concurrent display & batch L2 approval container:
+ * Multi-node concurrent display container:
  * - 1 card: full-width
  * - 2~3 cards: 2-column grid on desktop (`lg:grid-cols-2`), vertical stack on mobile
- * - >= 4 cards: compact collapsible list on desktop (pending cards stay expanded), vertical stack on mobile
- * - Batch bar appears when >= 2 L2 pending approvals exist; L3 red-line cards are strictly excluded.
+ * - >= 4 cards: compact collapsible list on desktop (pending cards stay visible as read-only anchors), vertical stack on mobile
+ * - Pending approval cards render as read-only `<InlineApprovalAnchor />` pointing to `<ApprovalDock />` (no inline batch/approve buttons).
  */
 export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
   groupId,
@@ -61,8 +58,10 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
   highlightedTaskId,
   highlightedTaskTone = "amber",
   forceExpandTask = null,
+  pendingApprovalById,
+  selectedDockApprovalId = null,
+  onFocusApprovalInDock,
   onSubmitApproval,
-  onSubmitBatchL2,
   onCancelTask,
   onOpenExecutionSnapshot,
   forkBoundaryMessageId,
@@ -71,7 +70,6 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
   forkDisabledReason,
   onRequestFork,
 }) => {
-  const [batchBusy, setBatchBusy] = useState(false);
   const [expandedRowIds, setExpandedRowIds] = useState<Record<string, boolean>>(
     () => {
       const init: Record<string, boolean> = {};
@@ -109,34 +107,39 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
     [cards]
   );
 
-  const pendingL2Cards = useMemo(
-    () =>
-      commandCards.filter((c) => c.status === "pending" && c.riskLevel === "L2"),
-    [commandCards]
-  );
-  const pendingL3Cards = useMemo(
-    () =>
-      commandCards.filter((c) => c.status === "pending" && c.riskLevel === "L3"),
-    [commandCards]
-  );
-
   const isTwoColGrid = commandCards.length >= 2 && commandCards.length <= 3;
   const isCompactList = commandCards.length >= 4;
 
-  const handleBatch = async (action: "approve" | "reject") => {
-    if (pendingL2Cards.length === 0) return;
-    setBatchBusy(true);
-    try {
-      await onSubmitBatchL2(
-        action,
-        pendingL2Cards.map((c) => c.taskId)
-      );
-    } finally {
-      setBatchBusy(false);
+  const resolvePendingAnchorItem = (
+    card: ToolCardItem,
+    node?: WorkbenchNode
+  ): PendingApprovalItem => {
+    const existing = pendingApprovalById?.[card.taskId];
+    if (existing) {
+      return existing;
     }
+    const rules: string[] = [];
+    if (card.riskReason) rules.push(card.riskReason);
+    if (card.ruleId && card.ruleId !== card.riskReason) rules.push(card.ruleId);
+    const parsedCreated = Date.parse(card.createdAt);
+    return {
+      approvalId: card.taskId,
+      sessionId: card.sessionId,
+      anchorMessageId: card.messageId || card.taskId,
+      nodeName: node?.name || card.nodeId || "unknown",
+      nodeId: card.nodeId || undefined,
+      nodeColorToken: node?.colorToken,
+      nodeStatus: node?.status,
+      command: card.finalCommand || card.originalCommand,
+      riskLevel: card.riskLevel,
+      matchedRules: rules,
+      reasonSummary: card.reason,
+      createdAtMs: Number.isFinite(parsedCreated) ? parsedCreated : 0,
+      editable: true,
+    };
   };
 
-      const pendingCardExists = cards.some((c) => c.status === "pending");
+  const pendingCardExists = cards.some((c) => c.status === "pending");
       const effectiveForkDisabled = forkDisabled || pendingCardExists;
       const effectiveForkReason =
         forkDisabledReason ||
@@ -226,51 +229,6 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
         </div>
       )}
 
-      {/* Batch L2 Approval Shortcut Bar (strictly excludes L3!) */}
-      {pendingL2Cards.length >= 2 && (
-        <div
-          data-testid={`batch-approval-bar-${groupId}`}
-          className="flex flex-col gap-2.5 rounded-xl border border-amber-500/50 bg-amber-500/10 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
-        >
-          <div className="flex min-w-0 items-start gap-2 text-xs">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-            <div className="min-w-0">
-              <span className="font-semibold text-amber-700 dark:text-amber-200">
-                当前有 {pendingL2Cards.length} 条 L2 命令待审批
-              </span>
-              {pendingL3Cards.length > 0 && (
-                <span className="ml-1.5 text-[11px] text-rose-500 dark:text-rose-300">
-                  （{pendingL3Cards.length} 条 L3 红线禁用批量批准，须单独勾选确认）
-                </span>
-              )}
-            </div>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2.5">
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={() => void handleBatch("reject")}
-              data-testid={`batch-reject-l2-btn-${groupId}`}
-              className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-semibold text-foreground hover:border-rose-500/50 hover:text-rose-400 disabled:opacity-50 sm:flex-initial md:min-h-[34px]"
-            >
-              <XCircle className="h-3.5 w-3.5" />
-              <span>全部拒绝</span>
-            </button>
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={() => void handleBatch("approve")}
-              data-testid={`batch-approve-l2-btn-${groupId}`}
-              className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 sm:flex-initial md:min-h-[34px]"
-            >
-              <CheckCheck className="h-3.5 w-3.5" />
-              <span>全部批准 ({pendingL2Cards.length} 条 L2)</span>
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Layout A & B: Single card OR 2~3 concurrent cards in 2-column grid */}
       {commandCards.length > 0 && !isCompactList && (
         <div
@@ -279,29 +237,44 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
             isTwoColGrid ? "grid-cols-1 lg:grid-cols-2" : "grid-cols-1"
           )}
         >
-          {commandCards.map((card) => (
-            <div key={card.taskId} className="min-w-0">
-              <ToolCallCard
-                card={card}
-                node={nodeById[card.nodeId]}
-                highlighted={highlightedTaskId === card.taskId}
-                highlightTone={highlightedTaskTone}
-                forceExpandOutputNonce={
-                  forceExpandTask &&
-                  forceExpandTask.taskId === card.taskId &&
-                  forceExpandTask.expandOutput
-                    ? forceExpandTask.nonce
-                    : undefined
-                }
-                onSubmitApproval={onSubmitApproval}
-                onCancelTask={onCancelTask}
-              />
-            </div>
-          ))}
+          {commandCards.map((card) => {
+            const node = nodeById[card.nodeId];
+            if (card.status === "pending" && onFocusApprovalInDock) {
+              return (
+                <div key={card.taskId} className="min-w-0">
+                  <InlineApprovalAnchor
+                    item={resolvePendingAnchorItem(card, node)}
+                    isSelectedInDock={selectedDockApprovalId === card.taskId}
+                    isHighlighted={highlightedTaskId === card.taskId}
+                    onFocusInDock={onFocusApprovalInDock}
+                  />
+                </div>
+              );
+            }
+            return (
+              <div key={card.taskId} className="min-w-0">
+                <ToolCallCard
+                  card={card}
+                  node={node}
+                  highlighted={highlightedTaskId === card.taskId}
+                  highlightTone={highlightedTaskTone}
+                  forceExpandOutputNonce={
+                    forceExpandTask &&
+                    forceExpandTask.taskId === card.taskId &&
+                    forceExpandTask.expandOutput
+                      ? forceExpandTask.nonce
+                      : undefined
+                  }
+                  onSubmitApproval={onSubmitApproval}
+                  onCancelTask={onCancelTask}
+                />
+              </div>
+            );
+          })}
         </div>
       )}
 
-      {/* Layout C: >= 4 cards compact collapsible list (pending/failed stay open) */}
+      {/* Layout C: >= 4 cards compact collapsible list (pending anchors & failed stay open) */}
       {commandCards.length > 0 && isCompactList && (
         <div className="min-w-0 space-y-2">
           {commandCards.map((card) => {
@@ -313,6 +286,19 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
               card.nodeId,
               node?.status
             );
+
+            if (card.status === "pending" && onFocusApprovalInDock) {
+              return (
+                <div key={card.taskId} className="min-w-0">
+                  <InlineApprovalAnchor
+                    item={resolvePendingAnchorItem(card, node)}
+                    isSelectedInDock={selectedDockApprovalId === card.taskId}
+                    isHighlighted={highlightedTaskId === card.taskId}
+                    onFocusInDock={onFocusApprovalInDock}
+                  />
+                </div>
+              );
+            }
 
             if (isOpen) {
               return (

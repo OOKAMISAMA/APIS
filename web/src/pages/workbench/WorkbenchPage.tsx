@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { AlertCircle, AlertTriangle, Info, Loader2, X } from "lucide-react";
+import { ApprovalDock } from "@/components/ApprovalDock";
 import type { CommandExecutionDTO, NodeDTO } from "@/lib/api";
 import { ExecutionSnapshotDrawer } from "@/pages/audit/ExecutionSnapshotDrawer";
 import { AutoModeBanner } from "@/pages/workbench/components/AutoModeBanner";
@@ -15,8 +16,8 @@ import {
   ImageLightbox,
   type LightboxImageItem,
 } from "@/pages/workbench/components/ImageLightbox";
-import { MobilePendingBar } from "@/pages/workbench/components/MobilePendingBar";
 import { NodeContextPanel } from "@/pages/workbench/components/NodeContextPanel";
+import type { PendingApprovalItem } from "@/utils/approvalDockHelpers";
 import { ScrollToBottomButton } from "@/pages/workbench/components/ScrollToBottomButton";
 import { SessionDiagnosticsDrawer } from "@/pages/workbench/components/SessionDiagnosticsDrawer";
 import { SessionSearchModal } from "@/pages/workbench/components/SessionSearchModal";
@@ -90,12 +91,44 @@ export const WorkbenchPage: React.FC = () => {
   const chatViewportRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatContentRef = useRef<HTMLDivElement>(null);
-  const [showMobilePendingBar, setShowMobilePendingBar] = useState(false);
+  const dockFocusNonceRef = useRef(0);
+  const [selectedDockApprovalId, setSelectedDockApprovalId] = useState<
+    string | null
+  >(null);
+  const [dockFocusRequest, setDockFocusRequest] = useState<{
+    approvalId: string;
+    nonce: number;
+  } | null>(null);
   const [lightboxState, setLightboxState] = useState<{
     open: boolean;
     items: LightboxImageItem[];
     initialIndex: number;
   }>({ open: false, items: [], initialIndex: 0 });
+
+  useEffect(() => {
+    setSelectedDockApprovalId(null);
+    setDockFocusRequest(null);
+  }, [ctrl.activeSessionId]);
+
+  const pendingApprovalById = useMemo(() => {
+    const map: Record<string, PendingApprovalItem> = {};
+    for (const item of ctrl.pendingApprovals) {
+      map[item.approvalId] = item;
+    }
+    return map;
+  }, [ctrl.pendingApprovals]);
+
+  const handleFocusApprovalInDock = useCallback((approvalId: string) => {
+    dockFocusNonceRef.current += 1;
+    setDockFocusRequest({
+      approvalId,
+      nonce: dockFocusNonceRef.current,
+    });
+  }, []);
+
+  const handleConcurrentApprovalResolved = useCallback(() => {
+    ctrl.showToast("该审批项已在其他终端处理，状态已同步", "info");
+  }, [ctrl.showToast]);
 
   const handleOpenSearchModal = useCallback((initialQuery?: string) => {
     setSearchInitialQuery(initialQuery);
@@ -169,62 +202,6 @@ export const WorkbenchPage: React.FC = () => {
     contentWrapperRef: chatContentRef,
     chatViewportRef,
   });
-
-  // Determine whether any pending approval card is currently visible inside the scroll container.
-  // If pending approvals exist and none are visible in the viewport, show the mobile sticky bar.
-  const evaluatePendingVisibility = useCallback(() => {
-    const container = chatScrollRef.current;
-    if (!container || ctrl.pendingApprovalCards.length === 0) {
-      setShowMobilePendingBar(false);
-      return;
-    }
-
-    const pendingEls = container.querySelectorAll<HTMLElement>(
-      '[data-pending-approval-card="true"]'
-    );
-    if (pendingEls.length === 0) {
-      setShowMobilePendingBar(false);
-      return;
-    }
-
-    const cRect = container.getBoundingClientRect();
-    let anyVisible = false;
-    pendingEls.forEach((el) => {
-      const r = el.getBoundingClientRect();
-      // Consider visible if at least 48px of the card intersects the scroll viewport
-      const overlap =
-        Math.min(r.bottom, cRect.bottom) - Math.max(r.top, cRect.top);
-      if (overlap >= 48) {
-        anyVisible = true;
-      }
-    });
-
-    setShowMobilePendingBar(!anyVisible);
-  }, [ctrl.pendingApprovalCards.length]);
-
-  useEffect(() => {
-    const container = chatScrollRef.current;
-    if (!container) return undefined;
-
-    evaluatePendingVisibility();
-
-    const onScroll = () => evaluatePendingVisibility();
-    container.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onScroll);
-
-    const raf = requestAnimationFrame(evaluatePendingVisibility);
-    return () => {
-      cancelAnimationFrame(raf);
-      container.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onScroll);
-    };
-  }, [evaluatePendingVisibility, ctrl.timeline.length]);
-
-  const handleJumpToPending = useCallback(() => {
-    const firstPending = ctrl.pendingApprovalCards[0];
-    if (!firstPending) return;
-    nav.handleJumpToTaskCard(firstPending.taskId, { tone: "amber" });
-  }, [ctrl.pendingApprovalCards, nav]);
 
   return (
     <section
@@ -371,7 +348,7 @@ export const WorkbenchPage: React.FC = () => {
           onCloseMobile={() => setMobileSessionsOpen(false)}
         />
 
-        {/* Center Column: Main Troubleshooting Stream + Mobile Pending Bar + Composer */}
+        {/* Center Column: Main Troubleshooting Stream + Approval Dock + Composer */}
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <div
             ref={chatViewportRef}
@@ -397,6 +374,9 @@ export const WorkbenchPage: React.FC = () => {
                   highlightedTurnId={nav.highlightedTurnId}
                   highlightedMessageId={nav.highlightedMessageId}
                   forceExpandTask={forceExpandTask}
+                  pendingApprovalById={pendingApprovalById}
+                  selectedDockApprovalId={selectedDockApprovalId}
+                  onFocusApprovalInDock={handleFocusApprovalInDock}
                   reserveTimelineSpace={nav.showTimeline}
                   rollupState={ctrl.activeSession?.rollupState ?? null}
                   reasoningExpandedById={ctrl.reasoningExpandedById}
@@ -407,7 +387,6 @@ export const WorkbenchPage: React.FC = () => {
                   onRemotePreviewLoaded={ctrl.handleRemotePreviewLoaded}
                   onOpenLightbox={handleOpenLightbox}
                   onSubmitApproval={ctrl.submitApproval}
-                  onSubmitBatchL2={ctrl.submitBatchL2}
                   onCancelTask={ctrl.cancelTask}
                   onOpenExecutionSnapshot={handleOpenExecutionSnapshot}
                   onOpenEvidenceExecId={handleOpenEvidenceExecId}
@@ -447,18 +426,30 @@ export const WorkbenchPage: React.FC = () => {
             )}
           </div>
 
-          {/* Mobile (< 768px) Sticky Pending Approval Locator Bar */}
-          <MobilePendingBar
-            pendingCount={ctrl.pendingApprovalCards.length}
-            visible={showMobilePendingBar}
-            onJumpToPending={handleJumpToPending}
-          />
+          {/* Flex-stacked Approval Dock directly above Composer (never fixed/absolute overlay) */}
+          {ctrl.activeSessionId && (
+            <ApprovalDock
+              activeSessionId={ctrl.activeSessionId}
+              items={ctrl.pendingApprovals}
+              submittingIds={ctrl.submittingApprovalIds}
+              externalFocusRequest={dockFocusRequest}
+              serverClockOffsetMs={ctrl.serverClockOffsetMs}
+              onJumpToAnchor={nav.handleJumpToApprovalAnchor}
+              onApprove={ctrl.approvePendingItem}
+              onApproveModified={ctrl.approveModifiedPendingItem}
+              onReject={ctrl.rejectPendingItem}
+              onHeightChange={nav.handleDockHeightChange}
+              onSelectedChange={setSelectedDockApprovalId}
+              onConcurrentResolved={handleConcurrentApprovalResolved}
+            />
+          )}
 
           {/* Bottom Composer / Running Emergency Stop */}
           <ChatComposer
             disabled={ctrl.loading}
             isRunning={ctrl.isRunning}
             isSending={ctrl.isSendingMessage}
+            pendingApprovalsCount={ctrl.pendingApprovals.length}
             boundNodeCount={ctrl.boundNodes.length}
             supportsVision={ctrl.supportsVision}
             activeProviderLabel={

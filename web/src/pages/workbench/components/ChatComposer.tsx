@@ -31,6 +31,7 @@ interface ChatComposerProps {
   disabled?: boolean;
   isRunning: boolean;
   isSending?: boolean;
+  pendingApprovalsCount?: number;
   boundNodeCount: number;
   supportsVision: boolean;
   activeProviderLabel?: string;
@@ -50,6 +51,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   disabled = false,
   isRunning,
   isSending = false,
+  pendingApprovalsCount = 0,
   boundNodeCount,
   supportsVision,
   activeProviderLabel,
@@ -130,10 +132,13 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const atAttachmentLimit =
     draftAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE;
 
+  const hasPendingApprovals = pendingApprovalsCount > 0;
+
   const canSend =
     !disabled &&
     !isRunning &&
     !isSending &&
+    !hasPendingApprovals &&
     !hasUploading &&
     !hasFailed &&
     !hasVisionMismatch &&
@@ -253,6 +258,21 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       )}
 
       <div className="mx-auto flex w-full max-w-4xl flex-col gap-2">
+        {/* Soft pending-approval lock notice (draft preserved while awaiting decision) */}
+        {hasPendingApprovals && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="composer-pending-approval-hint"
+            className="flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              当前有 {pendingApprovalsCount} 条待审批命令，请先处理上方审批或拒绝后再发送新消息（输入草稿会自动保留）。
+            </span>
+          </div>
+        )}
+
         {/* Draft Attachment Queue */}
         {draftAttachments.length > 0 && (
           <div
@@ -443,9 +463,11 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 }
               }}
               rows={1}
-              disabled={disabled || isRunning}
+              disabled={disabled || (isRunning && !hasPendingApprovals)}
               placeholder={
-                readyDrafts.length > 0
+                hasPendingApprovals
+                  ? "可先起草下一条消息，处理完上方待审批命令后即可发送..."
+                  : readyDrafts.length > 0
                   ? "可补充故障说明，或直接按 Enter 仅发送截图..."
                   : boundNodeCount === 0
                     ? supportsVision

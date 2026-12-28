@@ -37,6 +37,7 @@ import type {
   TimelineItem,
   WorkbenchNode,
 } from "@/pages/workbench/types";
+import type { PendingApprovalItem } from "@/utils/approvalDockHelpers";
 
 interface ChatStreamProps {
   scrollContainerRef: React.RefObject<HTMLDivElement>;
@@ -50,6 +51,9 @@ interface ChatStreamProps {
   highlightedTurnId?: string | null;
   highlightedMessageId?: string | null;
   forceExpandTask?: ForceExpandTaskSignal | null;
+  pendingApprovalById?: Record<string, PendingApprovalItem>;
+  selectedDockApprovalId?: string | null;
+  onFocusApprovalInDock?: (approvalId: string) => void;
   reserveTimelineSpace?: boolean;
   rollupState?: SessionRollupStateDTO | null;
   reasoningExpandedById?: ReasoningExpandedMap;
@@ -60,11 +64,6 @@ interface ChatStreamProps {
   onSubmitApproval: (
     taskId: string,
     decision: ApprovalDecisionRequest
-  ) => Promise<void>;
-  onSubmitBatchL2: (
-    action: "approve" | "reject",
-    taskIds: string[],
-    rejectReason?: string
   ) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void>;
   onOpenExecutionSnapshot?: (exec: CommandExecutionDTO) => void;
@@ -596,6 +595,9 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   highlightedTurnId = null,
   highlightedMessageId = null,
   forceExpandTask = null,
+  pendingApprovalById,
+  selectedDockApprovalId = null,
+  onFocusApprovalInDock,
   reserveTimelineSpace = false,
   rollupState = null,
   reasoningExpandedById = {},
@@ -604,7 +606,6 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   onRemotePreviewLoaded,
   onOpenLightbox,
   onSubmitApproval,
-  onSubmitBatchL2,
   onCancelTask,
   onOpenExecutionSnapshot,
   onOpenEvidenceExecId,
@@ -675,8 +676,10 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   highlightedTaskId={highlightedTaskId}
                   highlightedTaskTone={highlightedTaskTone}
                   forceExpandTask={forceExpandTask}
+                  pendingApprovalById={pendingApprovalById}
+                  selectedDockApprovalId={selectedDockApprovalId}
+                  onFocusApprovalInDock={onFocusApprovalInDock}
                   onSubmitApproval={onSubmitApproval}
-                  onSubmitBatchL2={onSubmitBatchL2}
                   onCancelTask={onCancelTask}
                   onOpenExecutionSnapshot={onOpenExecutionSnapshot}
                   forkBoundaryMessageId={groupForkBoundaryId}

@@ -62,6 +62,11 @@ export interface UseWorkbenchScrollNavigationResult {
     taskId: string,
     options?: { tone?: "primary" | "amber" }
   ) => void;
+  handleJumpToApprovalAnchor: (
+    anchorMessageId: string,
+    approvalId: string
+  ) => void;
+  handleDockHeightChange: (heightPx: number) => void;
   handleJumpToBottom: () => void;
   notifyUserSentMessage: () => void;
 }
@@ -1074,6 +1079,96 @@ export function useWorkbenchScrollNavigation({
     [clearHighlight, clearScrollSpyLock, commitFollowState, scrollContainerRef]
   );
 
+  const handleJumpToApprovalAnchor = useCallback(
+    (anchorMessageId: string, approvalId: string) => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+
+      const findAnchorEl = (): HTMLElement | null => {
+        const byExec = findDeepLinkElement(container, "execution", approvalId);
+        if (byExec) return byExec;
+        const byId = document.getElementById(`approval-card-${approvalId}`);
+        if (byId) return byId;
+        const anchorNodes = container.querySelectorAll<HTMLElement>(
+          "[data-approval-anchor-id]"
+        );
+        for (let i = 0; i < anchorNodes.length; i += 1) {
+          if (
+            anchorNodes[i].getAttribute("data-approval-anchor-id") ===
+            anchorMessageId
+          ) {
+            return anchorNodes[i];
+          }
+        }
+        return findDeepLinkElement(container, "message", anchorMessageId);
+      };
+
+      const el = findAnchorEl();
+      if (!el) return;
+
+      clearScrollSpyLock();
+      jumpToBottomActiveRef.current = false;
+
+      const cRect = container.getBoundingClientRect();
+      const tRect = el.getBoundingClientRect();
+      const elTopInContent = tRect.top - cRect.top + container.scrollTop;
+      const maxScrollTop = Math.max(
+        0,
+        container.scrollHeight - container.clientHeight
+      );
+      const centeredTop = computeTurnScrollTargetTop(
+        elTopInContent,
+        maxScrollTop,
+        Math.max(0, Math.round((container.clientHeight - tRect.height) / 2))
+      );
+
+      const metrics = readScrollMetrics(container);
+      commitFollowState(
+        reduceScrollFollowOnTurnJump(metrics, centeredTop, {
+          isStreamingActive: isStreamingActiveRef.current,
+        })
+      );
+
+      programmaticScrollUntilRef.current = Date.now() + SCROLL_SPY_LOCK_MAX_MS;
+      const behavior: ScrollBehavior = prefersReducedMotion() ? "auto" : "smooth";
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior, block: "center" });
+      } else {
+        container.scrollTo({ top: centeredTop, behavior });
+      }
+
+      clearHighlight();
+      highlightRafRef.current = requestAnimationFrame(() => {
+        highlightRafRef.current = null;
+        setHighlightedTaskTone("amber");
+        setHighlightedTaskId(approvalId);
+        highlightTimerRef.current = setTimeout(() => {
+          highlightTimerRef.current = null;
+          setHighlightedTaskId(null);
+        }, DEEP_LINK_HIGHLIGHT_DURATION_MS);
+      });
+    },
+    [clearHighlight, clearScrollSpyLock, commitFollowState, scrollContainerRef]
+  );
+
+  // Scroll anchoring when ApprovalDock mounts, expands, collapses, or resizes:
+  // ONLY keep scroll bottom-anchored if the user was already reading at the bottom
+  // (<= 48px, tracked by followStateRef.isFollowingBottom). Never yank upward readers!
+  const handleDockHeightChange = useCallback(
+    (_heightPx: number) => {
+      if (!followStateRef.current.isFollowingBottom) {
+        return;
+      }
+      requestAnimationFrame(() => {
+        if (!followStateRef.current.isFollowingBottom) {
+          return;
+        }
+        scrollInstantToBottom();
+      });
+    },
+    [scrollInstantToBottom]
+  );
+
   return {
     turns,
     showTimeline,
@@ -1087,6 +1182,8 @@ export function useWorkbenchScrollNavigation({
     hasUnreadUpdate: followState.hasUnreadUpdate,
     handleSelectTurn,
     handleJumpToTaskCard,
+    handleJumpToApprovalAnchor,
+    handleDockHeightChange,
     handleJumpToBottom,
     notifyUserSentMessage,
   };
