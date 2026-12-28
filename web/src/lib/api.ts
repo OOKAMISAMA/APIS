@@ -1522,6 +1522,7 @@ export interface PendingApprovalDTO {
   rule_id: string;
   risk_reason: string;
   created_at: string;
+  expires_at?: string;
 }
 
 export interface SessionDetailResponse {

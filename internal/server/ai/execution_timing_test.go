@@ -218,14 +218,14 @@ func TestOrchestrator_ExecutionTiming_L2ApprovalExcludesWaitAndAbortTimeoutClamp
 				func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 					return &ChatResponse{
 						ToolCalls: []ToolCall{
-							toolCallJSON("tc_to_1", "node_app", "tail -f /var/log/syslog", "查看日志1"),
+							toolCallJSON("tc_to_1", "node_app", "tail -n 100 /var/log/syslog", "查看日志1"),
 						},
 					}, nil
 				},
 				func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 					return &ChatResponse{
 						ToolCalls: []ToolCall{
-							toolCallJSON("tc_to_2", "node_app", "tail -f /var/log/auth.log", "查看日志2"),
+							toolCallJSON("tc_to_2", "node_app", "tail -n 100 /var/log/auth.log", "查看日志2"),
 						},
 					}, nil
 				},
@@ -263,8 +263,8 @@ func TestOrchestrator_ExecutionTiming_L2ApprovalExcludesWaitAndAbortTimeoutClamp
 		for _, e := range execs {
 			byCmd[e.FinalCommand] = e
 		}
-		rec1 := byCmd["tail -f /var/log/syslog"]
-		rec2 := byCmd["tail -f /var/log/auth.log"]
+		rec1 := byCmd["tail -n 100 /var/log/syslog"]
+		rec2 := byCmd["tail -n 100 /var/log/auth.log"]
 		if rec1 == nil || rec1.StartedAt == nil || rec1.DurationMS != 30_000 {
 			t.Fatalf("timeout rec1 = %+v, want StartedAt != nil and DurationMS == 30000", rec1)
 		}

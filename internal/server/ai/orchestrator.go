@@ -64,8 +64,13 @@ type OrchestratorConfig struct {
 	CacheWarmingMaxRefreshes    int
 	CacheWarmingMaxPayloadBytes int64
 	AutoTitleTimeout            time.Duration
-	EventSink                   func(Event)
-	Logger                      *slog.Logger
+	// ApprovalWaitTimeout optionally bounds how long a pending session approval
+	// waits for human decision before auto-expiring. When <= 0 (default),
+	// session approvals do not auto-expire and PendingApproval.ExpiresAt is
+	// omitted rather than fabricating a fake countdown from command timeout_sec.
+	ApprovalWaitTimeout time.Duration
+	EventSink           func(Event)
+	Logger              *slog.Logger
 }
 
 type activeSubagentHandle struct {
@@ -285,14 +290,16 @@ func (r *activeSessionRun) findSubagentCancel(taskOrTriageID string) (context.Ca
 }
 
 type approvalOutcome struct {
-	decision     ApprovalDecision
-	reeval       *guard.Result
-	scopeRevoked bool
-	revokeReason string
+	decision        ApprovalDecision
+	reeval          *guard.Result
+	scopeRevoked    bool
+	revokeReason    string
+	approvalExpired bool
 }
 
 type pendingEntry struct {
 	info       PendingApproval
+	expiresAt  time.Time
 	decisionCh chan approvalOutcome
 }
 
@@ -337,6 +344,7 @@ type Orchestrator struct {
 	warmingMaxRefreshes      int
 	warmingMaxPayloadBytes   int64
 	autoTitleTimeout         time.Duration
+	approvalWaitTimeout      time.Duration
 	breaker                  *AffinityBreaker
 	globalSink               func(Event)
 	logger                   *slog.Logger
@@ -481,6 +489,7 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		warmingMaxRefreshes:      cfg.CacheWarmingMaxRefreshes,
 		warmingMaxPayloadBytes:   warmingMaxPayload,
 		autoTitleTimeout:         autoTitleTimeout,
+		approvalWaitTimeout:      cfg.ApprovalWaitTimeout,
 		breaker:                  NewAffinityBreaker(nowFn),
 		globalSink:               cfg.EventSink,
 		logger:                   logger,
@@ -1704,6 +1713,12 @@ func (o *Orchestrator) SubmitApproval(ctx context.Context, decision ApprovalDeci
 		o.mu.Unlock()
 		return fmt.Errorf("submit approval %q: %w", decision.TaskID, ErrApprovalNotFound)
 	}
+	if !entry.expiresAt.IsZero() && !entry.expiresAt.After(o.now()) {
+		delete(o.pending, decision.TaskID)
+		o.mu.Unlock()
+		entry.decisionCh <- approvalOutcome{approvalExpired: true}
+		return fmt.Errorf("submit approval %q expired: %w", decision.TaskID, ErrApprovalNotFound)
+	}
 	info := entry.info
 	o.mu.Unlock()
 
@@ -2423,10 +2438,57 @@ func (o *Orchestrator) executeCommandToolCall(
 			ScopeGeneration: scopeGen,
 			CreatedAt:       createdAt,
 		}
+		var approvalExpiresAt time.Time
+		if o.approvalWaitTimeout > 0 {
+			approvalExpiresAt = createdAt.Add(o.approvalWaitTimeout).UTC()
+			pendingInfo.ExpiresAt = approvalExpiresAt.Format(time.RFC3339)
+		}
 
-		outcome, waitErr := o.waitForApproval(runCtx, run, pendingInfo, sink)
+		outcome, waitErr := o.waitForApproval(runCtx, run, pendingInfo, approvalExpiresAt, sink)
 		if waitErr != nil {
 			return "命令审批已取消（会话中止）。", true
+		}
+
+		if outcome.approvalExpired {
+			expireReason := "审批等待超时，待审批命令已自动取消"
+			o.emit(sink, Event{
+				Type:      EventApprovalResolved,
+				SessionID: sessionID,
+				MessageID: assistantMsgID,
+				TaskID:    taskID,
+				NodeID:    args.NodeID,
+				Timestamp: o.now(),
+				Action:    ApprovalActionReject,
+				Content:   expireReason,
+				RiskLevel: finalRisk,
+			})
+			execRec := &store.CommandExecution{
+				ID:              taskID,
+				SessionID:       sessionID,
+				MessageID:       &assistantMsgID,
+				NodeID:          args.NodeID,
+				OriginalCommand: originalCmd,
+				FinalCommand:    originalCmd,
+				RiskLevel:       store.RiskLevel(guardRes.Level),
+				TriggerType:     store.TriggerRejected,
+				RejectReason:    expireReason,
+				Status:          "rejected",
+				CreatedAt:       createdAt,
+			}
+			_ = o.store.CommandExecutions().Create(runCtx, execRec)
+			o.emit(sink, Event{
+				Type:      EventCommandDone,
+				SessionID: sessionID,
+				MessageID: assistantMsgID,
+				TaskID:    taskID,
+				NodeID:    args.NodeID,
+				Timestamp: o.now(),
+				Command:   originalCmd,
+				RiskLevel: guardRes.Level,
+				Trigger:   store.TriggerRejected,
+				Status:    "rejected",
+			})
+			return "命令审批等待超时已自动取消，未执行。如需继续操作请向用户确认或重新发起。", true
 		}
 
 		if outcome.scopeRevoked {
@@ -2787,10 +2849,12 @@ func (o *Orchestrator) waitForApproval(
 	runCtx context.Context,
 	run *activeSessionRun,
 	info PendingApproval,
+	expiresAt time.Time,
 	sink func(Event),
 ) (approvalOutcome, error) {
 	entry := &pendingEntry{
 		info:       info,
+		expiresAt:  expiresAt,
 		decisionCh: make(chan approvalOutcome, 1),
 	}
 
@@ -2823,9 +2887,36 @@ func (o *Orchestrator) waitForApproval(
 	})
 	defer stopWarmer()
 
+	var timeoutCh <-chan time.Time
+	if !expiresAt.IsZero() {
+		waitDur := expiresAt.Sub(o.now())
+		if waitDur < 0 {
+			waitDur = 0
+		}
+		timer := time.NewTimer(waitDur)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+
 	select {
 	case outcome := <-entry.decisionCh:
 		return outcome, nil
+	case <-timeoutCh:
+		o.mu.Lock()
+		if cur, ok := o.pending[info.TaskID]; ok && cur == entry {
+			delete(o.pending, info.TaskID)
+			o.mu.Unlock()
+			return approvalOutcome{approvalExpired: true}, nil
+		}
+		o.mu.Unlock()
+		// A concurrent SubmitApproval or scope revocation already removed the entry
+		// and delivered (or is about to deliver) an outcome on entry.decisionCh.
+		select {
+		case outcome := <-entry.decisionCh:
+			return outcome, nil
+		case <-runCtx.Done():
+			return approvalOutcome{}, runCtx.Err()
+		}
 	case <-runCtx.Done():
 		o.mu.Lock()
 		if cur, ok := o.pending[info.TaskID]; ok && cur == entry {

@@ -1570,15 +1570,17 @@ func TestS2A01_V180StaticFrozenGoldens(t *testing.T) {
 	st := openPrefixTestStore(t)
 	sessID, disp := seedPrefixSession(t, st)
 
-	// Static frozen v1.8.0 golden System Prompt for seedPrefixSession's exact GlobalContext & node_web01.
+	// Static frozen baseline golden System Prompt for seedPrefixSession's exact GlobalContext & node_web01
+	// (updated in Phase 2B with static read-only probe merging & small-batch mutation discipline).
 	const wantV180PromptGolden = "你是 APIS（轻量化 AI 交互式运维排障平台）的中心端运维排障专家。\n" +
 		"请严格遵守以下执行约束：\n" +
 		"1. 只能针对“当前会话作用域节点”列表（含后续系统作用域增量更新）中的 node_id 调用 execute_command 工具，严禁臆造或调用作用域之外的节点。\n" +
 		"2. 所有命令必须是非交互式单行 Linux 命令（例如使用 top -bn1、tail -n 100、ping -c 4，严禁运行 vim、less、top、tail -f 等阻塞交互命令）。\n" +
-		"3. 排查多台机器时，可以在同一轮推理中并发发起多个 execute_command 工具调用以提高排查效率。\n" +
+		"3. 排查多台机器时，可以在同一轮推理中并发发起多个 execute_command 工具调用以提高排查效率；但针对同一节点的多个关联只读探针，应优先合并为单条清晰、无副作用的只读命令（如使用 && 或安全只读管道），避免连续拆分为过多零碎并发调用。\n" +
 		"4. 中心端安全风控网关会对命令进行确定性分级（L1 只读自动放行、L2 变更需人工审批、L3 毁灭性红线强制二次确认）。如果某条命令被用户拒绝，请认真阅读拒绝理由并调整排查或修复方案。\n" +
-		"5. 如果命令返回 CONNECTION_LOST（节点在执行期间断联），无法确认命令是否已生效，切勿盲目重复执行非幂等写操作。\n" +
-		"6. 优先汇总多机证据给出清晰的根因分析与分步修复建议。\n\n" +
+		"5. 涉及服务重启、配置修改等 L2/L3 变更操作时，应按依赖顺序分步、小批量提交，并保持单条命令意图清晰、避免冗长复合脚本，以降低人工审批与回滚风险。\n" +
+		"6. 如果命令返回 CONNECTION_LOST（节点在执行期间断联），无法确认命令是否已生效，切勿盲目重复执行非幂等写操作。\n" +
+		"7. 优先汇总多机证据给出清晰的根因分析与分步修复建议。\n\n" +
 		"## 全局运维偏好 (Global Context)\n" +
 		"Prefer concise Chinese root-cause summaries.\n" +
 		"Always check disk first.\n\n" +

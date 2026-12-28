@@ -50,7 +50,10 @@ import (
 	webui "github.com/OOKAMISAMA/APIS/web"
 )
 
-const fallbackDownloadsDir = "/app/downloads"
+const (
+	fallbackDownloadsDir   = "/app/downloads"
+	envApprovalWaitTimeout = "APIS_APPROVAL_WAIT_TIMEOUT"
+)
 
 type serverRunOptions struct {
 	ListenAddr          string
@@ -169,6 +172,16 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 		"policy", string(llmNetCfg.Policy),
 		"allowed_private_hosts_count", len(llmNetCfg.AllowedPrivateHosts),
 	)
+
+	approvalWaitTimeout, err := resolveApprovalWaitTimeout()
+	if err != nil {
+		return err
+	}
+	if approvalWaitTimeout > 0 {
+		logger.Info("session approval wait timeout configured",
+			"approval_wait_timeout", approvalWaitTimeout.String(),
+		)
+	}
 
 	masterKey, err := resolveMasterKey(opts.DBPath)
 	if err != nil {
@@ -379,6 +392,7 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 		ProviderFactory:          llmClientFactory,
 		MasterKey:                masterKey,
 		MaxAttachmentsPerMessage: attCfg.MaxPerMessage,
+		ApprovalWaitTimeout:      approvalWaitTimeout,
 		EventSink:                broker.PublishAIEvent,
 		Logger:                   logger.With("component", "ai"),
 	})
@@ -940,6 +954,21 @@ func runHealthcheck(targetURL string) error {
 		return fmt.Errorf("probe %s returned HTTP %d", targetURL, resp.StatusCode)
 	}
 	return nil
+}
+
+func resolveApprovalWaitTimeout() (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(envApprovalWaitTimeout))
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q: expected Go duration (e.g. 15m, 10m, 0): %w", envApprovalWaitTimeout, raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("invalid %s=%q: duration must be >= 0", envApprovalWaitTimeout, raw)
+	}
+	return d, nil
 }
 
 func resolveLLMNetGuardConfig() (netguard.Config, error) {

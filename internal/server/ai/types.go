@@ -260,20 +260,26 @@ type ApprovalDecision struct {
 }
 
 // PendingApproval describes a command execution suspended awaiting human review.
+//
+// TimeoutSec is the post-approval command execution timeout on the target Agent
+// (NOT the approval waiting deadline). ExpiresAt is the optional UTC RFC3339
+// deadline for human approval decision; it is omitted when session approvals do
+// not auto-expire.
 type PendingApproval struct {
-	TaskID     string          `json:"task_id"`
-	SessionID  string          `json:"session_id"`
-	MessageID  string          `json:"message_id"`
-	ToolCallID string          `json:"tool_call_id"`
-	NodeID     string          `json:"node_id"`
-	Command    string          `json:"command"`
-	Reason     string          `json:"reason"`
-	TimeoutSec int             `json:"timeout_sec"`
-	RiskLevel  guard.RiskLevel `json:"risk_level"`
+	TaskID          string          `json:"task_id"`
+	SessionID       string          `json:"session_id"`
+	MessageID       string          `json:"message_id"`
+	ToolCallID      string          `json:"tool_call_id"`
+	NodeID          string          `json:"node_id"`
+	Command         string          `json:"command"`
+	Reason          string          `json:"reason"`
+	TimeoutSec      int             `json:"timeout_sec"`
+	RiskLevel       guard.RiskLevel `json:"risk_level"`
 	RuleID          guard.RuleID    `json:"rule_id"`
 	RiskReason      string          `json:"risk_reason"`
 	ScopeGeneration int64           `json:"scope_generation,omitempty"`
 	CreatedAt       time.Time       `json:"created_at"`
+	ExpiresAt       string          `json:"expires_at,omitempty"`
 }
 
 // RunStatus identifies the terminal state of a RunTurn/ContinueTurn/SummarizeTurn call.

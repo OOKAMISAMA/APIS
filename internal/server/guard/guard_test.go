@@ -312,8 +312,8 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		// --- Confirmed policy boundary #3: systemctl strict subcommand allowlist ---
 		{name: "systemctl_restart", command: `systemctl restart nginx`, allowAuto: true},
 		{name: "systemctl_stop", command: `systemctl stop nginx`, allowAuto: true},
-		{name: "systemctl_is_enabled_l2", command: `systemctl is-enabled nginx`},
-		{name: "systemctl_show_l2", command: `systemctl show nginx`},
+		{name: "systemctl_edit_l2", command: `systemctl edit nginx`},
+		{name: "systemctl_list_unit_files_l2", command: `systemctl list-unit-files`},
 		{name: "systemctl_status_remote_host", command: `systemctl status nginx -H root@other`},
 		{name: "systemctl_status_root_opt", command: `systemctl status --root=/mnt nginx`},
 

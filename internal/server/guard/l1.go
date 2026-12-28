@@ -23,6 +23,7 @@ var builtinGroupA = map[string]string{
 	"ps":         "查看进程列表快照",
 	"lsblk":      "查看块设备列表与挂载拓扑",
 	"lscpu":      "查看 CPU 硬件架构信息",
+	"lsmem":      "查看内存区块范围与联机状态",
 	"nproc":      "查看可用处理器核心数",
 	"whoami":     "查看当前用户名",
 	"id":         "查看当前用户与组 ID",
@@ -33,7 +34,6 @@ var builtinGroupA = map[string]string{
 	"netstat":    "查看网络连接与端口监听状态",
 	"cat":        "输出文件内容至标准输出",
 	"head":       "查看文件或流前部内容",
-	"tail":       "查看文件或流尾部内容",
 	"grep":       "按模式检索文本行",
 	"egrep":      "按扩展模式检索文本行",
 	"fgrep":      "按固定字符串检索文本行",
@@ -45,6 +45,7 @@ var builtinGroupA = map[string]string{
 	"echo":       "输出文本至标准输出",
 	"cut":        "按列或分隔符截取文本",
 	"tr":         "转换或压缩标准输入字符",
+	"column":     "将文本按列对齐格式化输出",
 	"nl":         "为文本行添加行号输出",
 	"tac":        "按行逆序输出文本内容",
 	"basename":   "提取路径中的文件名部分",
@@ -71,11 +72,11 @@ type builtinValidatorEntry struct {
 // their subcommands and options pass strict deterministic parameter validation.
 var builtinGroupB = map[string]builtinValidatorEntry{
 	"systemctl": {
-		description: "仅放行只读展示参数与 status / is-active / list-units 子命令",
+		description: "仅放行只读展示参数与 status / is-active / is-enabled / list-units / list-timers / show / cat 子命令",
 		validate:    validateSystemctlL1,
 	},
 	"docker": {
-		description: "仅放行只读全局参数与 ps / logs / stats / inspect 子命令",
+		description: "仅放行只读全局参数与 ps / inspect / images / logs(禁止-f) / stats(--no-stream) / network(ls|inspect) / volume(ls|inspect)",
 		validate:    validateDockerL1,
 	},
 	"curl": {
@@ -125,6 +126,38 @@ var builtinGroupB = map[string]builtinValidatorEntry{
 	"hostname": {
 		description: "仅允许无参数或只读展示选项，禁止修改主机名",
 		validate:    validateHostnameL1,
+	},
+	"hostnamectl": {
+		description: "仅允许无子命令或 status 只读查询，禁止修改主机名或远程目标",
+		validate:    validateHostnamectlL1,
+	},
+	"findmnt": {
+		description: "仅放行只读挂载表查询参数，禁止 --poll / -p 阻塞监听",
+		validate:    validateFindmntL1,
+	},
+	"iostat": {
+		description: "仅放行瞬时快照或有界采样次数 (1..20)，禁止无限阻塞采样",
+		validate:    validateIostatL1,
+	},
+	"mpstat": {
+		description: "仅放行瞬时快照或有界采样次数 (1..20)，禁止无限阻塞采样",
+		validate:    validateMpstatL1,
+	},
+	"sar": {
+		description: "仅放行只读历史/有界采样 (1..20)，严禁 -o/--output 写文件与无限采样",
+		validate:    validateSarL1,
+	},
+	"tail": {
+		description: "仅放行有界尾部读取，严禁 -f/-F/--follow/--retry/--pid 等长期阻塞参数",
+		validate:    validateTailL1,
+	},
+	"rg": {
+		description: "严格只读检索参数白名单，严禁 --pre 外部命令执行等高危参数",
+		validate:    validateRgL1,
+	},
+	"jq": {
+		description: "严格只读 JSON 查询参数白名单，禁止 env/$ENV 环境变量读取及外部模块/文件变量加载选项",
+		validate:    validateJqL1,
 	},
 }
 
@@ -543,7 +576,7 @@ func validateSystemctlL1(args []l3.ResolvedWord) (bool, string, bool) {
 	allowedNoValLong := map[string]bool{
 		"--no-pager": true, "--full": true, "--plain": true, "--no-legend": true,
 		"--failed": true, "--all": true, "--user": true, "--system": true,
-		"--quiet": true, "--no-ask-password": true,
+		"--quiet": true, "--no-ask-password": true, "--value": true,
 	}
 	allowedValLong := map[string]bool{
 		"--lines": true, "--type": true, "--state": true, "--output": true, "--property": true,
@@ -614,14 +647,14 @@ func validateSystemctlL1(args []l3.ResolvedWord) (bool, string, bool) {
 	}
 
 	switch positional[0] {
-	case "status", "is-active", "list-units":
+	case "status", "is-active", "is-enabled", "list-units", "list-timers", "show", "cat":
 		return true, "", false
 	case "restart", "reload", "reload-or-restart", "try-restart", "start", "stop",
-		"enable", "disable", "daemon-reload", "is-enabled", "show", "cat",
-		"list-unit-files", "list-timers", "list-sockets":
-		return false, fmt.Sprintf("systemctl 子命令 %q 不在 L1 白名单（仅放行 status/is-active/list-units），降级为 L2", positional[0]), false
+		"enable", "disable", "daemon-reload",
+		"list-unit-files", "list-sockets":
+		return false, fmt.Sprintf("systemctl 子命令 %q 不在 L1 只读白名单中，降级为 L2", positional[0]), false
 	default:
-		return false, fmt.Sprintf("systemctl 子命令 %q 不在 L1 白名单（仅放行 status/is-active/list-units），降级为 L2", positional[0]), true
+		return false, fmt.Sprintf("systemctl 子命令 %q 不在 L1 只读白名单中，降级为 L2", positional[0]), true
 	}
 }
 
@@ -659,13 +692,217 @@ func validateDockerL1(args []l3.ResolvedWord) (bool, string, bool) {
 	}
 
 	sub := args[i].Literal
+	subArgs := args[i+1:]
 	switch sub {
-	case "ps", "logs", "stats", "inspect":
-		return true, "", false
-	case "restart", "start", "stop", "pause", "unpause", "top", "port", "images", "network", "volume":
-		return false, fmt.Sprintf("docker 子命令 %q 不在 L1 白名单（仅放行 ps/logs/stats/inspect），降级为 L2", sub), false
+	case "ps":
+		return validateDockerFlagsL1(
+			"docker ps",
+			subArgs,
+			map[byte]bool{'a': true, 'q': true, 'l': true, 's': true},
+			map[byte]bool{'n': true, 'f': true},
+			map[string]bool{"--all": true, "--quiet": true, "--latest": true, "--size": true, "--no-trunc": true},
+			map[string]bool{"--last": true, "--filter": true, "--format": true},
+		)
+	case "inspect":
+		return validateDockerFlagsL1(
+			"docker inspect",
+			subArgs,
+			map[byte]bool{'s': true},
+			map[byte]bool{'f': true},
+			map[string]bool{"--size": true},
+			map[string]bool{"--format": true, "--type": true},
+		)
+	case "logs":
+		return validateDockerFlagsL1(
+			"docker logs",
+			subArgs,
+			map[byte]bool{'t': true},
+			map[byte]bool{'n': true},
+			map[string]bool{"--timestamps": true, "--details": true},
+			map[string]bool{"--tail": true, "--since": true, "--until": true},
+		)
+	case "stats":
+		return validateDockerStatsL1(subArgs)
+	case "images":
+		return validateDockerFlagsL1(
+			"docker images",
+			subArgs,
+			map[byte]bool{'a': true, 'q': true},
+			map[byte]bool{'f': true},
+			map[string]bool{"--all": true, "--quiet": true, "--digests": true, "--no-trunc": true, "--tree": true},
+			map[string]bool{"--filter": true, "--format": true},
+		)
+	case "network":
+		return validateDockerSubresourceL1("network", subArgs)
+	case "volume":
+		return validateDockerSubresourceL1("volume", subArgs)
+	case "restart", "start", "stop", "pause", "unpause", "top", "port":
+		return false, fmt.Sprintf("docker 子命令 %q 不在 L1 只读白名单中，降级为 L2", sub), false
 	default:
-		return false, fmt.Sprintf("docker 子命令 %q 不在 L1 白名单（仅放行 ps/logs/stats/inspect），降级为 L2", sub), true
+		return false, fmt.Sprintf("docker 子命令 %q 不在 L1 只读白名单中，降级为 L2", sub), true
+	}
+}
+
+func validateDockerFlagsL1(
+	cmdLabel string,
+	subArgs []l3.ResolvedWord,
+	allowedNoValShort map[byte]bool,
+	allowedValShort map[byte]bool,
+	allowedNoValLong map[string]bool,
+	allowedValLong map[string]bool,
+) (bool, string, bool) {
+	endOfOpts := false
+	for i := 0; i < len(subArgs); i++ {
+		tok := subArgs[i].Literal
+		if endOfOpts {
+			continue
+		}
+		if tok == "--" {
+			endOfOpts = true
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			flag := tok
+			hasEq := false
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flag = tok[:eq]
+				hasEq = true
+			}
+			if allowedNoValLong[flag] {
+				if hasEq {
+					return false, fmt.Sprintf("%s 选项 %q 不支持赋值形式，降级为 L2", cmdLabel, tok), true
+				}
+				continue
+			}
+			if allowedValLong[flag] {
+				if !hasEq {
+					if i+1 >= len(subArgs) {
+						return false, fmt.Sprintf("%s 选项 %q 缺少参数值，降级为 L2", cmdLabel, flag), true
+					}
+					i++
+				}
+				continue
+			}
+			return false, fmt.Sprintf("%s 选项 %q 不在 L1 只读白名单中，降级为 L2", cmdLabel, tok), true
+		}
+		if len(tok) >= 2 && tok[0] == '-' {
+			for j := 1; j < len(tok); j++ {
+				ch := tok[j]
+				if allowedNoValShort[ch] {
+					continue
+				}
+				if allowedValShort[ch] {
+					if j == len(tok)-1 {
+						if i+1 >= len(subArgs) {
+							return false, fmt.Sprintf("%s 选项 -%c 缺少参数值，降级为 L2", cmdLabel, ch), true
+						}
+						i++
+					}
+					break
+				}
+				return false, fmt.Sprintf("%s 短选项 -%c（来自 %q）不在 L1 只读白名单中，降级为 L2", cmdLabel, ch, tok), true
+			}
+		}
+	}
+	return true, "", false
+}
+
+func validateDockerStatsL1(subArgs []l3.ResolvedWord) (bool, string, bool) {
+	allowedNoValShort := map[byte]bool{'a': true}
+	allowedNoValLong := map[string]bool{"--all": true, "--no-stream": true, "--no-trunc": true}
+	allowedValLong := map[string]bool{"--format": true}
+
+	hasNoStream := false
+	endOfOpts := false
+	for i := 0; i < len(subArgs); i++ {
+		tok := subArgs[i].Literal
+		if endOfOpts {
+			continue
+		}
+		if tok == "--" {
+			endOfOpts = true
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			flag := tok
+			hasEq := false
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flag = tok[:eq]
+				hasEq = true
+			}
+			if allowedNoValLong[flag] {
+				if hasEq {
+					return false, fmt.Sprintf("docker stats 选项 %q 不支持赋值形式，降级为 L2", tok), true
+				}
+				if flag == "--no-stream" {
+					hasNoStream = true
+				}
+				continue
+			}
+			if allowedValLong[flag] {
+				if !hasEq {
+					if i+1 >= len(subArgs) {
+						return false, fmt.Sprintf("docker stats 选项 %q 缺少参数值，降级为 L2", flag), true
+					}
+					i++
+				}
+				continue
+			}
+			return false, fmt.Sprintf("docker stats 选项 %q 不在 L1 只读白名单中，降级为 L2", tok), true
+		}
+		if len(tok) >= 2 && tok[0] == '-' {
+			for j := 1; j < len(tok); j++ {
+				ch := tok[j]
+				if allowedNoValShort[ch] {
+					continue
+				}
+				return false, fmt.Sprintf("docker stats 短选项 -%c（来自 %q）不在 L1 只读白名单中，降级为 L2", ch, tok), true
+			}
+		}
+	}
+	if !hasNoStream {
+		return false, "docker stats 必须显式指定 --no-stream 避免持续阻塞，降级为 L2", true
+	}
+	return true, "", false
+}
+
+func validateDockerSubresourceL1(resource string, subArgs []l3.ResolvedWord) (bool, string, bool) {
+	if len(subArgs) == 0 {
+		return false, fmt.Sprintf("docker %s 缺少只读动作（仅放行 ls / list / inspect），降级为 L2", resource), true
+	}
+	action := subArgs[0].Literal
+	rest := subArgs[1:]
+	switch action {
+	case "ls", "list":
+		allowedNoValLong := map[string]bool{"--quiet": true}
+		if resource == "network" {
+			allowedNoValLong["--no-trunc"] = true
+		}
+		return validateDockerFlagsL1(
+			fmt.Sprintf("docker %s %s", resource, action),
+			rest,
+			map[byte]bool{'q': true},
+			map[byte]bool{'f': true},
+			allowedNoValLong,
+			map[string]bool{"--filter": true, "--format": true},
+		)
+	case "inspect":
+		allowedNoValShort := map[byte]bool{}
+		allowedNoValLong := map[string]bool{}
+		if resource == "network" {
+			allowedNoValShort['v'] = true
+			allowedNoValLong["--verbose"] = true
+		}
+		return validateDockerFlagsL1(
+			fmt.Sprintf("docker %s inspect", resource),
+			rest,
+			allowedNoValShort,
+			map[byte]bool{'f': true},
+			allowedNoValLong,
+			map[string]bool{"--format": true},
+		)
+	default:
+		return false, fmt.Sprintf("docker %s 动作 %q 不在 L1 只读白名单（仅放行 ls / inspect），降级为 L2", resource, action), true
 	}
 }
 
@@ -1474,4 +1711,763 @@ func validateHostnameL1(args []l3.ResolvedWord) (bool, string, bool) {
 		}
 	}
 	return true, "", false
+}
+
+func validateHostnamectlL1(args []l3.ResolvedWord) (bool, string, bool) {
+	allowedNoValLong := map[string]bool{
+		"--no-pager": true, "--no-ask-password": true,
+		"--static": true, "--transient": true, "--pretty": true,
+		"--help": true, "--version": true,
+	}
+
+	var positionals []string
+	endOfOpts := false
+	for i := 1; i < len(args); i++ {
+		tok := args[i].Literal
+		if !endOfOpts {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				eqVal := ""
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+					eqVal = tok[eq+1:]
+				}
+				if allowedNoValLong[flag] {
+					if hasEq {
+						return false, fmt.Sprintf("hostnamectl 选项 %q 不支持赋值形式，降级为 L2", tok), true
+					}
+					continue
+				}
+				if flag == "--json" {
+					val := eqVal
+					if !hasEq {
+						if i+1 >= len(args) {
+							return false, "hostnamectl 选项 --json 缺少参数值，降级为 L2", true
+						}
+						i++
+						val = args[i].Literal
+					}
+					switch val {
+					case "short", "pretty", "off":
+						continue
+					default:
+						return false, fmt.Sprintf("hostnamectl --json 取值 %q 非法，降级为 L2", val), true
+					}
+				}
+				return false, fmt.Sprintf("hostnamectl 选项 %q 不在 L1 只读白名单中，降级为 L2", tok), true
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				return false, fmt.Sprintf("hostnamectl 选项 %q 不在 L1 只读白名单中，降级为 L2", tok), true
+			}
+		}
+		positionals = append(positionals, tok)
+	}
+
+	if len(positionals) == 0 {
+		return true, "", false
+	}
+	if len(positionals) == 1 && positionals[0] == "status" {
+		return true, "", false
+	}
+	return false, fmt.Sprintf("hostnamectl 仅允许无子命令或 status 只读查询（实际为 %q），降级为 L2", strings.Join(positionals, " ")), true
+}
+
+func validateFindmntL1(args []l3.ResolvedWord) (bool, string, bool) {
+	allowedNoValShort := map[byte]bool{
+		'a': true, 'A': true, 'b': true, 'D': true, 'f': true, 'i': true,
+		'J': true, 'l': true, 'n': true, 'P': true, 'r': true, 'R': true,
+		'u': true, 'v': true, 'x': true, 's': true, 'm': true, 'k': true,
+		'U': true, 'h': true, 'V': true,
+	}
+	allowedValShort := map[byte]bool{
+		't': true, 'T': true, 'S': true, 'M': true, 'o': true, 'O': true,
+		'F': true, 'N': true, 'd': true,
+	}
+	allowedNoValLong := map[string]bool{
+		"--ascii": true, "--all": true, "--bytes": true, "--df": true,
+		"--first-only": true, "--invert": true, "--json": true, "--list": true,
+		"--noheadings": true, "--pairs": true, "--raw": true, "--submounts": true,
+		"--notruncate": true, "--nofsroot": true, "--verify": true, "--fstab": true,
+		"--mtab": true, "--kernel": true, "--uniq": true, "--real": true,
+		"--pseudo": true, "--tree": true, "--verbose": true, "--help": true,
+		"--version": true,
+	}
+	allowedValLong := map[string]bool{
+		"--types": true, "--target": true, "--source": true, "--mountpoint": true,
+		"--output": true, "--options": true, "--tab-file": true, "--task": true,
+		"--direction": true,
+	}
+
+	endOfOpts := false
+	for i := 1; i < len(args); i++ {
+		tok := args[i].Literal
+		if endOfOpts {
+			continue
+		}
+		if tok == "--" {
+			endOfOpts = true
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			flag := tok
+			hasEq := false
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flag = tok[:eq]
+				hasEq = true
+			}
+			if allowedNoValLong[flag] {
+				if hasEq {
+					return false, fmt.Sprintf("findmnt 选项 %q 不支持赋值形式，降级为 L2", tok), true
+				}
+				continue
+			}
+			if allowedValLong[flag] {
+				if !hasEq {
+					if i+1 >= len(args) {
+						return false, fmt.Sprintf("findmnt 选项 %q 缺少参数值，降级为 L2", flag), true
+					}
+					i++
+				}
+				continue
+			}
+			return false, fmt.Sprintf("findmnt 选项 %q 不在 L1 只读白名单中（禁止 --poll 等阻塞参数），降级为 L2", tok), true
+		}
+		if len(tok) >= 2 && tok[0] == '-' {
+			for j := 1; j < len(tok); j++ {
+				ch := tok[j]
+				if allowedNoValShort[ch] {
+					continue
+				}
+				if allowedValShort[ch] {
+					if j == len(tok)-1 {
+						if i+1 >= len(args) {
+							return false, fmt.Sprintf("findmnt 选项 -%c 缺少参数值，降级为 L2", ch), true
+						}
+						i++
+					}
+					break
+				}
+				return false, fmt.Sprintf("findmnt 短选项 -%c（来自 %q）不在 L1 只读白名单中，降级为 L2", ch, tok), true
+			}
+		}
+	}
+	return true, "", false
+}
+
+func isStrictDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateSysstatIntervalCount(cmdName string, positionals []string, allowNonNumericPrefix bool) (bool, string, bool) {
+	// Count trailing integer tokens representing [interval [count]].
+	trailingNums := 0
+	for i := len(positionals) - 1; i >= 0; i-- {
+		if isStrictDigits(positionals[i]) {
+			trailingNums++
+		} else {
+			break
+		}
+	}
+
+	prefixCount := len(positionals) - trailingNums
+	if !allowNonNumericPrefix && prefixCount > 0 {
+		return false, fmt.Sprintf("%s 不支持位置参数 %q，降级为 L2", cmdName, positionals[0]), true
+	}
+
+	switch trailingNums {
+	case 0:
+		return true, "", false
+	case 1:
+		return false, fmt.Sprintf("%s 指定采样间隔但缺少有界次数 count（将无限阻塞），降级为 L2", cmdName), true
+	case 2:
+		interval, err1 := strconv.Atoi(positionals[len(positionals)-2])
+		count, err2 := strconv.Atoi(positionals[len(positionals)-1])
+		if err1 != nil || interval < 1 || interval > 60 {
+			return false, fmt.Sprintf("%s 采样间隔 %q 必须为 1..60 秒的整数，降级为 L2", cmdName, positionals[len(positionals)-2]), true
+		}
+		if err2 != nil || count < 1 || count > 20 {
+			return false, fmt.Sprintf("%s 采样次数 %q 必须为 1..20 的正整数，降级为 L2", cmdName, positionals[len(positionals)-1]), true
+		}
+		return true, "", false
+	default:
+		return false, fmt.Sprintf("%s 末尾数值参数过多（仅允许 0 个或 interval+count 两个参数），降级为 L2", cmdName), true
+	}
+}
+
+func validateIostatL1(args []l3.ResolvedWord) (bool, string, bool) {
+	allowedNoValShort := map[byte]bool{
+		'c': true, 'd': true, 'h': true, 'H': true, 'k': true, 'm': true,
+		'N': true, 'p': true, 's': true, 't': true, 'V': true, 'x': true,
+		'y': true, 'z': true,
+	}
+	allowedValShort := map[byte]bool{'j': true, 'g': true, 'f': true, 'o': true}
+	allowedNoValLong := map[string]bool{"--human": true, "--pretty": true}
+	allowedValLong := map[string]bool{"--dec": true}
+
+	var positionals []string
+	endOfOpts := false
+	for i := 1; i < len(args); i++ {
+		tok := args[i].Literal
+		if !endOfOpts {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+				}
+				if allowedNoValLong[flag] {
+					if hasEq {
+						return false, fmt.Sprintf("iostat 选项 %q 不支持赋值形式，降级为 L2", tok), true
+					}
+					continue
+				}
+				if allowedValLong[flag] {
+					if !hasEq {
+						if i+1 >= len(args) {
+							return false, fmt.Sprintf("iostat 选项 %q 缺少参数值，降级为 L2", flag), true
+						}
+						i++
+					}
+					continue
+				}
+				return false, fmt.Sprintf("iostat 选项 %q 不在 L1 只读白名单中，降级为 L2", tok), true
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					if allowedNoValShort[ch] {
+						continue
+					}
+					if allowedValShort[ch] {
+						var val string
+						if j == len(tok)-1 {
+							if i+1 >= len(args) {
+								return false, fmt.Sprintf("iostat 选项 -%c 缺少参数值，降级为 L2", ch), true
+							}
+							i++
+							val = args[i].Literal
+						} else {
+							val = tok[j+1:]
+						}
+						if ch == 'o' && val != "JSON" {
+							return false, fmt.Sprintf("iostat -o 仅允许 stdout JSON 输出格式（实际为 %q），降级为 L2", val), true
+						}
+						break
+					}
+					return false, fmt.Sprintf("iostat 短选项 -%c（来自 %q）不在 L1 只读白名单中，降级为 L2", ch, tok), true
+				}
+				continue
+			}
+		}
+		positionals = append(positionals, tok)
+	}
+	return validateSysstatIntervalCount("iostat", positionals, true)
+}
+
+func validateMpstatL1(args []l3.ResolvedWord) (bool, string, bool) {
+	allowedNoValShort := map[byte]bool{'A': true, 'n': true, 'T': true, 'u': true, 'V': true}
+	allowedValShort := map[byte]bool{'I': true, 'N': true, 'P': true, 'o': true}
+	allowedValLong := map[string]bool{"--dec": true}
+
+	var positionals []string
+	endOfOpts := false
+	for i := 1; i < len(args); i++ {
+		tok := args[i].Literal
+		if !endOfOpts {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+				}
+				if allowedValLong[flag] {
+					if !hasEq {
+						if i+1 >= len(args) {
+							return false, fmt.Sprintf("mpstat 选项 %q 缺少参数值，降级为 L2", flag), true
+						}
+						i++
+					}
+					continue
+				}
+				return false, fmt.Sprintf("mpstat 选项 %q 不在 L1 只读白名单中，降级为 L2", tok), true
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					if allowedNoValShort[ch] {
+						continue
+					}
+					if allowedValShort[ch] {
+						var val string
+						if j == len(tok)-1 {
+							if i+1 >= len(args) {
+								return false, fmt.Sprintf("mpstat 选项 -%c 缺少参数值，降级为 L2", ch), true
+							}
+							i++
+							val = args[i].Literal
+						} else {
+							val = tok[j+1:]
+						}
+						if ch == 'o' && val != "JSON" {
+							return false, fmt.Sprintf("mpstat -o 仅允许 stdout JSON 输出格式（实际为 %q），降级为 L2", val), true
+						}
+						break
+					}
+					return false, fmt.Sprintf("mpstat 短选项 -%c（来自 %q）不在 L1 只读白名单中，降级为 L2", ch, tok), true
+				}
+				continue
+			}
+		}
+		positionals = append(positionals, tok)
+	}
+	return validateSysstatIntervalCount("mpstat", positionals, false)
+}
+
+func validateSarL1(args []l3.ResolvedWord) (bool, string, bool) {
+	// Strictly omit `-o` / `--output` (writes binary sysstat files to disk).
+	allowedNoValShort := map[byte]bool{
+		'A': true, 'b': true, 'B': true, 'C': true, 'd': true, 'F': true,
+		'h': true, 'H': true, 'p': true, 'q': true, 'r': true, 'R': true,
+		'S': true, 't': true, 'u': true, 'v': true, 'V': true, 'w': true,
+		'W': true, 'y': true, 'z': true,
+	}
+	allowedValShort := map[byte]bool{
+		'f': true, 's': true, 'e': true, 'i': true, 'n': true, 'P': true,
+		'I': true, 'm': true,
+	}
+	allowedNoValLong := map[string]bool{"--human": true, "--pretty": true}
+	allowedValLong := map[string]bool{"--dec": true, "--iface": true, "--dev": true, "--fs": true}
+
+	var positionals []string
+	endOfOpts := false
+	for i := 1; i < len(args); i++ {
+		tok := args[i].Literal
+		if !endOfOpts {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+				}
+				if allowedNoValLong[flag] {
+					if hasEq {
+						return false, fmt.Sprintf("sar 选项 %q 不支持赋值形式，降级为 L2", tok), true
+					}
+					continue
+				}
+				if allowedValLong[flag] {
+					if !hasEq {
+						if i+1 >= len(args) {
+							return false, fmt.Sprintf("sar 选项 %q 缺少参数值，降级为 L2", flag), true
+						}
+						i++
+					}
+					continue
+				}
+				return false, fmt.Sprintf("sar 选项 %q 不在 L1 只读白名单中（禁止写盘等参数），降级为 L2", tok), true
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					if allowedNoValShort[ch] {
+						// Support optional keyword modifier (e.g. `sar -u ALL`, `sar -r ALL`, `sar -F MOUNT`, `sar -q LOAD`).
+						if (ch == 'u' || ch == 'r' || ch == 'F' || ch == 'q') && j == len(tok)-1 && i+1 < len(args) {
+							next := args[i+1].Literal
+							if next == "ALL" || next == "MOUNT" || next == "LOAD" || next == "PSI" {
+								i++
+							}
+						}
+						continue
+					}
+					if allowedValShort[ch] {
+						if j == len(tok)-1 {
+							if i+1 >= len(args) {
+								return false, fmt.Sprintf("sar 选项 -%c 缺少参数值，降级为 L2", ch), true
+							}
+							i++
+						}
+						break
+					}
+					return false, fmt.Sprintf("sar 短选项 -%c（来自 %q）不在 L1 只读白名单中（严禁 -o 写盘），降级为 L2", ch, tok), true
+				}
+				continue
+			}
+		}
+		positionals = append(positionals, tok)
+	}
+	return validateSysstatIntervalCount("sar", positionals, false)
+}
+
+func validateTailL1(args []l3.ResolvedWord) (bool, string, bool) {
+	// Strictly allow bounded tail options and reject long-blocking follow flags
+	// (-f, -F, --follow, --retry, -s/--sleep-interval, --pid, etc.).
+	allowedNoValShort := map[byte]bool{'q': true, 'v': true, 'z': true}
+	allowedValShort := map[byte]bool{'n': true, 'c': true}
+	allowedNoValLong := map[string]bool{
+		"--quiet": true, "--silent": true, "--verbose": true,
+		"--zero-terminated": true, "--help": true, "--version": true,
+	}
+	allowedValLong := map[string]bool{"--lines": true, "--bytes": true}
+
+	endOfOpts := false
+	for i := 1; i < len(args); i++ {
+		tok := args[i].Literal
+		if endOfOpts {
+			continue
+		}
+		if tok == "--" {
+			endOfOpts = true
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			flag := tok
+			hasEq := false
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flag = tok[:eq]
+				hasEq = true
+			}
+			if allowedNoValLong[flag] {
+				if hasEq {
+					return false, fmt.Sprintf("tail 选项 %q 不支持赋值形式，降级为 L2", tok), true
+				}
+				continue
+			}
+			if allowedValLong[flag] {
+				if !hasEq {
+					if i+1 >= len(args) {
+						return false, fmt.Sprintf("tail 选项 %q 缺少参数值，降级为 L2", flag), true
+					}
+					i++
+				}
+				continue
+			}
+			return false, fmt.Sprintf("tail 选项 %q 不在 L1 只读白名单中（严禁 --follow 等持续阻塞参数），降级为 L2", tok), true
+		}
+		if len(tok) >= 2 && tok[0] == '-' {
+			// Allow legacy shorthand like `tail -50 /var/log/syslog`.
+			if isStrictDigits(tok[1:]) {
+				continue
+			}
+			for j := 1; j < len(tok); j++ {
+				ch := tok[j]
+				if allowedNoValShort[ch] {
+					continue
+				}
+				if allowedValShort[ch] {
+					if j == len(tok)-1 {
+						if i+1 >= len(args) {
+							return false, fmt.Sprintf("tail 选项 -%c 缺少参数值，降级为 L2", ch), true
+						}
+						i++
+					}
+					break
+				}
+				return false, fmt.Sprintf("tail 短选项 -%c（来自 %q）不在 L1 只读白名单中（严禁 -f/-F 持续阻塞），降级为 L2", ch, tok), true
+			}
+		}
+	}
+	return true, "", false
+}
+
+func validateRgL1(args []l3.ResolvedWord) (bool, string, bool) {
+	// Strict read-only allowlist for ripgrep (blocks --pre, --pre-glob, -z/--search-zip,
+	// --hostname-bin, --replace, etc.).
+	allowedNoValShort := map[byte]bool{
+		'i': true, 's': true, 'S': true, 'F': true, 'w': true, 'x': true,
+		'v': true, 'n': true, 'N': true, 'H': true, 'I': true, 'l': true,
+		'c': true, 'o': true, 'q': true, 'u': true, 'a': true, 'U': true,
+		'P': true, 'L': true, 'h': true, 'V': true,
+	}
+	allowedValShort := map[byte]bool{
+		'e': true, 'A': true, 'B': true, 'C': true, 'm': true, 'd': true,
+		'g': true, 't': true, 'T': true, 'M': true, 'j': true,
+	}
+	allowedNoValLong := map[string]bool{
+		"--ignore-case": true, "--case-sensitive": true, "--smart-case": true,
+		"--fixed-strings": true, "--word-regexp": true, "--line-regexp": true,
+		"--invert-match": true, "--line-number": true, "--no-line-number": true,
+		"--with-filename": true, "--no-filename": true, "--files-with-matches": true,
+		"--files-without-match": true, "--count": true, "--count-matches": true,
+		"--only-matching": true, "--quiet": true, "--unrestricted": true,
+		"--text": true, "--multiline": true, "--pcre2": true, "--follow": true,
+		"--hidden": true, "--no-ignore": true, "--no-heading": true,
+		"--no-messages": true, "--files": true, "--json": true, "--vimgrep": true,
+		"--stats": true, "--trim": true, "--passthru": true, "--one-file-system": true,
+		"--help": true, "--version": true,
+	}
+	allowedValLong := map[string]bool{
+		"--regexp": true, "--after-context": true, "--before-context": true,
+		"--context": true, "--max-count": true, "--max-depth": true,
+		"--glob": true, "--iglob": true, "--type": true, "--type-not": true,
+		"--max-columns": true, "--threads": true, "--color": true,
+		"--sort": true, "--sortr": true, "--encoding": true,
+	}
+
+	endOfOpts := false
+	for i := 1; i < len(args); i++ {
+		tok := args[i].Literal
+		if endOfOpts {
+			continue
+		}
+		if tok == "--" {
+			endOfOpts = true
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			flag := tok
+			hasEq := false
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flag = tok[:eq]
+				hasEq = true
+			}
+			if allowedNoValLong[flag] {
+				if hasEq {
+					return false, fmt.Sprintf("rg 选项 %q 不支持赋值形式，降级为 L2", tok), true
+				}
+				continue
+			}
+			if allowedValLong[flag] {
+				if !hasEq {
+					if i+1 >= len(args) {
+						return false, fmt.Sprintf("rg 选项 %q 缺少参数值，降级为 L2", flag), true
+					}
+					i++
+				}
+				continue
+			}
+			return false, fmt.Sprintf("rg 选项 %q 不在 L1 严格只读白名单中（禁止 --pre 等高危参数），降级为 L2", tok), true
+		}
+		if len(tok) >= 2 && tok[0] == '-' {
+			for j := 1; j < len(tok); j++ {
+				ch := tok[j]
+				if allowedNoValShort[ch] {
+					continue
+				}
+				if allowedValShort[ch] {
+					if j == len(tok)-1 {
+						if i+1 >= len(args) {
+							return false, fmt.Sprintf("rg 选项 -%c 缺少参数值，降级为 L2", ch), true
+						}
+						i++
+					}
+					break
+				}
+				return false, fmt.Sprintf("rg 短选项 -%c（来自 %q）不在 L1 严格只读白名单中，降级为 L2", ch, tok), true
+			}
+		}
+	}
+	return true, "", false
+}
+
+func validateJqL1(args []l3.ResolvedWord) (bool, string, bool) {
+	// Strict read-only allowlist for jq (blocks -f/--from-file, -L/--library-path,
+	// --slurpfile, --rawfile, --argfile, etc.).
+	allowedNoValShort := map[byte]bool{
+		'r': true, 'c': true, 'S': true, 'e': true, 's': true, 'R': true,
+		'M': true, 'C': true, 'a': true, 'n': true, 'j': true, '0': true,
+		'h': true, 'V': true,
+	}
+	allowedNoValLong := map[string]bool{
+		"--raw-output": true, "--compact-output": true, "--sort-keys": true,
+		"--exit-status": true, "--slurp": true, "--raw-input": true,
+		"--monochrome-output": true, "--color-output": true, "--ascii-output": true,
+		"--null-input": true, "--join-output": true, "--raw-output0": true,
+		"--tab": true, "--unbuffered": true, "--seq": true, "--stream": true,
+		"--help": true, "--version": true,
+	}
+	allowedValLong := map[string]bool{"--indent": true}
+
+	var positionals []string
+	endOfOpts := false
+	for i := 1; i < len(args); i++ {
+		tok := args[i].Literal
+		if !endOfOpts {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+				}
+				if allowedNoValLong[flag] {
+					if hasEq {
+						return false, fmt.Sprintf("jq 选项 %q 不支持赋值形式，降级为 L2", tok), true
+					}
+					continue
+				}
+				if allowedValLong[flag] {
+					if !hasEq {
+						if i+1 >= len(args) {
+							return false, fmt.Sprintf("jq 选项 %q 缺少参数值，降级为 L2", flag), true
+						}
+						i++
+					}
+					continue
+				}
+				return false, fmt.Sprintf("jq 选项 %q 不在 L1 严格只读白名单中，降级为 L2", tok), true
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					if allowedNoValShort[ch] {
+						continue
+					}
+					return false, fmt.Sprintf("jq 短选项 -%c（来自 %q）不在 L1 严格只读白名单中，降级为 L2", ch, tok), true
+				}
+				continue
+			}
+		}
+		positionals = append(positionals, tok)
+	}
+
+	if len(positionals) == 0 {
+		return false, "jq 缺少只读查询表达式参数，降级为 L2", true
+	}
+	if jqFilterReferencesEnv(positionals[0]) {
+		return false, "jq 过滤器禁止引用 env / $ENV 读取节点环境变量，降级为 L2", true
+	}
+	return true, "", false
+}
+
+// jqFilterReferencesEnv performs a deterministic lexical scan over a jq filter
+// expression (including `\( ... )` string interpolations and `#` line comments)
+// to detect any reference to the built-in `env` filter or `$ENV` variable that
+// could dump host environment secrets. Regular JSON field accesses such as
+// `.env` or `.[0].Config.Env` remain allowed.
+func jqFilterReferencesEnv(filter string) bool {
+	type lexMode int
+	const (
+		modeCode lexMode = iota
+		modeString
+		modeInterp
+	)
+	type frame struct {
+		mode       lexMode
+		parenDepth int
+	}
+
+	isIdentStart := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+	}
+	isIdentPart := func(b byte) bool {
+		return isIdentStart(b) || (b >= '0' && b <= '9')
+	}
+
+	stack := []frame{{mode: modeCode}}
+	n := len(filter)
+	for i := 0; i < n; {
+		top := &stack[len(stack)-1]
+		if top.mode == modeString {
+			if filter[i] == '\\' && i+1 < n {
+				if filter[i+1] == '(' {
+					stack = append(stack, frame{mode: modeInterp, parenDepth: 1})
+					i += 2
+					continue
+				}
+				i += 2
+				continue
+			}
+			if filter[i] == '"' {
+				stack = stack[:len(stack)-1]
+				if len(stack) == 0 {
+					stack = append(stack, frame{mode: modeCode})
+				}
+				i++
+				continue
+			}
+			i++
+			continue
+		}
+
+		// modeCode or modeInterp
+		ch := filter[i]
+		if ch == '#' {
+			for i < n && filter[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '"' {
+			stack = append(stack, frame{mode: modeString})
+			i++
+			continue
+		}
+		if top.mode == modeInterp {
+			if ch == '(' {
+				top.parenDepth++
+				i++
+				continue
+			}
+			if ch == ')' {
+				top.parenDepth--
+				if top.parenDepth == 0 {
+					stack = stack[:len(stack)-1]
+				}
+				i++
+				continue
+			}
+		}
+		if ch == '$' && i+1 < n && isIdentStart(filter[i+1]) {
+			start := i + 1
+			end := start + 1
+			for end < n && isIdentPart(filter[end]) {
+				end++
+			}
+			if filter[start:end] == "ENV" {
+				return true
+			}
+			i = end
+			continue
+		}
+		if isIdentStart(ch) {
+			start := i
+			end := start + 1
+			for end < n && isIdentPart(filter[end]) {
+				end++
+			}
+			if filter[start:end] == "env" {
+				isFieldAccess := start > 0 && filter[start-1] == '.' && !(start >= 2 && filter[start-2] == '.')
+				if !isFieldAccess {
+					return true
+				}
+			}
+			i = end
+			continue
+		}
+		i++
+	}
+	return false
 }

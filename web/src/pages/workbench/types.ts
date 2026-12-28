@@ -89,6 +89,7 @@ export interface ToolCardItem {
   durationMs: number;
   startedAtMs?: number;
   createdAt: string;
+  expiresAt?: string;
   timeoutSec?: number;
   /** Whether this card originated from a pending approval waiting on the user. */
   isPendingApproval: boolean;
@@ -245,6 +246,7 @@ export function approvalToToolCard(approval: PendingApprovalDTO): ToolCardItem {
     truncated: false,
     durationMs: 0,
     createdAt: approval.created_at,
+    expiresAt: approval.expires_at,
     timeoutSec: approval.timeout_sec,
     isPendingApproval: true,
   };

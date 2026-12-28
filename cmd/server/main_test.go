@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/buildinfo"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
@@ -369,4 +370,62 @@ func TestAgentManifestAllowlistAndReleaseSigningKeyParity(t *testing.T) {
 	if decoded.Version == "" || decoded.GoVersion == "" {
 		t.Fatalf("incomplete server version json: %+v", decoded)
 	}
+}
+
+func TestResolveApprovalWaitTimeout(t *testing.T) {
+	t.Run("default_empty_disables_timeout", func(t *testing.T) {
+		t.Setenv(envApprovalWaitTimeout, "")
+		d, err := resolveApprovalWaitTimeout()
+		if err != nil || d != 0 {
+			t.Fatalf("resolveApprovalWaitTimeout('') = (%v, %v), want (0, nil)", d, err)
+		}
+	})
+
+	t.Run("explicit_zero_disables_timeout", func(t *testing.T) {
+		for _, raw := range []string{"0", "0s", "  0m  "} {
+			t.Setenv(envApprovalWaitTimeout, raw)
+			d, err := resolveApprovalWaitTimeout()
+			if err != nil || d != 0 {
+				t.Fatalf("resolveApprovalWaitTimeout(%q) = (%v, %v), want (0, nil)", raw, d, err)
+			}
+		}
+	})
+
+	t.Run("valid_positive_durations", func(t *testing.T) {
+		cases := []struct {
+			raw  string
+			want time.Duration
+		}{
+			{raw: "15m", want: 15 * time.Minute},
+			{raw: " 5m30s ", want: 5*time.Minute + 30*time.Second},
+			{raw: "300s", want: 300 * time.Second},
+		}
+		for _, tc := range cases {
+			t.Setenv(envApprovalWaitTimeout, tc.raw)
+			d, err := resolveApprovalWaitTimeout()
+			if err != nil || d != tc.want {
+				t.Fatalf("resolveApprovalWaitTimeout(%q) = (%v, %v), want (%v, nil)", tc.raw, d, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("invalid_format_rejected", func(t *testing.T) {
+		for _, raw := range []string{"abc", "15", "10min", "1d"} {
+			t.Setenv(envApprovalWaitTimeout, raw)
+			_, err := resolveApprovalWaitTimeout()
+			if err == nil || !strings.Contains(err.Error(), envApprovalWaitTimeout) {
+				t.Fatalf("resolveApprovalWaitTimeout(%q) err = %v, want error mentioning %s", raw, err, envApprovalWaitTimeout)
+			}
+		}
+	})
+
+	t.Run("negative_duration_rejected", func(t *testing.T) {
+		for _, raw := range []string{"-1s", "-15m"} {
+			t.Setenv(envApprovalWaitTimeout, raw)
+			_, err := resolveApprovalWaitTimeout()
+			if err == nil || !strings.Contains(err.Error(), envApprovalWaitTimeout) {
+				t.Fatalf("resolveApprovalWaitTimeout(%q) err = %v, want error mentioning %s", raw, err, envApprovalWaitTimeout)
+			}
+		}
+	})
 }
