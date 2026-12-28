@@ -44,6 +44,10 @@
 | [design-phase2b-subagent-triage.md](./designs/design-phase2b-subagent-triage.md) | Phase 2B（v1.9.0）受控 L1 只读 Subagent 与 DSH 委托排障设计（含红队两轮复审修订注记） |
 | [design-phase3a-notify-cron.md](./designs/design-phase3a-notify-cron.md) | Phase 3A（v1.10.0）Webhook 事件通知总线、Cron 定时只读巡检与 MCP 巡检只读洞察设计（含红队三轮审计修订注记） |
 | [design-phase3b-fork-diagnostics.md](./designs/design-phase3b-fork-diagnostics.md) | Phase 3B（v1.11.0）会话分叉（Session Fork）与工作台排障诊断抽屉设计（含两轮红队审计与终审签发注记） |
+| [design-workbench-approval-dock.md](./designs/design-workbench-approval-dock.md) | v1.11.1 工作台审批托盘 Phase 1（输入框上方单向审批托盘与流内锚点联动）设计 |
+| [design-workbench-approval-dock-phase2a.md](./designs/design-workbench-approval-dock-phase2a.md) | v1.11.1 工作台审批托盘 Phase 2A（受控 L2 批量审批、拒绝理由与编辑行级 Diff）设计 |
+| [design-workbench-approval-dock-phase2b.md](./designs/design-workbench-approval-dock-phase2b.md) | v1.11.1 工作台审批托盘 Phase 2B（L1 只读白名单扩充、`expires_at` 契约与静态提示词减噪）设计 |
+| [design-workbench-log-attachments.md](./designs/design-workbench-log-attachments.md) | v1.12.0 工作台日志附件、编码归一化/脱敏、双轨上下文水合与服务端只读检索工具 `inspect_log_attachment` 设计 |
 
 ---
 
@@ -65,4 +69,4 @@
 
 ## 4. 版本发布记录（`releases/`）
 
-- [v1.11.0](./releases/v1.11.0.md) · [v1.10.0](./releases/v1.10.0.md) · [v1.9.0](./releases/v1.9.0.md) · [v1.8.5](./releases/v1.8.5.md) · [v1.8.0](./releases/v1.8.0.md) · [v1.7.0](./releases/v1.7.0.md) · [v1.6.0](./releases/v1.6.0.md) · [v1.5.0](./releases/v1.5.0.md) · [v1.4.0](./releases/v1.4.0.md) · [v1.3.4](./releases/v1.3.4.md) · [v1.3.3](./releases/v1.3.3.md) · [v1.3.2](./releases/v1.3.2.md) · [v1.3.1](./releases/v1.3.1.md) · [v1.3.0](./releases/v1.3.0.md) · [v1.2.1](./releases/v1.2.1.md) · [v1.2.0](./releases/v1.2.0.md)
+- [v1.12.0](./releases/v1.12.0.md) · [v1.11.1](./releases/v1.11.1.md) · [v1.11.0](./releases/v1.11.0.md) · [v1.10.0](./releases/v1.10.0.md) · [v1.9.0](./releases/v1.9.0.md) · [v1.8.5](./releases/v1.8.5.md) · [v1.8.0](./releases/v1.8.0.md) · [v1.7.0](./releases/v1.7.0.md) · [v1.6.0](./releases/v1.6.0.md) · [v1.5.0](./releases/v1.5.0.md) · [v1.4.0](./releases/v1.4.0.md) · [v1.3.4](./releases/v1.3.4.md) · [v1.3.3](./releases/v1.3.3.md) · [v1.3.2](./releases/v1.3.2.md) · [v1.3.1](./releases/v1.3.1.md) · [v1.3.0](./releases/v1.3.0.md) · [v1.2.1](./releases/v1.2.1.md) · [v1.2.0](./releases/v1.2.0.md)
