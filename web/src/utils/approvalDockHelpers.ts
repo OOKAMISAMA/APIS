@@ -12,6 +12,65 @@ export const PREVIEW_MAX_LINES = 4;
 export const PREVIEW_MAX_LINE_LENGTH = 120;
 export const PREVIEW_SUSPICIOUS_WHITESPACE_RUN = 12;
 export const APPROVAL_COUNTDOWN_URGENT_THRESHOLD_MS = 60_000;
+export const REJECT_REASON_MAX_LENGTH = 200;
+export const COMMAND_DIFF_SIMPLE_MODE_LINE_LIMIT = 200;
+export const BATCH_CONCURRENCY = 3;
+
+export const REJECT_REASON_QUICK_TAGS = [
+  "请改为只读命令排查",
+  "变更范围过大，请拆分",
+  "暂不重启服务",
+  "目标节点有误",
+] as const;
+
+export type ApprovalDockViewMode = "single" | "batch";
+
+export interface ApprovalBatchGroup {
+  groupKey: string;
+  isCrossNodeAggregate: boolean;
+  riskLevel: ApprovalRiskLevel;
+  command: string;
+  items: PendingApprovalItem[];
+  batchApprovable: boolean;
+}
+
+export type BatchEligibilityBlockedReason =
+  | "l3_requires_individual_confirm"
+  | "truncated_requires_expand"
+  | "session_mismatch"
+  | "submitting";
+
+export interface BatchEligibilityResult {
+  eligible: boolean;
+  reason?: BatchEligibilityBlockedReason;
+}
+
+export interface LineDiffHunk {
+  type: "context" | "removed" | "added" | "omitted";
+  text: string;
+  omittedCount?: number;
+}
+
+export interface CommandDiffResult {
+  hasChanges: boolean;
+  addedCount: number;
+  removedCount: number;
+  fallbackSimpleMode: boolean;
+  hunks: LineDiffHunk[];
+}
+
+export interface BatchSubmitProgress {
+  action: "approve" | "reject";
+  total: number;
+  completed: number;
+  succeededIds: string[];
+  failedById: Record<string, string>;
+}
+
+export interface BatchSummaryBanner {
+  tone: "info" | "warning" | "error";
+  message: string;
+}
 
 export type CommandTruncationReason = "lines" | "long_line" | "both";
 
@@ -501,6 +560,20 @@ export interface ApprovalDockLocalState {
   l3ConfirmedIds: Record<string, boolean>;
   knownApprovalIds: string[];
   lastFocusNonce: number | null;
+  /** Phase 2A: user-locked view mode preference (reset on empty queue or session switch) */
+  userPreferredViewMode: ApprovalDockViewMode | null;
+  /** Phase 2A: view mode to return to after cancelling/completing edit initiated from batch view */
+  returnViewModeAfterEdit: ApprovalDockViewMode | null;
+  /** Phase 2A: explicitly checked approvalIds in batch view (never auto-populated on SSE arrival) */
+  batchSelectedIds: string[];
+  /** Phase 2A: optional reject reason drawer state */
+  rejectReasonOpen: boolean;
+  rejectReasonDraft: string;
+  rejectReasonError: string | null;
+  /** Phase 2A: per-item collapsed toggle for edit command line diff panel */
+  diffCollapsedByApprovalId: Record<string, boolean>;
+  /** Phase 2A: top summary banner for partial batch failures or status */
+  batchSummaryBanner: BatchSummaryBanner | null;
 }
 
 export function createInitialApprovalDockState(
@@ -519,7 +592,46 @@ export function createInitialApprovalDockState(
     l3ConfirmedIds: {},
     knownApprovalIds: orderedIds,
     lastFocusNonce: null,
+    userPreferredViewMode: null,
+    returnViewModeAfterEdit: null,
+    batchSelectedIds: [],
+    rejectReasonOpen: false,
+    rejectReasonDraft: "",
+    rejectReasonError: null,
+    diffCollapsedByApprovalId: {},
+    batchSummaryBanner: null,
   };
+}
+
+/**
+ * Resolves the effective dock view mode (`single` vs `batch`) per Phase 2A §3.1:
+ * - Active inline editing always renders in `single` view.
+ * - Fewer than 2 queued items always renders in `single` view.
+ * - Explicit user preference is preserved until queue clears or session switches.
+ * - Auto default enters `batch` when >= 2 L2 approvals exist; otherwise `single`.
+ */
+export function resolveEffectiveViewMode(
+  items: ReadonlyArray<PendingApprovalItem>,
+  userPreferredViewMode: ApprovalDockViewMode | null,
+  editingApprovalId: string | null = null
+): ApprovalDockViewMode {
+  if (editingApprovalId) {
+    return "single";
+  }
+  if (items.length < 2) {
+    return "single";
+  }
+  if (userPreferredViewMode !== null) {
+    return userPreferredViewMode;
+  }
+  let l2Count = 0;
+  for (const item of items) {
+    if (item.riskLevel === "L2") {
+      l2Count += 1;
+      if (l2Count >= 2) return "batch";
+    }
+  }
+  return "single";
 }
 
 function pruneMapToIds<T>(
@@ -619,6 +731,7 @@ export function reconcileApprovalDockState(
     items: ReadonlyArray<PendingApprovalItem>;
     externalFocusRequest?: ExternalFocusRequest | null;
     suppressedConcurrentIds?: ReadonlySet<string>;
+    submittingIds?: ReadonlySet<string>;
   }
 ): ReconcileDockResult {
   const {
@@ -626,11 +739,12 @@ export function reconcileApprovalDockState(
     items,
     externalFocusRequest,
     suppressedConcurrentIds,
+    submittingIds,
   } = input;
   const currentOrderedIds = items.map((i) => i.approvalId);
   const currentIdSet = new Set(currentOrderedIds);
 
-  // Rule 3: Complete local state reset when activeSessionId changes.
+  // Rule 3: Complete local state reset when activeSessionId changes (SEC-02).
   if (prev.sessionId !== activeSessionId) {
     let base = createInitialApprovalDockState(activeSessionId, items);
     if (
@@ -642,6 +756,7 @@ export function reconcileApprovalDockState(
         selectedApprovalId: externalFocusRequest.approvalId,
         isCollapsed: false,
         lastFocusNonce: externalFocusRequest.nonce,
+        userPreferredViewMode: items.length >= 2 ? "single" : null,
       };
     }
     return {
@@ -675,6 +790,9 @@ export function reconcileApprovalDockState(
       : null;
 
   const editingApprovalId = rawEditedRemovedId ? null : prev.editingApprovalId;
+  let returnViewModeAfterEdit = rawEditedRemovedId
+    ? null
+    : prev.returnViewModeAfterEdit;
 
   const draftByApprovalId = pruneMapToIds(prev.draftByApprovalId, currentIdSet);
   const expandedCommandIds = pruneMapToIds(
@@ -683,6 +801,24 @@ export function reconcileApprovalDockState(
   );
   const errorByApprovalId = pruneMapToIds(prev.errorByApprovalId, currentIdSet);
   const l3ConfirmedIds = pruneMapToIds(prev.l3ConfirmedIds, currentIdSet);
+  const diffCollapsedByApprovalId = pruneMapToIds(
+    prev.diffCollapsedByApprovalId,
+    currentIdSet
+  );
+
+  // Reconcile batch selection (SEC-07: never auto-select new arrivals; prune invalid/ineligible items).
+  const reconciledBatchSet = reconcileBatchSelection(
+    new Set(prev.batchSelectedIds),
+    items,
+    activeSessionId,
+    expandedCommandIds,
+    submittingIds ?? new Set<string>()
+  );
+  const nextBatchSelectedIds =
+    prev.batchSelectedIds.length === reconciledBatchSet.size &&
+    prev.batchSelectedIds.every((id) => reconciledBatchSet.has(id))
+      ? prev.batchSelectedIds
+      : Array.from(reconciledBatchSet);
 
   let selectedApprovalId = resolveActiveApprovalId(
     items,
@@ -693,6 +829,11 @@ export function reconcileApprovalDockState(
   // Rule 1: Auto-expand collapsed capsule when a new approvalId arrives.
   let isCollapsed = hasNewArrival ? false : prev.isCollapsed;
   let lastFocusNonce = prev.lastFocusNonce;
+  let userPreferredViewMode = prev.userPreferredViewMode;
+  let rejectReasonOpen = prev.rejectReasonOpen;
+  let rejectReasonDraft = prev.rejectReasonDraft;
+  let rejectReasonError = prev.rejectReasonError;
+  let batchSummaryBanner = prev.batchSummaryBanner;
 
   // Rule 4: External focus request from InlineApprovalAnchor.
   if (
@@ -703,11 +844,20 @@ export function reconcileApprovalDockState(
     selectedApprovalId = externalFocusRequest.approvalId;
     isCollapsed = false;
     lastFocusNonce = externalFocusRequest.nonce;
+    if (items.length >= 2) {
+      userPreferredViewMode = "single";
+    }
   }
 
-  // If queue becomes empty, keep collapsed false so next arrival opens expanded.
+  // If queue becomes empty, reset transient view/reject preferences so next arrival starts fresh.
   if (items.length === 0) {
     isCollapsed = false;
+    userPreferredViewMode = null;
+    returnViewModeAfterEdit = null;
+    rejectReasonOpen = false;
+    rejectReasonDraft = "";
+    rejectReasonError = null;
+    batchSummaryBanner = null;
   }
 
   const sameKnown =
@@ -723,7 +873,15 @@ export function reconcileApprovalDockState(
     expandedCommandIds === prev.expandedCommandIds &&
     errorByApprovalId === prev.errorByApprovalId &&
     l3ConfirmedIds === prev.l3ConfirmedIds &&
-    lastFocusNonce === prev.lastFocusNonce
+    lastFocusNonce === prev.lastFocusNonce &&
+    userPreferredViewMode === prev.userPreferredViewMode &&
+    returnViewModeAfterEdit === prev.returnViewModeAfterEdit &&
+    nextBatchSelectedIds === prev.batchSelectedIds &&
+    rejectReasonOpen === prev.rejectReasonOpen &&
+    rejectReasonDraft === prev.rejectReasonDraft &&
+    rejectReasonError === prev.rejectReasonError &&
+    diffCollapsedByApprovalId === prev.diffCollapsedByApprovalId &&
+    batchSummaryBanner === prev.batchSummaryBanner
   ) {
     return {
       nextState: prev,
@@ -744,6 +902,14 @@ export function reconcileApprovalDockState(
       l3ConfirmedIds,
       knownApprovalIds: currentOrderedIds,
       lastFocusNonce,
+      userPreferredViewMode,
+      returnViewModeAfterEdit,
+      batchSelectedIds: nextBatchSelectedIds,
+      rejectReasonOpen,
+      rejectReasonDraft,
+      rejectReasonError,
+      diffCollapsedByApprovalId,
+      batchSummaryBanner,
     },
     concurrentEditedRemovedId,
     concurrentRemovedId,
@@ -820,15 +986,21 @@ export function evaluateApproveGuard(input: {
 
 /**
  * SEC-04: Explicit keyboard policy for the ApprovalDock.
- * Bare Enter / Space NEVER triggers approval or rejection.
- * Only Escape exits inline editing mode.
+ * Bare Enter / Space NEVER triggers approval, batch approval, or rejection.
+ * Escape closes the reject-reason panel when open, or exits inline edit mode.
  */
 export function resolveDockKeyboardAction(input: {
   key: string;
   isEditing: boolean;
-}): "exit_edit" | "noop" {
-  if (input.key === "Escape" && input.isEditing) {
-    return "exit_edit";
+  isRejectReasonOpen?: boolean;
+}): "exit_edit" | "close_reject_reason" | "noop" {
+  if (input.key === "Escape") {
+    if (input.isRejectReasonOpen) {
+      return "close_reject_reason";
+    }
+    if (input.isEditing) {
+      return "exit_edit";
+    }
   }
   return "noop";
 }
@@ -840,4 +1012,489 @@ export function resolveDockKeyboardAction(input: {
 export function formatSingleLineCommandSummary(command: string): string {
   const collapsed = (command ?? "").replace(/\s+/g, " ").trim();
   return collapsed || "(空命令)";
+}
+
+// ============================================================================
+// Phase 2A: Controlled L2 Batch Approval, Reject Reason & Lightweight Line Diff
+// ============================================================================
+
+/**
+ * 1. Groups pending approvals for batch view:
+ * - Aggregates ONLY `riskLevel === "L2"` items with strictly equal (`===`)
+ *   command strings (zero trim / zero whitespace normalization, SEC-08).
+ * - NEVER aggregates `L3` (or non-L2) items: every L3 item stays isolated as
+ *   its own non-batch-approvable entry (SEC-05).
+ */
+export function groupPendingApprovalsForBatch(
+  items: ReadonlyArray<PendingApprovalItem>
+): ApprovalBatchGroup[] {
+  const groups: ApprovalBatchGroup[] = [];
+  const l2ByExactCommand = new Map<string, ApprovalBatchGroup>();
+
+  for (const item of items) {
+    if (item.riskLevel === "L2") {
+      const existing = l2ByExactCommand.get(item.command);
+      if (existing) {
+        existing.items.push(item);
+        existing.isCrossNodeAggregate = existing.items.length > 1;
+      } else {
+        const group: ApprovalBatchGroup = {
+          groupKey: `l2:${item.approvalId}`,
+          isCrossNodeAggregate: false,
+          riskLevel: "L2",
+          command: item.command,
+          items: [item],
+          batchApprovable: true,
+        };
+        l2ByExactCommand.set(item.command, group);
+        groups.push(group);
+      }
+    } else {
+      groups.push({
+        groupKey: `item:${item.approvalId}`,
+        isCrossNodeAggregate: false,
+        riskLevel: item.riskLevel,
+        command: item.command,
+        items: [item],
+        batchApprovable: false,
+      });
+    }
+  }
+
+  return groups;
+}
+
+/**
+ * 2. Evaluates whether a single pending approval item is currently eligible
+ * for batch approval selection & execution (SEC-01, SEC-02, SEC-03, SEC-05).
+ */
+export function evaluateBatchApproveEligibility(
+  item: PendingApprovalItem,
+  activeSessionId: string,
+  expandedCommandIds: Readonly<Record<string, boolean>>,
+  submittingIds: ReadonlySet<string>
+): BatchEligibilityResult {
+  if (!isApprovalBoundToSession(item, activeSessionId)) {
+    return { eligible: false, reason: "session_mismatch" };
+  }
+  if (item.riskLevel !== "L2") {
+    return { eligible: false, reason: "l3_requires_individual_confirm" };
+  }
+  if (submittingIds.has(item.approvalId)) {
+    return { eligible: false, reason: "submitting" };
+  }
+  const preview = buildCommandPreviewMeta(item.command);
+  if (preview.isTruncated && !expandedCommandIds[item.approvalId]) {
+    return { eligible: false, reason: "truncated_requires_expand" };
+  }
+  return { eligible: true };
+}
+
+/**
+ * 3. Reconciles the selected batch approval ID set against current SSOT items:
+ * - Prunes vanished, cross-session, submitting, non-L2, or newly collapsed
+ *   truncated items.
+ * - NEVER auto-selects newly arrived SSE items (SEC-07 anti-TOCTOU).
+ */
+export function reconcileBatchSelection(
+  selectedIds: ReadonlySet<string>,
+  items: ReadonlyArray<PendingApprovalItem>,
+  activeSessionId: string,
+  expandedCommandIds: Readonly<Record<string, boolean>>,
+  submittingIds: ReadonlySet<string>
+): Set<string> {
+  const next = new Set<string>();
+  if (selectedIds.size === 0 || items.length === 0) {
+    return next;
+  }
+  for (const item of items) {
+    if (!selectedIds.has(item.approvalId)) {
+      continue;
+    }
+    const eligibility = evaluateBatchApproveEligibility(
+      item,
+      activeSessionId,
+      expandedCommandIds,
+      submittingIds
+    );
+    if (eligibility.eligible) {
+      next.add(item.approvalId);
+    }
+  }
+  return next;
+}
+
+/**
+ * 4. Summarizes selected approval count and deduplicated target node names
+ * for the sticky batch decision bar (e.g. `批量批准已选 K 条 L2（涉及 N 个节点）`).
+ */
+export function summarizeBatchSelection(
+  selectedIds: ReadonlySet<string>,
+  items: ReadonlyArray<PendingApprovalItem>
+): { count: number; uniqueNodeCount: number; nodeNames: string[] } {
+  let count = 0;
+  const seenNodes = new Set<string>();
+  const nodeNames: string[] = [];
+
+  for (const item of items) {
+    if (!selectedIds.has(item.approvalId)) continue;
+    count += 1;
+    const label = (item.nodeName ?? "").trim() || item.nodeId || "unknown";
+    if (!seenNodes.has(label)) {
+      seenNodes.add(label);
+      nodeNames.push(label);
+    }
+  }
+
+  return {
+    count,
+    uniqueNodeCount: nodeNames.length,
+    nodeNames,
+  };
+}
+
+/**
+ * 5. Validates and normalizes optional reject reason text (SEC-08: 200-char cap).
+ * Empty / whitespace-only input normalizes to `undefined` so default rejections
+ * omit `reject_reason`.
+ */
+export function validateRejectReason(rawReason: string): {
+  valid: boolean;
+  normalized?: string;
+  errorMessage?: string;
+} {
+  const safe = typeof rawReason === "string" ? rawReason : "";
+  const trimmed = safe.trim();
+  if (trimmed.length === 0) {
+    return { valid: true, normalized: undefined };
+  }
+  if (trimmed.length > REJECT_REASON_MAX_LENGTH) {
+    return {
+      valid: false,
+      errorMessage: `拒绝原因不能超过 ${REJECT_REASON_MAX_LENGTH} 个字符，请精简后重试。`,
+    };
+  }
+  return { valid: true, normalized: trimmed };
+}
+
+function splitNormalizedLines(text: string): string[] {
+  const normalized = (typeof text === "string" ? text : "").replace(
+    /\r\n?/g,
+    "\n"
+  );
+  if (normalized.length === 0) {
+    return [];
+  }
+  return normalized.split("\n");
+}
+
+function foldContextOps(
+  rawOps: ReadonlyArray<{ type: "context" | "removed" | "added"; text: string }>
+): LineDiffHunk[] {
+  const len = rawOps.length;
+  if (len === 0) return [];
+
+  const keep = new Array<boolean>(len).fill(false);
+  for (let i = 0; i < len; i += 1) {
+    if (rawOps[i].type !== "context") {
+      keep[i] = true;
+      if (i > 0 && rawOps[i - 1].type === "context") {
+        keep[i - 1] = true;
+      }
+      if (i + 1 < len && rawOps[i + 1].type === "context") {
+        keep[i + 1] = true;
+      }
+    }
+  }
+
+  const hunks: LineDiffHunk[] = [];
+  let i = 0;
+  while (i < len) {
+    if (keep[i]) {
+      hunks.push({ type: rawOps[i].type, text: rawOps[i].text });
+      i += 1;
+    } else {
+      let count = 0;
+      while (i < len && !keep[i]) {
+        count += 1;
+        i += 1;
+      }
+      hunks.push({
+        type: "omitted",
+        text: `... 省略 ${count} 行未变更 ...`,
+        omittedCount: count,
+      });
+    }
+  }
+  return hunks;
+}
+
+/**
+ * 6. Lightweight bounded line-level diff for inline command editing (zero deps):
+ * - Returns `hasChanges: false` when `originalCommand === modifiedCommand`.
+ * - Automatically degrades to O(N) simple summary mode when
+ *   `origLines.length + modLines.length > 200` to keep typing lag-free.
+ * - Otherwise computes exact LCS line diff with 1 line of surrounding context
+ *   and collapses unchanged runs into `... 省略 N 行未变更 ...`.
+ */
+export function computeCommandLineDiff(
+  originalCommand: string,
+  modifiedCommand: string
+): CommandDiffResult {
+  const origStr = typeof originalCommand === "string" ? originalCommand : "";
+  const modStr = typeof modifiedCommand === "string" ? modifiedCommand : "";
+
+  if (origStr === modStr) {
+    return {
+      hasChanges: false,
+      addedCount: 0,
+      removedCount: 0,
+      fallbackSimpleMode: false,
+      hunks: [],
+    };
+  }
+
+  const origLines = splitNormalizedLines(origStr);
+  const modLines = splitNormalizedLines(modStr);
+
+  // Common prefix & suffix trim (exact in both normal and degraded modes)
+  let prefix = 0;
+  const minLen = Math.min(origLines.length, modLines.length);
+  while (prefix < minLen && origLines[prefix] === modLines[prefix]) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    origLines[origLines.length - 1 - suffix] ===
+      modLines[modLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  // Degraded simple summary mode for very large commands (> 200 combined lines)
+  if (origLines.length + modLines.length > COMMAND_DIFF_SIMPLE_MODE_LINE_LIMIT) {
+    const removedSlice = origLines.slice(prefix, origLines.length - suffix);
+    const addedSlice = modLines.slice(prefix, modLines.length - suffix);
+    const removedCount = removedSlice.length;
+    const addedCount = addedSlice.length;
+
+    const hunks: LineDiffHunk[] = [];
+    if (prefix > 0) {
+      if (prefix > 1) {
+        hunks.push({
+          type: "omitted",
+          text: `... 省略 ${prefix - 1} 行未变更 ...`,
+          omittedCount: prefix - 1,
+        });
+      }
+      hunks.push({ type: "context", text: origLines[prefix - 1] });
+    }
+
+    const PREVIEW_CAP = 5;
+    for (let i = 0; i < Math.min(removedSlice.length, PREVIEW_CAP); i += 1) {
+      hunks.push({ type: "removed", text: removedSlice[i] });
+    }
+    if (removedSlice.length > PREVIEW_CAP) {
+      const rest = removedSlice.length - PREVIEW_CAP;
+      hunks.push({
+        type: "omitted",
+        text: `... 省略其余 ${rest} 行删除 ...`,
+        omittedCount: rest,
+      });
+    }
+
+    for (let i = 0; i < Math.min(addedSlice.length, PREVIEW_CAP); i += 1) {
+      hunks.push({ type: "added", text: addedSlice[i] });
+    }
+    if (addedSlice.length > PREVIEW_CAP) {
+      const rest = addedSlice.length - PREVIEW_CAP;
+      hunks.push({
+        type: "omitted",
+        text: `... 省略其余 ${rest} 行新增 ...`,
+        omittedCount: rest,
+      });
+    }
+
+    if (suffix > 0) {
+      hunks.push({
+        type: "context",
+        text: origLines[origLines.length - suffix],
+      });
+      if (suffix > 1) {
+        hunks.push({
+          type: "omitted",
+          text: `... 省略 ${suffix - 1} 行未变更 ...`,
+          omittedCount: suffix - 1,
+        });
+      }
+    }
+
+    return {
+      hasChanges: removedCount > 0 || addedCount > 0,
+      addedCount,
+      removedCount,
+      fallbackSimpleMode: true,
+      hunks,
+    };
+  }
+
+  // Exact LCS line diff on trimmed middle region
+  const a = origLines.slice(prefix, origLines.length - suffix);
+  const b = modLines.slice(prefix, modLines.length - suffix);
+  const m = a.length;
+  const n = b.length;
+
+  const dp: Uint16Array[] = Array.from(
+    { length: m + 1 },
+    () => new Uint16Array(n + 1)
+  );
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (a[i] === b[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
+
+  const rawOps: Array<{ type: "context" | "removed" | "added"; text: string }> =
+    [];
+  for (let i = 0; i < prefix; i += 1) {
+    rawOps.push({ type: "context", text: origLines[i] });
+  }
+
+  let i = 0;
+  let j = 0;
+  let addedCount = 0;
+  let removedCount = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      rawOps.push({ type: "context", text: a[i] });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      rawOps.push({ type: "removed", text: a[i] });
+      removedCount += 1;
+      i += 1;
+    } else {
+      rawOps.push({ type: "added", text: b[j] });
+      addedCount += 1;
+      j += 1;
+    }
+  }
+  while (i < m) {
+    rawOps.push({ type: "removed", text: a[i] });
+    removedCount += 1;
+    i += 1;
+  }
+  while (j < n) {
+    rawOps.push({ type: "added", text: b[j] });
+    addedCount += 1;
+    j += 1;
+  }
+
+  for (let k = origLines.length - suffix; k < origLines.length; k += 1) {
+    rawOps.push({ type: "context", text: origLines[k] });
+  }
+
+  const hasChanges = addedCount > 0 || removedCount > 0;
+  return {
+    hasChanges,
+    addedCount,
+    removedCount,
+    fallbackSimpleMode: false,
+    hunks: hasChanges ? foldContextOps(rawOps) : [],
+  };
+}
+
+/**
+ * Controlled-concurrency batch runner (`BATCH_CONCURRENCY = 3`) with per-item
+ * error isolation and live progress reporting.
+ */
+export async function runBatchWithConcurrency<T extends { approvalId: string }>(
+  items: ReadonlyArray<T>,
+  action: "approve" | "reject",
+  worker: (item: T) => Promise<{ ok: boolean; errorMessage?: string }>,
+  options?: {
+    concurrency?: number;
+    onProgress?: (progress: BatchSubmitProgress) => void;
+    initialFailedById?: Record<string, string>;
+    totalOverride?: number;
+  }
+): Promise<BatchSubmitProgress> {
+  const failedById: Record<string, string> = {
+    ...(options?.initialFailedById ?? {}),
+  };
+  const succeededIds: string[] = [];
+  const preFailedCount = Object.keys(failedById).length;
+  const total = options?.totalOverride ?? items.length + preFailedCount;
+  let completed = preFailedCount;
+
+  const emitProgress = () => {
+    options?.onProgress?.({
+      action,
+      total,
+      completed,
+      succeededIds: [...succeededIds],
+      failedById: { ...failedById },
+    });
+  };
+
+  if (items.length === 0) {
+    emitProgress();
+    return {
+      action,
+      total,
+      completed,
+      succeededIds,
+      failedById,
+    };
+  }
+
+  const maxWorkers = Math.max(
+    1,
+    Math.min(options?.concurrency ?? BATCH_CONCURRENCY, items.length)
+  );
+  let cursor = 0;
+
+  const runWorker = async () => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      const item = items[idx];
+      try {
+        const res = await worker(item);
+        if (res.ok) {
+          succeededIds.push(item.approvalId);
+        } else {
+          failedById[item.approvalId] =
+            res.errorMessage ||
+            (action === "approve" ? "批准命令失败" : "拒绝命令失败");
+        }
+      } catch (err) {
+        failedById[item.approvalId] =
+          err instanceof Error
+            ? err.message
+            : action === "approve"
+              ? "批准命令失败"
+              : "拒绝命令失败";
+      } finally {
+        completed += 1;
+        emitProgress();
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: maxWorkers }, () => runWorker()));
+
+  return {
+    action,
+    total,
+    completed,
+    succeededIds,
+    failedById,
+  };
 }

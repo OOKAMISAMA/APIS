@@ -438,6 +438,8 @@ export const WorkbenchPage: React.FC = () => {
               onApprove={ctrl.approvePendingItem}
               onApproveModified={ctrl.approveModifiedPendingItem}
               onReject={ctrl.rejectPendingItem}
+              onBatchApprove={ctrl.batchApprovePendingItems}
+              onBatchReject={ctrl.batchRejectPendingItems}
               onHeightChange={nav.handleDockHeightChange}
               onSelectedChange={setSelectedDockApprovalId}
               onConcurrentResolved={handleConcurrentApprovalResolved}

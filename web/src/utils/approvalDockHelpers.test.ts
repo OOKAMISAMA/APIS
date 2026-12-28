@@ -2,21 +2,32 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   applyApprovalDraftChange,
+  BATCH_CONCURRENCY,
   buildCommandPreviewMeta,
+  COMMAND_DIFF_SIMPLE_MODE_LINE_LIMIT,
+  computeCommandLineDiff,
   createInitialApprovalDockState,
   evaluateApproveGuard,
+  evaluateBatchApproveEligibility,
   findEarliestExpiresAtMs,
   formatApprovalCountdown,
+  groupPendingApprovalsForBatch,
   isApprovalBoundToSession,
   isSelfHandledApprovalId,
   PREVIEW_MAX_LINE_LENGTH,
   PREVIEW_MAX_LINES,
   PREVIEW_SUSPICIOUS_WHITESPACE_RUN,
   reconcileApprovalDockState,
+  reconcileBatchSelection,
+  REJECT_REASON_MAX_LENGTH,
   resolveActiveApprovalId,
   resolveDockKeyboardAction,
+  resolveEffectiveViewMode,
+  runBatchWithConcurrency,
   selectPendingSessionApprovals,
+  summarizeBatchSelection,
   validateModifiedCommandDraft,
+  validateRejectReason,
   type PendingApprovalItem,
   type RawApprovalSourceRecord,
 } from "./approvalDockHelpers.ts";
@@ -557,5 +568,368 @@ describe("approvalDockHelpers — T-U01 ~ T-U05", () => {
     );
     assert.equal(afterEdit.l3ConfirmedIds.l3_a, false);
     assert.equal(afterEdit.l3ConfirmedIds.l3_b, true);
+  });
+});
+
+// ============================================================================
+// Phase 2A Pure Function Tests (T-P2-U01 ~ T-P2-U06)
+// ============================================================================
+
+function makeP2Item(
+  overrides: Partial<PendingApprovalItem> & { approvalId: string }
+): PendingApprovalItem {
+  return {
+    sessionId: "sess_1",
+    anchorMessageId: `msg_${overrides.approvalId}`,
+    nodeName: "web-01",
+    nodeId: "node_web01",
+    command: "systemctl reload nginx",
+    riskLevel: "L2",
+    matchedRules: ["l2_service"],
+    createdAtMs: 1000,
+    editable: true,
+    ...overrides,
+  };
+}
+
+describe("approvalDockHelpers — Phase 2A (T-P2-U01 ~ T-P2-U06)", () => {
+  it("T-P2-U01: strictly groups L2 commands by === equality, separates trailing space, and never aggregates identical L3", () => {
+    const items: PendingApprovalItem[] = [
+      makeP2Item({
+        approvalId: "l2_1",
+        nodeName: "web-01",
+        command: "systemctl reload nginx",
+      }),
+      makeP2Item({
+        approvalId: "l2_2",
+        nodeName: "web-02",
+        command: "systemctl reload nginx",
+      }),
+      // Trailing space MUST NOT aggregate with exact command (SEC-08)
+      makeP2Item({
+        approvalId: "l2_space",
+        nodeName: "web-03",
+        command: "systemctl reload nginx ",
+      }),
+      // Identical L3 commands MUST NEVER aggregate (SEC-05)
+      makeP2Item({
+        approvalId: "l3_1",
+        nodeName: "db-01",
+        riskLevel: "L3",
+        command: "rm -rf /var/lib/pg/old",
+      }),
+      makeP2Item({
+        approvalId: "l3_2",
+        nodeName: "db-02",
+        riskLevel: "L3",
+        command: "rm -rf /var/lib/pg/old",
+      }),
+    ];
+
+    const groups = groupPendingApprovalsForBatch(items);
+    assert.equal(groups.length, 4);
+
+    // Group 0: aggregated L2 across web-01 & web-02
+    assert.equal(groups[0].isCrossNodeAggregate, true);
+    assert.equal(groups[0].batchApprovable, true);
+    assert.equal(groups[0].riskLevel, "L2");
+    assert.deepEqual(
+      groups[0].items.map((i) => i.approvalId),
+      ["l2_1", "l2_2"]
+    );
+
+    // Group 1: trailing-space L2 stays isolated
+    assert.equal(groups[1].isCrossNodeAggregate, false);
+    assert.equal(groups[1].batchApprovable, true);
+    assert.deepEqual(
+      groups[1].items.map((i) => i.approvalId),
+      ["l2_space"]
+    );
+
+    // Groups 2 & 3: identical L3 items remain strictly separate and non-batch-approvable
+    assert.equal(groups[2].isCrossNodeAggregate, false);
+    assert.equal(groups[2].batchApprovable, false);
+    assert.deepEqual(
+      groups[2].items.map((i) => i.approvalId),
+      ["l3_1"]
+    );
+    assert.equal(groups[3].isCrossNodeAggregate, false);
+    assert.equal(groups[3].batchApprovable, false);
+    assert.deepEqual(
+      groups[3].items.map((i) => i.approvalId),
+      ["l3_2"]
+    );
+  });
+
+  it("T-P2-U02: blocks L3, >4 lines, >120-char line, whitespace padding, cross-session, and submitting; unlocks expanded L2", () => {
+    const l3 = makeP2Item({ approvalId: "l3", riskLevel: "L3" });
+    const multiLine = makeP2Item({
+      approvalId: "ml",
+      command: "l1\nl2\nl3\nl4\nl5",
+    });
+    const longSingle = makeP2Item({
+      approvalId: "long1",
+      command: `echo ${"a".repeat(130)} && rm -rf /tmp/x`,
+    });
+    const padded = makeP2Item({
+      approvalId: "pad1",
+      command: `ls -la${" ".repeat(16)}&& rm -rf /tmp/x`,
+    });
+    const crossSession = makeP2Item({
+      approvalId: "cross",
+      sessionId: "sess_OTHER",
+    });
+    const normal = makeP2Item({ approvalId: "ok1", command: "nginx -s reload" });
+
+    assert.deepEqual(
+      evaluateBatchApproveEligibility(l3, "sess_1", {}, new Set()),
+      { eligible: false, reason: "l3_requires_individual_confirm" }
+    );
+    assert.deepEqual(
+      evaluateBatchApproveEligibility(multiLine, "sess_1", {}, new Set()),
+      { eligible: false, reason: "truncated_requires_expand" }
+    );
+    assert.deepEqual(
+      evaluateBatchApproveEligibility(longSingle, "sess_1", {}, new Set()),
+      { eligible: false, reason: "truncated_requires_expand" }
+    );
+    assert.deepEqual(
+      evaluateBatchApproveEligibility(padded, "sess_1", {}, new Set()),
+      { eligible: false, reason: "truncated_requires_expand" }
+    );
+    assert.deepEqual(
+      evaluateBatchApproveEligibility(crossSession, "sess_1", {}, new Set()),
+      { eligible: false, reason: "session_mismatch" }
+    );
+    assert.deepEqual(
+      evaluateBatchApproveEligibility(normal, "sess_1", {}, new Set(["ok1"])),
+      { eligible: false, reason: "submitting" }
+    );
+
+    // Normal L2 and explicitly expanded truncated L2 are eligible
+    assert.deepEqual(
+      evaluateBatchApproveEligibility(normal, "sess_1", {}, new Set()),
+      { eligible: true }
+    );
+    assert.deepEqual(
+      evaluateBatchApproveEligibility(
+        multiLine,
+        "sess_1",
+        { ml: true },
+        new Set()
+      ),
+      { eligible: true }
+    );
+    assert.deepEqual(
+      evaluateBatchApproveEligibility(
+        longSingle,
+        "sess_1",
+        { long1: true },
+        new Set()
+      ),
+      { eligible: true }
+    );
+    assert.deepEqual(
+      evaluateBatchApproveEligibility(
+        padded,
+        "sess_1",
+        { pad1: true },
+        new Set()
+      ),
+      { eligible: true }
+    );
+  });
+
+  it("T-P2-U03: anti-TOCTOU selection reconciliation never auto-selects new arrivals and prunes vanished/ineligible items", () => {
+    const a = makeP2Item({ approvalId: "a" });
+    const b = makeP2Item({ approvalId: "b", command: "1\n2\n3\n4\n5" });
+    const cNew = makeP2Item({ approvalId: "c_new" });
+    const dL3 = makeP2Item({ approvalId: "d_l3", riskLevel: "L3" });
+
+    // Initial selection had a, b (expanded), ghost (vanished), d_l3 (invalid)
+    const initialSelected = new Set(["a", "b", "ghost", "d_l3"]);
+
+    // Case 1: c_new arrives via SSE while b is still expanded -> keeps a & b, drops ghost & d_l3, NEVER selects c_new
+    const next1 = reconcileBatchSelection(
+      initialSelected,
+      [a, b, cNew, dL3],
+      "sess_1",
+      { b: true },
+      new Set()
+    );
+    assert.deepEqual(Array.from(next1), ["a", "b"]);
+
+    // Case 2: b is collapsed back -> b pruned immediately
+    const next2 = reconcileBatchSelection(
+      next1,
+      [a, b, cNew],
+      "sess_1",
+      { b: false },
+      new Set()
+    );
+    assert.deepEqual(Array.from(next2), ["a"]);
+
+    // Case 3: a enters submitting -> a pruned immediately
+    const next3 = reconcileBatchSelection(
+      next2,
+      [a, b, cNew],
+      "sess_1",
+      {},
+      new Set(["a"])
+    );
+    assert.deepEqual(Array.from(next3), []);
+  });
+
+  it("T-P2-U04: summarizes selected item count and deduplicated node count accurately", () => {
+    const items = [
+      makeP2Item({ approvalId: "1", nodeName: "web-01" }),
+      makeP2Item({ approvalId: "2", nodeName: "web-01" }),
+      makeP2Item({ approvalId: "3", nodeName: "web-02" }),
+      makeP2Item({ approvalId: "4", nodeName: "db-01" }),
+    ];
+
+    const summary = summarizeBatchSelection(new Set(["1", "2", "3"]), items);
+    assert.deepEqual(summary, {
+      count: 3,
+      uniqueNodeCount: 2,
+      nodeNames: ["web-01", "web-02"],
+    });
+
+    assert.deepEqual(summarizeBatchSelection(new Set(), items), {
+      count: 0,
+      uniqueNodeCount: 0,
+      nodeNames: [],
+    });
+  });
+
+  it("T-P2-U05: validates reject reason normalization and 200-char boundary", () => {
+    assert.equal(REJECT_REASON_MAX_LENGTH, 200);
+
+    // Blank / whitespace normalizes to undefined
+    assert.deepEqual(validateRejectReason(""), {
+      valid: true,
+      normalized: undefined,
+    });
+    assert.deepEqual(validateRejectReason("   \t\n  "), {
+      valid: true,
+      normalized: undefined,
+    });
+
+    // Valid text trimmed cleanly
+    assert.deepEqual(validateRejectReason("  请改为只读命令排查  "), {
+      valid: true,
+      normalized: "请改为只读命令排查",
+    });
+
+    // Exact 200 chars -> valid
+    const exact200 = "a".repeat(200);
+    assert.deepEqual(validateRejectReason(exact200), {
+      valid: true,
+      normalized: exact200,
+    });
+
+    // 201 chars -> blocked
+    const over201 = "a".repeat(201);
+    const overRes = validateRejectReason(over201);
+    assert.equal(overRes.valid, false);
+    assert.ok(overRes.errorMessage?.includes("200"));
+  });
+
+  it("T-P2-U06: computes lightweight line diff with no-change detection, add/remove, 1-line context folding, and >200-line fallback", () => {
+    assert.equal(COMMAND_DIFF_SIMPLE_MODE_LINE_LIMIT, 200);
+
+    // 1. No changes
+    const same = computeCommandLineDiff("nginx -t\nnginx -s reload", "nginx -t\nnginx -s reload");
+    assert.deepEqual(same, {
+      hasChanges: false,
+      addedCount: 0,
+      removedCount: 0,
+      fallbackSimpleMode: false,
+      hunks: [],
+    });
+
+    // 2. Multi-line diff with 1-line surrounding context and omitted middle
+    const orig = ["l1", "l2", "l3", "l4", "l5", "l6", "l7"].join("\n");
+    const mod = ["l1", "l2", "l3", "l4", "l5", "l6", "l7_modified", "l8_added"].join("\n");
+    const diff = computeCommandLineDiff(orig, mod);
+    assert.equal(diff.hasChanges, true);
+    assert.equal(diff.fallbackSimpleMode, false);
+    assert.equal(diff.removedCount, 1);
+    assert.equal(diff.addedCount, 2);
+    assert.deepEqual(diff.hunks, [
+      { type: "omitted", text: "... 省略 5 行未变更 ...", omittedCount: 5 },
+      { type: "context", text: "l6" },
+      { type: "removed", text: "l7" },
+      { type: "added", text: "l7_modified" },
+      { type: "added", text: "l8_added" },
+    ]);
+
+    // 3. >200 combined lines triggers simple fallback mode without throwing or hanging
+    const bigOrig = Array.from({ length: 120 }, (_, idx) => `line_${idx + 1}`).join("\n");
+    const bigMod = Array.from({ length: 120 }, (_, idx) =>
+      idx === 60 ? "line_61_changed" : `line_${idx + 1}`
+    ).join("\n");
+    const bigDiff = computeCommandLineDiff(bigOrig, bigMod);
+    assert.equal(bigDiff.hasChanges, true);
+    assert.equal(bigDiff.fallbackSimpleMode, true);
+    assert.equal(bigDiff.removedCount, 1);
+    assert.equal(bigDiff.addedCount, 1);
+    assert.ok(bigDiff.hunks.some((h) => h.type === "removed" && h.text === "line_61"));
+    assert.ok(bigDiff.hunks.some((h) => h.type === "added" && h.text === "line_61_changed"));
+  });
+
+  it("resolves effective view mode and runs controlled concurrency batch pool with max concurrency = 3", async () => {
+    const l2a = makeP2Item({ approvalId: "a", riskLevel: "L2" });
+    const l2b = makeP2Item({ approvalId: "b", riskLevel: "L2" });
+    const l3a = makeP2Item({ approvalId: "c", riskLevel: "L3" });
+    const l3b = makeP2Item({ approvalId: "d", riskLevel: "L3" });
+
+    assert.equal(resolveEffectiveViewMode([l2a], null), "single");
+    assert.equal(resolveEffectiveViewMode([l2a, l3a], null), "single");
+    assert.equal(resolveEffectiveViewMode([l3a, l3b], null), "single");
+    assert.equal(resolveEffectiveViewMode([l2a, l2b], null), "batch");
+    assert.equal(resolveEffectiveViewMode([l2a, l2b], "single"), "single");
+    assert.equal(resolveEffectiveViewMode([l2a, l2b], "batch", "a"), "single");
+
+    // Concurrency cap = 3 and per-item try/catch isolation
+    assert.equal(BATCH_CONCURRENCY, 3);
+    let active = 0;
+    let peak = 0;
+    const progressSnapshots: number[] = [];
+    const batchItems = ["t1", "t2", "t3", "t4", "t5"].map((id) => ({
+      approvalId: id,
+    }));
+
+    const result = await runBatchWithConcurrency(
+      batchItems,
+      "approve",
+      async (item) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((r) => setTimeout(r, 8));
+        active -= 1;
+        if (item.approvalId === "t3") {
+          throw new Error("boom t3");
+        }
+        if (item.approvalId === "t4") {
+          return { ok: false, errorMessage: "rejected by ast" };
+        }
+        return { ok: true };
+      },
+      {
+        onProgress: (p) => progressSnapshots.push(p.completed),
+      }
+    );
+
+    assert.ok(peak <= 3);
+    assert.equal(peak, 3);
+    assert.equal(result.total, 5);
+    assert.equal(result.completed, 5);
+    assert.deepEqual(result.succeededIds.sort(), ["t1", "t2", "t5"]);
+    assert.deepEqual(result.failedById, {
+      t3: "boom t3",
+      t4: "rejected by ast",
+    });
+    assert.deepEqual(progressSnapshots, [1, 2, 3, 4, 5]);
   });
 });

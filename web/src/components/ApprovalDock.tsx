@@ -10,7 +10,11 @@ import {
   ChevronUp,
   Clock,
   Edit3,
+  GitCompareArrows,
+  Layers,
+  ListChecks,
   Loader2,
+  MessageSquarePlus,
   ShieldAlert,
   Terminal,
   X,
@@ -19,17 +23,32 @@ import { getNodeColorCapsule, type NodeAvailability } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import {
   applyApprovalDraftChange,
+  BATCH_CONCURRENCY,
   buildCommandPreviewMeta,
+  computeCommandLineDiff,
   createInitialApprovalDockState,
   evaluateApproveGuard,
+  evaluateBatchApproveEligibility,
   findEarliestExpiresAtMs,
   formatApprovalCountdown,
+  groupPendingApprovalsForBatch,
   isApprovalBoundToSession,
   isSelfHandledApprovalId,
   reconcileApprovalDockState,
+  reconcileBatchSelection,
+  REJECT_REASON_MAX_LENGTH,
+  REJECT_REASON_QUICK_TAGS,
   resolveDockKeyboardAction,
+  resolveEffectiveViewMode,
+  runBatchWithConcurrency,
+  summarizeBatchSelection,
   validateModifiedCommandDraft,
+  validateRejectReason,
+  type ApprovalBatchGroup,
   type ApprovalDockLocalState,
+  type ApprovalDockViewMode,
+  type BatchEligibilityResult,
+  type BatchSubmitProgress,
   type ExternalFocusRequest,
   type PendingApprovalItem,
 } from "@/utils/approvalDockHelpers";
@@ -59,13 +78,32 @@ export interface ApprovalDockProps {
     item: PendingApprovalItem,
     modifiedCommand: string
   ) => Promise<ApprovalActionResult>;
-  /** 拒绝命令 */
-  onReject: (item: PendingApprovalItem) => Promise<ApprovalActionResult>;
+  /** 拒绝命令（支持可选拒绝原因） */
+  onReject: (
+    item: PendingApprovalItem,
+    rejectReason?: string
+  ) => Promise<ApprovalActionResult>;
+  /** 可选：受控批量批准 L2（冻结快照 + 3 并发 + 部分失败自愈） */
+  onBatchApprove?: (
+    items: ReadonlyArray<PendingApprovalItem>,
+    options?: {
+      expandedCommandIds?: Readonly<Record<string, boolean>>;
+      onProgress?: (progress: BatchSubmitProgress) => void;
+    }
+  ) => Promise<BatchSubmitProgress>;
+  /** 可选：受控批量拒绝（冻结快照 + 3 并发 + 可选拒绝原因） */
+  onBatchReject?: (
+    items: ReadonlyArray<PendingApprovalItem>,
+    rejectReason?: string,
+    options?: {
+      onProgress?: (progress: BatchSubmitProgress) => void;
+    }
+  ) => Promise<BatchSubmitProgress>;
   /** 可选：通知托盘容器高度变化，供滚动区锚定使用 */
   onHeightChange?: (heightPx: number) => void;
   /** 可选：同步当前选中项给父级（供对话流内锚点高亮当前选中态） */
   onSelectedChange?: (approvalId: string | null) => void;
-  /** 可选：当正在编辑的项被其他终端处理从 SSOT 队列移除时通知父级弹 Toast */
+  /** 可选：当正在编辑或选中的项被其他终端处理从 SSOT 队列移除时通知父级弹 Toast */
   onConcurrentResolved?: (approvalId: string) => void;
 }
 
@@ -75,22 +113,63 @@ export interface ApprovalDockViewProps {
   state: ApprovalDockLocalState;
   submittingIds: ReadonlySet<string>;
   localSubmittingIds: ReadonlySet<string>;
+  batchProgress: BatchSubmitProgress | null;
   nowMs: number;
   serverClockOffsetMs: number;
   focusPulse: boolean;
   containerRef?: React.RefObject<HTMLElement>;
   onSelectApprovalId: (approvalId: string) => void;
   onSetCollapsed: (collapsed: boolean) => void;
+  onSetViewMode: (mode: ApprovalDockViewMode) => void;
   onStartEdit: (item: PendingApprovalItem) => void;
+  onEditFromBatch: (item: PendingApprovalItem) => void;
+  onOpenSingleForItem: (approvalId: string) => void;
   onCancelEdit: () => void;
   onChangeDraft: (approvalId: string, nextDraft: string) => void;
   onToggleExpandCommand: (approvalId: string, expanded: boolean) => void;
+  onToggleExpandCommands: (
+    approvalIds: ReadonlyArray<string>,
+    expanded: boolean
+  ) => void;
   onToggleL3Confirm: (approvalId: string, confirmed: boolean) => void;
+  onToggleSelectBatchItem: (approvalId: string, selected: boolean) => void;
+  onToggleSelectBatchGroup: (
+    group: ApprovalBatchGroup,
+    selected: boolean
+  ) => void;
+  onSelectAllEligibleL2: () => void;
+  onClearBatchSelection: () => void;
+  onToggleRejectReason: () => void;
+  onChangeRejectReason: (nextReason: string) => void;
+  onPickRejectQuickTag: (tag: string) => void;
+  onToggleEditDiffCollapsed: (approvalId: string) => void;
+  onDismissBatchSummary: () => void;
   onJumpToAnchor: (anchorMessageId: string, approvalId: string) => void;
   onApproveClick: (item: PendingApprovalItem) => void;
   onApproveModifiedClick: (item: PendingApprovalItem) => void;
   onRejectClick: (item: PendingApprovalItem) => void;
+  onBatchApproveClick: () => void;
+  onBatchRejectClick: () => void;
   onDockKeyDown: (e: { key: string; preventDefault?: () => void }) => void;
+}
+
+function formatTruncationBannerText(
+  meta: ReturnType<typeof buildCommandPreviewMeta>,
+  forBatch: boolean
+): string {
+  const actionHint = forBatch ? "展开完整折行视图以启用勾选" : "展开完整折行视图以启用批准";
+  if (meta.truncationReason === "both") {
+    return `还有 ${meta.hiddenLineCount} 行未显示且存在超长/空白填充单行 · ${actionHint}`;
+  }
+  if (meta.truncationReason === "long_line") {
+    if (meta.hasSuspiciousWhitespacePadding) {
+      return `检测到超长单行或异常空白填充（可能隐藏尾部命令）· ${actionHint}`;
+    }
+    return `单行超长（${meta.maxLineLength} 字符，存在未完全可见内容）· ${actionHint}`;
+  }
+  return forBatch
+    ? `还有 ${meta.hiddenLineCount} 行未显示 · 展开完整命令以启用勾选`
+    : `还有 ${meta.hiddenLineCount} 行未显示 · 展开完整命令以启用批准`;
 }
 
 /**
@@ -103,36 +182,60 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
   state,
   submittingIds,
   localSubmittingIds,
+  batchProgress,
   nowMs,
   serverClockOffsetMs,
   focusPulse,
   containerRef,
   onSelectApprovalId,
   onSetCollapsed,
+  onSetViewMode,
   onStartEdit,
+  onEditFromBatch,
+  onOpenSingleForItem,
   onCancelEdit,
   onChangeDraft,
   onToggleExpandCommand,
+  onToggleExpandCommands,
   onToggleL3Confirm,
+  onToggleSelectBatchItem,
+  onToggleSelectBatchGroup,
+  onSelectAllEligibleL2,
+  onClearBatchSelection,
+  onToggleRejectReason,
+  onChangeRejectReason,
+  onPickRejectQuickTag,
+  onToggleEditDiffCollapsed,
+  onDismissBatchSummary,
   onJumpToAnchor,
   onApproveClick,
   onApproveModifiedClick,
   onRejectClick,
+  onBatchApproveClick,
+  onBatchRejectClick,
   onDockKeyDown,
 }) => {
   if (items.length === 0) {
     return null;
   }
 
+  const allSubmittingIds = new Set<string>(submittingIds);
+  for (const id of localSubmittingIds) {
+    allSubmittingIds.add(id);
+  }
+  const isBatchSubmitting = batchProgress !== null;
+
   const activeIndex = Math.max(
     0,
     items.findIndex((i) => i.approvalId === state.selectedApprovalId)
   );
   const currentItem = items[activeIndex] ?? items[0];
-  const isL3 = currentItem.riskLevel === "L3";
-  const isSubmitting =
-    submittingIds.has(currentItem.approvalId) ||
-    localSubmittingIds.has(currentItem.approvalId);
+  const hasAnyL3 = items.some((i) => i.riskLevel === "L3");
+  const effectiveViewMode = resolveEffectiveViewMode(
+    items,
+    state.userPreferredViewMode,
+    state.editingApprovalId
+  );
 
   // Collapsed Capsule Mode (44px single-line docked directly above ChatComposer)
   if (state.isCollapsed) {
@@ -142,7 +245,6 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
       nowMs,
       serverClockOffsetMs
     );
-    const hasAnyL3 = items.some((i) => i.riskLevel === "L3");
     const firstNodeName = currentItem.nodeName;
     const nodeSummary =
       items.length > 1 ? `${firstNodeName} 等` : firstNodeName;
@@ -154,6 +256,7 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
         aria-label="待审批命令队列"
         data-testid="approval-dock"
         data-collapsed="true"
+        data-view-mode={effectiveViewMode}
         data-pending-count={items.length}
         className={cn(
           "min-w-0 max-w-full shrink-0 border-t-2 px-3 py-1.5 transition-colors sm:px-5",
@@ -178,7 +281,10 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
                 aria-hidden="true"
               />
             )}
-            <span className="truncate" data-testid="approval-dock-collapsed-summary">
+            <span
+              className="truncate"
+              data-testid="approval-dock-collapsed-summary"
+            >
               {items.length} 条命令待审批（{nodeSummary}）
             </span>
             {earliestCountdown && (
@@ -220,7 +326,974 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
     );
   }
 
-  // Expanded Mode
+  // Shared reject reason validation & panel renderer
+  const rejectReasonTrimmedLen = state.rejectReasonDraft.trim().length;
+  const rejectReasonLiveLen = state.rejectReasonDraft.length;
+  const rejectReasonOverLimit = rejectReasonTrimmedLen > REJECT_REASON_MAX_LENGTH;
+  const displayedRejectReasonError =
+    state.rejectReasonError ||
+    (rejectReasonOverLimit
+      ? `拒绝原因不能超过 ${REJECT_REASON_MAX_LENGTH} 个字符，请精简后重试。`
+      : null);
+
+  const renderRejectReasonPanel = (disabled: boolean) => {
+    if (!state.rejectReasonOpen) return null;
+    return (
+      <div
+        data-testid="approval-dock-reject-reason-panel"
+        className="shrink-0 space-y-1.5 border-t border-border/70 bg-background/80 px-2.5 py-2 mt-1.5 rounded-lg"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <span className="text-[11px] font-semibold text-foreground">
+            可选拒绝原因（发送给 AI 以调整排障方案）
+          </span>
+          <span
+            data-testid="approval-dock-reject-reason-count"
+            data-over-limit={rejectReasonOverLimit ? "true" : "false"}
+            className={cn(
+              "font-mono text-[11px]",
+              rejectReasonOverLimit
+                ? "font-semibold text-rose-600 dark:text-rose-400"
+                : "text-muted-foreground"
+            )}
+          >
+            {rejectReasonLiveLen} / {REJECT_REASON_MAX_LENGTH}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {REJECT_REASON_QUICK_TAGS.map((tag, idx) => (
+            <button
+              key={tag}
+              type="button"
+              disabled={disabled}
+              onClick={() => onPickRejectQuickTag(tag)}
+              data-testid={`approval-dock-reject-quick-${idx}`}
+              className="inline-flex min-h-[32px] items-center rounded-full border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-amber-500/60 hover:bg-amber-500/10 disabled:opacity-50 md:min-h-[24px]"
+            >
+              {tag}
+            </button>
+          ))}
+        </div>
+
+        <input
+          type="text"
+          value={state.rejectReasonDraft}
+          disabled={disabled}
+          placeholder="输入拒绝原因（可选，Enter 不会提交，Esc 收起）"
+          aria-label="拒绝原因"
+          data-testid="approval-dock-reject-reason-input"
+          onChange={(e) => onChangeRejectReason(e.target.value)}
+          onKeyDown={(e) => {
+            // SEC-04: Enter NEVER submits; Escape closes the panel.
+            if (e.key === "Enter") {
+              e.preventDefault();
+              return;
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              onToggleRejectReason();
+            }
+          }}
+          className={cn(
+            "w-full min-w-0 rounded-md border bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60",
+            rejectReasonOverLimit
+              ? "border-rose-500 focus:ring-rose-500/40"
+              : "border-border"
+          )}
+        />
+
+        {displayedRejectReasonError && (
+          <div
+            role="alert"
+            data-testid="approval-dock-reject-reason-error"
+            className="flex items-start gap-1.5 text-[11px] font-medium text-rose-700 dark:text-rose-300"
+          >
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+              {displayedRejectReasonError}
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // Segmented Mode Switcher (`单条 | 清单`), visible only when items.length >= 2
+  const renderModeSwitcher = () => {
+    if (items.length < 2) return null;
+    return (
+      <div
+        role="group"
+        aria-label="审批视图切换"
+        data-testid="approval-dock-mode-switcher"
+        className="inline-flex shrink-0 items-center rounded-md border border-border bg-background/90 p-0.5"
+      >
+        <button
+          type="button"
+          aria-pressed={effectiveViewMode === "single"}
+          onClick={() => onSetViewMode("single")}
+          data-testid="approval-dock-mode-single-btn"
+          className={cn(
+            "inline-flex min-h-[44px] items-center rounded px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-[24px] md:text-[11px]",
+            effectiveViewMode === "single"
+              ? "bg-primary text-primary-foreground shadow-sm"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          单条
+        </button>
+        <button
+          type="button"
+          aria-pressed={effectiveViewMode === "batch"}
+          onClick={() => onSetViewMode("batch")}
+          data-testid="approval-dock-mode-batch-btn"
+          className={cn(
+            "inline-flex min-h-[44px] items-center gap-1 rounded px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-[24px] md:text-[11px]",
+            effectiveViewMode === "batch"
+              ? "bg-primary text-primary-foreground shadow-sm"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <ListChecks className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <span>清单</span>
+        </button>
+      </div>
+    );
+  };
+
+  // ============================================================================
+  // BATCH MODE (Controlled L2 Batch Approval + Cross-Node Aggregation)
+  // ============================================================================
+  if (effectiveViewMode === "batch") {
+    const groups = groupPendingApprovalsForBatch(items);
+    const eligibilityById: Record<string, BatchEligibilityResult> = {};
+    const eligibleL2Items: PendingApprovalItem[] = [];
+    let truncatedUnexpandedL2Count = 0;
+    let l3Count = 0;
+
+    for (const item of items) {
+      if (item.riskLevel === "L3") {
+        l3Count += 1;
+      }
+      const res = evaluateBatchApproveEligibility(
+        item,
+        activeSessionId,
+        state.expandedCommandIds,
+        allSubmittingIds
+      );
+      eligibilityById[item.approvalId] = res;
+      if (res.eligible) {
+        eligibleL2Items.push(item);
+      } else if (
+        item.riskLevel === "L2" &&
+        res.reason === "truncated_requires_expand"
+      ) {
+        truncatedUnexpandedL2Count += 1;
+      }
+    }
+
+    const selectedSet = reconcileBatchSelection(
+      new Set(state.batchSelectedIds),
+      items,
+      activeSessionId,
+      state.expandedCommandIds,
+      allSubmittingIds
+    );
+    const selectedSummary = summarizeBatchSelection(selectedSet, items);
+    const selectedEligibleCount = eligibleL2Items.filter((i) =>
+      selectedSet.has(i.approvalId)
+    ).length;
+
+    const earliestExpiry = findEarliestExpiresAtMs(items);
+    const earliestCountdown = formatApprovalCountdown(
+      earliestExpiry,
+      nowMs,
+      serverClockOffsetMs
+    );
+
+    const batchApproveButtonLabel =
+      isBatchSubmitting && batchProgress?.action === "approve"
+        ? `批准中 ${batchProgress.completed}/${batchProgress.total}...`
+        : `批量批准已选 ${selectedSummary.count} 条 L2（涉及 ${selectedSummary.uniqueNodeCount} 个节点）`;
+
+    const batchRejectButtonLabel =
+      isBatchSubmitting && batchProgress?.action === "reject"
+        ? `拒绝中 ${batchProgress.completed}/${batchProgress.total}...`
+        : `批量拒绝已选（${selectedSummary.count}）`;
+
+    return (
+      <section
+        ref={containerRef}
+        role="region"
+        aria-label="待审批命令队列"
+        data-testid="approval-dock"
+        data-collapsed="false"
+        data-view-mode="batch"
+        data-pending-count={items.length}
+        data-focus-pulse={focusPulse ? "true" : "false"}
+        onKeyDown={onDockKeyDown}
+        className={cn(
+          "flex max-h-[45dvh] min-h-0 min-w-0 max-w-full shrink-0 flex-col overflow-hidden border-t-2 transition-shadow md:max-h-[40vh]",
+          hasAnyL3
+            ? "border-rose-500/85 bg-rose-50/95 text-foreground dark:border-rose-500/75 dark:bg-rose-950/40"
+            : "border-amber-400/85 bg-amber-50/95 text-foreground dark:border-amber-500/60 dark:bg-amber-950/35",
+          focusPulse &&
+            (hasAnyL3
+              ? "ring-2 ring-inset ring-rose-500/80"
+              : "ring-2 ring-inset ring-amber-500/80")
+        )}
+      >
+        <div className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col px-3 py-2 sm:px-5">
+          {/* Batch Header */}
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 pb-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span
+                aria-live="polite"
+                data-testid="approval-dock-counter"
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-bold",
+                  hasAnyL3
+                    ? "border-rose-500/55 bg-rose-500/20 text-rose-800 dark:text-rose-200"
+                    : "border-amber-500/50 bg-amber-500/20 text-amber-900 dark:text-amber-200"
+                )}
+              >
+                {hasAnyL3 ? (
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>待审批 {items.length} 条</span>
+              </span>
+
+              {l3Count > 0 && (
+                <span
+                  data-testid="approval-dock-l3-count-badge"
+                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/60 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-200"
+                >
+                  <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>含 {l3Count} 条 L3 需单条确认</span>
+                </span>
+              )}
+
+              {earliestCountdown && (
+                <span
+                  data-testid="approval-dock-countdown"
+                  data-urgent={earliestCountdown.isUrgent ? "true" : "false"}
+                  data-expired={earliestCountdown.isExpired ? "true" : "false"}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold",
+                    earliestCountdown.isUrgent || earliestCountdown.isExpired
+                      ? "border-rose-500/55 bg-rose-500/20 text-rose-700 dark:text-rose-200"
+                      : "border-amber-500/40 bg-background/80 text-amber-800 dark:text-amber-200"
+                  )}
+                >
+                  <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>
+                    {earliestCountdown.isExpired
+                      ? earliestCountdown.label
+                      : `最早剩余 ${earliestCountdown.label}`}
+                  </span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {renderModeSwitcher()}
+              <button
+                type="button"
+                onClick={() => onSetCollapsed(true)}
+                data-testid="approval-dock-collapse-btn"
+                title="收起审批托盘为单行胶囊，方便阅读历史日志"
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-md border border-border bg-background/90 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-[28px] md:px-2 md:text-[11px]"
+              >
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>收起</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Batch Selection Toolbar */}
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-y border-border/60 py-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={eligibleL2Items.length === 0 || isBatchSubmitting}
+                onClick={onSelectAllEligibleL2}
+                data-testid="approval-dock-select-all-l2-btn"
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-md border border-border bg-background/90 px-2.5 text-xs font-semibold text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50 md:min-h-[26px] md:text-[11px]"
+              >
+                <ListChecks className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <span>
+                  全选可批 L2（{selectedEligibleCount}/{eligibleL2Items.length}）
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={selectedSet.size === 0 || isBatchSubmitting}
+                onClick={onClearBatchSelection}
+                data-testid="approval-dock-clear-selection-btn"
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-md border border-border bg-background/90 px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 md:min-h-[26px] md:text-[11px]"
+              >
+                <span>清空选择</span>
+              </button>
+            </div>
+
+            {truncatedUnexpandedL2Count > 0 && (
+              <span
+                data-testid="approval-dock-truncated-hint"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 dark:text-amber-200"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  另有 {truncatedUnexpandedL2Count} 条长命令需展开查看后方可勾选
+                </span>
+              </span>
+            )}
+          </div>
+
+          {/* Batch Partial-Failure / Status Summary Banner (plain text, SEC-06) */}
+          {state.batchSummaryBanner && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="approval-dock-batch-summary"
+              className={cn(
+                "mt-1.5 flex shrink-0 items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium",
+                state.batchSummaryBanner.tone === "error"
+                  ? "border-rose-500/55 bg-rose-500/15 text-rose-800 dark:text-rose-200"
+                  : state.batchSummaryBanner.tone === "warning"
+                    ? "border-amber-500/55 bg-amber-500/15 text-amber-900 dark:text-amber-200"
+                    : "border-blue-500/45 bg-blue-500/15 text-blue-800 dark:text-blue-200"
+              )}
+            >
+              <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                {state.batchSummaryBanner.message}
+              </span>
+              <button
+                type="button"
+                onClick={onDismissBatchSummary}
+                aria-label="关闭批量结果提示"
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-background/40"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          {/* Scrollable Batch List */}
+          <div
+            data-testid="approval-dock-batch-list"
+            className="min-h-0 flex-1 space-y-2 overflow-y-auto py-2 pr-0.5"
+          >
+            {groups.map((group) => {
+              const previewMeta = buildCommandPreviewMeta(group.command);
+
+              if (group.isCrossNodeAggregate) {
+                const groupItemIds = group.items.map((i) => i.approvalId);
+                const isGroupExpanded = group.items.every((i) =>
+                  Boolean(state.expandedCommandIds[i.approvalId])
+                );
+                const isGroupWrapped = previewMeta.isTruncated && isGroupExpanded;
+                const groupEligibleItems = group.items.filter(
+                  (i) => eligibilityById[i.approvalId]?.eligible
+                );
+                const groupSelectedCount = group.items.filter((i) =>
+                  selectedSet.has(i.approvalId)
+                ).length;
+                const isAllSelected =
+                  groupEligibleItems.length > 0 &&
+                  groupSelectedCount === groupEligibleItems.length;
+                const isPartialSelected =
+                  groupSelectedCount > 0 &&
+                  groupSelectedCount < groupEligibleItems.length;
+                const groupCheckboxDisabled =
+                  isBatchSubmitting ||
+                  groupEligibleItems.length === 0 ||
+                  (previewMeta.isTruncated && !isGroupExpanded);
+                const groupEarliestExpiry = findEarliestExpiresAtMs(group.items);
+                const groupCountdown = formatApprovalCountdown(
+                  groupEarliestExpiry,
+                  nowMs,
+                  serverClockOffsetMs
+                );
+                const displayedCommand =
+                  previewMeta.isTruncated && !isGroupExpanded
+                    ? previewMeta.previewText
+                    : previewMeta.fullCommand;
+
+                return (
+                  <div
+                    key={group.groupKey}
+                    data-testid={`approval-batch-group-${group.groupKey}`}
+                    data-aggregate="true"
+                    className="min-w-0 max-w-full space-y-2 rounded-lg border border-amber-500/45 bg-background/90 p-2.5"
+                  >
+                    {/* Aggregate Card Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={isAllSelected}
+                          aria-checked={
+                            isAllSelected
+                              ? "true"
+                              : isPartialSelected
+                                ? "mixed"
+                                : "false"
+                          }
+                          disabled={groupCheckboxDisabled}
+                          aria-label={`选择跨节点同命令组（${group.items.length} 个节点）`}
+                          data-testid={`approval-batch-group-checkbox-${group.groupKey}`}
+                          ref={(el) => {
+                            if (el) {
+                              el.indeterminate = isPartialSelected;
+                            }
+                          }}
+                          onChange={(e) =>
+                            onToggleSelectBatchGroup(group, e.target.checked)
+                          }
+                          className="h-4 w-4 shrink-0 rounded border-amber-500 accent-emerald-600 disabled:cursor-not-allowed disabled:opacity-45"
+                        />
+
+                        <span
+                          data-testid={`approval-batch-group-badge-${group.groupKey}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-blue-500/40 bg-blue-500/15 px-2 py-0.5 text-[11px] font-semibold text-blue-800 dark:text-blue-200"
+                        >
+                          <Layers className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>跨节点同命令 · {group.items.length} 个节点</span>
+                        </span>
+
+                        <span className="inline-flex items-center rounded-md border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
+                          L2 变更
+                        </span>
+
+                        {groupCountdown && (
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold",
+                              groupCountdown.isUrgent || groupCountdown.isExpired
+                                ? "bg-rose-500/20 text-rose-700 dark:text-rose-200"
+                                : "bg-amber-500/15 text-amber-800 dark:text-amber-200"
+                            )}
+                          >
+                            <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>{groupCountdown.label}</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Per-Node Independent Capsules */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {group.items.map((item) => {
+                        const elig = eligibilityById[item.approvalId];
+                        const isItemSubmitting = allSubmittingIds.has(
+                          item.approvalId
+                        );
+                        const itemChecked = selectedSet.has(item.approvalId);
+                        const capsule = getNodeColorCapsule(
+                          item.nodeColorToken,
+                          item.nodeId || item.nodeName,
+                          item.nodeStatus as NodeAvailability | undefined
+                        );
+                        return (
+                          <div
+                            key={item.approvalId}
+                            data-testid={`approval-batch-node-capsule-${item.approvalId}`}
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                              itemChecked
+                                ? "border-emerald-500/60 bg-emerald-500/10 text-foreground"
+                                : "border-border bg-card text-foreground",
+                              isItemSubmitting && "opacity-60"
+                            )}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={itemChecked}
+                              disabled={!elig?.eligible || isBatchSubmitting}
+                              aria-label={`选择节点 ${item.nodeName}`}
+                              data-testid={`approval-batch-item-checkbox-${item.approvalId}`}
+                              onChange={(e) =>
+                                onToggleSelectBatchItem(
+                                  item.approvalId,
+                                  e.target.checked
+                                )
+                              }
+                              className="h-3.5 w-3.5 shrink-0 rounded accent-emerald-600 disabled:cursor-not-allowed disabled:opacity-45"
+                            />
+                            <span
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[11px] font-semibold",
+                                capsule.pill
+                              )}
+                            >
+                              <span
+                                className={cn("h-1.5 w-1.5 rounded-full", capsule.dot)}
+                              />
+                              <span className="max-w-[120px] truncate">
+                                {item.nodeName}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onJumpToAnchor(
+                                  item.anchorMessageId,
+                                  item.approvalId
+                                )
+                              }
+                              title={`定位 ${item.nodeName} 上下文`}
+                              aria-label={`定位 ${item.nodeName} 上下文`}
+                              data-testid={`approval-batch-jump-${item.approvalId}`}
+                              className="inline-flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+                            >
+                              <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                            {item.editable && (
+                              <button
+                                type="button"
+                                disabled={isItemSubmitting || isBatchSubmitting}
+                                onClick={() => onEditFromBatch(item)}
+                                title={`修改 ${item.nodeName} 命令`}
+                                aria-label={`修改 ${item.nodeName} 命令`}
+                                data-testid={`approval-batch-edit-${item.approvalId}`}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-45"
+                              >
+                                <Edit3 className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Per-item inline errors inside aggregate group (plain text, SEC-06) */}
+                    {group.items.map((item) => {
+                      const err = state.errorByApprovalId[item.approvalId];
+                      if (!err) return null;
+                      return (
+                        <div
+                          key={`err-${item.approvalId}`}
+                          role="alert"
+                          data-testid={`approval-batch-item-error-${item.approvalId}`}
+                          className="flex items-start gap-1.5 rounded-md border border-rose-500/50 bg-rose-500/15 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200"
+                        >
+                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                            <strong className="font-mono">[{item.nodeName}]</strong>{" "}
+                            {err}
+                          </span>
+                        </div>
+                      );
+                    })}
+
+                    {/* Shared Command Preview with SEC-01 Forced Wrap Unlock */}
+                    <div className="min-w-0 max-w-full overflow-hidden rounded-md border border-slate-700/80 bg-slate-950 text-slate-100">
+                      <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-2.5 py-1 text-[11px] text-slate-300">
+                        <span className="inline-flex items-center gap-1.5 font-mono">
+                          <Terminal className="h-3 w-3 shrink-0 text-emerald-400" aria-hidden="true" />
+                          <span>
+                            {previewMeta.totalLines > 1
+                              ? `共享命令 · 共 ${previewMeta.totalLines} 行`
+                              : "共享命令"}
+                          </span>
+                        </span>
+                        {isGroupWrapped && (
+                          <div className="flex items-center gap-2">
+                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                              已自动折行显示全部
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onToggleExpandCommands(groupItemIds, false)
+                              }
+                              data-testid={`approval-batch-collapse-group-${group.groupKey}`}
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-blue-300 hover:bg-slate-800"
+                            >
+                              <ChevronUp className="h-3 w-3" aria-hidden="true" />
+                              <span>收起预览</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div
+                        data-testid={`approval-batch-group-viewport-${group.groupKey}`}
+                        data-wrapped={isGroupWrapped ? "true" : "false"}
+                        className={cn(
+                          "apis-terminal-scroll min-w-0 max-w-full px-2.5 py-1.5",
+                          isGroupWrapped
+                            ? "max-h-40 overflow-y-auto overflow-x-hidden"
+                            : "overflow-x-auto"
+                        )}
+                      >
+                        <pre
+                          data-testid={`approval-batch-group-pre-${group.groupKey}`}
+                          className={cn(
+                            "m-0 font-mono text-xs leading-relaxed text-slate-100",
+                            isGroupWrapped
+                              ? "whitespace-pre-wrap break-all"
+                              : "whitespace-pre"
+                          )}
+                        >
+                          <code>
+                            {previewMeta.totalLines <= 1 && (
+                              <span className="select-none text-emerald-400">$ </span>
+                            )}
+                            {displayedCommand}
+                          </code>
+                        </pre>
+                      </div>
+
+                      {previewMeta.isTruncated && !isGroupExpanded && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onToggleExpandCommands(groupItemIds, true)
+                          }
+                          data-testid={`approval-batch-expand-group-${group.groupKey}`}
+                          data-truncation-reason={
+                            previewMeta.truncationReason ?? undefined
+                          }
+                          className="flex min-h-[44px] w-full items-center justify-center gap-1.5 border-t border-amber-500/60 bg-amber-500/20 px-3 py-1 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/30 md:min-h-[30px]"
+                        >
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+                          <span>
+                            {formatTruncationBannerText(previewMeta, true)}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              // Singleton Card (L2 or isolated L3)
+              const item = group.items[0];
+              const isL3 = item.riskLevel === "L3";
+              const elig = eligibilityById[item.approvalId];
+              const isItemSubmitting = allSubmittingIds.has(item.approvalId);
+              const isItemExpanded = Boolean(
+                state.expandedCommandIds[item.approvalId]
+              );
+              const isItemWrapped = previewMeta.isTruncated && isItemExpanded;
+              const itemChecked = !isL3 && selectedSet.has(item.approvalId);
+              const itemError = state.errorByApprovalId[item.approvalId] ?? "";
+              const capsule = getNodeColorCapsule(
+                item.nodeColorToken,
+                item.nodeId || item.nodeName,
+                item.nodeStatus as NodeAvailability | undefined
+              );
+              const itemCountdown = formatApprovalCountdown(
+                item.expiresAtMs,
+                nowMs,
+                serverClockOffsetMs
+              );
+              const displayedCommand =
+                previewMeta.isTruncated && !isItemExpanded
+                  ? previewMeta.previewText
+                  : previewMeta.fullCommand;
+
+              return (
+                <div
+                  key={item.approvalId}
+                  data-testid={`approval-batch-card-${item.approvalId}`}
+                  data-risk-level={item.riskLevel}
+                  className={cn(
+                    "min-w-0 max-w-full space-y-1.5 rounded-lg border p-2.5",
+                    isL3
+                      ? "border-rose-500/60 bg-rose-500/10 dark:bg-rose-950/35"
+                      : "border-border bg-background/90",
+                    isItemSubmitting && "opacity-75"
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={itemChecked}
+                        disabled={
+                          isL3 || !elig?.eligible || isBatchSubmitting
+                        }
+                        aria-label={
+                          isL3
+                            ? `L3 高危命令禁止批量勾选（${item.nodeName}）`
+                            : `选择节点 ${item.nodeName} 待批命令`
+                        }
+                        data-testid={`approval-batch-item-checkbox-${item.approvalId}`}
+                        onChange={(e) =>
+                          !isL3 &&
+                          onToggleSelectBatchItem(
+                            item.approvalId,
+                            e.target.checked
+                          )
+                        }
+                        className="h-4 w-4 shrink-0 rounded accent-emerald-600 disabled:cursor-not-allowed disabled:opacity-45"
+                      />
+
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold",
+                          capsule.pill
+                        )}
+                      >
+                        <span
+                          className={cn("h-1.5 w-1.5 rounded-full", capsule.dot)}
+                        />
+                        <span className="max-w-[140px] truncate">
+                          {item.nodeName}
+                        </span>
+                      </span>
+
+                      {isL3 ? (
+                        <span
+                          data-testid={`approval-batch-l3-badge-${item.approvalId}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-rose-500/60 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-200"
+                        >
+                          <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>L3 高危 · 需单独确认</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
+                          <span>
+                            {item.riskLevel === "L2"
+                              ? "L2 变更"
+                              : item.riskLevel}
+                          </span>
+                          {item.matchedRules.length > 0 && (
+                            <span className="max-w-[180px] truncate font-normal opacity-90">
+                              · {item.matchedRules.join(" · ")}
+                            </span>
+                          )}
+                        </span>
+                      )}
+
+                      {itemCountdown && (
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold",
+                            itemCountdown.isUrgent || itemCountdown.isExpired
+                              ? "bg-rose-500/20 text-rose-700 dark:text-rose-200"
+                              : "bg-amber-500/15 text-amber-800 dark:text-amber-200"
+                          )}
+                        >
+                          <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>{itemCountdown.label}</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      {isL3 && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenSingleForItem(item.approvalId)}
+                          data-testid={`approval-batch-open-single-${item.approvalId}`}
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-rose-500/60 bg-rose-600 px-2 text-[11px] font-semibold text-white hover:bg-rose-500 md:min-h-[24px]"
+                        >
+                          <span>前往单条确认</span>
+                        </button>
+                      )}
+                      {item.editable && !isL3 && (
+                        <button
+                          type="button"
+                          disabled={isItemSubmitting || isBatchSubmitting}
+                          onClick={() => onEditFromBatch(item)}
+                          data-testid={`approval-batch-edit-${item.approvalId}`}
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground hover:bg-accent disabled:opacity-45 md:min-h-[24px]"
+                        >
+                          <Edit3 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>修改</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onJumpToAnchor(item.anchorMessageId, item.approvalId)
+                        }
+                        data-testid={`approval-batch-jump-${item.approvalId}`}
+                        title="在对话流中定位"
+                        aria-label={`定位 ${item.nodeName} 上下文`}
+                        className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium text-foreground hover:bg-accent md:min-h-[24px]"
+                      >
+                        <ArrowUpRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>定位</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Command Preview */}
+                  <div className="min-w-0 max-w-full overflow-hidden rounded-md border border-slate-700/80 bg-slate-950 text-slate-100">
+                    {isItemWrapped && (
+                      <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-2.5 py-1 text-[11px] text-slate-300">
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                          已自动折行显示全部
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onToggleExpandCommand(item.approvalId, false)
+                          }
+                          data-testid={`approval-batch-collapse-item-${item.approvalId}`}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-blue-300 hover:bg-slate-800"
+                        >
+                          <ChevronUp className="h-3 w-3" aria-hidden="true" />
+                          <span>收起预览</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <div
+                      data-testid={`approval-batch-item-viewport-${item.approvalId}`}
+                      data-wrapped={isItemWrapped ? "true" : "false"}
+                      className={cn(
+                        "apis-terminal-scroll min-w-0 max-w-full px-2.5 py-1.5",
+                        isItemWrapped
+                          ? "max-h-40 overflow-y-auto overflow-x-hidden"
+                          : "overflow-x-auto"
+                      )}
+                    >
+                      <pre
+                        data-testid={`approval-batch-item-pre-${item.approvalId}`}
+                        className={cn(
+                          "m-0 font-mono text-xs leading-relaxed text-slate-100",
+                          isItemWrapped
+                            ? "whitespace-pre-wrap break-all"
+                            : "whitespace-pre"
+                        )}
+                      >
+                        <code>
+                          {previewMeta.totalLines <= 1 && (
+                            <span className="select-none text-emerald-400">$ </span>
+                          )}
+                          {displayedCommand}
+                        </code>
+                      </pre>
+                    </div>
+
+                    {previewMeta.isTruncated && !isItemExpanded && !isL3 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onToggleExpandCommand(item.approvalId, true)
+                        }
+                        data-testid={`approval-batch-expand-item-${item.approvalId}`}
+                        data-truncation-reason={
+                          previewMeta.truncationReason ?? undefined
+                        }
+                        className="flex min-h-[44px] w-full items-center justify-center gap-1.5 border-t border-amber-500/60 bg-amber-500/20 px-3 py-1 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/30 md:min-h-[30px]"
+                      >
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+                        <span>
+                          {formatTruncationBannerText(previewMeta, true)}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Plain-text inline error (SEC-06) */}
+                  {itemError && (
+                    <div
+                      role="alert"
+                      data-testid={`approval-batch-item-error-${item.approvalId}`}
+                      className="flex items-start gap-1.5 rounded-md border border-rose-500/50 bg-rose-500/15 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200"
+                    >
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                        {itemError}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Optional Reject Reason Drawer */}
+          {renderRejectReasonPanel(isBatchSubmitting)}
+
+          {/* Sticky Batch Decision Footer */}
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+            <div className="flex flex-1 flex-wrap items-center gap-1.5 sm:flex-initial">
+              <button
+                type="button"
+                disabled={
+                  selectedSummary.count === 0 ||
+                  isBatchSubmitting ||
+                  rejectReasonOverLimit
+                }
+                aria-busy={
+                  isBatchSubmitting && batchProgress?.action === "reject"
+                    ? "true"
+                    : undefined
+                }
+                onClick={onBatchRejectClick}
+                data-testid="approval-dock-batch-reject-btn"
+                className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-border bg-background px-3 text-xs font-semibold text-foreground transition-colors hover:border-rose-500/60 hover:bg-rose-500/10 hover:text-rose-700 dark:hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-initial md:min-h-[36px]"
+              >
+                {isBatchSubmitting && batchProgress?.action === "reject" ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                ) : (
+                  <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>{batchRejectButtonLabel}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBatchSubmitting}
+                onClick={onToggleRejectReason}
+                data-testid="approval-dock-toggle-reject-reason-btn"
+                aria-expanded={state.rejectReasonOpen}
+                className={cn(
+                  "inline-flex min-h-[44px] items-center justify-center gap-1 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 md:min-h-[36px]",
+                  state.rejectReasonOpen
+                    ? "border-amber-500/60 bg-amber-500/15 text-amber-900 dark:text-amber-200"
+                    : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                )}
+              >
+                <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {state.rejectReasonOpen ? "收起拒绝原因" : "+ 附带拒绝原因"}
+                </span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={selectedSummary.count === 0 || isBatchSubmitting}
+              aria-busy={
+                isBatchSubmitting && batchProgress?.action === "approve"
+                  ? "true"
+                  : undefined
+              }
+              onClick={onBatchApproveClick}
+              data-testid="approval-dock-batch-approve-btn"
+              className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-600 px-4 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45 sm:flex-initial md:min-h-[36px]"
+            >
+              {isBatchSubmitting && batchProgress?.action === "approve" ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+              ) : (
+                <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{batchApproveButtonLabel}</span>
+            </button>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  // ============================================================================
+  // SINGLE MODE (Phase 1 Carousel + Phase 2A Reject Reason & Edit Line Diff)
+  // ============================================================================
+  const isL3 = currentItem.riskLevel === "L3";
+  const isSubmitting = allSubmittingIds.has(currentItem.approvalId);
+
   const previewMeta = buildCommandPreviewMeta(currentItem.command);
   const isEditing = state.editingApprovalId === currentItem.approvalId;
   const isCommandExpanded = Boolean(
@@ -230,6 +1303,13 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
     state.draftByApprovalId[currentItem.approvalId] ?? currentItem.command;
   const inlineError = state.errorByApprovalId[currentItem.approvalId] ?? "";
   const isL3Confirmed = Boolean(state.l3ConfirmedIds[currentItem.approvalId]);
+
+  const editDiff = isEditing
+    ? computeCommandLineDiff(currentItem.command, currentDraft)
+    : null;
+  const isEditDiffCollapsed = Boolean(
+    state.diffCollapsedByApprovalId[currentItem.approvalId]
+  );
 
   const countdown = formatApprovalCountdown(
     currentItem.expiresAtMs,
@@ -265,16 +1345,7 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
       ? previewMeta.previewText
       : previewMeta.fullCommand;
   const isWrappedExpandedView = previewMeta.isTruncated && isCommandExpanded;
-
-  const truncationBannerText =
-    previewMeta.truncationReason === "both"
-      ? `还有 ${previewMeta.hiddenLineCount} 行未显示且存在超长/空白填充单行 · 展开完整折行视图以启用批准`
-      : previewMeta.truncationReason === "long_line"
-        ? previewMeta.hasSuspiciousWhitespacePadding
-          ? "检测到超长单行或异常空白填充（可能隐藏尾部命令）· 展开完整折行视图以启用批准"
-          : `单行超长（${previewMeta.maxLineLength} 字符，存在未完全可见内容）· 展开完整折行视图以启用批准`
-        : `还有 ${previewMeta.hiddenLineCount} 行未显示 · 展开完整命令以启用批准`;
-
+  const truncationBannerText = formatTruncationBannerText(previewMeta, false);
   const matchedRuleSummary = currentItem.matchedRules.join(" · ");
 
   return (
@@ -284,6 +1355,7 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
       aria-label="待审批命令队列"
       data-testid="approval-dock"
       data-collapsed="false"
+      data-view-mode="single"
       data-active-approval-id={currentItem.approvalId}
       data-risk-level={currentItem.riskLevel}
       data-editing={isEditing ? "true" : "false"}
@@ -410,8 +1482,10 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
             )}
           </div>
 
-          {/* Right Header Controls: Jump to Context & Collapse */}
+          {/* Right Header Controls: Mode Switcher, Jump to Context & Collapse */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {renderModeSwitcher()}
+
             <button
               type="button"
               onClick={() =>
@@ -441,7 +1515,7 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
           </div>
         </div>
 
-        {/* Scrollable Body (Command Preview / Editor + Reason + L3 Check + Error) */}
+        {/* Scrollable Body (Command Preview / Editor + Live Diff + Reason + L3 Check + Error) */}
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
           {currentItem.reasonSummary && (
             <p
@@ -454,7 +1528,7 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
           )}
 
           {isEditing ? (
-            <div className="min-w-0 max-w-full space-y-1.5">
+            <div className="min-w-0 max-w-full space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="font-medium text-amber-800 dark:text-amber-200">
                   正在修改待执行命令（Enter 换行，Esc 退出编辑，须点击按钮确认提交）
@@ -470,6 +1544,7 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
                   <span>取消编辑</span>
                 </button>
               </div>
+
               <textarea
                 value={currentDraft}
                 disabled={isSubmitting}
@@ -483,6 +1558,114 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
                 data-testid="approval-dock-edit-textarea"
                 className="w-full min-w-0 max-w-full resize-y overflow-x-auto whitespace-pre rounded-lg border border-amber-500/70 bg-slate-950 p-2.5 font-mono text-xs leading-relaxed text-slate-100 focus:border-primary focus:outline-none disabled:opacity-60"
               />
+
+              {/* Phase 2A §3.5: Real-Time Lightweight Line-Level Diff */}
+              {editDiff && editDiff.hasChanges && (
+                <div
+                  data-testid="approval-dock-edit-diff"
+                  data-fallback-simple={
+                    editDiff.fallbackSimpleMode ? "true" : "false"
+                  }
+                  className="min-w-0 max-w-full overflow-hidden rounded-lg border border-amber-500/45 bg-slate-950 text-slate-100"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/95 px-2.5 py-1.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 font-semibold text-amber-300">
+                        <GitCompareArrows className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>原命令 vs 修改后命令</span>
+                      </span>
+                      <span
+                        data-testid="approval-dock-edit-diff-stats"
+                        className="inline-flex items-center gap-1.5 font-mono text-[11px]"
+                      >
+                        <span className="text-rose-300">
+                          -{editDiff.removedCount}
+                        </span>
+                        <span className="text-emerald-300">
+                          +{editDiff.addedCount}
+                        </span>
+                      </span>
+                      {editDiff.fallbackSimpleMode && (
+                        <span
+                          data-testid="approval-dock-edit-diff-fallback"
+                          className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200"
+                        >
+                          摘要对比模式（&gt;200 行自动降级）
+                        </span>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onToggleEditDiffCollapsed(currentItem.approvalId)
+                      }
+                      data-testid="approval-dock-edit-diff-toggle"
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+                    >
+                      {isEditDiffCollapsed ? (
+                        <>
+                          <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                          <span>展开对比</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronUp className="h-3 w-3" aria-hidden="true" />
+                          <span>折叠对比</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {!isEditDiffCollapsed && (
+                    <div
+                      data-testid="approval-dock-edit-diff-body"
+                      className="apis-terminal-scroll max-h-40 overflow-x-auto overflow-y-auto font-mono text-xs leading-relaxed"
+                    >
+                      {editDiff.hunks.map((hunk, idx) => {
+                        if (hunk.type === "omitted") {
+                          return (
+                            <div
+                              key={`omitted-${idx}`}
+                              data-diff-hunk="omitted"
+                              className="border-y border-slate-800/80 bg-slate-900/90 px-3 py-0.5 text-[11px] italic text-slate-400"
+                            >
+                              {hunk.text}
+                            </div>
+                          );
+                        }
+                        const isRemoved = hunk.type === "removed";
+                        const isAdded = hunk.type === "added";
+                        const prefix = isRemoved ? "-" : isAdded ? "+" : " ";
+                        return (
+                          <div
+                            key={`${hunk.type}-${idx}`}
+                            data-diff-hunk={hunk.type}
+                            className={cn(
+                              "flex min-w-max whitespace-pre px-2.5 py-0.5",
+                              isRemoved && "bg-rose-500/20 text-rose-200",
+                              isAdded && "bg-emerald-500/20 text-emerald-200",
+                              !isRemoved && !isAdded && "text-slate-300"
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                "mr-2 inline-block w-3 shrink-0 select-none font-bold",
+                                isRemoved && "text-rose-400",
+                                isAdded && "text-emerald-400",
+                                !isRemoved && !isAdded && "text-slate-500"
+                              )}
+                            >
+                              {prefix}
+                            </span>
+                            <span>{hunk.text === "" ? " " : hunk.text}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-slate-700/80 bg-slate-950 text-slate-100">
@@ -558,7 +1741,9 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
                     onToggleExpandCommand(currentItem.approvalId, true)
                   }
                   data-testid="approval-dock-expand-full-cmd-btn"
-                  data-truncation-reason={previewMeta.truncationReason ?? undefined}
+                  data-truncation-reason={
+                    previewMeta.truncationReason ?? undefined
+                  }
                   className="flex min-h-[44px] w-full items-center justify-center gap-1.5 border-t border-amber-500/60 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 md:min-h-[34px]"
                 >
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
@@ -608,23 +1793,47 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
           )}
         </div>
 
-        {/* Dock Action Footer (Always visible; zero Approve All button per SEC-05) */}
+        {/* Optional Reject Reason Drawer */}
+        {renderRejectReasonPanel(isSubmitting)}
+
+        {/* Dock Action Footer */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 pt-2">
-          <button
-            type="button"
-            disabled={isSubmitting}
-            aria-busy={isSubmitting ? "true" : undefined}
-            onClick={() => onRejectClick(currentItem)}
-            data-testid="approval-dock-reject-btn"
-            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-border bg-background px-3.5 text-xs font-semibold text-foreground transition-colors hover:border-rose-500/60 hover:bg-rose-500/10 hover:text-rose-700 dark:hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-initial md:min-h-[36px]"
-          >
-            {isSubmitting ? (
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
-            ) : (
-              <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            )}
-            <span>拒绝</span>
-          </button>
+          <div className="flex flex-1 flex-wrap items-center gap-1.5 sm:flex-initial">
+            <button
+              type="button"
+              disabled={isSubmitting || rejectReasonOverLimit}
+              aria-busy={isSubmitting ? "true" : undefined}
+              onClick={() => onRejectClick(currentItem)}
+              data-testid="approval-dock-reject-btn"
+              className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-border bg-background px-3.5 text-xs font-semibold text-foreground transition-colors hover:border-rose-500/60 hover:bg-rose-500/10 hover:text-rose-700 dark:hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-initial md:min-h-[36px]"
+            >
+              {isSubmitting ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+              ) : (
+                <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>拒绝</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={onToggleRejectReason}
+              data-testid="approval-dock-toggle-reject-reason-btn"
+              aria-expanded={state.rejectReasonOpen}
+              className={cn(
+                "inline-flex min-h-[44px] items-center justify-center gap-1 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 md:min-h-[36px]",
+                state.rejectReasonOpen
+                  ? "border-amber-500/60 bg-amber-500/15 text-amber-900 dark:text-amber-200"
+                  : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+              )}
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                {state.rejectReasonOpen ? "收起拒绝原因" : "+ 附带拒绝原因"}
+              </span>
+            </button>
+          </div>
 
           <div className="flex flex-1 flex-wrap items-center justify-end gap-2 sm:flex-initial">
             {currentItem.editable && !isEditing && (
@@ -643,7 +1852,11 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
             {isEditing ? (
               <button
                 type="button"
-                disabled={isSubmitting || approveGuard.blockedByL3Confirm || approveGuard.blockedByCrossSession}
+                disabled={
+                  isSubmitting ||
+                  approveGuard.blockedByL3Confirm ||
+                  approveGuard.blockedByCrossSession
+                }
                 aria-busy={isSubmitting ? "true" : undefined}
                 onClick={() => onApproveModifiedClick(currentItem)}
                 data-testid="approval-dock-approve-modified-btn"
@@ -715,6 +1928,8 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
   onApprove,
   onApproveModified,
   onReject,
+  onBatchApprove,
+  onBatchReject,
   onHeightChange,
   onSelectedChange,
   onConcurrentResolved,
@@ -725,6 +1940,8 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
   const [localSubmittingIds, setLocalSubmittingIds] = useState<Set<string>>(
     () => new Set()
   );
+  const [batchProgress, setBatchProgress] =
+    useState<BatchSubmitProgress | null>(null);
   const inFlightIdsRef = useRef<Set<string>>(new Set());
   const selfResolvedIdsRef = useRef<Set<string>>(new Set());
   const selfResolvedTimersRef = useRef<
@@ -766,6 +1983,7 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
 
   useEffect(() => {
     clearAllSelfResolved();
+    setBatchProgress(null);
   }, [activeSessionId, clearAllSelfResolved]);
 
   useEffect(() => {
@@ -773,6 +1991,14 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
       clearAllSelfResolved();
     };
   }, [clearAllSelfResolved]);
+
+  const mergedSubmittingIds = useMemo(() => {
+    const merged = new Set<string>(submittingIds);
+    for (const id of localSubmittingIds) {
+      merged.add(id);
+    }
+    return merged;
+  }, [submittingIds, localSubmittingIds]);
 
   // Synchronously reconcile view state during render so session switches and
   // SSOT removals take effect immediately with zero single-frame stale flicker.
@@ -782,8 +2008,9 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
         activeSessionId,
         items,
         externalFocusRequest,
+        submittingIds: mergedSubmittingIds,
       }),
-    [state, activeSessionId, items, externalFocusRequest]
+    [state, activeSessionId, items, externalFocusRequest, mergedSubmittingIds]
   );
   const effectiveState = reconciled.nextState;
 
@@ -956,6 +2183,15 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
     }));
   }, []);
 
+  const handleSetViewMode = useCallback((mode: ApprovalDockViewMode) => {
+    setState((prev) => ({
+      ...prev,
+      userPreferredViewMode: mode,
+      returnViewModeAfterEdit: null,
+      editingApprovalId: mode === "batch" ? null : prev.editingApprovalId,
+    }));
+  }, []);
+
   const handleStartEdit = useCallback((item: PendingApprovalItem) => {
     if (!item.editable) return;
     setState((prev) => ({
@@ -965,6 +2201,31 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
         item.approvalId in prev.draftByApprovalId
           ? prev.draftByApprovalId
           : { ...prev.draftByApprovalId, [item.approvalId]: item.command },
+    }));
+  }, []);
+
+  const handleEditFromBatch = useCallback((item: PendingApprovalItem) => {
+    if (!item.editable) return;
+    setState((prev) => ({
+      ...prev,
+      selectedApprovalId: item.approvalId,
+      userPreferredViewMode: "single",
+      returnViewModeAfterEdit: "batch",
+      editingApprovalId: item.approvalId,
+      draftByApprovalId:
+        item.approvalId in prev.draftByApprovalId
+          ? prev.draftByApprovalId
+          : { ...prev.draftByApprovalId, [item.approvalId]: item.command },
+    }));
+  }, []);
+
+  const handleOpenSingleForItem = useCallback((approvalId: string) => {
+    setState((prev) => ({
+      ...prev,
+      selectedApprovalId: approvalId,
+      userPreferredViewMode: "single",
+      returnViewModeAfterEdit: null,
+      editingApprovalId: null,
     }));
   }, []);
 
@@ -979,6 +2240,9 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
         ...prev,
         editingApprovalId: null,
         errorByApprovalId: nextErrors,
+        userPreferredViewMode:
+          prev.returnViewModeAfterEdit ?? prev.userPreferredViewMode,
+        returnViewModeAfterEdit: null,
       };
     });
   }, []);
@@ -994,13 +2258,42 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
 
   const handleToggleExpandCommand = useCallback(
     (approvalId: string, expanded: boolean) => {
-      setState((prev) => ({
-        ...prev,
-        expandedCommandIds: {
+      setState((prev) => {
+        const nextExpanded = {
           ...prev.expandedCommandIds,
           [approvalId]: expanded,
-        },
-      }));
+        };
+        const nextBatchSelectedIds = expanded
+          ? prev.batchSelectedIds
+          : prev.batchSelectedIds.filter((id) => id !== approvalId);
+        return {
+          ...prev,
+          expandedCommandIds: nextExpanded,
+          batchSelectedIds: nextBatchSelectedIds,
+        };
+      });
+    },
+    []
+  );
+
+  const handleToggleExpandCommands = useCallback(
+    (approvalIds: ReadonlyArray<string>, expanded: boolean) => {
+      if (approvalIds.length === 0) return;
+      const idSet = new Set(approvalIds);
+      setState((prev) => {
+        const nextExpanded = { ...prev.expandedCommandIds };
+        for (const id of approvalIds) {
+          nextExpanded[id] = expanded;
+        }
+        const nextBatchSelectedIds = expanded
+          ? prev.batchSelectedIds
+          : prev.batchSelectedIds.filter((id) => !idSet.has(id));
+        return {
+          ...prev,
+          expandedCommandIds: nextExpanded,
+          batchSelectedIds: nextBatchSelectedIds,
+        };
+      });
     },
     []
   );
@@ -1017,6 +2310,135 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
     },
     []
   );
+
+  const handleToggleSelectBatchItem = useCallback(
+    (approvalId: string, selected: boolean) => {
+      const target = items.find((i) => i.approvalId === approvalId);
+      if (!target) return;
+      if (selected) {
+        const eligibility = evaluateBatchApproveEligibility(
+          target,
+          activeSessionId,
+          effectiveState.expandedCommandIds,
+          mergedSubmittingIds
+        );
+        if (!eligibility.eligible) return;
+      }
+      setState((prev) => {
+        const next = new Set(prev.batchSelectedIds);
+        if (selected) {
+          next.add(approvalId);
+        } else {
+          next.delete(approvalId);
+        }
+        return {
+          ...prev,
+          batchSelectedIds: Array.from(next),
+        };
+      });
+    },
+    [
+      activeSessionId,
+      effectiveState.expandedCommandIds,
+      items,
+      mergedSubmittingIds,
+    ]
+  );
+
+  const handleToggleSelectBatchGroup = useCallback(
+    (group: ApprovalBatchGroup, selected: boolean) => {
+      setState((prev) => {
+        const next = new Set(prev.batchSelectedIds);
+        for (const item of group.items) {
+          if (selected) {
+            const elig = evaluateBatchApproveEligibility(
+              item,
+              activeSessionId,
+              prev.expandedCommandIds,
+              mergedSubmittingIds
+            );
+            if (elig.eligible) {
+              next.add(item.approvalId);
+            }
+          } else {
+            next.delete(item.approvalId);
+          }
+        }
+        return {
+          ...prev,
+          batchSelectedIds: Array.from(next),
+        };
+      });
+    },
+    [activeSessionId, mergedSubmittingIds]
+  );
+
+  const handleSelectAllEligibleL2 = useCallback(() => {
+    setState((prev) => {
+      const next = new Set<string>(prev.batchSelectedIds);
+      for (const item of items) {
+        const elig = evaluateBatchApproveEligibility(
+          item,
+          activeSessionId,
+          prev.expandedCommandIds,
+          mergedSubmittingIds
+        );
+        if (elig.eligible) {
+          next.add(item.approvalId);
+        }
+      }
+      return {
+        ...prev,
+        batchSelectedIds: Array.from(next),
+      };
+    });
+  }, [activeSessionId, items, mergedSubmittingIds]);
+
+  const handleClearBatchSelection = useCallback(() => {
+    setState((prev) =>
+      prev.batchSelectedIds.length === 0
+        ? prev
+        : { ...prev, batchSelectedIds: [] }
+    );
+  }, []);
+
+  const handleToggleRejectReason = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      rejectReasonOpen: !prev.rejectReasonOpen,
+      rejectReasonError: null,
+    }));
+  }, []);
+
+  const handleChangeRejectReason = useCallback((nextReason: string) => {
+    setState((prev) => ({
+      ...prev,
+      rejectReasonDraft: nextReason,
+      rejectReasonError: null,
+    }));
+  }, []);
+
+  const handlePickRejectQuickTag = useCallback((tag: string) => {
+    setState((prev) => ({
+      ...prev,
+      rejectReasonDraft: tag,
+      rejectReasonError: null,
+    }));
+  }, []);
+
+  const handleToggleEditDiffCollapsed = useCallback((approvalId: string) => {
+    setState((prev) => ({
+      ...prev,
+      diffCollapsedByApprovalId: {
+        ...prev.diffCollapsedByApprovalId,
+        [approvalId]: !prev.diffCollapsedByApprovalId[approvalId],
+      },
+    }));
+  }, []);
+
+  const handleDismissBatchSummary = useCallback(() => {
+    setState((prev) => ({ ...prev, batchSummaryBanner: null }));
+  }, []);
 
   const handleApproveClick = useCallback(
     (item: PendingApprovalItem) => {
@@ -1151,6 +2573,9 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
                   prev.editingApprovalId === item.approvalId
                     ? null
                     : prev.editingApprovalId,
+                userPreferredViewMode:
+                  prev.returnViewModeAfterEdit ?? prev.userPreferredViewMode,
+                returnViewModeAfterEdit: null,
                 draftByApprovalId: nextDrafts,
               };
             });
@@ -1194,13 +2619,27 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
         return;
       }
 
+      // SEC-08: Validate optional reject reason (only when panel is open or draft non-empty)
+      const rawReason = effectiveState.rejectReasonOpen
+        ? effectiveState.rejectReasonDraft
+        : "";
+      const reasonValidation = validateRejectReason(rawReason);
+      if (!reasonValidation.valid) {
+        setState((prev) => ({
+          ...prev,
+          rejectReasonError:
+            reasonValidation.errorMessage || "拒绝原因超过字数上限",
+        }));
+        return;
+      }
+
       // SEC-03: Concurrency mutex lock
       if (!acquireSubmitLock(item.approvalId)) return;
       clearItemError(item.approvalId);
 
       void (async () => {
         try {
-          const res = await onReject(item);
+          const res = await onReject(item, reasonValidation.normalized);
           if (!res.ok) {
             setItemError(
               item.approvalId,
@@ -1208,6 +2647,12 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
             );
           } else {
             markSelfResolved(item.approvalId);
+            setState((prev) => ({
+              ...prev,
+              rejectReasonOpen: false,
+              rejectReasonDraft: "",
+              rejectReasonError: null,
+            }));
           }
         } catch (err) {
           setItemError(
@@ -1223,6 +2668,8 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
       acquireSubmitLock,
       activeSessionId,
       clearItemError,
+      effectiveState.rejectReasonDraft,
+      effectiveState.rejectReasonOpen,
       markSelfResolved,
       onReject,
       releaseSubmitLock,
@@ -1230,19 +2677,321 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
     ]
   );
 
-  // SEC-04: Never bind bare Enter/Space to approve or reject; Escape exits edit.
+  const handleBatchApproveClick = useCallback(() => {
+    if (batchProgress !== null) return;
+
+    // SEC-07: Freeze target snapshot at click instant
+    const selectedSet = reconcileBatchSelection(
+      new Set(effectiveState.batchSelectedIds),
+      items,
+      activeSessionId,
+      effectiveState.expandedCommandIds,
+      mergedSubmittingIds
+    );
+    const snapshot = items.filter((item) => selectedSet.has(item.approvalId));
+    if (snapshot.length === 0) return;
+
+    // Synchronously lock ALL items in snapshot (SEC-03)
+    const lockedIds: string[] = [];
+    for (const item of snapshot) {
+      if (
+        !submittingIds.has(item.approvalId) &&
+        !inFlightIdsRef.current.has(item.approvalId)
+      ) {
+        inFlightIdsRef.current.add(item.approvalId);
+        lockedIds.push(item.approvalId);
+      }
+    }
+    if (lockedIds.length === 0) return;
+    setLocalSubmittingIds(new Set(inFlightIdsRef.current));
+
+    const targetSnapshot = snapshot.filter((i) =>
+      lockedIds.includes(i.approvalId)
+    );
+    const expandedSnapshot = { ...effectiveState.expandedCommandIds };
+
+    setState((prev) => {
+      const nextErrors = { ...prev.errorByApprovalId };
+      for (const id of lockedIds) {
+        delete nextErrors[id];
+      }
+      return {
+        ...prev,
+        errorByApprovalId: nextErrors,
+        batchSummaryBanner: null,
+      };
+    });
+
+    const initialProgress: BatchSubmitProgress = {
+      action: "approve",
+      total: targetSnapshot.length,
+      completed: 0,
+      succeededIds: [],
+      failedById: {},
+    };
+    setBatchProgress(initialProgress);
+
+    const handleProgress = (progress: BatchSubmitProgress) => {
+      for (const id of progress.succeededIds) {
+        markSelfResolved(id);
+      }
+      setBatchProgress(progress);
+    };
+
+    void (async () => {
+      try {
+        const result = onBatchApprove
+          ? await onBatchApprove(targetSnapshot, {
+              expandedCommandIds: expandedSnapshot,
+              onProgress: handleProgress,
+            })
+          : await runBatchWithConcurrency(
+              targetSnapshot,
+              "approve",
+              (item) => onApprove(item),
+              {
+                concurrency: BATCH_CONCURRENCY,
+                onProgress: handleProgress,
+              }
+            );
+
+        for (const id of result.succeededIds) {
+          markSelfResolved(id);
+        }
+
+        const failedEntries = Object.entries(result.failedById);
+        const succeededCount = result.succeededIds.length;
+        const failedCount = failedEntries.length;
+
+        setState((prev) => {
+          const nextErrors = { ...prev.errorByApprovalId };
+          for (const [id, msg] of failedEntries) {
+            nextErrors[id] = msg;
+          }
+          const succeededSet = new Set(result.succeededIds);
+          const nextSelected = prev.batchSelectedIds.filter(
+            (id) => !succeededSet.has(id)
+          );
+          let banner = prev.batchSummaryBanner;
+          if (failedCount > 0 && succeededCount > 0) {
+            banner = {
+              tone: "warning",
+              message: `已批准 ${succeededCount} 条，${failedCount} 条失败，请查看下方红色错误明细`,
+            };
+          } else if (failedCount > 0) {
+            banner = {
+              tone: "error",
+              message: `批量批准失败（${failedCount} 条），请查看下方错误明细后重试`,
+            };
+          } else {
+            banner = null;
+          }
+          return {
+            ...prev,
+            errorByApprovalId: nextErrors,
+            batchSelectedIds: nextSelected,
+            batchSummaryBanner: banner,
+          };
+        });
+      } finally {
+        for (const id of lockedIds) {
+          inFlightIdsRef.current.delete(id);
+        }
+        setLocalSubmittingIds(new Set(inFlightIdsRef.current));
+        setBatchProgress(null);
+      }
+    })();
+  }, [
+    activeSessionId,
+    batchProgress,
+    effectiveState.batchSelectedIds,
+    effectiveState.expandedCommandIds,
+    items,
+    markSelfResolved,
+    mergedSubmittingIds,
+    onApprove,
+    onBatchApprove,
+    submittingIds,
+  ]);
+
+  const handleBatchRejectClick = useCallback(() => {
+    if (batchProgress !== null) return;
+
+    // SEC-08: Validate optional reject reason before locking
+    const rawReason = effectiveState.rejectReasonOpen
+      ? effectiveState.rejectReasonDraft
+      : "";
+    const reasonValidation = validateRejectReason(rawReason);
+    if (!reasonValidation.valid) {
+      setState((prev) => ({
+        ...prev,
+        rejectReasonError:
+          reasonValidation.errorMessage || "拒绝原因超过字数上限",
+      }));
+      return;
+    }
+
+    // SEC-07: Freeze target snapshot at click instant
+    const selectedSet = reconcileBatchSelection(
+      new Set(effectiveState.batchSelectedIds),
+      items,
+      activeSessionId,
+      effectiveState.expandedCommandIds,
+      mergedSubmittingIds
+    );
+    const snapshot = items.filter((item) => selectedSet.has(item.approvalId));
+    if (snapshot.length === 0) return;
+
+    const lockedIds: string[] = [];
+    for (const item of snapshot) {
+      if (
+        !submittingIds.has(item.approvalId) &&
+        !inFlightIdsRef.current.has(item.approvalId)
+      ) {
+        inFlightIdsRef.current.add(item.approvalId);
+        lockedIds.push(item.approvalId);
+      }
+    }
+    if (lockedIds.length === 0) return;
+    setLocalSubmittingIds(new Set(inFlightIdsRef.current));
+
+    const targetSnapshot = snapshot.filter((i) =>
+      lockedIds.includes(i.approvalId)
+    );
+
+    setState((prev) => {
+      const nextErrors = { ...prev.errorByApprovalId };
+      for (const id of lockedIds) {
+        delete nextErrors[id];
+      }
+      return {
+        ...prev,
+        errorByApprovalId: nextErrors,
+        rejectReasonError: null,
+        batchSummaryBanner: null,
+      };
+    });
+
+    const initialProgress: BatchSubmitProgress = {
+      action: "reject",
+      total: targetSnapshot.length,
+      completed: 0,
+      succeededIds: [],
+      failedById: {},
+    };
+    setBatchProgress(initialProgress);
+
+    const handleProgress = (progress: BatchSubmitProgress) => {
+      for (const id of progress.succeededIds) {
+        markSelfResolved(id);
+      }
+      setBatchProgress(progress);
+    };
+
+    void (async () => {
+      try {
+        const result = onBatchReject
+          ? await onBatchReject(targetSnapshot, reasonValidation.normalized, {
+              onProgress: handleProgress,
+            })
+          : await runBatchWithConcurrency(
+              targetSnapshot,
+              "reject",
+              (item) => onReject(item, reasonValidation.normalized),
+              {
+                concurrency: BATCH_CONCURRENCY,
+                onProgress: handleProgress,
+              }
+            );
+
+        for (const id of result.succeededIds) {
+          markSelfResolved(id);
+        }
+
+        const failedEntries = Object.entries(result.failedById);
+        const succeededCount = result.succeededIds.length;
+        const failedCount = failedEntries.length;
+
+        setState((prev) => {
+          const nextErrors = { ...prev.errorByApprovalId };
+          for (const [id, msg] of failedEntries) {
+            nextErrors[id] = msg;
+          }
+          const succeededSet = new Set(result.succeededIds);
+          const nextSelected = prev.batchSelectedIds.filter(
+            (id) => !succeededSet.has(id)
+          );
+          let banner = prev.batchSummaryBanner;
+          if (failedCount > 0 && succeededCount > 0) {
+            banner = {
+              tone: "warning",
+              message: `已拒绝 ${succeededCount} 条，${failedCount} 条失败，请查看下方错误明细`,
+            };
+          } else if (failedCount > 0) {
+            banner = {
+              tone: "error",
+              message: `批量拒绝失败（${failedCount} 条），已保留拒绝原因便于重试`,
+            };
+          } else {
+            banner = null;
+          }
+          return {
+            ...prev,
+            errorByApprovalId: nextErrors,
+            batchSelectedIds: nextSelected,
+            batchSummaryBanner: banner,
+            // SEC-06: clear reject reason only when whole batch succeeded; preserve on failure
+            rejectReasonOpen: failedCount > 0 ? prev.rejectReasonOpen : false,
+            rejectReasonDraft: failedCount > 0 ? prev.rejectReasonDraft : "",
+            rejectReasonError: null,
+          };
+        });
+      } finally {
+        for (const id of lockedIds) {
+          inFlightIdsRef.current.delete(id);
+        }
+        setLocalSubmittingIds(new Set(inFlightIdsRef.current));
+        setBatchProgress(null);
+      }
+    })();
+  }, [
+    activeSessionId,
+    batchProgress,
+    effectiveState.batchSelectedIds,
+    effectiveState.expandedCommandIds,
+    effectiveState.rejectReasonDraft,
+    effectiveState.rejectReasonOpen,
+    items,
+    markSelfResolved,
+    mergedSubmittingIds,
+    onBatchReject,
+    onReject,
+    submittingIds,
+  ]);
+
+  // SEC-04: Never bind bare Enter/Space to approve, batch approve, or reject;
+  // Escape closes reject-reason panel or exits inline editing.
   const handleDockKeyDown = useCallback(
     (e: { key: string; preventDefault?: () => void }) => {
       const action = resolveDockKeyboardAction({
         key: e.key,
         isEditing: Boolean(effectiveState.editingApprovalId),
+        isRejectReasonOpen: effectiveState.rejectReasonOpen,
       });
-      if (action === "exit_edit") {
+      if (action === "close_reject_reason") {
+        e.preventDefault?.();
+        handleToggleRejectReason();
+      } else if (action === "exit_edit") {
         e.preventDefault?.();
         handleCancelEdit();
       }
     },
-    [handleCancelEdit, effectiveState.editingApprovalId]
+    [
+      effectiveState.editingApprovalId,
+      effectiveState.rejectReasonOpen,
+      handleCancelEdit,
+      handleToggleRejectReason,
+    ]
   );
 
   return (
@@ -1252,21 +3001,37 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
       state={effectiveState}
       submittingIds={submittingIds}
       localSubmittingIds={localSubmittingIds}
+      batchProgress={batchProgress}
       nowMs={nowMs}
       serverClockOffsetMs={serverClockOffsetMs}
       focusPulse={focusPulse}
       containerRef={containerRef}
       onSelectApprovalId={handleSelectApprovalId}
       onSetCollapsed={handleSetCollapsed}
+      onSetViewMode={handleSetViewMode}
       onStartEdit={handleStartEdit}
+      onEditFromBatch={handleEditFromBatch}
+      onOpenSingleForItem={handleOpenSingleForItem}
       onCancelEdit={handleCancelEdit}
       onChangeDraft={handleChangeDraft}
       onToggleExpandCommand={handleToggleExpandCommand}
+      onToggleExpandCommands={handleToggleExpandCommands}
       onToggleL3Confirm={handleToggleL3Confirm}
+      onToggleSelectBatchItem={handleToggleSelectBatchItem}
+      onToggleSelectBatchGroup={handleToggleSelectBatchGroup}
+      onSelectAllEligibleL2={handleSelectAllEligibleL2}
+      onClearBatchSelection={handleClearBatchSelection}
+      onToggleRejectReason={handleToggleRejectReason}
+      onChangeRejectReason={handleChangeRejectReason}
+      onPickRejectQuickTag={handlePickRejectQuickTag}
+      onToggleEditDiffCollapsed={handleToggleEditDiffCollapsed}
+      onDismissBatchSummary={handleDismissBatchSummary}
       onJumpToAnchor={onJumpToAnchor}
       onApproveClick={handleApproveClick}
       onApproveModifiedClick={handleApproveModifiedClick}
       onRejectClick={handleRejectClick}
+      onBatchApproveClick={handleBatchApproveClick}
+      onBatchRejectClick={handleBatchRejectClick}
       onDockKeyDown={handleDockKeyDown}
     />
   );

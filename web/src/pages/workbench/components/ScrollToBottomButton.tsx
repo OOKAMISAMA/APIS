@@ -10,7 +10,7 @@ export interface ScrollToBottomButtonProps {
 
 /**
  * Floating jump-to-latest button centered above the chat composer (and above
- * MobilePendingBar when present). Smoothly animates in/out and displays a
+ * ApprovalDock when present). Smoothly animates in/out and displays a
  * subtle pulsing indicator when new streaming output arrives while reading history.
  */
 export const ScrollToBottomButton: React.FC<ScrollToBottomButtonProps> = ({

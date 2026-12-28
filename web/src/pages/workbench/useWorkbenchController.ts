@@ -92,8 +92,13 @@ import {
 import type { ApprovalActionResult } from "@/components/ApprovalDock";
 import { computeServerClockOffsetMs } from "@/pages/audit/externalApprovalHelpers";
 import {
+  BATCH_CONCURRENCY,
+  evaluateBatchApproveEligibility,
   isApprovalBoundToSession,
+  runBatchWithConcurrency,
   selectPendingSessionApprovals,
+  validateRejectReason,
+  type BatchSubmitProgress,
   type PendingApprovalItem,
 } from "@/utils/approvalDockHelpers";
 import {
@@ -3615,12 +3620,12 @@ export function useWorkbenchController() {
     ]
   );
 
-  const submitApprovalWithResult = useCallback(
+  const dispatchApprovalDecisionLocked = useCallback(
     async (
       item: PendingApprovalItem,
       decision: ApprovalDecisionRequest
     ): Promise<ApprovalActionResult> => {
-      // SEC-02: Strict cross-session guard before dispatch
+      // SEC-02: Strict cross-session guard immediately before dispatch
       if (!isApprovalBoundToSession(item, activeSessionIdRef.current)) {
         console.warn(
           "[WorkbenchController] Blocked cross-session approval submission:",
@@ -3655,13 +3660,6 @@ export function useWorkbenchController() {
           errorMessage: "L3 高危红线命令必须先勾选风险确认框才可批准执行",
         };
       }
-
-      // SEC-03: Synchronous submission mutex lock per approvalId
-      if (submittingApprovalIdsRef.current.has(taskId)) {
-        return { ok: false };
-      }
-      submittingApprovalIdsRef.current.add(taskId);
-      setSubmittingApprovalIds(new Set(submittingApprovalIdsRef.current));
 
       try {
         if (isDemoMode) {
@@ -3761,12 +3759,40 @@ export function useWorkbenchController() {
         const errorMessage =
           err instanceof Error ? err.message : "提交审批结果失败，请稍后重试";
         return { ok: false, errorMessage };
+      }
+    },
+    [boundNodeById, isDemoMode]
+  );
+
+  const submitApprovalWithResult = useCallback(
+    async (
+      item: PendingApprovalItem,
+      decision: ApprovalDecisionRequest
+    ): Promise<ApprovalActionResult> => {
+      // SEC-02: Strict cross-session guard before acquiring lock
+      if (!isApprovalBoundToSession(item, activeSessionIdRef.current)) {
+        return {
+          ok: false,
+          errorMessage: "该审批项不属于当前活跃会话，已中止提交。",
+        };
+      }
+
+      const taskId = item.approvalId;
+      // SEC-03: Synchronous submission mutex lock per approvalId
+      if (submittingApprovalIdsRef.current.has(taskId)) {
+        return { ok: false };
+      }
+      submittingApprovalIdsRef.current.add(taskId);
+      setSubmittingApprovalIds(new Set(submittingApprovalIdsRef.current));
+
+      try {
+        return await dispatchApprovalDecisionLocked(item, decision);
       } finally {
         submittingApprovalIdsRef.current.delete(taskId);
         setSubmittingApprovalIds(new Set(submittingApprovalIdsRef.current));
       }
     },
-    [boundNodeById, isDemoMode]
+    [dispatchApprovalDecisionLocked]
   );
 
   const approvePendingItem = useCallback(
@@ -3792,11 +3818,206 @@ export function useWorkbenchController() {
   );
 
   const rejectPendingItem = useCallback(
-    (item: PendingApprovalItem): Promise<ApprovalActionResult> =>
-      submitApprovalWithResult(item, {
+    async (
+      item: PendingApprovalItem,
+      rejectReason?: string
+    ): Promise<ApprovalActionResult> => {
+      const validation = validateRejectReason(rejectReason ?? "");
+      if (!validation.valid) {
+        return {
+          ok: false,
+          errorMessage: validation.errorMessage || "拒绝原因不合法",
+        };
+      }
+      return submitApprovalWithResult(item, {
         action: "reject",
-      }),
+        reject_reason: validation.normalized,
+      });
+    },
     [submitApprovalWithResult]
+  );
+
+  const batchApprovePendingItems = useCallback(
+    async (
+      items: ReadonlyArray<PendingApprovalItem>,
+      options?: {
+        expandedCommandIds?: Readonly<Record<string, boolean>>;
+        onProgress?: (progress: BatchSubmitProgress) => void;
+      }
+    ): Promise<BatchSubmitProgress> => {
+      // Freeze target snapshot immediately (SEC-07 anti-TOCTOU)
+      const snapshot = Array.from(items);
+      const activeSid = activeSessionIdRef.current ?? "";
+      const expandedMap = options?.expandedCommandIds ?? {};
+      const preFailedById: Record<string, string> = {};
+      const eligibleItems: PendingApprovalItem[] = [];
+      const seenIds = new Set<string>();
+
+      for (const item of snapshot) {
+        if (seenIds.has(item.approvalId)) continue;
+        seenIds.add(item.approvalId);
+
+        const eligibility = evaluateBatchApproveEligibility(
+          item,
+          activeSid,
+          expandedMap,
+          submittingApprovalIdsRef.current
+        );
+        if (!eligibility.eligible) {
+          preFailedById[item.approvalId] =
+            eligibility.reason === "session_mismatch"
+              ? "该审批项不属于当前活跃会话，已中止提交。"
+              : eligibility.reason === "l3_requires_individual_confirm"
+                ? "L3 高危红线命令禁止批量批准，请单独确认。"
+                : eligibility.reason === "truncated_requires_expand"
+                  ? "命令存在截断内容，请展开完整命令后再批准。"
+                  : "该审批项正在提交中，请勿重复操作。";
+          continue;
+        }
+        eligibleItems.push(item);
+      }
+
+      // Synchronously acquire mutex lock for the entire snapshot (SEC-03)
+      for (const item of eligibleItems) {
+        submittingApprovalIdsRef.current.add(item.approvalId);
+      }
+      if (eligibleItems.length > 0) {
+        setSubmittingApprovalIds(new Set(submittingApprovalIdsRef.current));
+      }
+
+      try {
+        return await runBatchWithConcurrency(
+          eligibleItems,
+          "approve",
+          async (item) => {
+            try {
+              return await dispatchApprovalDecisionLocked(item, {
+                action: "approve",
+              });
+            } finally {
+              submittingApprovalIdsRef.current.delete(item.approvalId);
+              setSubmittingApprovalIds(
+                new Set(submittingApprovalIdsRef.current)
+              );
+            }
+          },
+          {
+            concurrency: BATCH_CONCURRENCY,
+            onProgress: options?.onProgress,
+            initialFailedById: preFailedById,
+            totalOverride: seenIds.size,
+          }
+        );
+      } finally {
+        let changed = false;
+        for (const item of eligibleItems) {
+          if (submittingApprovalIdsRef.current.delete(item.approvalId)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          setSubmittingApprovalIds(new Set(submittingApprovalIdsRef.current));
+        }
+      }
+    },
+    [dispatchApprovalDecisionLocked]
+  );
+
+  const batchRejectPendingItems = useCallback(
+    async (
+      items: ReadonlyArray<PendingApprovalItem>,
+      rejectReason?: string,
+      options?: {
+        onProgress?: (progress: BatchSubmitProgress) => void;
+      }
+    ): Promise<BatchSubmitProgress> => {
+      // Freeze target snapshot immediately (SEC-07 anti-TOCTOU)
+      const snapshot = Array.from(items);
+      const activeSid = activeSessionIdRef.current ?? "";
+      const reasonValidation = validateRejectReason(rejectReason ?? "");
+      const preFailedById: Record<string, string> = {};
+      const eligibleItems: PendingApprovalItem[] = [];
+      const seenIds = new Set<string>();
+
+      if (!reasonValidation.valid) {
+        const errMsg = reasonValidation.errorMessage || "拒绝原因不合法";
+        for (const item of snapshot) {
+          if (seenIds.has(item.approvalId)) continue;
+          seenIds.add(item.approvalId);
+          preFailedById[item.approvalId] = errMsg;
+        }
+        const invalidProgress: BatchSubmitProgress = {
+          action: "reject",
+          total: seenIds.size,
+          completed: seenIds.size,
+          succeededIds: [],
+          failedById: preFailedById,
+        };
+        options?.onProgress?.(invalidProgress);
+        return invalidProgress;
+      }
+
+      for (const item of snapshot) {
+        if (seenIds.has(item.approvalId)) continue;
+        seenIds.add(item.approvalId);
+
+        if (!isApprovalBoundToSession(item, activeSid)) {
+          preFailedById[item.approvalId] =
+            "该审批项不属于当前活跃会话，已中止提交。";
+          continue;
+        }
+        if (submittingApprovalIdsRef.current.has(item.approvalId)) {
+          preFailedById[item.approvalId] = "该审批项正在提交中，请勿重复操作。";
+          continue;
+        }
+        eligibleItems.push(item);
+      }
+
+      // Synchronously acquire mutex lock for the entire snapshot (SEC-03)
+      for (const item of eligibleItems) {
+        submittingApprovalIdsRef.current.add(item.approvalId);
+      }
+      if (eligibleItems.length > 0) {
+        setSubmittingApprovalIds(new Set(submittingApprovalIdsRef.current));
+      }
+
+      try {
+        return await runBatchWithConcurrency(
+          eligibleItems,
+          "reject",
+          async (item) => {
+            try {
+              return await dispatchApprovalDecisionLocked(item, {
+                action: "reject",
+                reject_reason: reasonValidation.normalized,
+              });
+            } finally {
+              submittingApprovalIdsRef.current.delete(item.approvalId);
+              setSubmittingApprovalIds(
+                new Set(submittingApprovalIdsRef.current)
+              );
+            }
+          },
+          {
+            concurrency: BATCH_CONCURRENCY,
+            onProgress: options?.onProgress,
+            initialFailedById: preFailedById,
+            totalOverride: seenIds.size,
+          }
+        );
+      } finally {
+        let changed = false;
+        for (const item of eligibleItems) {
+          if (submittingApprovalIdsRef.current.delete(item.approvalId)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          setSubmittingApprovalIds(new Set(submittingApprovalIdsRef.current));
+        }
+      }
+    },
+    [dispatchApprovalDecisionLocked]
   );
 
   const submitApproval = useCallback(
@@ -4392,6 +4613,8 @@ export function useWorkbenchController() {
     approvePendingItem,
     approveModifiedPendingItem,
     rejectPendingItem,
+    batchApprovePendingItems,
+    batchRejectPendingItems,
     isRunning,
     rotatingAffinity,
     compactingSession,
