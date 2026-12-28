@@ -235,15 +235,8 @@ func (r *sqliteSessionRepo) ForkSession(ctx context.Context, params ForkSessionP
 		// Batch-insert cloned session_attachments rows pointing to independent
 		// physical storage_key files copied outside this transaction.
 		for i, att := range params.Attachments {
-			if att == nil ||
-				strings.TrimSpace(att.ID) == "" ||
-				strings.TrimSpace(att.MIMEType) == "" ||
-				strings.TrimSpace(att.StorageKey) == "" ||
-				strings.TrimSpace(att.SHA256) == "" ||
-				att.SizeBytes < 0 ||
-				att.Width <= 0 ||
-				att.Height <= 0 {
-				return fmt.Errorf("fork session: invalid cloned attachment at index %d: %w", i, ErrInvalidInput)
+			if err := validateAttachmentFields(att, false); err != nil {
+				return fmt.Errorf("fork session: invalid cloned attachment at index %d: %w", i, err)
 			}
 			kind := att.Kind
 			if kind == "" {
@@ -257,8 +250,9 @@ func (r *sqliteSessionRepo) ForkSession(ctx context.Context, params ForkSessionP
 				ctx,
 				`INSERT INTO session_attachments (
 					id, session_id, message_id, kind, mime_type, original_filename,
-					storage_key, size_bytes, width, height, sha256, created_at, bound_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					storage_key, size_bytes, width, height, encoding, line_count,
+					redaction_count, summary_json, sha256, created_at, bound_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				strings.TrimSpace(att.ID),
 				newSessID,
 				nullableStringToSQL(att.MessageID),
@@ -269,6 +263,10 @@ func (r *sqliteSessionRepo) ForkSession(ctx context.Context, params ForkSessionP
 				att.SizeBytes,
 				att.Width,
 				att.Height,
+				att.Encoding,
+				att.LineCount,
+				att.RedactionCount,
+				att.SummaryJSON,
 				att.SHA256,
 				attCreatedMS,
 				nullableTimeToSQL(att.BoundAt),

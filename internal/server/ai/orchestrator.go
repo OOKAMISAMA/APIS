@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -514,6 +515,9 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 			newExecuteCommandTool(orch),
 			newLoadSkillTool(orch),
 		}
+		if cfg.Attachments != nil {
+			defaultTools = append(defaultTools, newLogInspectTool(orch))
+		}
 		if cfg.SubagentRunner != nil {
 			defaultTools = append(defaultTools, newSubagentTool(orch))
 		}
@@ -744,6 +748,20 @@ func (o *Orchestrator) PrepareUserMessage(
 
 	blocks := make([]wire.ContentBlock, 0, len(ordered)+1)
 	for _, att := range ordered {
+		if att.Kind == store.AttachmentKindTextLog {
+			blocks = append(blocks, wire.ContentBlock{
+				Type:           wire.BlockTypeLogAttachment,
+				AttachmentID:   att.ID,
+				MIMEType:       att.MIMEType,
+				SizeBytes:      att.SizeBytes,
+				Filename:       att.OriginalFilename,
+				Encoding:       att.Encoding,
+				LineCount:      att.LineCount,
+				RedactionCount: att.RedactionCount,
+				HydrationMode:  determineLogHydrationMode(att.SizeBytes, att.LineCount),
+			})
+			continue
+		}
 		blocks = append(blocks, wire.ContentBlock{
 			Type:         wire.BlockTypeImage,
 			AttachmentID: att.ID,
@@ -790,6 +808,25 @@ func (o *Orchestrator) PrepareUserMessage(
 		}
 	}
 	return userMsg, bound, nil
+}
+
+func (o *Orchestrator) attachmentIDsContainImage(ctx context.Context, sessionID string, attachmentIDs []string) (bool, error) {
+	if len(attachmentIDs) == 0 || o == nil || o.store == nil || o.store.Attachments() == nil {
+		return false, nil
+	}
+	loaded, err := o.store.Attachments().ListByIDs(ctx, sessionID, attachmentIDs)
+	if err != nil {
+		return false, fmt.Errorf("check attachment kinds: %w", err)
+	}
+	for _, att := range loaded {
+		if att == nil {
+			continue
+		}
+		if att.Kind == store.AttachmentKindImage || att.Kind == "" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // RunPreparedTurn takes ownership of an already-reserved session execution slot
@@ -891,7 +928,13 @@ func (o *Orchestrator) RunTurn(
 	}
 
 	if len(opts.AttachmentIDs) > 0 && !resolved.supportsVision() {
-		return nil, fmt.Errorf("run turn %q: %w", sessionID, ErrVisionNotSupported)
+		hasImage, checkErr := o.attachmentIDsContainImage(ctx, sessionID, opts.AttachmentIDs)
+		if checkErr != nil {
+			return nil, checkErr
+		}
+		if hasImage {
+			return nil, fmt.Errorf("run turn %q: %w", sessionID, ErrVisionNotSupported)
+		}
 	}
 
 	run, runCtx, err := o.acquireSessionRun(ctx, sessionID)
@@ -1837,18 +1880,22 @@ func (o *Orchestrator) SubmitBatchApproval(
 }
 
 type toolExecOutcome struct {
-	text         string
-	isError      bool
-	skillMeta    *skillToolMeta
-	subagentMeta *subagentToolMeta
+	text           string
+	isError        bool
+	skillMeta      *skillToolMeta
+	subagentMeta   *subagentToolMeta
+	logInspectMeta *logInspectToolMeta
 }
 
-func sessionToolFilter(skillsToolEnabled, subagentToolEnabled bool) func(string) bool {
+func sessionToolFilter(skillsToolEnabled, subagentToolEnabled, logInspectToolEnabled bool) func(string) bool {
 	return func(name string) bool {
 		if name == LoadSkillToolName && !skillsToolEnabled {
 			return false
 		}
 		if name == SpawnReadonlySubagentToolName && !subagentToolEnabled {
+			return false
+		}
+		if name == InspectLogAttachmentToolName && !logInspectToolEnabled {
 			return false
 		}
 		return true
@@ -1936,6 +1983,11 @@ func (o *Orchestrator) runLoop(
 		}
 		prevNodeStatuses = nextNodeStatuses
 
+		sessMeta := ParsePromptSnapshotMeta(sessNow.PromptSnapshotMetaJSON)
+		subagentAllowed := sessMeta.SubagentToolEnabled && o.subagentRunner != nil
+		logInspectAllowed := sessMeta.LogInspectToolEnabled && o.attachments != nil
+		toolFilter := sessionToolFilter(sessMeta.SkillsToolEnabled, subagentAllowed, logInspectAllowed)
+
 		supportsVision := resolved.supportsVision()
 		if err := o.hydrateActiveImages(runCtx, sessionID, msgs, supportsVision); err != nil {
 			if runCtx.Err() != nil {
@@ -1962,11 +2014,32 @@ func (o *Orchestrator) runLoop(
 			})
 			return nil, fmt.Errorf("hydrate active images step %d: %w", stepsUsed+1, err)
 		}
+		if err := o.hydrateActiveLogAttachments(runCtx, sessionID, msgs, logInspectAllowed); err != nil {
+			if runCtx.Err() != nil {
+				o.emit(sink, Event{
+					Type:      EventRunAborted,
+					SessionID: sessionID,
+					Timestamp: o.now(),
+					StepsUsed: stepsUsed,
+				})
+				if stepsUsed > 0 {
+					o.maybeTriggerAutoTitle(o.baseCtx, sessionID, resolved, "", sink)
+				}
+				return &RunResult{
+					SessionID: sessionID,
+					Status:    RunStatusAborted,
+					StepsUsed: stepsUsed,
+				}, ErrAborted
+			}
+			o.emit(sink, Event{
+				Type:      EventRunError,
+				SessionID: sessionID,
+				Timestamp: o.now(),
+				Error:     netguard.RedactAndTruncate(err.Error(), netguard.DefaultMaxErrorMessageBytes),
+			})
+			return nil, fmt.Errorf("hydrate active log attachments step %d: %w", stepsUsed+1, err)
+		}
 		msgs = o.transformMessagesForResolvedWithVision(msgs, resolved, supportsVision)
-
-		sessMeta := ParsePromptSnapshotMeta(sessNow.PromptSnapshotMetaJSON)
-		subagentAllowed := sessMeta.SubagentToolEnabled && o.subagentRunner != nil
-		toolFilter := sessionToolFilter(sessMeta.SkillsToolEnabled, subagentAllowed)
 
 		baseReq := wire.ChatRequest{
 			SessionID:      sessionID,
@@ -2271,6 +2344,8 @@ func (o *Orchestrator) runLoop(
 				toolCallsMeta = marshalSkillToolMessageMeta(tc.ID, tc.Function.Name, results[i].skillMeta)
 			} else if results[i].subagentMeta != nil {
 				toolCallsMeta = marshalSubagentToolMessageMeta(tc.ID, tc.Function.Name, results[i].subagentMeta)
+			} else if results[i].logInspectMeta != nil {
+				toolCallsMeta = marshalLogInspectToolMessageMeta(tc.ID, tc.Function.Name, results[i].logInspectMeta)
 			}
 			toolMsg := &store.Message{
 				ID:            newID("msg"),
@@ -2344,7 +2419,12 @@ func (o *Orchestrator) executeSingleToolCall(
 	})
 	if err != nil {
 		if outcome.Text != "" {
-			return toolExecOutcome{text: outcome.Text, isError: true, subagentMeta: outcome.subagentMeta}
+			return toolExecOutcome{
+				text:           outcome.Text,
+				isError:        true,
+				subagentMeta:   outcome.subagentMeta,
+				logInspectMeta: outcome.logInspectMeta,
+			}
 		}
 		return toolExecOutcome{
 			text:    fmt.Sprintf("错误: 工具 %q 执行失败: %v", tc.Function.Name, err),
@@ -2352,10 +2432,11 @@ func (o *Orchestrator) executeSingleToolCall(
 		}
 	}
 	return toolExecOutcome{
-		text:         outcome.Text,
-		isError:      outcome.IsError,
-		skillMeta:    outcome.skillMeta,
-		subagentMeta: outcome.subagentMeta,
+		text:           outcome.Text,
+		isError:        outcome.IsError,
+		skillMeta:      outcome.skillMeta,
+		subagentMeta:   outcome.subagentMeta,
+		logInspectMeta: outcome.logInspectMeta,
 	}
 }
 
@@ -3385,9 +3466,13 @@ func (o *Orchestrator) preparePromptState(ctx context.Context, sessionID string)
 
 	// Lazy freeze on first inference (also handles legacy pre-003 sessions seamlessly).
 	if strings.TrimSpace(sess.SystemPromptSnapshot) == "" {
-		subagentEnabled := o.subagentRunner != nil
-		staticPrompt := BuildStaticSystemPromptWithOptions(globalCtx, nodeCtxs, skillsIdx, subagentEnabled)
-		meta := BuildPromptSnapshotMetaWithOptions(globalCtx, nodeCtxs, skillsIdx, subagentEnabled)
+		buildOpts := PromptBuildOptions{
+			SkillsIndex:       skillsIdx,
+			SubagentEnabled:   o.subagentRunner != nil,
+			LogInspectEnabled: o.attachments != nil,
+		}
+		staticPrompt := BuildStaticSystemPromptWithBuildOptions(globalCtx, nodeCtxs, buildOpts)
+		meta := BuildPromptSnapshotMetaWithBuildOptions(globalCtx, nodeCtxs, buildOpts)
 		if err := o.store.Sessions().FreezePromptSnapshot(ctx, sessionID, staticPrompt, MarshalPromptSnapshotMeta(meta), now); err != nil {
 			return fmt.Errorf("freeze prompt snapshot %q: %w", sessionID, err)
 		}
@@ -3512,7 +3597,11 @@ func (o *Orchestrator) buildPromptMessages(
 		if err != nil {
 			return "", nil, "", nil, nil, err
 		}
-		sysPrompt = BuildStaticSystemPromptWithOptions(globalCtx, nodeCtxs, skillsIdx, o.subagentRunner != nil)
+		sysPrompt = BuildStaticSystemPromptWithBuildOptions(globalCtx, nodeCtxs, PromptBuildOptions{
+			SkillsIndex:       skillsIdx,
+			SubagentEnabled:   o.subagentRunner != nil,
+			LogInspectEnabled: o.attachments != nil,
+		})
 	}
 
 	history, err := o.store.Messages().ListBySession(ctx, sessionID)
@@ -4188,6 +4277,553 @@ func formatMissingImagePlaceholder(blk wire.ContentBlock) string {
 	return fmt.Sprintf("[历史图片文件已丢失 (%dx%d)]", blk.Width, blk.Height)
 }
 
+const (
+	logDigestHeadLines    = 40
+	logDigestTailLines    = 60
+	logLegacyHeadLines    = 60
+	logLegacyTailLines    = 80
+	logLegacyMaxAnchors   = 5
+	logLegacyAnchorRadius = 2
+	logLegacyHardMaxBytes = 24 * 1024
+)
+
+// hydrateActiveLogAttachments transforms active-window BlockTypeLogAttachment
+// blocks into deterministic BlockTypeText payloads wrapped in
+// <untrusted_log_attachment> fences, sharing o.hydrationSem with image hydration.
+//
+// Modes:
+//   - Track 1 (size<=32KiB && lines<=400): deterministic full numbered inline (mode="inline_full").
+//   - Track 2 (large log && logInspectAllowed): deterministic SummaryJSON digest +
+//     head 40 + tail 60 + inspect_log_attachment drill-down hint (mode="digest_tool").
+//   - Legacy session compatibility (large log && !logInspectAllowed): deterministic
+//     summary + head 60 + TopErrors anchor contexts + tail 80 capped strictly at
+//     24 KiB without prompting unavailable tools (mode="inline_excerpt").
+//   - Missing files degrade cleanly to deterministic text placeholders.
+func (o *Orchestrator) hydrateActiveLogAttachments(
+	ctx context.Context,
+	sessionID string,
+	msgs []wire.UnifiedMessage,
+	logInspectAllowed bool,
+) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+
+	var uniqueIDs []string
+	seenIDs := make(map[string]struct{})
+	for i := range msgs {
+		for j := range msgs[i].Blocks {
+			blk := &msgs[i].Blocks[j]
+			if blk.Type != wire.BlockTypeLogAttachment {
+				continue
+			}
+			id := strings.TrimSpace(blk.AttachmentID)
+			if id == "" {
+				continue
+			}
+			if _, ok := seenIDs[id]; !ok {
+				seenIDs[id] = struct{}{}
+				uniqueIDs = append(uniqueIDs, id)
+			}
+		}
+	}
+	if len(uniqueIDs) == 0 {
+		// Still downgrade any malformed log block lacking attachment_id.
+		for i := range msgs {
+			for j := range msgs[i].Blocks {
+				if msgs[i].Blocks[j].Type == wire.BlockTypeLogAttachment {
+					msgs[i].Blocks[j] = wire.ContentBlock{
+						Type: wire.BlockTypeText,
+						Text: formatMissingLogAttachmentPlaceholder(msgs[i].Blocks[j]),
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	if o.hydrationSem != nil {
+		select {
+		case o.hydrationSem <- struct{}{}:
+			defer func() { <-o.hydrationSem }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	attByID := make(map[string]*store.SessionAttachment, len(uniqueIDs))
+	if o.store != nil && o.store.Attachments() != nil {
+		records, err := o.store.Attachments().ListByIDs(ctx, sessionID, uniqueIDs)
+		if err != nil {
+			return fmt.Errorf("hydrate active log attachments load metadata: %w", err)
+		}
+		for _, rec := range records {
+			if rec != nil {
+				attByID[rec.ID] = rec
+			}
+		}
+	}
+
+	hydratedCache := make(map[string]string, len(uniqueIDs))
+
+	for i := range msgs {
+		for j := range msgs[i].Blocks {
+			blk := msgs[i].Blocks[j]
+			if blk.Type != wire.BlockTypeLogAttachment {
+				continue
+			}
+			attID := strings.TrimSpace(blk.AttachmentID)
+			if attID == "" {
+				msgs[i].Blocks[j] = wire.ContentBlock{
+					Type: wire.BlockTypeText,
+					Text: formatMissingLogAttachmentPlaceholder(blk),
+				}
+				continue
+			}
+			if cached, ok := hydratedCache[attID]; ok {
+				msgs[i].Blocks[j] = wire.ContentBlock{
+					Type: wire.BlockTypeText,
+					Text: cached,
+				}
+				continue
+			}
+
+			att := attByID[attID]
+			if att == nil || att.Kind != store.AttachmentKindTextLog || o.attachments == nil {
+				o.logMissingLogAttachmentWarning(sessionID, blk)
+				placeholder := formatMissingLogAttachmentPlaceholder(blk)
+				hydratedCache[attID] = placeholder
+				msgs[i].Blocks[j] = wire.ContentBlock{
+					Type: wire.BlockTypeText,
+					Text: placeholder,
+				}
+				continue
+			}
+
+			rc, err := o.attachments.Open(ctx, att.StorageKey)
+			if err != nil {
+				if errors.Is(err, attachments.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+					o.logMissingLogAttachmentWarning(sessionID, blk)
+					placeholder := formatMissingLogAttachmentPlaceholder(blk)
+					hydratedCache[attID] = placeholder
+					msgs[i].Blocks[j] = wire.ContentBlock{
+						Type: wire.BlockTypeText,
+						Text: placeholder,
+					}
+					continue
+				}
+				return fmt.Errorf("hydrate active log attachment %q open: %w", attID, err)
+			}
+
+			var text string
+			var hydrateErr error
+			if isInlineFullLog(att.SizeBytes, att.LineCount) {
+				text, hydrateErr = hydrateLogInlineFull(ctx, att, rc)
+			} else if logInspectAllowed {
+				text, hydrateErr = hydrateLogDigestTool(ctx, att, rc)
+			} else {
+				text, hydrateErr = hydrateLogLegacyExcerpt(ctx, att, rc)
+			}
+			_ = rc.Close()
+
+			if hydrateErr != nil {
+				if errors.Is(hydrateErr, os.ErrNotExist) || errors.Is(hydrateErr, attachments.ErrNotFound) {
+					o.logMissingLogAttachmentWarning(sessionID, blk)
+					placeholder := formatMissingLogAttachmentPlaceholder(blk)
+					hydratedCache[attID] = placeholder
+					msgs[i].Blocks[j] = wire.ContentBlock{
+						Type: wire.BlockTypeText,
+						Text: placeholder,
+					}
+					continue
+				}
+				return fmt.Errorf("hydrate active log attachment %q read: %w", attID, hydrateErr)
+			}
+
+			hydratedCache[attID] = text
+			msgs[i].Blocks[j] = wire.ContentBlock{
+				Type: wire.BlockTypeText,
+				Text: text,
+			}
+		}
+	}
+
+	return nil
+}
+
+func (o *Orchestrator) logMissingLogAttachmentWarning(sessionID string, blk wire.ContentBlock) {
+	if o.logger == nil {
+		return
+	}
+	o.logger.Warn("active log attachment file missing; downgrading to text placeholder",
+		slog.String("session_id", sessionID),
+		slog.String("attachment_id", blk.AttachmentID),
+		slog.String("filename", blk.Filename),
+		slog.Int64("size_bytes", blk.SizeBytes),
+		slog.Int("line_count", blk.LineCount),
+	)
+}
+
+func formatMissingLogAttachmentPlaceholder(blk wire.ContentBlock) string {
+	fn := fallbackText(blk.Filename, "unknown.log")
+	id := strings.TrimSpace(blk.AttachmentID)
+	if id != "" {
+		return fmt.Sprintf("[历史日志文件已丢失 (id=%s, filename=%s, lines=%d)]", id, fn, blk.LineCount)
+	}
+	return fmt.Sprintf("[历史日志文件已丢失 (filename=%s, lines=%d)]", fn, blk.LineCount)
+}
+
+func formatUntrustedLogAttachmentOpenTag(att *store.SessionAttachment, lineAttrKey, lineAttrVal, mode string) string {
+	fn := fallbackText(att.OriginalFilename, "unknown.log")
+	enc := fallbackText(att.Encoding, "utf-8")
+	return fmt.Sprintf(
+		`<untrusted_log_attachment id="%s" filename="%s" %s="%s" size_bytes="%d" encoding="%s" redactions="%d" mode="%s">`,
+		xmlAttrEscaper.Replace(att.ID),
+		xmlAttrEscaper.Replace(fn),
+		lineAttrKey,
+		xmlAttrEscaper.Replace(lineAttrVal),
+		att.SizeBytes,
+		xmlAttrEscaper.Replace(enc),
+		att.RedactionCount,
+		xmlAttrEscaper.Replace(mode),
+	)
+}
+
+func hydrateLogInlineFull(ctx context.Context, att *store.SessionAttachment, r io.Reader) (string, error) {
+	br := bufio.NewReaderSize(r, 32*1024)
+	var body strings.Builder
+	lineNum := 0
+	for {
+		if lineNum&127 == 0 && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		rawLine, extraBytes, hasLine, err := readStreamLine(br, logInspectMaxScanLineBytes)
+		if !hasLine {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return "", err
+			}
+			break
+		}
+		lineNum++
+		if lineNum > 1 {
+			body.WriteByte('\n')
+		}
+		disp := truncateLogDisplayLine(rawLine, extraBytes, LogInspectMaxLineBytes)
+		fmt.Fprintf(&body, "%d| %s", lineNum, escapeUntrustedLogContent(disp))
+	}
+	totalLines := lineNum
+	if totalLines == 0 && att.LineCount > 0 {
+		totalLines = att.LineCount
+	}
+	lineRange := "0-0"
+	if totalLines > 0 {
+		lineRange = fmt.Sprintf("1-%d", totalLines)
+	} else {
+		body.WriteString("(empty log)")
+	}
+	openTag := formatUntrustedLogAttachmentOpenTag(att, "lines", lineRange, logHydrationModeInlineFull)
+	return openTag + "\n" + body.String() + "\n</untrusted_log_attachment>", nil
+}
+
+func hydrateLogDigestTool(ctx context.Context, att *store.SessionAttachment, r io.Reader) (string, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	head := make([]numberedDisplayLine, 0, logDigestHeadLines)
+	tail := make([]numberedDisplayLine, 0, logDigestTailLines)
+	lineNum := 0
+
+	for {
+		if lineNum&127 == 0 && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		rawLine, extraBytes, hasLine, err := readStreamLine(br, logInspectMaxScanLineBytes)
+		if !hasLine {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return "", err
+			}
+			break
+		}
+		lineNum++
+		if lineNum <= logDigestHeadLines {
+			disp := escapeUntrustedLogContent(truncateLogDisplayLine(rawLine, extraBytes, LogInspectMaxLineBytes))
+			head = append(head, numberedDisplayLine{num: lineNum, display: disp})
+			continue
+		}
+		disp := escapeUntrustedLogContent(truncateLogDisplayLine(rawLine, extraBytes, LogInspectMaxLineBytes))
+		if len(tail) < logDigestTailLines {
+			tail = append(tail, numberedDisplayLine{num: lineNum, display: disp})
+		} else {
+			copy(tail, tail[1:])
+			tail[len(tail)-1] = numberedDisplayLine{num: lineNum, display: disp}
+		}
+	}
+
+	totalLines := att.LineCount
+	if lineNum > totalLines {
+		totalLines = lineNum
+	}
+
+	var b strings.Builder
+	b.WriteString(formatLogSummaryBody(att, false))
+
+	if len(head) > 0 {
+		fmt.Fprintf(&b, "\n\n[前 %d 行预览]", len(head))
+		for _, item := range head {
+			fmt.Fprintf(&b, "\n%d| %s", item.num, item.display)
+		}
+	}
+
+	if len(tail) > 0 {
+		lastHead := 0
+		if len(head) > 0 {
+			lastHead = head[len(head)-1].num
+		}
+		firstTail := tail[0].num
+		if firstTail > lastHead+1 {
+			fmt.Fprintf(&b, "\n\n[... 中间省略第 %d-%d 行（共 %d 行）...]",
+				lastHead+1, firstTail-1, firstTail-lastHead-1)
+		}
+		fmt.Fprintf(&b, "\n\n[末 %d 行预览]", len(tail))
+		for _, item := range tail {
+			fmt.Fprintf(&b, "\n%d| %s", item.num, item.display)
+		}
+	}
+
+	fmt.Fprintf(&b, "\n\n[检索指引] 完整日志未内联，请调用 inspect_log_attachment(attachment_id=%q, action=\"stats\"|\"search\"|\"slice\", ...) 按需检索错误关键字或精读上下文行区间。", att.ID)
+
+	openTag := formatUntrustedLogAttachmentOpenTag(att, "total_lines", fmt.Sprintf("%d", totalLines), logHydrationModeDigestTool)
+	return openTag + "\n" + b.String() + "\n</untrusted_log_attachment>", nil
+}
+
+type lineInterval struct {
+	start int
+	end   int
+}
+
+func buildLegacyAnchorIntervals(att *store.SessionAttachment) []lineInterval {
+	sum, ok := parseLogSummary(att.SummaryJSON)
+	if !ok || len(sum.TopErrors) == 0 {
+		return nil
+	}
+	limit := len(sum.TopErrors)
+	if limit > logLegacyMaxAnchors {
+		limit = logLegacyMaxAnchors
+	}
+	raw := make([]lineInterval, 0, limit)
+	for i := 0; i < limit; i++ {
+		ln := sum.TopErrors[i].FirstLine
+		if ln <= 0 {
+			continue
+		}
+		s := ln - logLegacyAnchorRadius
+		if s < 1 {
+			s = 1
+		}
+		raw = append(raw, lineInterval{start: s, end: ln + logLegacyAnchorRadius})
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	slices.SortFunc(raw, func(a, b lineInterval) int {
+		if a.start != b.start {
+			if a.start < b.start {
+				return -1
+			}
+			return 1
+		}
+		if a.end < b.end {
+			return -1
+		}
+		if a.end > b.end {
+			return 1
+		}
+		return 0
+	})
+	merged := make([]lineInterval, 0, len(raw))
+	for _, iv := range raw {
+		if len(merged) == 0 || iv.start > merged[len(merged)-1].end+1 {
+			merged = append(merged, iv)
+		} else if iv.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = iv.end
+		}
+	}
+	return merged
+}
+
+func hydrateLogLegacyExcerpt(ctx context.Context, att *store.SessionAttachment, r io.Reader) (string, error) {
+	anchors := buildLegacyAnchorIntervals(att)
+	br := bufio.NewReaderSize(r, 64*1024)
+
+	head := make([]numberedDisplayLine, 0, logLegacyHeadLines)
+	anchorLines := make([]numberedDisplayLine, 0, 32)
+	tail := make([]numberedDisplayLine, 0, logLegacyTailLines)
+
+	anchorIdx := 0
+	lineNum := 0
+	for {
+		if lineNum&127 == 0 && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		rawLine, extraBytes, hasLine, err := readStreamLine(br, logInspectMaxScanLineBytes)
+		if !hasLine {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return "", err
+			}
+			break
+		}
+		lineNum++
+		for anchorIdx < len(anchors) && anchors[anchorIdx].end < lineNum {
+			anchorIdx++
+		}
+		inAnchor := anchorIdx < len(anchors) && lineNum >= anchors[anchorIdx].start && lineNum <= anchors[anchorIdx].end
+
+		var disp string
+		formatted := false
+		getDisp := func() string {
+			if !formatted {
+				disp = escapeUntrustedLogContent(truncateLogDisplayLine(rawLine, extraBytes, LogInspectMaxLineBytes))
+				formatted = true
+			}
+			return disp
+		}
+
+		if lineNum <= logLegacyHeadLines {
+			head = append(head, numberedDisplayLine{num: lineNum, display: getDisp()})
+			continue
+		}
+		if inAnchor {
+			anchorLines = append(anchorLines, numberedDisplayLine{num: lineNum, display: getDisp()})
+		}
+		d := getDisp()
+		if len(tail) < logLegacyTailLines {
+			tail = append(tail, numberedDisplayLine{num: lineNum, display: d})
+		} else {
+			copy(tail, tail[1:])
+			tail[len(tail)-1] = numberedDisplayLine{num: lineNum, display: d}
+		}
+	}
+
+	totalLines := att.LineCount
+	if lineNum > totalLines {
+		totalLines = lineNum
+	}
+
+	// Exclude anchor lines that already fall inside tail to avoid duplicate lines.
+	if len(tail) > 0 && len(anchorLines) > 0 {
+		tailStart := tail[0].num
+		filtered := anchorLines[:0]
+		for _, al := range anchorLines {
+			if al.num < tailStart {
+				filtered = append(filtered, al)
+			}
+		}
+		anchorLines = filtered
+	}
+
+	openTag := formatUntrustedLogAttachmentOpenTag(att, "total_lines", fmt.Sprintf("%d", totalLines), logHydrationModeInlineExcerpt)
+	const closeTag = "</untrusted_log_attachment>"
+	innerBudget := logLegacyHardMaxBytes - len(openTag) - len(closeTag) - 2 // two '\n'
+	if innerBudget < 256 {
+		innerBudget = 256
+	}
+
+	summaryText := formatLogSummaryBody(att, false)
+	if maxSummary := innerBudget / 3; len(summaryText) > maxSummary {
+		summaryText = truncateUTF8BytesLog(summaryText, maxSummary)
+	}
+
+	rem := innerBudget - len(summaryText)
+	headShare := rem * 40 / 100
+	anchorShare := rem * 25 / 100
+
+	var headBuf strings.Builder
+	lastEmitted := 0
+	if len(head) > 0 && headShare > 64 {
+		hdr := fmt.Sprintf("\n\n[前 %d 行预览]", len(head))
+		if len(hdr) < headShare {
+			headBuf.WriteString(hdr)
+			for _, item := range head {
+				lineStr := fmt.Sprintf("\n%d| %s", item.num, item.display)
+				if headBuf.Len()+len(lineStr) > headShare {
+					break
+				}
+				headBuf.WriteString(lineStr)
+				lastEmitted = item.num
+			}
+		}
+	}
+	unusedHead := headShare - headBuf.Len()
+	if unusedHead < 0 {
+		unusedHead = 0
+	}
+
+	anchorBudget := anchorShare + unusedHead
+	var anchorBuf strings.Builder
+	if len(anchorLines) > 0 && anchorBudget > 64 {
+		hdr := "\n\n[关键错误锚点上下文]"
+		if len(hdr) < anchorBudget {
+			anchorBuf.WriteString(hdr)
+			prevAnchorLine := lastEmitted
+			for _, item := range anchorLines {
+				var sep string
+				if prevAnchorLine > 0 && item.num > prevAnchorLine+1 {
+					sep = fmt.Sprintf("\n[... 省略第 %d-%d 行 ...]", prevAnchorLine+1, item.num-1)
+				}
+				lineStr := sep + fmt.Sprintf("\n%d| %s", item.num, item.display)
+				if anchorBuf.Len()+len(lineStr) > anchorBudget {
+					break
+				}
+				anchorBuf.WriteString(lineStr)
+				prevAnchorLine = item.num
+				lastEmitted = item.num
+			}
+		}
+	}
+
+	tailBudget := innerBudget - len(summaryText) - headBuf.Len() - anchorBuf.Len()
+	var tailBuf strings.Builder
+	if len(tail) > 0 && tailBudget > 64 {
+		// Select the suffix of tail that fits cleanly inside tailBudget so the very
+		// latest log lines are always preserved.
+		hdr := fmt.Sprintf("\n\n[末 %d 行预览]", len(tail))
+		// Reserve room for optional gap marker before the first kept tail line.
+		const gapReserve = 48
+		avail := tailBudget - len(hdr) - gapReserve
+		if avail > 0 {
+			selected := make([]string, 0, len(tail))
+			used := 0
+			firstKeptTailNum := 0
+			for idx := len(tail) - 1; idx >= 0; idx-- {
+				item := tail[idx]
+				if item.num <= lastEmitted {
+					break
+				}
+				lineStr := fmt.Sprintf("\n%d| %s", item.num, item.display)
+				if used+len(lineStr) > avail {
+					break
+				}
+				selected = append(selected, lineStr)
+				used += len(lineStr)
+				firstKeptTailNum = item.num
+			}
+			if len(selected) > 0 {
+				if lastEmitted > 0 && firstKeptTailNum > lastEmitted+1 {
+					fmt.Fprintf(&tailBuf, "\n\n[... 省略第 %d-%d 行 ...]", lastEmitted+1, firstKeptTailNum-1)
+				}
+				tailBuf.WriteString(hdr)
+				for idx := len(selected) - 1; idx >= 0; idx-- {
+					tailBuf.WriteString(selected[idx])
+				}
+			}
+		}
+	}
+
+	inner := summaryText + headBuf.String() + anchorBuf.String() + tailBuf.String()
+	if len(inner) > innerBudget {
+		inner = truncateUTF8BytesLog(inner, innerBudget)
+	}
+	return openTag + "\n" + inner + "\n" + closeTag, nil
+}
+
 func formatDowngradedImagePlaceholder(blk wire.ContentBlock) string {
 	mime := strings.TrimSpace(blk.MIMEType)
 	if mime == "" {
@@ -4201,19 +4837,19 @@ func formatDowngradedImagePlaceholder(blk wire.ContentBlock) string {
 }
 
 func downgradeImageBlocksOnly(msgs []wire.UnifiedMessage) []wire.UnifiedMessage {
-	hasImages := false
+	hasMedia := false
 	for _, m := range msgs {
 		for _, b := range m.Blocks {
-			if b.Type == wire.BlockTypeImage {
-				hasImages = true
+			if b.Type == wire.BlockTypeImage || b.Type == wire.BlockTypeLogAttachment {
+				hasMedia = true
 				break
 			}
 		}
-		if hasImages {
+		if hasMedia {
 			break
 		}
 	}
-	if !hasImages {
+	if !hasMedia {
 		return msgs
 	}
 	out := make([]wire.UnifiedMessage, len(msgs))
@@ -4221,12 +4857,18 @@ func downgradeImageBlocksOnly(msgs []wire.UnifiedMessage) []wire.UnifiedMessage 
 		cloned := m
 		blocks := make([]wire.ContentBlock, len(m.Blocks))
 		for j, b := range m.Blocks {
-			if b.Type == wire.BlockTypeImage {
+			switch b.Type {
+			case wire.BlockTypeImage:
 				blocks[j] = wire.ContentBlock{
 					Type: wire.BlockTypeText,
 					Text: formatDowngradedImagePlaceholder(b),
 				}
-			} else {
+			case wire.BlockTypeLogAttachment:
+				blocks[j] = wire.ContentBlock{
+					Type: wire.BlockTypeText,
+					Text: formatRollupLogAttachmentPlaceholder(b),
+				}
+			default:
 				blocks[j] = b
 			}
 		}

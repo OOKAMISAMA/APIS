@@ -29,11 +29,12 @@ const (
 type BlockType string
 
 const (
-	BlockTypeText       BlockType = "text"
-	BlockTypeThinking   BlockType = "thinking"
-	BlockTypeToolCall   BlockType = "tool_call"
-	BlockTypeToolResult BlockType = "tool_result"
-	BlockTypeImage      BlockType = "image"
+	BlockTypeText          BlockType = "text"
+	BlockTypeThinking      BlockType = "thinking"
+	BlockTypeToolCall      BlockType = "tool_call"
+	BlockTypeToolResult    BlockType = "tool_result"
+	BlockTypeImage         BlockType = "image"
+	BlockTypeLogAttachment BlockType = "log_attachment"
 )
 
 // ContentBlock is the ordered, protocol-agnostic content unit within a UnifiedMessage.
@@ -77,15 +78,19 @@ type ContentBlock struct {
 	ToolResultText string `json:"tool_result_text,omitempty"`
 	IsError        bool   `json:"is_error,omitempty"`
 
-	// --- BlockTypeImage ---
+	// --- BlockTypeImage & BlockTypeLogAttachment ---
 	// Persisted metadata written to messages.blocks_json.
-	AttachmentID string `json:"attachment_id,omitempty"`
-	MIMEType     string `json:"mime_type,omitempty"`
-	Width        int    `json:"width,omitempty"`
-	Height       int    `json:"height,omitempty"`
-	SizeBytes    int64  `json:"size_bytes,omitempty"`
-	Filename     string `json:"filename,omitempty"`
-	ImageDetail  string `json:"image_detail,omitempty"` // optional; empty defaults to "auto"
+	AttachmentID   string `json:"attachment_id,omitempty"`
+	MIMEType       string `json:"mime_type,omitempty"`
+	Width          int    `json:"width,omitempty"`
+	Height         int    `json:"height,omitempty"`
+	SizeBytes      int64  `json:"size_bytes,omitempty"`
+	Filename       string `json:"filename,omitempty"`
+	ImageDetail    string `json:"image_detail,omitempty"` // optional; empty defaults to "auto"
+	Encoding       string `json:"encoding,omitempty"`
+	LineCount      int    `json:"line_count,omitempty"`
+	RedactionCount int    `json:"redaction_count,omitempty"`
+	HydrationMode  string `json:"hydration_mode,omitempty"`
 
 	// Runtime hydrated payloads (strictly excluded from JSON serialization to prevent
 	// binary or base64 blobs from ever leaking into SQLite or structured logs).

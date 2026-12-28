@@ -419,7 +419,26 @@ describe("sessionForkHelpers — Markdown diagnostics report & race guards", () 
 
     assert.ok(md.includes("## 1. 会话概览"));
     assert.ok(md.includes("## 2. 上下文与缓存效能"));
+    assert.ok(md.includes("Log Inspect 关闭"));
+    assert.ok(md.includes("日志附件 0 份"));
     assert.ok(md.includes("75.0%"));
+
+    const mdWithLogs = buildDiagnosticsMarkdownReport(
+      {
+        ...sampleDiag,
+        cache_and_context: {
+          ...sampleDiag.cache_and_context,
+          log_inspect_tool_enabled: true,
+          log_attachments_count: 2,
+          log_attachments_total_bytes: 512 * 1024,
+          log_inspect_calls_count: 5,
+        },
+      },
+      { nodeNameById: { node_db01: "db-01" } }
+    );
+    assert.ok(mdWithLogs.includes("Log Inspect 开启"));
+    assert.ok(mdWithLogs.includes("日志附件 2 份（512 KB）"));
+    assert.ok(mdWithLogs.includes("服务端检索调用 5 次"));
     assert.ok(md.includes("Subagent Token 对比"));
     assert.ok(md.includes("## 3. 命令风险分布与 Top 10 慢命令"));
     assert.ok(md.includes("L1 只读 3 / L2 变更 1 / L3 红线 1"));

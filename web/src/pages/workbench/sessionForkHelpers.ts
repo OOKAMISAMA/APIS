@@ -19,6 +19,7 @@ import {
   formatAuditTimestamp,
   formatDurationMs,
 } from "../audit/auditUtils.ts";
+import { formatFileSizeBytes } from "./imageUpload.ts";
 import {
   createLatestRequestGuard,
   formatCompactTokens,
@@ -720,7 +721,10 @@ export function buildDiagnosticsMarkdownReport(
     `- **Prompt 冻结**: ${cc.prompt_frozen ? "已冻结" : "未冻结"} | **Affinity Epoch**: ${escapeMarkdownCodeSpan(`e${cc.affinity_epoch}`)} | **已知节点数**: ${cc.known_node_count}`
   );
   lines.push(
-    `- **能力开关**: Ops Skills ${cc.skills_tool_enabled ? "开启" : "关闭"} / Read-Only Subagent ${cc.subagent_tool_enabled ? "开启" : "关闭"} / Rollup 归档 ${cc.rollup_active ? `已激活 (${cc.rollup_count} 次)` : `未激活 (${cc.rollup_count} 次)`}`
+    `- **能力开关**: Ops Skills ${cc.skills_tool_enabled ? "开启" : "关闭"} / Read-Only Subagent ${cc.subagent_tool_enabled ? "开启" : "关闭"} / Log Inspect ${cc.log_inspect_tool_enabled ? "开启" : "关闭"} / Rollup 归档 ${cc.rollup_active ? `已激活 (${cc.rollup_count} 次)` : `未激活 (${cc.rollup_count} 次)`}`
+  );
+  lines.push(
+    `- **日志附件与检索**: 日志附件 ${cc.log_attachments_count ?? 0} 份（${formatFileSizeBytes(cc.log_attachments_total_bytes ?? 0)}），服务端检索调用 ${cc.log_inspect_calls_count ?? 0} 次`
   );
   lines.push(
     `- **主会话请求与缓存**: ${cc.requests} 次请求（命中 ${cc.cache_hit_requests} 次），综合缓存命中率 **${formatPercentRate(cc.cache_hit_rate)}**（最近一次 ${formatPercentRate(cc.last_hit_rate)}）`

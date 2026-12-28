@@ -22,7 +22,22 @@ type diagnosticsPromptSnapshotMeta struct {
 	KnownNodes            map[string]string `json:"known_nodes"`
 	SkillsToolEnabled     bool              `json:"skills_tool_enabled"`
 	SubagentToolEnabled   bool              `json:"subagent_tool_enabled"`
+	LogInspectToolEnabled bool              `json:"log_inspect_tool_enabled"`
 	RollupCutoffMessageID string            `json:"rollup_cutoff_message_id"`
+}
+
+const diagnosticsInspectLogToolName = "inspect_log_attachment"
+
+type diagnosticsToolCallMeta struct {
+	Name     string `json:"name"`
+	ToolName string `json:"tool_name"`
+}
+
+type diagnosticsBlocksEnvelope struct {
+	Blocks []struct {
+		Type     string `json:"type"`
+		ToolName string `json:"tool_name"`
+	} `json:"blocks"`
 }
 
 func parseDiagnosticsPromptMeta(raw string) diagnosticsPromptSnapshotMeta {
@@ -107,20 +122,44 @@ func (r *sqliteSessionRepo) GetSessionDiagnostics(ctx context.Context, sessionID
 			cacheStats.AvgHitRate = avgHitRate
 		}
 
+		var (
+			logAttCount      int
+			logAttTotalBytes int64
+		)
+		if err := q.QueryRowContext(
+			txCtx,
+			`SELECT COUNT(1), COALESCE(SUM(size_bytes), 0)
+			FROM session_attachments
+			WHERE session_id = ? AND kind = ?`,
+			sessionID,
+			string(AttachmentKindTextLog),
+		).Scan(&logAttCount, &logAttTotalBytes); err != nil {
+			return fmt.Errorf("get session diagnostics: aggregate log attachments: %w", err)
+		}
+
+		logInspectCallsCount, err := countSessionLogInspectCalls(txCtx, q, sessionID)
+		if err != nil {
+			return err
+		}
+
 		promptMeta := parseDiagnosticsPromptMeta(sess.PromptSnapshotMetaJSON)
 		cacheAndContext := SessionDiagnosticsCacheContext{
-			PromptFrozen:           strings.TrimSpace(sess.SystemPromptSnapshot) != "",
-			PromptSnapshotMetaJSON: defaultIfEmpty(sess.PromptSnapshotMetaJSON, "{}"),
-			AffinityEpoch:          sess.AffinityEpoch,
-			RollupActive:           strings.TrimSpace(sess.RollupAnchorMessageID) != "" || strings.TrimSpace(sess.RollupSummaryText) != "",
-			RollupAnchorMessageID:  sess.RollupAnchorMessageID,
-			RollupCutoffMessageID:  promptMeta.RollupCutoffMessageID,
-			SkillsToolEnabled:      promptMeta.SkillsToolEnabled,
-			SubagentToolEnabled:    promptMeta.SubagentToolEnabled,
-			KnownNodeCount:         len(promptMeta.KnownNodes),
-			CacheStats:             cacheStats,
-			TotalPromptTokens:      totalPromptTokens,
-			AvgHitRate:             avgHitRate,
+			PromptFrozen:             strings.TrimSpace(sess.SystemPromptSnapshot) != "",
+			PromptSnapshotMetaJSON:   defaultIfEmpty(sess.PromptSnapshotMetaJSON, "{}"),
+			AffinityEpoch:            sess.AffinityEpoch,
+			RollupActive:             strings.TrimSpace(sess.RollupAnchorMessageID) != "" || strings.TrimSpace(sess.RollupSummaryText) != "",
+			RollupAnchorMessageID:    sess.RollupAnchorMessageID,
+			RollupCutoffMessageID:    promptMeta.RollupCutoffMessageID,
+			SkillsToolEnabled:        promptMeta.SkillsToolEnabled,
+			SubagentToolEnabled:      promptMeta.SubagentToolEnabled,
+			LogInspectToolEnabled:    promptMeta.LogInspectToolEnabled,
+			KnownNodeCount:           len(promptMeta.KnownNodes),
+			LogAttachmentsCount:      logAttCount,
+			LogAttachmentsTotalBytes: logAttTotalBytes,
+			LogInspectCallsCount:     logInspectCallsCount,
+			CacheStats:               cacheStats,
+			TotalPromptTokens:        totalPromptTokens,
+			AvgHitRate:               avgHitRate,
 		}
 
 		// 2. Command executions aggregation & Top 10 slowest commands.
@@ -158,6 +197,61 @@ func (r *sqliteSessionRepo) GetSessionDiagnostics(ctx context.Context, sessionID
 		return nil, err
 	}
 	return diag, nil
+}
+
+func countSessionLogInspectCalls(ctx context.Context, q dbQueryer, sessionID string) (int, error) {
+	rows, err := q.QueryContext(
+		ctx,
+		`SELECT tool_calls_json, blocks_json
+		FROM messages
+		WHERE session_id = ? AND role = ?`,
+		sessionID,
+		string(RoleTool),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("get session diagnostics: query tool messages: %w", err)
+	}
+	defer rows.Close()
+
+	count := 0
+	for rows.Next() {
+		var (
+			toolCallsJSON string
+			blocksJSON    string
+		)
+		if scanErr := rows.Scan(&toolCallsJSON, &blocksJSON); scanErr != nil {
+			return 0, fmt.Errorf("get session diagnostics: scan tool message: %w", scanErr)
+		}
+		if isLogInspectToolMessage(toolCallsJSON, blocksJSON) {
+			count++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("get session diagnostics: iterate tool messages: %w", err)
+	}
+	return count, nil
+}
+
+func isLogInspectToolMessage(toolCallsJSON, blocksJSON string) bool {
+	if trimmed := strings.TrimSpace(toolCallsJSON); trimmed != "" && trimmed != "[]" && trimmed != "{}" {
+		var meta diagnosticsToolCallMeta
+		if err := json.Unmarshal([]byte(trimmed), &meta); err == nil {
+			if meta.Name == diagnosticsInspectLogToolName || meta.ToolName == diagnosticsInspectLogToolName {
+				return true
+			}
+		}
+	}
+	if trimmed := strings.TrimSpace(blocksJSON); trimmed != "" {
+		var env diagnosticsBlocksEnvelope
+		if err := json.Unmarshal([]byte(trimmed), &env); err == nil {
+			for _, blk := range env.Blocks {
+				if blk.Type == "tool_result" && blk.ToolName == diagnosticsInspectLogToolName {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func aggregateSessionCommands(ctx context.Context, q dbQueryer, sessionID string) (SessionDiagnosticsCommands, error) {

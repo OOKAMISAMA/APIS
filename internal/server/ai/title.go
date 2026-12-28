@@ -245,6 +245,122 @@ func countMessageImageBlocks(m *store.Message) int {
 	return count
 }
 
+func extractMessageLogBlocks(m *store.Message) []wire.ContentBlock {
+	if m == nil || strings.TrimSpace(m.BlocksJSON) == "" {
+		return nil
+	}
+	msg, ok := reconstructUnifiedMessageFromBlocks(m)
+	if !ok {
+		return nil
+	}
+	var out []wire.ContentBlock
+	for _, blk := range msg.Blocks {
+		if blk.Type == wire.BlockTypeLogAttachment {
+			out = append(out, blk)
+		}
+	}
+	return out
+}
+
+func buildAutoTitleLogHint(
+	ctx context.Context,
+	st store.Store,
+	sessionID string,
+	logBlocks []wire.ContentBlock,
+) (hint string, filenames []string, topError string) {
+	if len(logBlocks) == 0 {
+		return "", nil, ""
+	}
+	var ids []string
+	seenID := make(map[string]struct{}, len(logBlocks))
+	for _, blk := range logBlocks {
+		fn := strings.TrimSpace(blk.Filename)
+		if fn != "" {
+			filenames = append(filenames, fn)
+		}
+		id := strings.TrimSpace(blk.AttachmentID)
+		if id != "" {
+			if _, ok := seenID[id]; !ok {
+				seenID[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+
+	var (
+		totalFatal int
+		totalError int
+		totalWarn  int
+	)
+	if st != nil && st.Attachments() != nil && len(ids) > 0 {
+		if recs, err := st.Attachments().ListByIDs(ctx, sessionID, ids); err == nil {
+			byID := make(map[string]*store.SessionAttachment, len(recs))
+			for _, rec := range recs {
+				if rec != nil {
+					byID[rec.ID] = rec
+				}
+			}
+			for _, id := range ids {
+				rec := byID[id]
+				if rec == nil {
+					continue
+				}
+				if sum, ok := parseLogSummary(rec.SummaryJSON); ok {
+					totalFatal += sum.LevelCounts.Fatal
+					totalError += sum.LevelCounts.Error
+					totalWarn += sum.LevelCounts.Warn
+					if topError == "" && len(sum.TopErrors) > 0 {
+						topError = sanitizeTitlePromptFragment(sum.TopErrors[0].Fingerprint, 120)
+					}
+				}
+			}
+		}
+	}
+
+	var nameSummary string
+	switch len(filenames) {
+	case 0:
+		nameSummary = fmt.Sprintf("%d 份日志文件", len(logBlocks))
+	case 1:
+		nameSummary = filenames[0]
+	default:
+		show := filenames
+		if len(show) > 3 {
+			show = show[:3]
+		}
+		nameSummary = strings.Join(show, ", ")
+	}
+
+	var details []string
+	if len(logBlocks) == 1 && logBlocks[0].LineCount > 0 {
+		details = append(details, fmt.Sprintf("%d行", logBlocks[0].LineCount))
+	}
+	if topError != "" {
+		details = append(details, "首要错误: "+topError)
+	} else if totalFatal > 0 || totalError > 0 || totalWarn > 0 {
+		details = append(details, fmt.Sprintf("fatal=%d, error=%d, warn=%d", totalFatal, totalError, totalWarn))
+	}
+
+	if len(details) > 0 {
+		hint = fmt.Sprintf("[用户上传了日志附件: %s (%s)]", nameSummary, strings.Join(details, "; "))
+	} else {
+		hint = fmt.Sprintf("[用户上传了日志附件: %s]", nameSummary)
+	}
+	return hint, filenames, topError
+}
+
+func formatAutoTitleUserTextWithAttachments(userText string, imageCount int, logHint string) string {
+	base := formatAutoTitleUserText(userText, imageCount)
+	logHint = strings.TrimSpace(logHint)
+	if logHint == "" {
+		return base
+	}
+	if base == "" {
+		return logHint
+	}
+	return logHint + " " + base
+}
+
 // buildAutoTitleInput produces a tightly bounded, ANSI-stripped, secret-redacted
 // prompt input containing only the first user turn, optional bound node names, and
 // optional short assistant text (never command execution stdout/stderr logs).
@@ -316,6 +432,44 @@ func BuildFallbackSessionTitle(userText string, imageCount int) string {
 	}
 	if imageCount > 0 {
 		return fmt.Sprintf("截图排障 (%d 张图)", imageCount)
+	}
+	return ""
+}
+
+// BuildFallbackSessionTitleWithLogs extends BuildFallbackSessionTitle to also
+// synthesize a deterministic title for log-only first turns when LLM auto-title
+// attempts are exhausted.
+func BuildFallbackSessionTitleWithLogs(userText string, imageCount int, logFilenames []string, topError string) string {
+	if base := BuildFallbackSessionTitle(userText, imageCount); base != "" {
+		return base
+	}
+	if len(logFilenames) == 0 && strings.TrimSpace(topError) == "" {
+		return ""
+	}
+	var candidate string
+	if len(logFilenames) > 0 {
+		fn := sanitizeTitlePromptFragment(logFilenames[0], 24)
+		if fn != "" {
+			if errHint := sanitizeTitlePromptFragment(topError, 24); errHint != "" {
+				candidate = fn + " " + errHint
+			} else {
+				candidate = fn + " 日志分析"
+			}
+		}
+	}
+	if candidate == "" && strings.TrimSpace(topError) != "" {
+		candidate = sanitizeTitlePromptFragment(topError, autoTitleFallbackMaxRunes)
+	}
+	candidate = SanitizeSessionTitle(candidate)
+	if utf8.RuneCountInString(candidate) > autoTitleFallbackMaxRunes {
+		candidate = truncateRunes(candidate, autoTitleFallbackMaxRunes)
+		candidate = trimTrailingTitlePunctuation(strings.TrimSpace(candidate))
+	}
+	if candidate != "" && candidate != store.DefaultSessionTitle && hasMeaningfulTitleRune(candidate) {
+		return candidate
+	}
+	if len(logFilenames) > 0 {
+		return "日志排障分析"
 	}
 	return ""
 }
@@ -569,10 +723,13 @@ func (o *Orchestrator) maybeTriggerAutoTitle(
 	}
 
 	var (
-		firstUserText      string
-		firstUserImages    int
-		hasUserMessage     bool
-		firstAssistantText string
+		firstUserText         string
+		firstUserImages       int
+		firstUserLogHint      string
+		firstUserLogFilenames []string
+		firstUserLogTopError  string
+		hasUserMessage        bool
+		firstAssistantText    string
 	)
 	for _, m := range history {
 		if m == nil {
@@ -582,9 +739,18 @@ func (o *Orchestrator) maybeTriggerAutoTitle(
 		case store.RoleUser:
 			if !hasUserMessage {
 				imgCount := countMessageImageBlocks(m)
-				if formatAutoTitleUserText(m.Content, imgCount) != "" {
+				logBlocks := extractMessageLogBlocks(m)
+				var logHint, topErr string
+				var logNames []string
+				if len(logBlocks) > 0 {
+					logHint, logNames, topErr = buildAutoTitleLogHint(checkCtx, o.store, sessionID, logBlocks)
+				}
+				if formatAutoTitleUserTextWithAttachments(m.Content, imgCount, logHint) != "" {
 					firstUserText = m.Content
 					firstUserImages = imgCount
+					firstUserLogHint = logHint
+					firstUserLogFilenames = logNames
+					firstUserLogTopError = topErr
 					hasUserMessage = true
 				}
 			}
@@ -598,7 +764,7 @@ func (o *Orchestrator) maybeTriggerAutoTitle(
 	if !hasUserMessage {
 		return
 	}
-	formattedUserText := formatAutoTitleUserText(firstUserText, firstUserImages)
+	formattedUserText := formatAutoTitleUserTextWithAttachments(firstUserText, firstUserImages, firstUserLogHint)
 	if formattedUserText == "" {
 		return
 	}
@@ -680,7 +846,7 @@ func (o *Orchestrator) maybeTriggerAutoTitle(
 				}(pending)
 			}
 		}()
-		succeeded = o.runAutoTitleGeneration(sessionID, resolved, promptInput, firstUserText, firstUserImages, attempt, sink)
+		succeeded = o.runAutoTitleGeneration(sessionID, resolved, promptInput, firstUserText, firstUserImages, firstUserLogFilenames, firstUserLogTopError, attempt, sink)
 	}()
 }
 
@@ -699,6 +865,8 @@ func (o *Orchestrator) runAutoTitleGeneration(
 	promptInput string,
 	firstUserText string,
 	firstUserImages int,
+	firstUserLogFilenames []string,
+	firstUserLogTopError string,
 	attempt int,
 	sink func(Event),
 ) bool {
@@ -887,7 +1055,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 		if attempt < autoTitleMaxAttempts {
 			return false
 		}
-		fallback := BuildFallbackSessionTitle(firstUserText, firstUserImages)
+		fallback := BuildFallbackSessionTitleWithLogs(firstUserText, firstUserImages, firstUserLogFilenames, firstUserLogTopError)
 		if fallback == "" {
 			return false
 		}

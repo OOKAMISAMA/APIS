@@ -810,6 +810,50 @@ var schemaMigrations = []migration{
 		name:    "018_session_fork_lineage",
 		afterFn: ensureSessionForkLineageSchemaTx,
 	},
+	{
+		version:            19,
+		name:               "019_log_attachments",
+		disableForeignKeys: true,
+		stmts: []string{
+			`CREATE TABLE session_attachments_v19 (
+				id                TEXT PRIMARY KEY,
+				session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+				message_id        TEXT REFERENCES messages(id) ON DELETE CASCADE,
+				kind              TEXT NOT NULL DEFAULT 'image' CHECK (kind IN ('image', 'text_log')),
+				mime_type         TEXT NOT NULL,
+				original_filename TEXT NOT NULL DEFAULT '',
+				storage_key       TEXT NOT NULL UNIQUE,
+				size_bytes        INTEGER NOT NULL CHECK (size_bytes >= 0),
+				width             INTEGER NOT NULL DEFAULT 0 CHECK (width >= 0),
+				height            INTEGER NOT NULL DEFAULT 0 CHECK (height >= 0),
+				encoding          TEXT NOT NULL DEFAULT '',
+				line_count        INTEGER NOT NULL DEFAULT 0 CHECK (line_count >= 0),
+				redaction_count   INTEGER NOT NULL DEFAULT 0 CHECK (redaction_count >= 0),
+				summary_json      TEXT NOT NULL DEFAULT '',
+				sha256            TEXT NOT NULL,
+				created_at        INTEGER NOT NULL,
+				bound_at          INTEGER,
+				CHECK (
+					(kind = 'image' AND width > 0 AND height > 0)
+					OR
+					(kind = 'text_log' AND width = 0 AND height = 0)
+				)
+			);`,
+			`INSERT INTO session_attachments_v19 (
+				id, session_id, message_id, kind, mime_type, original_filename,
+				storage_key, size_bytes, width, height, sha256, created_at, bound_at
+			)
+			SELECT
+				id, session_id, message_id, kind, mime_type, original_filename,
+				storage_key, size_bytes, width, height, sha256, created_at, bound_at
+			FROM session_attachments;`,
+			`DROP TABLE session_attachments;`,
+			`ALTER TABLE session_attachments_v19 RENAME TO session_attachments;`,
+			`CREATE INDEX IF NOT EXISTS idx_session_attachments_session ON session_attachments(session_id, created_at);`,
+			`CREATE INDEX IF NOT EXISTS idx_session_attachments_message ON session_attachments(message_id) WHERE message_id IS NOT NULL;`,
+			`CREATE INDEX IF NOT EXISTS idx_session_attachments_orphans ON session_attachments(created_at) WHERE message_id IS NULL;`,
+		},
+	},
 }
 
 func ensureSessionForkLineageSchemaTx(ctx context.Context, tx *sql.Tx) error {

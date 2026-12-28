@@ -35,8 +35,10 @@ import {
   computeCardElapsedMs,
   formatCardDuration,
 } from "@/pages/workbench/timing";
+import { LogInspectCard } from "@/pages/workbench/components/LogInspectCard";
 import { SkillLoadCard } from "@/pages/workbench/components/SkillLoadCard";
 import { SubagentRunCard } from "@/pages/workbench/components/SubagentRunCard";
+import { isLogInspectCard } from "@/pages/workbench/logInspectToolCard";
 import { isSkillLoadCard } from "@/pages/workbench/skillToolCard";
 import { isSubagentRunCard } from "@/pages/workbench/subagentToolCard";
 import type { ToolCardItem, WorkbenchNode } from "@/pages/workbench/types";
@@ -54,6 +56,14 @@ interface ToolCallCardProps {
   ) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void>;
   onOpenExecutionSnapshot?: (exec: CommandExecutionDTO) => void;
+  onOpenLogPreviewById?: (
+    attachmentId: string,
+    options?: {
+      filename?: string;
+      highlightStartLine?: number;
+      highlightEndLine?: number;
+    }
+  ) => void;
 }
 
 const formatDuration = formatCardDuration;
@@ -65,6 +75,16 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = (props) => {
         card={props.card}
         highlighted={props.highlighted}
         highlightTone={props.highlightTone}
+      />
+    );
+  }
+  if (isLogInspectCard(props.card)) {
+    return (
+      <LogInspectCard
+        card={props.card}
+        highlighted={props.highlighted}
+        highlightTone={props.highlightTone}
+        onOpenLogPreviewById={props.onOpenLogPreviewById}
       />
     );
   }

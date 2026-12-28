@@ -50,6 +50,7 @@ import {
   shouldApplyDiagnosticsSideEffect,
   slowCommandToExecutionDTO,
 } from "@/pages/workbench/sessionForkHelpers";
+import { formatFileSizeBytes } from "@/pages/workbench/imageUpload";
 
 export interface SessionDiagnosticsDrawerProps {
   open: boolean;
@@ -605,8 +606,34 @@ export const SessionDiagnosticsDrawer: React.FC<
                   >
                     Subagent {cc.subagent_tool_enabled ? "启用" : "关闭"}
                   </span>
+                  <span
+                    data-testid="diagnostics-log-inspect-badge"
+                    className={cn(
+                      "rounded-md px-2 py-0.5 font-medium",
+                      cc.log_inspect_tool_enabled
+                        ? SEMANTIC_STYLES.emerald.badge
+                        : SEMANTIC_STYLES.slate.badge
+                    )}
+                  >
+                    Log Inspect {cc.log_inspect_tool_enabled ? "启用" : "关闭"}
+                  </span>
                   <span className="rounded-md border border-border bg-muted/60 px-2 py-0.5 font-mono text-muted-foreground">
                     已知节点 {cc.known_node_count}
+                  </span>
+                  <span
+                    data-testid="diagnostics-log-attachments-stat"
+                    className="rounded-md border border-border bg-muted/60 px-2 py-0.5 font-mono text-muted-foreground"
+                  >
+                    日志附件 {cc.log_attachments_count ?? 0} 份
+                    {(cc.log_attachments_total_bytes ?? 0) > 0
+                      ? ` (${formatFileSizeBytes(cc.log_attachments_total_bytes ?? 0)})`
+                      : ""}
+                  </span>
+                  <span
+                    data-testid="diagnostics-log-inspect-calls-stat"
+                    className="rounded-md border border-border bg-muted/60 px-2 py-0.5 font-mono text-muted-foreground"
+                  >
+                    日志检索调用 {cc.log_inspect_calls_count ?? 0} 次
                   </span>
                 </div>
 

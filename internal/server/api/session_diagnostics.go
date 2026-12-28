@@ -12,15 +12,19 @@ import (
 // SessionDiagnosticsCacheContextDTO exposes prompt cache efficiency, affinity
 // epoch, rollup status, and frozen L0 capability flags for the diagnostics drawer.
 type SessionDiagnosticsCacheContextDTO struct {
-	PromptFrozen          bool                    `json:"prompt_frozen"`
-	AffinityEpoch         int                     `json:"affinity_epoch"`
-	RollupActive          bool                    `json:"rollup_active"`
-	RollupAnchorMessageID string                  `json:"rollup_anchor_message_id,omitempty"`
-	RollupCutoffMessageID string                  `json:"rollup_cutoff_message_id,omitempty"`
-	SkillsToolEnabled     bool                    `json:"skills_tool_enabled"`
-	SubagentToolEnabled   bool                    `json:"subagent_tool_enabled"`
-	KnownNodeCount        int                     `json:"known_node_count"`
-	Requests              int                     `json:"requests"`
+	PromptFrozen             bool                    `json:"prompt_frozen"`
+	AffinityEpoch            int                     `json:"affinity_epoch"`
+	RollupActive             bool                    `json:"rollup_active"`
+	RollupAnchorMessageID    string                  `json:"rollup_anchor_message_id,omitempty"`
+	RollupCutoffMessageID    string                  `json:"rollup_cutoff_message_id,omitempty"`
+	SkillsToolEnabled        bool                    `json:"skills_tool_enabled"`
+	SubagentToolEnabled      bool                    `json:"subagent_tool_enabled"`
+	LogInspectToolEnabled    bool                    `json:"log_inspect_tool_enabled"`
+	KnownNodeCount           int                     `json:"known_node_count"`
+	LogAttachmentsCount      int                     `json:"log_attachments_count"`
+	LogAttachmentsTotalBytes int64                   `json:"log_attachments_total_bytes"`
+	LogInspectCallsCount     int                     `json:"log_inspect_calls_count"`
+	Requests                 int                     `json:"requests"`
 	CacheHitRequests      int                     `json:"cache_hit_requests"`
 	TotalInputTokens      int64                   `json:"total_input_tokens"`
 	TotalCacheReadTokens  int64                   `json:"total_cache_read_tokens"`
@@ -225,15 +229,19 @@ func toSessionDiagnosticsResponse(diag *store.SessionDiagnostics) SessionDiagnos
 		UpdatedAt:    diag.UpdatedAt,
 		MessageCount: diag.MessageCount,
 		CacheAndContext: SessionDiagnosticsCacheContextDTO{
-			PromptFrozen:          cc.PromptFrozen,
-			AffinityEpoch:         cc.AffinityEpoch,
-			RollupActive:          cc.RollupActive,
-			RollupAnchorMessageID: cc.RollupAnchorMessageID,
-			RollupCutoffMessageID: cc.RollupCutoffMessageID,
-			SkillsToolEnabled:     cc.SkillsToolEnabled,
-			SubagentToolEnabled:   cc.SubagentToolEnabled,
-			KnownNodeCount:        cc.KnownNodeCount,
-			Requests:              cc.CacheStats.Requests,
+			PromptFrozen:             cc.PromptFrozen,
+			AffinityEpoch:            cc.AffinityEpoch,
+			RollupActive:             cc.RollupActive,
+			RollupAnchorMessageID:    cc.RollupAnchorMessageID,
+			RollupCutoffMessageID:    cc.RollupCutoffMessageID,
+			SkillsToolEnabled:        cc.SkillsToolEnabled,
+			SubagentToolEnabled:      cc.SubagentToolEnabled,
+			LogInspectToolEnabled:    cc.LogInspectToolEnabled,
+			KnownNodeCount:           cc.KnownNodeCount,
+			LogAttachmentsCount:      cc.LogAttachmentsCount,
+			LogAttachmentsTotalBytes: cc.LogAttachmentsTotalBytes,
+			LogInspectCallsCount:     cc.LogInspectCallsCount,
+			Requests:                 cc.CacheStats.Requests,
 			CacheHitRequests:      cc.CacheStats.CacheHitRequests,
 			TotalInputTokens:      cc.CacheStats.TotalInputTokens,
 			TotalCacheReadTokens:  cc.CacheStats.TotalCacheReadTokens,

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
+	"github.com/OOKAMISAMA/APIS/internal/server/redact"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
@@ -162,8 +163,8 @@ func RedactText(input string, secrets ...string) string {
 	out = reTelegramRawToken.ReplaceAllString(out, redactedToken)
 	out = reQuerySecret.ReplaceAllString(out, "${1}="+redactedToken)
 
-	// 4. Delegate Bearer/JWT/API-key/v1:-ciphertext scrubbing to netguard.
-	out = netguard.RedactSecrets(out)
+	// 4. Delegate Bearer/Basic/JWT/API-key/PEM/URI/KV/v1:-ciphertext scrubbing to shared redact kernel.
+	out = redact.RedactSecrets(out)
 
 	return out
 }

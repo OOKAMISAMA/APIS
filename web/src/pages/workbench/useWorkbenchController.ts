@@ -75,6 +75,18 @@ import {
   prepareImageForUpload,
 } from "@/pages/workbench/imageUpload";
 import {
+  classifyAttachmentFile,
+  countTextLines,
+  createPastedLogFile,
+  isLogAttachment,
+} from "@/pages/workbench/attachmentUpload";
+import {
+  extractLogInspectToolCardsFromMessages,
+  INSPECT_LOG_ATTACHMENT_TOOL_NAME,
+  isLogInspectCard,
+  logInspectEventToToolCard,
+} from "@/pages/workbench/logInspectToolCard";
+import {
   extractSkillToolCardsFromMessages,
   isSkillLoadCard,
   LOAD_SKILL_TOOL_NAME,
@@ -109,6 +121,7 @@ import {
   type BackendSessionNodeBinding,
   type DeepLinkTarget,
   type DraftAttachment,
+  type LogPreviewDrawerState,
   type SessionListFilterState,
   type StepLimitState,
   type TimelineItem,
@@ -389,13 +402,23 @@ export function useWorkbenchController() {
       demoRef.current.messagesBySession[sid] ?? [],
       sid
     );
+    const logInspectCards = extractLogInspectToolCardsFromMessages(
+      demoRef.current.messagesBySession[sid] ?? [],
+      sid
+    );
     const execCards = (demoRef.current.executionsBySession[sid] ?? []).map(
       (exec) => executionToToolCard(exec)
     );
     const approvalCards = (demoRef.current.approvalsBySession[sid] ?? []).map(
       approvalToToolCard
     );
-    return [...skillCards, ...subagentCards, ...execCards, ...approvalCards];
+    return [
+      ...skillCards,
+      ...subagentCards,
+      ...logInspectCards,
+      ...execCards,
+      ...approvalCards,
+    ];
   });
   const toolCardsRef = useRef<ToolCardItem[]>(toolCards);
   toolCardsRef.current = toolCards;
@@ -529,10 +552,21 @@ export function useWorkbenchController() {
     at: number;
   } | null>(null);
 
+  const [logPreviewDrawer, setLogPreviewDrawer] = useState<LogPreviewDrawerState>(
+    () => ({
+      open: false,
+      sessionId: null,
+      attachment: null,
+    })
+  );
+
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
     sseMessageArrivalTimeRef.current.clear();
     sseTerminalRunStateRef.current = null;
+    setLogPreviewDrawer((prev) =>
+      prev.open ? { open: false, sessionId: null, attachment: null } : prev
+    );
   }, [activeSessionId]);
 
   const activeSession = useMemo(
@@ -656,7 +690,10 @@ export function useWorkbenchController() {
   );
 
   const sessionHasImageMessages = useMemo(
-    () => messages.some((m) => (m.attachments?.length ?? 0) > 0),
+    () =>
+      messages.some((m) =>
+        (m.attachments ?? []).some((att) => !isLogAttachment(att))
+      ),
     [messages]
   );
 
@@ -690,7 +727,7 @@ export function useWorkbenchController() {
   const runningNodeIds = useMemo(() => {
     const set = new Set<string>();
     for (const card of toolCards) {
-      if (isSkillLoadCard(card)) continue;
+      if (isSkillLoadCard(card) || isLogInspectCard(card)) continue;
       if (isSubagentRunCard(card)) {
         if (card.subagentRun?.status === "running") {
           for (const nid of card.subagentRun.nodeIds) {
@@ -757,7 +794,11 @@ export function useWorkbenchController() {
   const pendingApprovalCards = useMemo(
     () =>
       toolCards.filter(
-        (c) => !isSkillLoadCard(c) && !isSubagentRunCard(c) && c.status === "pending"
+        (c) =>
+          !isSkillLoadCard(c) &&
+          !isSubagentRunCard(c) &&
+          !isLogInspectCard(c) &&
+          c.status === "pending"
       ),
     [toolCards]
   );
@@ -954,13 +995,23 @@ export function useWorkbenchController() {
           ds.messagesBySession[sessionId] ?? [],
           sessionId
         );
+        const logInspectCards = extractLogInspectToolCardsFromMessages(
+          ds.messagesBySession[sessionId] ?? [],
+          sessionId
+        );
         const execCards = (ds.executionsBySession[sessionId] ?? []).map(
           (exec) => executionToToolCard(exec)
         );
         const approvalCards = (ds.approvalsBySession[sessionId] ?? []).map(
           approvalToToolCard
         );
-        setToolCards([...skillCards, ...subagentCards, ...execCards, ...approvalCards]);
+        setToolCards([
+          ...skillCards,
+          ...subagentCards,
+          ...logInspectCards,
+          ...execCards,
+          ...approvalCards,
+        ]);
         setAutoModeUntil(sess?.auto_mode_until ?? liveSess?.autoModeUntil ?? null);
         setStepLimit(
           ds.stepLimitBySession[sessionId] ?? {
@@ -1026,6 +1077,10 @@ export function useWorkbenchController() {
           loadedMessages,
           sessionId
         );
+        const logInspectCards = extractLogInspectToolCardsFromMessages(
+          loadedMessages,
+          sessionId
+        );
         const execCards = (detail.executions ?? []).map((exec) =>
           executionToToolCard(exec, anchorOptions)
         );
@@ -1037,6 +1092,7 @@ export function useWorkbenchController() {
         const loadedCards = [
           ...skillCards,
           ...subagentCards,
+          ...logInspectCards,
           ...execCards,
           ...approvalCards,
         ];
@@ -1840,6 +1896,21 @@ export function useWorkbenchController() {
         case "tool_result": {
           if (evt.tool_name === LOAD_SKILL_TOOL_NAME) {
             const card = skillEventToToolCard(evt, activeSessionId);
+            if (!card) break;
+            sseTaskMutationTimeRef.current.set(card.taskId, Date.now());
+            setToolCards((prev) => {
+              const idx = prev.findIndex((c) => c.taskId === card.taskId);
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = card;
+                return next;
+              }
+              return [...prev, card];
+            });
+            break;
+          }
+          if (evt.tool_name === INSPECT_LOG_ATTACHMENT_TOOL_NAME) {
+            const card = logInspectEventToToolCard(evt, activeSessionId);
             if (!card) break;
             sseTaskMutationTimeRef.current.set(card.taskId, Date.now());
             setToolCards((prev) => {
@@ -3087,6 +3158,7 @@ export function useWorkbenchController() {
     async (
       sessionKey: string,
       localId: string,
+      kind: "image" | "text_log",
       rawFile: File,
       existingPreparedFile?: File
     ) => {
@@ -3095,48 +3167,58 @@ export function useWorkbenchController() {
           (d) => d.localId === localId
         );
 
-      let uploadFile = existingPreparedFile;
+      let uploadFile = existingPreparedFile ?? rawFile;
       let width = 0;
       let height = 0;
-      let mimeType = rawFile.type || "image/png";
+      let mimeType =
+        rawFile.type || (kind === "text_log" ? "text/plain" : "image/png");
 
-      if (!uploadFile) {
-        updateDraftItem(sessionKey, localId, (item) => ({
-          ...item,
-          status: "preparing",
-          error: undefined,
-        }));
-        try {
-          const prepared = await prepareImageForUpload(rawFile);
-          if (!stillExists()) return;
-          uploadFile = prepared.file;
-          width = prepared.width;
-          height = prepared.height;
-          mimeType = prepared.mimeType;
+      if (kind === "image") {
+        if (!existingPreparedFile) {
           updateDraftItem(sessionKey, localId, (item) => ({
             ...item,
-            preparedFile: prepared.file,
-            filename: prepared.file.name || item.filename,
-            mimeType: prepared.mimeType,
-            sizeBytes: prepared.sizeBytes,
-            width: prepared.width,
-            height: prepared.height,
+            status: "preparing",
+            error: undefined,
+          }));
+          try {
+            const prepared = await prepareImageForUpload(rawFile);
+            if (!stillExists()) return;
+            uploadFile = prepared.file;
+            width = prepared.width;
+            height = prepared.height;
+            mimeType = prepared.mimeType;
+            updateDraftItem(sessionKey, localId, (item) => ({
+              ...item,
+              preparedFile: prepared.file,
+              filename: prepared.file.name || item.filename,
+              mimeType: prepared.mimeType,
+              sizeBytes: prepared.sizeBytes,
+              width: prepared.width,
+              height: prepared.height,
+              status: "uploading",
+              error: undefined,
+            }));
+          } catch (err) {
+            if (!stillExists()) return;
+            updateDraftItem(sessionKey, localId, (item) => ({
+              ...item,
+              status: "error",
+              error:
+                err instanceof Error
+                  ? err.message
+                  : "图片预处理失败，请检查文件格式",
+            }));
+            return;
+          }
+        } else {
+          updateDraftItem(sessionKey, localId, (item) => ({
+            ...item,
             status: "uploading",
             error: undefined,
           }));
-        } catch (err) {
-          if (!stillExists()) return;
-          updateDraftItem(sessionKey, localId, (item) => ({
-            ...item,
-            status: "error",
-            error:
-              err instanceof Error
-                ? err.message
-                : "图片预处理失败，请检查文件格式",
-          }));
-          return;
         }
       } else {
+        // Log attachments bypass Canvas compression and upload directly.
         updateDraftItem(sessionKey, localId, (item) => ({
           ...item,
           status: "uploading",
@@ -3150,20 +3232,45 @@ export function useWorkbenchController() {
           (d) => d.localId === localId
         );
         if (!currentDraft) return;
+        let demoLines = 0;
+        if (kind === "text_log") {
+          try {
+            const text = await uploadFile.text();
+            demoLines = countTextLines(text);
+          } catch {
+            demoLines = 1;
+          }
+        }
+        const demoHydrationMode =
+          kind === "text_log"
+            ? uploadFile.size <= 32 * 1024 && demoLines <= 400
+              ? "inline_full"
+              : "digest_tool"
+            : undefined;
         const att: MessageAttachment = {
           id: demoAttId,
           session_id: sessionKey,
-          mime_type: mimeType,
+          kind,
+          mime_type:
+            kind === "text_log" ? "text/plain; charset=utf-8" : mimeType,
           filename: uploadFile.name || currentDraft.filename,
           size_bytes: uploadFile.size,
-          width: width || currentDraft.width || 1280,
-          height: height || currentDraft.height || 720,
-          url: currentDraft.previewUrl,
+          width: kind === "image" ? width || currentDraft.width || 1280 : 0,
+          height: kind === "image" ? height || currentDraft.height || 720 : 0,
+          encoding: kind === "text_log" ? "utf-8" : undefined,
+          line_count: kind === "text_log" ? demoLines : undefined,
+          redaction_count: kind === "text_log" ? 0 : undefined,
+          hydration_mode: demoHydrationMode,
+          url: kind === "image" ? currentDraft.previewUrl : "",
           created_at: new Date().toISOString(),
         };
         updateDraftItem(sessionKey, localId, (item) => ({
           ...item,
           status: "ready",
+          encoding: att.encoding,
+          lineCount: att.line_count,
+          redactionCount: att.redaction_count,
+          hydrationMode: att.hydration_mode,
           attachment: att,
           error: undefined,
         }));
@@ -3185,15 +3292,33 @@ export function useWorkbenchController() {
             .catch(() => {});
           return;
         }
+        const resolvedKind =
+          uploaded.kind === "text_log" || uploaded.kind === "image"
+            ? uploaded.kind
+            : kind;
         updateDraftItem(sessionKey, localId, (item) => ({
           ...item,
+          kind: resolvedKind,
           status: "ready",
           filename: uploaded.filename || item.filename,
           mimeType: uploaded.mime_type || item.mimeType,
-          sizeBytes: uploaded.size_bytes || item.sizeBytes,
-          width: uploaded.width || item.width,
-          height: uploaded.height || item.height,
-          attachment: uploaded,
+          sizeBytes: uploaded.size_bytes ?? item.sizeBytes,
+          width: uploaded.width ?? item.width,
+          height: uploaded.height ?? item.height,
+          encoding: uploaded.encoding || item.encoding,
+          lineCount:
+            typeof uploaded.line_count === "number"
+              ? uploaded.line_count
+              : item.lineCount,
+          redactionCount:
+            typeof uploaded.redaction_count === "number"
+              ? uploaded.redaction_count
+              : item.redactionCount,
+          hydrationMode: uploaded.hydration_mode || item.hydrationMode,
+          attachment: {
+            ...uploaded,
+            kind: resolvedKind,
+          },
           error: undefined,
         }));
       } catch (err) {
@@ -3204,7 +3329,12 @@ export function useWorkbenchController() {
         updateDraftItem(sessionKey, localId, (item) => ({
           ...item,
           status: "error",
-          error: formatAttachmentAPIError(err, "图片上传失败，请点击重试"),
+          error: formatAttachmentAPIError(
+            err,
+            kind === "text_log"
+              ? "日志文件上传失败，请点击重试"
+              : "图片上传失败，请点击重试"
+          ),
         }));
       } finally {
         if (uploadAbortControllersRef.current.get(localId) === controller) {
@@ -3216,15 +3346,43 @@ export function useWorkbenchController() {
   );
 
   const addDraftFiles = useCallback(
-    async (incomingFiles: File[]) => {
-      if (!incomingFiles || incomingFiles.length === 0) return;
+    async (
+      incomingFiles: File[],
+      options?: { pasteUndoText?: string }
+    ): Promise<string[]> => {
+      if (!incomingFiles || incomingFiles.length === 0) return [];
 
-      if (!supportsVision) {
+      const validItems: Array<{
+        file: File;
+        kind: "image" | "text_log";
+        mimeType: string;
+      }> = [];
+      let visionBlockedCount = 0;
+      let firstRejectionReason: string | null = null;
+
+      for (const file of incomingFiles) {
+        const res = classifyAttachmentFile(file);
+        if (res.kind === "rejected") {
+          if (!firstRejectionReason) {
+            firstRejectionReason = res.reason;
+          }
+          continue;
+        }
+        if (res.kind === "image" && !supportsVision) {
+          visionBlockedCount += 1;
+          continue;
+        }
+        validItems.push({ file, kind: res.kind, mimeType: res.mimeType });
+      }
+
+      if (visionBlockedCount > 0) {
         const modelLabel = activeProvider
           ? `${activeProvider.name} (${activeProvider.model_id})`
           : "当前未配置模型";
         showToast(
-          `当前模型 ${modelLabel} 不支持视觉输入，请切换视觉模型或在设置中手动开启视觉能力。`,
+          validItems.length > 0
+            ? `当前模型 ${modelLabel} 不支持视觉输入，已忽略 ${visionBlockedCount} 张图片，日志文件将正常上传。`
+            : `当前模型 ${modelLabel} 不支持视觉输入，请切换视觉模型或在设置中开启视觉能力（纯文本日志文件可直接上传）。`,
           "warning",
           {
             actionLabel: "前往设置",
@@ -3232,8 +3390,15 @@ export function useWorkbenchController() {
             durationMs: 6500,
           }
         );
-        return;
+      } else if (firstRejectionReason && validItems.length === 0) {
+        showToast(firstRejectionReason, "warning", { durationMs: 6000 });
+      } else if (firstRejectionReason) {
+        showToast(`部分文件已忽略：${firstRejectionReason}`, "warning", {
+          durationMs: 6000,
+        });
       }
+
+      if (validItems.length === 0) return [];
 
       // Ensure a session exists before uploading (seamless blank-workbench Ctrl+V UX)
       let targetSessionId = activeSessionIdRef.current;
@@ -3241,7 +3406,7 @@ export function useWorkbenchController() {
         targetSessionId = await ensureActiveSession();
         if (!targetSessionId) {
           showToast("自动创建排障会话失败，请稍后重试", "error");
-          return;
+          return [];
         }
       }
 
@@ -3252,30 +3417,40 @@ export function useWorkbenchController() {
       );
       if (remainingSlots === 0) {
         showToast(
-          `单条消息最多附加 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片，请先移除已有草稿后再添加。`,
+          `单条消息最多附加 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件，请先移除已有草稿后再添加。`,
           "warning"
         );
-        return;
+        return [];
       }
 
-      const accepted = incomingFiles.slice(0, remainingSlots);
-      if (incomingFiles.length > remainingSlots) {
+      const accepted = validItems.slice(0, remainingSlots);
+      if (validItems.length > remainingSlots) {
         showToast(
-          `单条消息最多附加 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片，已自动取前 ${remainingSlots} 张，其余已忽略。`,
+          `单条消息最多附加 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件，已自动取前 ${remainingSlots} 个，其余已忽略。`,
           "warning"
         );
       }
 
-      const newDrafts: DraftAttachment[] = accepted.map((file, idx) => ({
+      const newDrafts: DraftAttachment[] = accepted.map((entry, idx) => ({
         localId: `draft-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-        file,
-        previewUrl: URL.createObjectURL(file),
-        filename: file.name || `screenshot-${idx + 1}.png`,
-        mimeType: file.type || "image/png",
-        sizeBytes: file.size,
+        kind: entry.kind,
+        file: entry.file,
+        previewUrl:
+          entry.kind === "image" ? URL.createObjectURL(entry.file) : "",
+        filename:
+          entry.file.name ||
+          (entry.kind === "image"
+            ? `screenshot-${idx + 1}.png`
+            : `attachment-${idx + 1}.log`),
+        mimeType: entry.mimeType,
+        sizeBytes: entry.file.size,
         width: 0,
         height: 0,
-        status: "preparing",
+        pasteUndoText:
+          idx === 0 && entry.kind === "text_log"
+            ? options?.pasteUndoText
+            : undefined,
+        status: entry.kind === "image" ? "preparing" : "uploading",
       }));
 
       setDraftsBySession((prev) => ({
@@ -3292,6 +3467,8 @@ export function useWorkbenchController() {
         ],
       };
 
+      const createdLocalIds = newDrafts.map((d) => d.localId);
+
       // Upload with bounded concurrency (max 2 parallel)
       const queue = [...newDrafts];
       const workerCount = Math.min(2, queue.length);
@@ -3299,10 +3476,17 @@ export function useWorkbenchController() {
         while (queue.length > 0) {
           const item = queue.shift();
           if (!item) break;
-          await runDraftUpload(targetSessionId!, item.localId, item.file);
+          await runDraftUpload(
+            targetSessionId!,
+            item.localId,
+            item.kind,
+            item.file
+          );
         }
       });
-      await Promise.all(workers);
+      void Promise.all(workers);
+
+      return createdLocalIds;
     },
     [
       activeProvider,
@@ -3311,6 +3495,15 @@ export function useWorkbenchController() {
       showToast,
       supportsVision,
     ]
+  );
+
+  const addPastedTextAsLog = useCallback(
+    async (rawText: string): Promise<string | null> => {
+      const file = createPastedLogFile(rawText);
+      const ids = await addDraftFiles([file], { pasteUndoText: rawText });
+      return ids[0] ?? null;
+    },
+    [addDraftFiles]
   );
 
   const retryDraftAttachment = useCallback(
@@ -3324,6 +3517,7 @@ export function useWorkbenchController() {
       void runDraftUpload(
         sessionKey,
         draft.localId,
+        draft.kind,
         draft.file,
         draft.preparedFile
       );
@@ -3372,6 +3566,95 @@ export function useWorkbenchController() {
     [isDemoMode, safeRevokeObjectUrl, showToast]
   );
 
+  const revertPasteToText = useCallback(
+    async (localId: string): Promise<string | null> => {
+      const sessionKey = activeSessionIdRef.current ?? PENDING_DRAFT_SESSION_KEY;
+      const list = draftsBySessionRef.current[sessionKey] ?? [];
+      const target = list.find((d) => d.localId === localId);
+      if (!target) return null;
+      const originalText = target.pasteUndoText ?? null;
+      await removeDraftAttachment(localId);
+      return originalText;
+    },
+    [removeDraftAttachment]
+  );
+
+  const openLogPreview = useCallback(
+    (
+      attachment: MessageAttachment,
+      options?: { highlightStartLine?: number; highlightEndLine?: number }
+    ) => {
+      const sid = attachment.session_id || activeSessionIdRef.current;
+      if (!sid) return;
+      setLogPreviewDrawer({
+        open: true,
+        sessionId: sid,
+        attachment: {
+          ...attachment,
+          kind: "text_log",
+          session_id: sid,
+        },
+        highlightStartLine: options?.highlightStartLine,
+        highlightEndLine: options?.highlightEndLine,
+      });
+    },
+    []
+  );
+
+  const openLogPreviewById = useCallback(
+    (
+      attachmentId: string,
+      options?: {
+        filename?: string;
+        highlightStartLine?: number;
+        highlightEndLine?: number;
+      }
+    ) => {
+      const cleanId = attachmentId.trim();
+      const sid = activeSessionIdRef.current;
+      if (!cleanId || !sid) return;
+
+      let matched: MessageAttachment | null = null;
+      for (const msg of messagesRef.current) {
+        const found = msg.attachments?.find((a) => a.id === cleanId);
+        if (found) {
+          matched = found;
+          break;
+        }
+      }
+      if (!matched) {
+        const draftMatch = (draftsBySessionRef.current[sid] ?? []).find(
+          (d) => d.attachment?.id === cleanId
+        );
+        if (draftMatch?.attachment) {
+          matched = draftMatch.attachment;
+        }
+      }
+
+      const targetAttachment: MessageAttachment = matched ?? {
+        id: cleanId,
+        session_id: sid,
+        kind: "text_log",
+        mime_type: "text/plain; charset=utf-8",
+        filename: options?.filename || `${cleanId}.log`,
+        size_bytes: 0,
+        width: 0,
+        height: 0,
+        url: `/api/v1/sessions/${encodeURIComponent(sid)}/attachments/${encodeURIComponent(cleanId)}`,
+      };
+
+      openLogPreview(targetAttachment, {
+        highlightStartLine: options?.highlightStartLine,
+        highlightEndLine: options?.highlightEndLine,
+      });
+    },
+    [openLogPreview]
+  );
+
+  const closeLogPreview = useCallback(() => {
+    setLogPreviewDrawer((prev) => ({ ...prev, open: false }));
+  }, []);
+
   const handleRemotePreviewLoaded = useCallback(
     (attachmentId: string) => {
       const existingUrl = localPreviewUrlByAttachmentIdRef.current[attachmentId];
@@ -3412,8 +3695,8 @@ export function useWorkbenchController() {
       if (hasUploading || hasFailed) {
         showToast(
           hasUploading
-            ? "请等待图片上传完成后再发送"
-            : "存在上传失败的图片，请重试或移除后再发送",
+            ? "请等待附件上传完成后再发送"
+            : "存在上传失败的附件，请重试或移除后再发送",
           "warning"
         );
         return;
@@ -3424,7 +3707,8 @@ export function useWorkbenchController() {
       );
       if (!trimmed && readyDrafts.length === 0) return;
 
-      if (readyDrafts.length > 0 && !supportsVision) {
+      const hasReadyImageDrafts = readyDrafts.some((d) => d.kind === "image");
+      if (hasReadyImageDrafts && !supportsVision) {
         showToast(
           "当前模型不支持图片输入，请切换视觉模型或移除待发图片后再发送。",
           "warning",
@@ -3440,7 +3724,7 @@ export function useWorkbenchController() {
       if (readyDrafts.length > 0) {
         const previewPatch: Record<string, string> = {};
         for (const d of readyDrafts) {
-          if (d.attachment?.id && d.previewUrl) {
+          if (d.kind === "image" && d.attachment?.id && d.previewUrl) {
             previewPatch[d.attachment.id] = d.previewUrl;
           }
         }
@@ -4459,7 +4743,11 @@ export function useWorkbenchController() {
             rollup_anchor_message_id: sess?.rollup_state?.anchor_message_id,
             skills_tool_enabled: true,
             subagent_tool_enabled: true,
+            log_inspect_tool_enabled: true,
             known_node_count: (ds.sessionNodesBySession[sessionId] ?? []).length,
+            log_attachments_count: 0,
+            log_attachments_total_bytes: 0,
+            log_inspect_calls_count: 0,
             requests: 6,
             cache_hit_requests: 5,
             total_input_tokens: 9200,
@@ -4640,8 +4928,14 @@ export function useWorkbenchController() {
     emergencyAbort,
     cancelTask,
     addDraftFiles,
+    addPastedTextAsLog,
     retryDraftAttachment,
     removeDraftAttachment,
+    revertPasteToText,
+    logPreviewDrawer,
+    openLogPreview,
+    openLogPreviewById,
+    closeLogPreview,
     handleRemotePreviewLoaded,
     sendMessage,
     submitApproval,

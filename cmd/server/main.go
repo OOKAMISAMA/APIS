@@ -364,6 +364,7 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 	logger.Info("session attachment storage configured",
 		"dir", attCfg.Dir,
 		"max_bytes", attCfg.MaxBytes,
+		"max_log_bytes", attCfg.MaxLogBytes,
 		"max_per_message", attCfg.MaxPerMessage,
 		"max_per_session", attCfg.MaxPerSession,
 		"max_total_bytes", attCfg.MaxTotalBytes,
@@ -1304,11 +1305,13 @@ func resolveAttachmentConfig(dbPath string) api.AttachmentConfig {
 	}
 
 	maxBytes, _ := parseInt64Env("APIS_ATTACHMENT_MAX_BYTES", attachments.DefaultMaxBytes, false)
+	maxLogBytes, _ := parseInt64Env("APIS_ATTACHMENT_MAX_LOG_BYTES", attachments.DefaultMaxLogBytes, false)
 	maxTotalBytes, maxTotalSet := parseInt64Env("APIS_ATTACHMENT_MAX_TOTAL_BYTES", attachments.DefaultMaxTotalBytes, true)
 
 	return api.AttachmentConfig{
 		Dir:              attDir,
 		MaxBytes:         maxBytes,
+		MaxLogBytes:      maxLogBytes,
 		MaxPerMessage:    parseIntEnv("APIS_ATTACHMENT_MAX_PER_MESSAGE", attachments.DefaultMaxPerMessage),
 		MaxPerSession:    parseIntEnv("APIS_ATTACHMENT_MAX_PER_SESSION", attachments.DefaultMaxPerSession),
 		MaxTotalBytes:    maxTotalBytes,

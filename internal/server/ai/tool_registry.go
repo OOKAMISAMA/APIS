@@ -54,14 +54,53 @@ type subagentToolMeta struct {
 	Error            string
 }
 
+type logInspectToolMeta struct {
+	AttachmentID    string
+	Filename        string
+	Action          string
+	Query           string
+	FixedString     bool
+	CaseInsensitive bool
+	StartLine       int
+	EndLine         int
+	TotalLines      int
+	MatchCount      int
+	ReturnedLines   int
+	Truncated       bool
+	DurationMS      int64
+	Error           string
+}
+
+func (m *logInspectToolMeta) toEventMeta() *LogInspectEventMeta {
+	if m == nil {
+		return nil
+	}
+	return &LogInspectEventMeta{
+		AttachmentID:    m.AttachmentID,
+		Filename:        m.Filename,
+		Action:          m.Action,
+		Query:           m.Query,
+		FixedString:     m.FixedString,
+		CaseInsensitive: m.CaseInsensitive,
+		StartLine:       m.StartLine,
+		EndLine:         m.EndLine,
+		TotalLines:      m.TotalLines,
+		MatchCount:      m.MatchCount,
+		ReturnedLines:   m.ReturnedLines,
+		Truncated:       m.Truncated,
+		DurationMS:      m.DurationMS,
+	}
+}
+
 // ToolExecutionOutcome holds the textual tool result returned to the LLM and
 // whether the tool call ended in an error state.
 type ToolExecutionOutcome struct {
 	Text    string
 	IsError bool
 
-	skillMeta    *skillToolMeta
-	subagentMeta *subagentToolMeta
+	skillMeta      *skillToolMeta
+	subagentMeta   *subagentToolMeta
+	logInspectMeta *logInspectToolMeta
 }
 
 // Tool defines a pluggable LLM tool registered with ToolRegistry.

@@ -823,6 +823,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sessions/{id}/messages", s.handlePostSessionMessage)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/attachments", s.handleUploadSessionAttachment)
 	mux.HandleFunc("GET /api/v1/sessions/{id}/attachments/{attachmentId}", s.handleGetSessionAttachment)
+	mux.HandleFunc("GET /api/v1/sessions/{id}/attachments/{attachmentId}/preview", s.handlePreviewSessionAttachment)
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}/attachments/{attachmentId}", s.handleDeleteSessionAttachment)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/continue", s.handleContinueSession)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/summarize", s.handleSummarizeSession)

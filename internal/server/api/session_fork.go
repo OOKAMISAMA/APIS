@@ -176,7 +176,7 @@ func collectReferencedAttachmentIDs(slice []store.Message, oldToNewMsgID map[str
 		}
 		newMsgID := oldToNewMsgID[slice[i].ID]
 		for _, blk := range env.Blocks {
-			if blk.Type != wire.BlockTypeImage {
+			if blk.Type != wire.BlockTypeImage && blk.Type != wire.BlockTypeLogAttachment {
 				continue
 			}
 			attID := strings.TrimSpace(blk.AttachmentID)
@@ -347,6 +347,131 @@ func formatMissingAttachmentPlaceholder(filename, attachmentID string) string {
 	return fmt.Sprintf("[原会话图片附件已缺失，未复制到分支：%s]", label)
 }
 
+func formatMissingLogAttachmentPlaceholder(filename, attachmentID string) string {
+	label := strings.TrimSpace(filename)
+	if label == "" {
+		label = strings.TrimSpace(attachmentID)
+	}
+	if label == "" {
+		return "[原会话日志附件已缺失，未复制到分支]"
+	}
+	return fmt.Sprintf("[原会话日志附件已缺失，未复制到分支：%s]", label)
+}
+
+func rewriteInspectLogArgsJSON(rawArgs string, oldToNewAttID map[string]string) (string, bool) {
+	if len(oldToNewAttID) == 0 || strings.TrimSpace(rawArgs) == "" {
+		return rawArgs, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(rawArgs), &obj); err != nil || obj == nil {
+		return rawArgs, false
+	}
+	rawID, exists := obj["attachment_id"]
+	if !exists {
+		return rawArgs, false
+	}
+	var oldID string
+	if err := json.Unmarshal(rawID, &oldID); err != nil {
+		return rawArgs, false
+	}
+	newID, ok := oldToNewAttID[strings.TrimSpace(oldID)]
+	if !ok || newID == "" || newID == oldID {
+		return rawArgs, false
+	}
+	encodedNewID, err := json.Marshal(newID)
+	if err != nil {
+		return rawArgs, false
+	}
+	obj["attachment_id"] = encodedNewID
+	rewritten, err := json.Marshal(obj)
+	if err != nil {
+		return rawArgs, false
+	}
+	return string(rewritten), true
+}
+
+func rewriteAssistantToolCallsJSON(raw string, oldToNewAttID map[string]string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(oldToNewAttID) == 0 || trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return raw, false
+	}
+	var calls []ai.ToolCall
+	if err := json.Unmarshal([]byte(trimmed), &calls); err != nil || len(calls) == 0 {
+		return raw, false
+	}
+	changed := false
+	for i := range calls {
+		if calls[i].Function.Name != ai.InspectLogAttachmentToolName {
+			continue
+		}
+		if updated, ok := rewriteInspectLogArgsJSON(calls[i].Function.Arguments, oldToNewAttID); ok {
+			calls[i].Function.Arguments = updated
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	encoded, err := json.Marshal(calls)
+	if err != nil {
+		return raw, false
+	}
+	return string(encoded), true
+}
+
+func rewriteToolMessageMetaJSON(raw string, oldToNewAttID map[string]string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(oldToNewAttID) == 0 || trimmed == "" || trimmed == "{}" || trimmed == "[]" || trimmed == "null" {
+		return raw, false
+	}
+	var metaObj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &metaObj); err != nil || metaObj == nil {
+		return raw, false
+	}
+	changed := false
+
+	if rawLogInspect, exists := metaObj["log_inspect"]; exists {
+		var logObj map[string]json.RawMessage
+		if err := json.Unmarshal(rawLogInspect, &logObj); err == nil && logObj != nil {
+			if rawID, hasID := logObj["attachment_id"]; hasID {
+				var oldID string
+				if err := json.Unmarshal(rawID, &oldID); err == nil {
+					if newID, ok := oldToNewAttID[strings.TrimSpace(oldID)]; ok && newID != "" && newID != oldID {
+						if encodedID, merr := json.Marshal(newID); merr == nil {
+							logObj["attachment_id"] = encodedID
+							if encodedLog, lerr := json.Marshal(logObj); lerr == nil {
+								metaObj["log_inspect"] = encodedLog
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if rawTopID, hasTopID := metaObj["attachment_id"]; hasTopID {
+		var oldID string
+		if err := json.Unmarshal(rawTopID, &oldID); err == nil {
+			if newID, ok := oldToNewAttID[strings.TrimSpace(oldID)]; ok && newID != "" && newID != oldID {
+				if encodedID, merr := json.Marshal(newID); merr == nil {
+					metaObj["attachment_id"] = encodedID
+					changed = true
+				}
+			}
+		}
+	}
+
+	if !changed {
+		return raw, false
+	}
+	encoded, err := json.Marshal(metaObj)
+	if err != nil {
+		return raw, false
+	}
+	return string(encoded), true
+}
+
 func buildClonedForkMessages(
 	slice []store.Message,
 	newSessionID string,
@@ -368,6 +493,19 @@ func buildClonedForkMessages(
 			CreatedAt:     orig.CreatedAt,
 		}
 
+		if len(oldToNewAttID) > 0 {
+			switch orig.Role {
+			case store.RoleAssistant:
+				if updated, ok := rewriteAssistantToolCallsJSON(orig.ToolCallsJSON, oldToNewAttID); ok {
+					cloned.ToolCallsJSON = updated
+				}
+			case store.RoleTool:
+				if updated, ok := rewriteToolMessageMetaJSON(orig.ToolCallsJSON, oldToNewAttID); ok {
+					cloned.ToolCallsJSON = updated
+				}
+			}
+		}
+
 		rawBlocks := strings.TrimSpace(orig.BlocksJSON)
 		if rawBlocks != "" {
 			var env wire.MessageBlocksEnvelope
@@ -376,27 +514,54 @@ func buildClonedForkMessages(
 				var degradedPlaceholders []string
 				for j := range env.Blocks {
 					blk := &env.Blocks[j]
-					if blk.Type != wire.BlockTypeImage {
-						continue
-					}
-					oldAttID := strings.TrimSpace(blk.AttachmentID)
-					if oldAttID == "" {
-						continue
-					}
-					if newAttID, ok := oldToNewAttID[oldAttID]; ok {
-						blk.AttachmentID = newAttID
-						if sz, okSz := clonedSizeByNewAttID[newAttID]; okSz && sz > 0 {
-							blk.SizeBytes = sz
+					switch blk.Type {
+					case wire.BlockTypeImage:
+						oldAttID := strings.TrimSpace(blk.AttachmentID)
+						if oldAttID == "" {
+							continue
 						}
-						changed = true
-					} else {
-						placeholder := formatMissingAttachmentPlaceholder(blk.Filename, oldAttID)
-						env.Blocks[j] = wire.ContentBlock{
-							Type: wire.BlockTypeText,
-							Text: placeholder,
+						if newAttID, ok := oldToNewAttID[oldAttID]; ok {
+							blk.AttachmentID = newAttID
+							if sz, okSz := clonedSizeByNewAttID[newAttID]; okSz && sz > 0 {
+								blk.SizeBytes = sz
+							}
+							changed = true
+						} else {
+							placeholder := formatMissingAttachmentPlaceholder(blk.Filename, oldAttID)
+							env.Blocks[j] = wire.ContentBlock{
+								Type: wire.BlockTypeText,
+								Text: placeholder,
+							}
+							degradedPlaceholders = append(degradedPlaceholders, placeholder)
+							changed = true
 						}
-						degradedPlaceholders = append(degradedPlaceholders, placeholder)
-						changed = true
+					case wire.BlockTypeLogAttachment:
+						oldAttID := strings.TrimSpace(blk.AttachmentID)
+						if oldAttID == "" {
+							continue
+						}
+						if newAttID, ok := oldToNewAttID[oldAttID]; ok {
+							blk.AttachmentID = newAttID
+							if sz, okSz := clonedSizeByNewAttID[newAttID]; okSz && sz > 0 {
+								blk.SizeBytes = sz
+							}
+							changed = true
+						} else {
+							placeholder := formatMissingLogAttachmentPlaceholder(blk.Filename, oldAttID)
+							env.Blocks[j] = wire.ContentBlock{
+								Type: wire.BlockTypeText,
+								Text: placeholder,
+							}
+							degradedPlaceholders = append(degradedPlaceholders, placeholder)
+							changed = true
+						}
+					case wire.BlockTypeToolCall:
+						if blk.ToolName == ai.InspectLogAttachmentToolName && len(oldToNewAttID) > 0 {
+							if updated, ok := rewriteInspectLogArgsJSON(blk.Arguments, oldToNewAttID); ok {
+								blk.Arguments = updated
+								changed = true
+							}
+						}
 					}
 				}
 				if changed {
@@ -694,6 +859,10 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 				SizeBytes:        blob.SizeBytes,
 				Width:            att.Width,
 				Height:           att.Height,
+				Encoding:         att.Encoding,
+				LineCount:        att.LineCount,
+				RedactionCount:   att.RedactionCount,
+				SummaryJSON:      att.SummaryJSON,
 				SHA256:           blob.SHA256,
 				CreatedAt:        now,
 				BoundAt:          &boundAt,

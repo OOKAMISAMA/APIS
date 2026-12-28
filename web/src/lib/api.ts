@@ -678,7 +678,11 @@ export interface SessionDiagnosticsCacheContextDTO {
   rollup_cutoff_message_id?: string;
   skills_tool_enabled: boolean;
   subagent_tool_enabled: boolean;
+  log_inspect_tool_enabled?: boolean;
   known_node_count: number;
+  log_attachments_count?: number;
+  log_attachments_total_bytes?: number;
+  log_inspect_calls_count?: number;
   requests: number;
   cache_hit_requests: number;
   total_input_tokens: number;
@@ -882,13 +886,70 @@ export interface CreateSessionRequest {
 export interface MessageAttachment {
   id: string;
   session_id?: string;
+  kind?: "image" | "text_log";
   mime_type: string;
   filename?: string;
   size_bytes: number;
   width: number;
   height: number;
+  encoding?: string;
+  line_count?: number;
+  redaction_count?: number;
+  hydration_mode?: "inline_full" | "digest_tool" | string;
   url: string;
   created_at?: string;
+}
+
+export interface LogTimeRangeDTO {
+  first?: string;
+  last?: string;
+}
+
+export interface LogLevelCountsDTO {
+  fatal: number;
+  error: number;
+  warn: number;
+}
+
+export interface LogErrorFingerprintDTO {
+  fingerprint: string;
+  count: number;
+  first_line: number;
+  last_line: number;
+}
+
+export interface LogSummaryDTO {
+  version: number;
+  line_count: number;
+  size_bytes: number;
+  encoding: string;
+  redaction_count: number;
+  time_range?: LogTimeRangeDTO;
+  level_counts: LogLevelCountsDTO;
+  top_errors?: LogErrorFingerprintDTO[];
+}
+
+export interface LogPreviewLine {
+  number: number;
+  text: string;
+}
+
+export interface LogPreviewResponse {
+  attachment_id: string;
+  session_id: string;
+  filename?: string;
+  encoding?: string;
+  size_bytes: number;
+  total_lines: number;
+  redaction_count: number;
+  hydration_mode?: "inline_full" | "digest_tool" | string;
+  start_line: number;
+  end_line: number;
+  returned_lines: number;
+  truncated: boolean;
+  next_start_line?: number;
+  summary?: LogSummaryDTO;
+  lines: LogPreviewLine[];
 }
 
 export interface MessageDTO {
@@ -2043,7 +2104,10 @@ export const api = {
       signal?: AbortSignal
     ): Promise<MessageAttachment> => {
       const formData = new FormData();
-      formData.append("file", file, file.name || "screenshot.png");
+      const fallbackName = file.type?.startsWith("image/")
+        ? "screenshot.png"
+        : "attachment.log";
+      formData.append("file", file, file.name || fallbackName);
       return request<MessageAttachment>(
         `/api/v1/sessions/${encodeURIComponent(id)}/attachments`,
         {
@@ -2053,6 +2117,23 @@ export const api = {
         }
       );
     },
+
+    previewAttachment: (
+      sessionId: string,
+      attachmentId: string,
+      params?: { startLine?: number; limit?: number },
+      signal?: AbortSignal
+    ): Promise<LogPreviewResponse> =>
+      request<LogPreviewResponse>(
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}/preview`,
+        {
+          query: {
+            start_line: params?.startLine,
+            limit: params?.limit,
+          },
+          signal,
+        }
+      ),
 
     deleteAttachment: (
       id: string,
@@ -2736,28 +2817,30 @@ const ATTACHMENT_ERROR_CODE_MESSAGES: Record<string, string> = {
   vision_not_supported:
     "当前模型不支持图片输入，请切换视觉模型或在设置中开启视觉能力",
   attachment_too_large:
-    "单张图片体积超过服务端 5 MiB 限制，请压缩或裁剪后重试",
+    "附件体积超出限制（单张图片上限 5 MiB，单个日志文件上限 10 MiB）",
   unsupported_media_type:
-    "仅支持静态 PNG、JPEG、WebP 图片（不支持 SVG、GIF 或动态 WebP）",
+    "不支持的文件类型，仅支持静态 PNG/JPEG/WebP 图片或 UTF-8/UTF-16/GB18030 纯文本日志",
+  unsupported_attachment_kind: "仅支持预览纯文本日志附件",
+  invalid_preview_params: "日志预览参数无效，请检查行号与页大小",
   image_dimensions_exceeded:
     "图片分辨率超出上限（单边最大 8192px，总像素不超过 33MP）",
-  too_many_attachments: "单条消息最多附加 4 张图片",
-  duplicate_attachment_id: "存在重复的图片附件，请重新选择",
+  too_many_attachments: "单条消息最多附加 4 个附件",
+  duplicate_attachment_id: "存在重复的附件，请重新选择",
   session_quota_exceeded:
-    "当前会话图片数量已达上限（50 张），请新建会话或清理未发送草稿",
+    "当前会话附件数量已达上限（50 个），请新建会话或清理未发送草稿",
   storage_quota_exceeded:
-    "服务端图片存储空间已达配额上限，请清理历史会话后重试",
-  attachment_already_bound: "已发送的历史图片附件不可删除",
-  attachment_not_found: "图片附件不存在或已被清理，请重新上传",
-  attachment_file_missing: "图片附件文件已丢失，请重新上传",
+    "服务端附件存储空间已达配额上限，请清理历史会话后重试",
+  attachment_already_bound: "已发送的历史附件不可删除",
+  attachment_not_found: "附件不存在或已被清理，请重新上传",
+  attachment_file_missing: "附件文件已丢失，请重新上传",
   session_not_found: "当前会话不存在，请刷新后重试",
-  invalid_multipart: "图片上传请求格式无效，请重试",
-  attachments_unavailable: "服务端暂未启用图片附件存储",
+  invalid_multipart: "附件上传请求格式无效，请重试",
+  attachments_unavailable: "服务端暂未启用附件存储",
 };
 
 export function formatAttachmentAPIError(
   err: unknown,
-  fallback = "图片操作失败，请稍后重试"
+  fallback = "附件操作失败，请稍后重试"
 ): string {
   if (err instanceof APIError) {
     if (err.code && err.code in ATTACHMENT_ERROR_CODE_MESSAGES) {

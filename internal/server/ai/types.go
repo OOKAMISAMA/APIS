@@ -27,6 +27,10 @@ const (
 	// is configured (Phase 2B Section 5.1).
 	SpawnReadonlySubagentToolName = "spawn_readonly_subagent"
 
+	// InspectLogAttachmentToolName is the built-in server-side read-only log
+	// attachment inspection tool exposed to sessions when AttachmentStore is configured.
+	InspectLogAttachmentToolName = "inspect_log_attachment"
+
 	// DefaultMaxToolSteps bounds consecutive automatic ReAct tool-calling turns
 	// before pausing for user confirmation (PRD Section 3.4 / Section 5).
 	DefaultMaxToolSteps = 15
@@ -384,7 +388,27 @@ type Event struct {
 	Slug                    string                   `json:"slug,omitempty"`
 	Name                    string                   `json:"name,omitempty"`
 	AlreadyLoaded           bool                     `json:"already_loaded,omitempty"`
+	LogInspect              *LogInspectEventMeta     `json:"log_inspect,omitempty"`
 	Error                   string                   `json:"error,omitempty"`
+}
+
+// LogInspectEventMeta carries lightweight structured metadata for SSE
+// EventToolResult notifications emitted by inspect_log_attachment.
+// Raw log content MUST NEVER be placed in this structure.
+type LogInspectEventMeta struct {
+	AttachmentID    string `json:"attachment_id,omitempty"`
+	Filename        string `json:"filename,omitempty"`
+	Action          string `json:"action,omitempty"`
+	Query           string `json:"query,omitempty"`
+	FixedString     bool   `json:"fixed_string,omitempty"`
+	CaseInsensitive bool   `json:"case_insensitive,omitempty"`
+	StartLine       int    `json:"start_line,omitempty"`
+	EndLine         int    `json:"end_line,omitempty"`
+	TotalLines      int    `json:"total_lines,omitempty"`
+	MatchCount      int    `json:"match_count,omitempty"`
+	ReturnedLines   int    `json:"returned_lines,omitempty"`
+	Truncated       bool   `json:"truncated,omitempty"`
+	DurationMS      int64  `json:"duration_ms,omitempty"`
 }
 
 // MarshalJSON guarantees subagent.progress events always emit
@@ -418,6 +442,7 @@ type toolMessageMeta struct {
 	SuggestedActions   []SubagentSuggestedAction `json:"suggested_actions,omitempty"`
 	TokenUsage         *SubagentTokenUsage       `json:"token_usage,omitempty"`
 	DurationMS         int64                     `json:"duration_ms,omitempty"`
+	LogInspect         *LogInspectEventMeta      `json:"log_inspect,omitempty"`
 	Error              string                    `json:"error,omitempty"`
 }
 
@@ -471,6 +496,24 @@ func marshalSubagentToolMessageMeta(toolCallID, name string, meta *subagentToolM
 		TokenUsage:       meta.TokenUsage,
 		DurationMS:       meta.DurationMS,
 		Error:            meta.Error,
+	})
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func marshalLogInspectToolMessageMeta(toolCallID, name string, meta *logInspectToolMeta) string {
+	if meta == nil {
+		return marshalToolMessageMeta(toolCallID, name)
+	}
+	raw, err := json.Marshal(toolMessageMeta{
+		ToolCallID: toolCallID,
+		Name:       name,
+		ToolName:   name,
+		DurationMS: meta.DurationMS,
+		LogInspect: meta.toEventMeta(),
+		Error:      meta.Error,
 	})
 	if err != nil {
 		return "{}"

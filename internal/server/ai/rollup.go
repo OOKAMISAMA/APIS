@@ -27,6 +27,11 @@ const (
 	// number of active unarchived images exceeds 12 (with the same archivable guard).
 	DefaultRollupImageMaxCount = 12
 
+	// DefaultRollupLogMaxBytes triggers proactive log-offload Rollup when the
+	// total active unarchived inline log text bytes exceed 256 KiB (with the
+	// same archivable prefix guard before the protected tail).
+	DefaultRollupLogMaxBytes int64 = 256 * 1024
+
 	// DefaultRollupImageKeepRecentTurns protects the most recent user turns during
 	// proactive image-driven Rollup so immediate follow-up turns retain image context.
 	DefaultRollupImageKeepRecentTurns = 2
@@ -154,6 +159,19 @@ func EstimateImageTokens(width, height int) int {
 	return est
 }
 
+// EstimateLogAttachmentTokens conservatively estimates the token cost of a
+// BlockTypeLogAttachment: small inline logs use ceil(bytes/2.5)+80, and large
+// digest-mode logs use a fixed 2200-token conservative budget.
+func EstimateLogAttachmentTokens(sizeBytes int64, lineCount int) int {
+	if isInlineFullLog(sizeBytes, lineCount) {
+		if sizeBytes < 0 {
+			sizeBytes = 0
+		}
+		return int(math.Ceil(float64(sizeBytes)/2.5)) + 80
+	}
+	return 2200
+}
+
 // EstimateStoreMessageTokens estimates the token footprint of a persisted store.Message.
 func EstimateStoreMessageTokens(m *store.Message) int {
 	if m == nil {
@@ -181,6 +199,8 @@ func EstimateUnifiedMessageTokens(msg wire.UnifiedMessage) int {
 			tokens += 6 + EstimateTextTokens(blk.ToolName) + EstimateTextTokens(blk.ToolResultText)
 		case wire.BlockTypeImage:
 			tokens += EstimateImageTokens(blk.Width, blk.Height)
+		case wire.BlockTypeLogAttachment:
+			tokens += EstimateLogAttachmentTokens(blk.SizeBytes, blk.LineCount)
 		}
 	}
 	return tokens
@@ -599,6 +619,63 @@ func shouldTriggerImageRollup(activeHistory []*store.Message, keepRecentTurns in
 	return true, cut, imgCount, imgBytes
 }
 
+const rollupDigestLogEstimatedInlineBytes int64 = 8 * 1024
+
+// countActiveWindowLogs counts BlockTypeLogAttachment blocks and sums their
+// estimated active inline hydrated byte footprint without touching disk.
+func countActiveWindowLogs(msgs []*store.Message) (count int, inlineBytes int64) {
+	for _, m := range msgs {
+		if m == nil || strings.TrimSpace(m.BlocksJSON) == "" {
+			continue
+		}
+		u, ok := reconstructUnifiedMessageFromBlocks(m)
+		if !ok {
+			continue
+		}
+		for _, blk := range u.Blocks {
+			if blk.Type == wire.BlockTypeLogAttachment {
+				count++
+				if isInlineFullLog(blk.SizeBytes, blk.LineCount) {
+					if blk.SizeBytes > 0 {
+						inlineBytes += blk.SizeBytes
+					}
+				} else {
+					inlineBytes += rollupDigestLogEstimatedInlineBytes
+				}
+			}
+		}
+	}
+	return count, inlineBytes
+}
+
+// shouldTriggerLogRollup checks the active-window inline log byte guardrail
+// (> DefaultRollupLogMaxBytes = 256 KiB) AND enforces the anti-loop invariant:
+// at least 1 log attachment must reside in the archivable prefix before the protected tail.
+func shouldTriggerLogRollup(activeHistory []*store.Message, keepRecentTurns int) (trigger bool, cutIdx int, logCount int, logBytes int64) {
+	logCount, logBytes = countActiveWindowLogs(activeHistory)
+	if logBytes <= DefaultRollupLogMaxBytes {
+		return false, 0, logCount, logBytes
+	}
+	cut, err := selectSafeImageRollupCut(activeHistory, keepRecentTurns)
+	if err != nil {
+		return false, 0, logCount, logBytes
+	}
+	archivedLogs, _ := countActiveWindowLogs(activeHistory[:cut])
+	if archivedLogs <= 0 {
+		return false, 0, logCount, logBytes
+	}
+	return true, cut, logCount, logBytes
+}
+
+func formatRollupLogAttachmentPlaceholder(blk wire.ContentBlock) string {
+	id := strings.TrimSpace(blk.AttachmentID)
+	fn := fallbackText(blk.Filename, "unknown.log")
+	if id != "" {
+		return fmt.Sprintf("[已归档日志附件 id=%q filename=%q lines=%d；如需复查请调用 inspect_log_attachment]", id, fn, blk.LineCount)
+	}
+	return fmt.Sprintf("[已归档日志附件 filename=%q lines=%d]", fn, blk.LineCount)
+}
+
 func formatRollupImagePlaceholder(blk wire.ContentBlock) string {
 	fn := strings.TrimSpace(blk.Filename)
 	if fn != "" {
@@ -642,6 +719,8 @@ func buildRollupSummarizationInput(prevSummary string, toArchive []*store.Messag
 				}
 			case wire.BlockTypeImage:
 				parts = append(parts, formatRollupImagePlaceholder(blk))
+			case wire.BlockTypeLogAttachment:
+				parts = append(parts, formatRollupLogAttachmentPlaceholder(blk))
 			case wire.BlockTypeToolCall:
 				parts = append(parts, fmt.Sprintf("[TOOL_CALL id=%s name=%s args=%s]",
 					blk.ToolCallID, blk.ToolName, truncateRollupText(blk.Arguments, rollupToolResultMaxChars)))
@@ -794,6 +873,16 @@ func (o *Orchestrator) maybeProactiveRollup(
 			)
 		}
 		_, err = o.executeImageRollup(runCtx, sessionID, resolved, DefaultRollupImageKeepRecentTurns, sink)
+	} else if triggerLog, _, logCount, logBytes := shouldTriggerLogRollup(activeHistory, DefaultRollupImageKeepRecentTurns); triggerLog {
+		if o.logger != nil {
+			o.logger.Info("proactive log-offload rollup triggered",
+				slog.String("session_id", sessionID),
+				slog.Int("active_log_count", logCount),
+				slog.Int64("active_inline_log_bytes", logBytes),
+				slog.Int("keep_recent_turns", DefaultRollupImageKeepRecentTurns),
+			)
+		}
+		_, err = o.executeLogRollup(runCtx, sessionID, resolved, DefaultRollupImageKeepRecentTurns, sink)
 	} else {
 		return false, nil
 	}
@@ -863,6 +952,26 @@ func (o *Orchestrator) executeImageRollup(
 		}
 		archivedImgs, _ := countActiveWindowImages(activeHistory[:cutIdx])
 		if archivedImgs <= 0 {
+			return 0, ErrNoSafeRollupCut
+		}
+		return cutIdx, nil
+	})
+}
+
+func (o *Orchestrator) executeLogRollup(
+	ctx context.Context,
+	sessionID string,
+	resolved resolvedLLM,
+	keepRecentTurns int,
+	sink func(Event),
+) (*RollupResult, error) {
+	return o.executeRollupWithCutSelector(ctx, sessionID, resolved, sink, func(activeHistory []*store.Message) (int, error) {
+		cutIdx, err := selectSafeImageRollupCut(activeHistory, keepRecentTurns)
+		if err != nil {
+			return 0, err
+		}
+		archivedLogs, _ := countActiveWindowLogs(activeHistory[:cutIdx])
+		if archivedLogs <= 0 {
 			return 0, ErrNoSafeRollupCut
 		}
 		return cutIdx, nil
@@ -957,9 +1066,13 @@ func (o *Orchestrator) executeRollupWithCutSelector(
 	if err != nil {
 		return nil, fmt.Errorf("rollup load enabled skills: %w", err)
 	}
-	subagentEnabled := o.subagentRunner != nil
-	newSnapshot := BuildStaticSystemPromptWithOptions(globalCtx, nodeCtxs, skillsIdx, subagentEnabled)
-	newMeta := BuildPromptSnapshotMetaWithOptions(globalCtx, nodeCtxs, skillsIdx, subagentEnabled)
+	buildOpts := PromptBuildOptions{
+		SkillsIndex:       skillsIdx,
+		SubagentEnabled:   o.subagentRunner != nil,
+		LogInspectEnabled: o.attachments != nil,
+	}
+	newSnapshot := BuildStaticSystemPromptWithBuildOptions(globalCtx, nodeCtxs, buildOpts)
+	newMeta := BuildPromptSnapshotMetaWithBuildOptions(globalCtx, nodeCtxs, buildOpts)
 	if len(kept) > 0 && kept[len(kept)-1] != nil {
 		newMeta.RollupCutoffMessageID = kept[len(kept)-1].ID
 	}

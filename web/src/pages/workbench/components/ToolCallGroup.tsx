@@ -11,6 +11,7 @@ import { getNodeColorCapsule } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import type { ForkAnchorTarget } from "@/pages/workbench/components/ForkSessionModal";
 import { ToolCallCard } from "@/pages/workbench/components/ToolCallCard";
+import { isLogInspectCard } from "@/pages/workbench/logInspectToolCard";
 import { isSkillLoadCard } from "@/pages/workbench/skillToolCard";
 import { isSubagentRunCard } from "@/pages/workbench/subagentToolCard";
 import type {
@@ -36,6 +37,14 @@ interface ToolCallGroupProps {
   ) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void>;
   onOpenExecutionSnapshot?: (exec: CommandExecutionDTO) => void;
+  onOpenLogPreviewById?: (
+    attachmentId: string,
+    options?: {
+      filename?: string;
+      highlightStartLine?: number;
+      highlightEndLine?: number;
+    }
+  ) => void;
   /** Closing `role === "tool"` message ID for this batch when fully closed & forkable. */
   forkBoundaryMessageId?: string;
   forkMessageCount?: number;
@@ -64,6 +73,7 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
   onSubmitApproval,
   onCancelTask,
   onOpenExecutionSnapshot,
+  onOpenLogPreviewById,
   forkBoundaryMessageId,
   forkMessageCount,
   forkDisabled = false,
@@ -98,12 +108,19 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
     () => cards.filter((c) => isSkillLoadCard(c)),
     [cards]
   );
+  const logInspectCards = useMemo(
+    () => cards.filter((c) => isLogInspectCard(c)),
+    [cards]
+  );
   const subagentCards = useMemo(
     () => cards.filter((c) => isSubagentRunCard(c)),
     [cards]
   );
   const commandCards = useMemo(
-    () => cards.filter((c) => !isSkillLoadCard(c) && !isSubagentRunCard(c)),
+    () =>
+      cards.filter(
+        (c) => !isSkillLoadCard(c) && !isLogInspectCard(c) && !isSubagentRunCard(c)
+      ),
     [cards]
   );
 
@@ -151,6 +168,8 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
         }
         const summaryParts = cards.slice(0, 3).map((c) => {
           if (c.skillLoad) return `load_skill(${c.skillLoad.slug})`;
+          if (c.logInspectCard)
+            return `inspect_log(${c.logInspectCard.filename})`;
           if (c.subagentRun) return `subagent(${c.subagentRun.triageId || "triage"})`;
           return c.finalCommand || c.originalCommand || c.toolName || "command";
         });
@@ -186,6 +205,26 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
               highlightTone={highlightedTaskTone}
               onSubmitApproval={onSubmitApproval}
               onCancelTask={onCancelTask}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Server-Side Read-Only Log Inspection Cards */}
+      {logInspectCards.length > 0 && (
+        <div
+          data-testid={`log-inspect-cards-group-${groupId}`}
+          className="min-w-0 space-y-2"
+        >
+          {logInspectCards.map((card) => (
+            <ToolCallCard
+              key={card.taskId}
+              card={card}
+              highlighted={highlightedTaskId === card.taskId}
+              highlightTone={highlightedTaskTone}
+              onSubmitApproval={onSubmitApproval}
+              onCancelTask={onCancelTask}
+              onOpenLogPreviewById={onOpenLogPreviewById}
             />
           ))}
         </div>

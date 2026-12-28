@@ -2384,7 +2384,7 @@ type sqliteAttachmentRepo struct {
 	store *SQLiteStore
 }
 
-const attachmentSelectCols = `id, session_id, message_id, kind, mime_type, original_filename, storage_key, size_bytes, width, height, sha256, created_at, bound_at`
+const attachmentSelectCols = `id, session_id, message_id, kind, mime_type, original_filename, storage_key, size_bytes, width, height, encoding, line_count, redaction_count, summary_json, sha256, created_at, bound_at`
 
 func scanAttachment(scanner rowScanner) (*SessionAttachment, error) {
 	var (
@@ -2405,6 +2405,10 @@ func scanAttachment(scanner rowScanner) (*SessionAttachment, error) {
 		&a.SizeBytes,
 		&a.Width,
 		&a.Height,
+		&a.Encoding,
+		&a.LineCount,
+		&a.RedactionCount,
+		&a.SummaryJSON,
 		&a.SHA256,
 		&createdAt,
 		&boundAt,
@@ -2419,17 +2423,40 @@ func scanAttachment(scanner rowScanner) (*SessionAttachment, error) {
 	return &a, nil
 }
 
-func validateAttachmentForCreate(att *SessionAttachment) error {
+func validateAttachmentFields(att *SessionAttachment, requireSessionID bool) error {
 	if att == nil ||
 		strings.TrimSpace(att.ID) == "" ||
-		strings.TrimSpace(att.SessionID) == "" ||
+		(requireSessionID && strings.TrimSpace(att.SessionID) == "") ||
 		strings.TrimSpace(att.MIMEType) == "" ||
 		strings.TrimSpace(att.StorageKey) == "" ||
 		strings.TrimSpace(att.SHA256) == "" ||
 		att.SizeBytes < 0 ||
-		att.Width <= 0 ||
-		att.Height <= 0 {
-		return fmt.Errorf("create attachment: %w", ErrInvalidInput)
+		att.LineCount < 0 ||
+		att.RedactionCount < 0 {
+		return ErrInvalidInput
+	}
+	kind := att.Kind
+	if kind == "" {
+		kind = AttachmentKindImage
+	}
+	switch kind {
+	case AttachmentKindImage:
+		if att.Width <= 0 || att.Height <= 0 {
+			return ErrInvalidInput
+		}
+	case AttachmentKindTextLog:
+		if att.Width != 0 || att.Height != 0 {
+			return ErrInvalidInput
+		}
+	default:
+		return ErrInvalidInput
+	}
+	return nil
+}
+
+func validateAttachmentForCreate(att *SessionAttachment) error {
+	if err := validateAttachmentFields(att, true); err != nil {
+		return fmt.Errorf("create attachment: %w", err)
 	}
 	return nil
 }
@@ -2445,8 +2472,9 @@ func insertAttachmentExec(ctx context.Context, exec interface {
 		ctx,
 		`INSERT INTO session_attachments (
 			id, session_id, message_id, kind, mime_type, original_filename,
-			storage_key, size_bytes, width, height, sha256, created_at, bound_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			storage_key, size_bytes, width, height, encoding, line_count,
+			redaction_count, summary_json, sha256, created_at, bound_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		att.ID,
 		att.SessionID,
 		nullableStringToSQL(att.MessageID),
@@ -2457,6 +2485,10 @@ func insertAttachmentExec(ctx context.Context, exec interface {
 		att.SizeBytes,
 		att.Width,
 		att.Height,
+		att.Encoding,
+		att.LineCount,
+		att.RedactionCount,
+		att.SummaryJSON,
 		att.SHA256,
 		timeOrNowMillis(att.CreatedAt),
 		nullableTimeToSQL(att.BoundAt),

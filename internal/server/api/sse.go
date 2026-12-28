@@ -276,6 +276,11 @@ func (b *SSEBroker) PublishAIEvent(ev ai.Event) {
 	if ev.Type == ai.EventSubagentProgress && strings.TrimSpace(ev.ToolName) == "" {
 		ev.ToolName = ai.SpawnReadonlySubagentToolName
 	}
+	if ev.Type == ai.EventToolResult && ev.ToolName == ai.InspectLogAttachmentToolName {
+		// Defense-in-depth: never leak raw log content over SSE tool_result frames.
+		ev.Content = ""
+		ev.Chunk = ""
+	}
 	sessionFilter := ev.SessionID
 	if ev.Type == ai.EventSessionTitleUpdated {
 		sessionFilter = ""

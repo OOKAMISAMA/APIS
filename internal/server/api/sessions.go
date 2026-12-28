@@ -87,16 +87,21 @@ type SessionResponse struct {
 	IsRunning               bool                     `json:"is_running"`
 }
 
-// MessageAttachmentDTO is the lightweight image attachment metadata embedded on
+// MessageAttachmentDTO is the lightweight image/log attachment metadata embedded on
 // user messages returned by history endpoints and POST /sessions/{id}/messages.
 type MessageAttachmentDTO struct {
-	ID        string `json:"id"`
-	MIMEType  string `json:"mime_type"`
-	Filename  string `json:"filename,omitempty"`
-	SizeBytes int64  `json:"size_bytes"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
-	URL       string `json:"url"`
+	ID             string               `json:"id"`
+	Kind           store.AttachmentKind `json:"kind"`
+	MIMEType       string               `json:"mime_type"`
+	Filename       string               `json:"filename,omitempty"`
+	SizeBytes      int64                `json:"size_bytes"`
+	Width          int                  `json:"width"`
+	Height         int                  `json:"height"`
+	Encoding       string               `json:"encoding,omitempty"`
+	LineCount      int                  `json:"line_count,omitempty"`
+	RedactionCount int                  `json:"redaction_count,omitempty"`
+	HydrationMode  string               `json:"hydration_mode,omitempty"`
+	URL            string               `json:"url"`
 }
 
 // MessageResponse is the HTTP representation of a persisted session message.
@@ -208,8 +213,8 @@ func extractMessageReasoningContent(m *store.Message) string {
 	return ai.ExtractReasoningFromBlocksJSON(m.BlocksJSON)
 }
 
-// extractMessageAttachments reads image attachment metadata directly from
-// msg.BlocksJSON without extra SQL JOINs, keeping history queries single-table.
+// extractMessageAttachments reads image and text_log attachment metadata directly
+// from msg.BlocksJSON without extra SQL JOINs, keeping history queries single-table.
 func extractMessageAttachments(m *store.Message) []MessageAttachmentDTO {
 	if m == nil || strings.TrimSpace(m.BlocksJSON) == "" {
 		return nil
@@ -220,18 +225,40 @@ func extractMessageAttachments(m *store.Message) []MessageAttachmentDTO {
 	}
 	var out []MessageAttachmentDTO
 	for _, blk := range env.Blocks {
-		if blk.Type != wire.BlockTypeImage || strings.TrimSpace(blk.AttachmentID) == "" {
+		attID := strings.TrimSpace(blk.AttachmentID)
+		if attID == "" {
 			continue
 		}
-		out = append(out, MessageAttachmentDTO{
-			ID:        blk.AttachmentID,
-			MIMEType:  blk.MIMEType,
-			Filename:  blk.Filename,
-			SizeBytes: blk.SizeBytes,
-			Width:     blk.Width,
-			Height:    blk.Height,
-			URL:       attachmentDownloadURL(m.SessionID, blk.AttachmentID),
-		})
+		switch blk.Type {
+		case wire.BlockTypeImage:
+			out = append(out, MessageAttachmentDTO{
+				ID:        attID,
+				Kind:      store.AttachmentKindImage,
+				MIMEType:  blk.MIMEType,
+				Filename:  blk.Filename,
+				SizeBytes: blk.SizeBytes,
+				Width:     blk.Width,
+				Height:    blk.Height,
+				URL:       attachmentDownloadURL(m.SessionID, attID),
+			})
+		case wire.BlockTypeLogAttachment:
+			mode := blk.HydrationMode
+			if mode == "" {
+				mode = computeLogHydrationMode(blk.SizeBytes, blk.LineCount)
+			}
+			out = append(out, MessageAttachmentDTO{
+				ID:             attID,
+				Kind:           store.AttachmentKindTextLog,
+				MIMEType:       blk.MIMEType,
+				Filename:       blk.Filename,
+				SizeBytes:      blk.SizeBytes,
+				Encoding:       blk.Encoding,
+				LineCount:      blk.LineCount,
+				RedactionCount: blk.RedactionCount,
+				HydrationMode:  mode,
+				URL:            attachmentDownloadURL(m.SessionID, attID),
+			})
+		}
 	}
 	return out
 }
@@ -242,15 +269,27 @@ func toMessageAttachmentDTOs(sessionID string, atts []*store.SessionAttachment) 
 		if att == nil {
 			continue
 		}
-		out = append(out, MessageAttachmentDTO{
+		kind := att.Kind
+		if kind == "" {
+			kind = store.AttachmentKindImage
+		}
+		dto := MessageAttachmentDTO{
 			ID:        att.ID,
+			Kind:      kind,
 			MIMEType:  att.MIMEType,
 			Filename:  att.OriginalFilename,
 			SizeBytes: att.SizeBytes,
 			Width:     att.Width,
 			Height:    att.Height,
 			URL:       attachmentDownloadURL(sessionID, att.ID),
-		})
+		}
+		if kind == store.AttachmentKindTextLog {
+			dto.Encoding = att.Encoding
+			dto.LineCount = att.LineCount
+			dto.RedactionCount = att.RedactionCount
+			dto.HydrationMode = computeLogHydrationMode(att.SizeBytes, att.LineCount)
+		}
+		out = append(out, dto)
 	}
 	return out
 }
@@ -1444,16 +1483,34 @@ func (s *Server) handlePostSessionMessage(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Synchronously verify model vision support before reserving slots or writing DB.
+	// Synchronously verify model vision support unless every requested attachment
+	// is confirmed to be a text_log belonging to this session (fail-closed: images,
+	// legacy empty kinds, and unresolved IDs still pass through the vision gate).
 	if len(req.AttachmentIDs) > 0 && s.cfg.Attachments.VisionSupportChecker != nil {
-		supported, verr := s.cfg.Attachments.VisionSupportChecker(r.Context(), sess)
-		if verr != nil {
-			writeAPIError(w, http.StatusInternalServerError, "failed to verify model vision capability")
+		atts, listErr := s.store.Attachments().ListByIDs(r.Context(), id, req.AttachmentIDs)
+		if listErr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load attachments")
 			return
 		}
-		if !supported {
-			writeAPIErrorCode(w, http.StatusBadRequest, "vision_not_supported", "active model does not support image input")
-			return
+		allConfirmedTextLogs := len(atts) == len(req.AttachmentIDs)
+		if allConfirmedTextLogs {
+			for _, att := range atts {
+				if att == nil || att.Kind != store.AttachmentKindTextLog {
+					allConfirmedTextLogs = false
+					break
+				}
+			}
+		}
+		if !allConfirmedTextLogs {
+			supported, verr := s.cfg.Attachments.VisionSupportChecker(r.Context(), sess)
+			if verr != nil {
+				writeAPIError(w, http.StatusInternalServerError, "failed to verify model vision capability")
+				return
+			}
+			if !supported {
+				writeAPIErrorCode(w, http.StatusBadRequest, "vision_not_supported", "active model does not support image input")
+				return
+			}
 		}
 	}
 

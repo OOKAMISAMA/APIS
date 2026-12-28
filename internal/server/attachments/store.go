@@ -99,10 +99,10 @@ func ValidateIDSegment(id string) error {
 	return nil
 }
 
-// ValidateExtension ensures ext is strictly one of the whitelisted canonical image extensions.
+// ValidateExtension ensures ext is strictly one of the whitelisted canonical attachment extensions.
 func ValidateExtension(ext string) error {
 	switch ext {
-	case ".png", ".jpg", ".webp":
+	case ".png", ".jpg", ".webp", ".log":
 		return nil
 	default:
 		return fmt.Errorf("unsupported extension %q: %w", ext, ErrInvalidPath)
@@ -111,13 +111,15 @@ func ValidateExtension(ext string) error {
 
 // CanonicalExtensionForMIME returns the canonical lowercase filename extension for a whitelisted MIME.
 func CanonicalExtensionForMIME(mimeType string) (string, error) {
-	switch mimeType {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
 	case "image/png":
 		return ".png", nil
 	case "image/jpeg":
 		return ".jpg", nil
 	case "image/webp":
 		return ".webp", nil
+	case "text/plain", "text/plain; charset=utf-8":
+		return ".log", nil
 	default:
 		return "", fmt.Errorf("unsupported mime %q: %w", mimeType, ErrUnsupportedMediaType)
 	}

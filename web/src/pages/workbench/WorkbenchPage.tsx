@@ -16,6 +16,7 @@ import {
   ImageLightbox,
   type LightboxImageItem,
 } from "@/pages/workbench/components/ImageLightbox";
+import { LogPreviewDrawer } from "@/pages/workbench/components/LogPreviewDrawer";
 import { NodeContextPanel } from "@/pages/workbench/components/NodeContextPanel";
 import type { PendingApprovalItem } from "@/utils/approvalDockHelpers";
 import { ScrollToBottomButton } from "@/pages/workbench/components/ScrollToBottomButton";
@@ -141,14 +142,15 @@ export const WorkbenchPage: React.FC = () => {
       if (e.isComposing || e.altKey || e.shiftKey) return;
       if (!(e.ctrlKey || e.metaKey)) return;
       if (e.key.toLowerCase() !== "k") return;
-      if (lightboxState.open || forkModalAnchor) return;
+      if (lightboxState.open || forkModalAnchor || ctrl.logPreviewDrawer.open)
+        return;
       e.preventDefault();
       setSearchInitialQuery(undefined);
       setSearchModalOpen((prev) => !prev);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [lightboxState.open, forkModalAnchor]);
+  }, [lightboxState.open, forkModalAnchor, ctrl.logPreviewDrawer.open]);
 
   const handleOpenLightbox = useCallback(
     (items: LightboxImageItem[], initialIndex: number) => {
@@ -164,15 +166,22 @@ export const WorkbenchPage: React.FC = () => {
 
   const handlePreviewDraft = useCallback(
     (draft: DraftAttachment) => {
-      const readyDrafts = ctrl.draftAttachments.filter(
-        (d) => d.status === "ready"
+      if (draft.status !== "ready") return;
+      if (draft.kind === "text_log") {
+        if (draft.attachment) {
+          ctrl.openLogPreview(draft.attachment);
+        }
+        return;
+      }
+      const readyImageDrafts = ctrl.draftAttachments.filter(
+        (d) => d.status === "ready" && d.kind === "image"
       );
-      if (readyDrafts.length === 0) return;
+      if (readyImageDrafts.length === 0) return;
       const idx = Math.max(
         0,
-        readyDrafts.findIndex((d) => d.localId === draft.localId)
+        readyImageDrafts.findIndex((d) => d.localId === draft.localId)
       );
-      const items: LightboxImageItem[] = readyDrafts.map((d) => ({
+      const items: LightboxImageItem[] = readyImageDrafts.map((d) => ({
         id: d.attachment?.id || d.localId,
         src: d.previewUrl || d.attachment?.url || "",
         downloadUrl: d.attachment?.url || d.previewUrl,
@@ -184,7 +193,7 @@ export const WorkbenchPage: React.FC = () => {
       }));
       handleOpenLightbox(items, idx);
     },
-    [ctrl.draftAttachments, handleOpenLightbox]
+    [ctrl, handleOpenLightbox]
   );
 
   const nav = useWorkbenchScrollNavigation({
@@ -386,6 +395,8 @@ export const WorkbenchPage: React.FC = () => {
                   }
                   onRemotePreviewLoaded={ctrl.handleRemotePreviewLoaded}
                   onOpenLightbox={handleOpenLightbox}
+                  onOpenLogPreview={ctrl.openLogPreview}
+                  onOpenLogPreviewById={ctrl.openLogPreviewById}
                   onSubmitApproval={ctrl.submitApproval}
                   onCancelTask={ctrl.cancelTask}
                   onOpenExecutionSnapshot={handleOpenExecutionSnapshot}
@@ -461,6 +472,8 @@ export const WorkbenchPage: React.FC = () => {
             }
             draftAttachments={ctrl.draftAttachments}
             onAddFiles={(files) => void ctrl.addDraftFiles(files)}
+            onAddPastedLog={ctrl.addPastedTextAsLog}
+            onRevertPasteToText={ctrl.revertPasteToText}
             onRemoveDraft={(localId) => void ctrl.removeDraftAttachment(localId)}
             onRetryDraft={(localId) => ctrl.retryDraftAttachment(localId)}
             onPreviewDraft={handlePreviewDraft}
@@ -489,6 +502,15 @@ export const WorkbenchPage: React.FC = () => {
         initialIndex={lightboxState.initialIndex}
         open={lightboxState.open}
         onClose={handleCloseLightbox}
+      />
+      {/* Log Attachment Read-Only Preview Drawer (Portal) */}
+      <LogPreviewDrawer
+        open={ctrl.logPreviewDrawer.open}
+        sessionId={ctrl.logPreviewDrawer.sessionId}
+        attachment={ctrl.logPreviewDrawer.attachment}
+        highlightStartLine={ctrl.logPreviewDrawer.highlightStartLine}
+        highlightEndLine={ctrl.logPreviewDrawer.highlightEndLine}
+        onClose={ctrl.closeLogPreview}
       />
       {/* History Session Full-Text Search Modal (Portal, Ctrl/Cmd+K) */}
       <SessionSearchModal

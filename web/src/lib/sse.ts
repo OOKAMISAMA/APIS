@@ -114,6 +114,22 @@ export interface SSEStreamDelta {
   finish_reason?: string;
 }
 
+export interface SSELogInspectMeta {
+  attachment_id?: string;
+  filename?: string;
+  action?: "stats" | "slice" | "search" | string;
+  query?: string;
+  fixed_string?: boolean;
+  case_insensitive?: boolean;
+  start_line?: number;
+  end_line?: number;
+  total_lines?: number;
+  match_count?: number;
+  returned_lines?: number;
+  truncated?: boolean;
+  duration_ms?: number;
+}
+
 export interface SSEAIEventPayload {
   type: AISSEEventType;
   session_id: string;
@@ -161,6 +177,7 @@ export interface SSEAIEventPayload {
   slug?: string;
   name?: string;
   already_loaded?: boolean;
+  log_inspect?: SSELogInspectMeta;
   error?: string;
 }
 

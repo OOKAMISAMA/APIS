@@ -160,6 +160,13 @@ func TransformMessages(messages []UnifiedMessage, target TransformTarget) []Unif
 					})
 					continue
 				}
+				if bc.Type == BlockTypeLogAttachment {
+					cloned.Blocks = append(cloned.Blocks, ContentBlock{
+						Type: BlockTypeText,
+						Text: formatDowngradedLogAttachmentBlock(bc),
+					})
+					continue
+				}
 				if bc.Type == BlockTypeToolResult {
 					if mapped, ok := idMap[bc.ToolCallID]; ok {
 						bc.ToolCallID = mapped
@@ -229,6 +236,12 @@ func TransformMessages(messages []UnifiedMessage, target TransformTarget) []Unif
 						blocks = append(blocks, bc)
 					}
 
+				case BlockTypeLogAttachment:
+					blocks = append(blocks, ContentBlock{
+						Type: BlockTypeText,
+						Text: formatDowngradedLogAttachmentBlock(bc),
+					})
+
 				default:
 					blocks = append(blocks, bc)
 				}
@@ -286,6 +299,13 @@ func TransformMessages(messages []UnifiedMessage, target TransformTarget) []Unif
 					}
 					blocks = append(blocks, bc)
 
+				case BlockTypeLogAttachment:
+					blocks = append(blocks, ContentBlock{
+						Type: BlockTypeText,
+						Text: formatDowngradedLogAttachmentBlock(bc),
+					})
+					hasNonEmptyText = true
+
 				case BlockTypeText:
 					if strings.TrimSpace(bc.Text) != "" {
 						hasNonEmptyText = true
@@ -339,6 +359,13 @@ func TransformMessages(messages []UnifiedMessage, target TransformTarget) []Unif
 					})
 					continue
 				}
+				if b.Type == BlockTypeLogAttachment {
+					blocks = append(blocks, ContentBlock{
+						Type: BlockTypeText,
+						Text: formatDowngradedLogAttachmentBlock(b),
+					})
+					continue
+				}
 				blocks = append(blocks, b)
 			}
 			out = append(out, UnifiedMessage{
@@ -386,11 +413,33 @@ func hasNonEmptyUserContent(blocks []ContentBlock) bool {
 		if b.Type == BlockTypeText && strings.TrimSpace(b.Text) != "" {
 			return true
 		}
-		if b.Type == BlockTypeImage {
+		if b.Type == BlockTypeImage || b.Type == BlockTypeLogAttachment {
 			return true
 		}
 	}
 	return false
+}
+
+func formatDowngradedLogAttachmentBlock(b ContentBlock) string {
+	id := strings.TrimSpace(b.AttachmentID)
+	fn := strings.TrimSpace(b.Filename)
+	var parts []string
+	if id != "" {
+		parts = append(parts, fmt.Sprintf("id=%s", id))
+	}
+	if fn != "" {
+		parts = append(parts, fmt.Sprintf("filename=%s", fn))
+	}
+	if b.LineCount > 0 {
+		parts = append(parts, fmt.Sprintf("lines=%d", b.LineCount))
+	}
+	if b.SizeBytes > 0 {
+		parts = append(parts, fmt.Sprintf("bytes=%d", b.SizeBytes))
+	}
+	if len(parts) > 0 {
+		return fmt.Sprintf("[日志附件未水合: %s]", strings.Join(parts, ", "))
+	}
+	return "[日志附件未水合]"
 }
 
 func formatDowngradedImageBlock(b ContentBlock) string {

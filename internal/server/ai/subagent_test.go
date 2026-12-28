@@ -351,7 +351,7 @@ func TestSubagentPhase2BSuite(t *testing.T) {
 			{true, true, []string{ExecuteCommandToolName, LoadSkillToolName, SpawnReadonlySubagentToolName}},
 		}
 		for _, tc := range cases {
-			filter := sessionToolFilter(tc.skills, tc.subagent)
+			filter := sessionToolFilter(tc.skills, tc.subagent, false)
 			gotNames := orchWithSub.tools.NamesFiltered(filter)
 			gotDefs := orchWithSub.tools.DefinitionsFiltered(filter)
 			if len(gotNames) != len(tc.want) || len(gotDefs) != len(tc.want) {
@@ -943,7 +943,7 @@ func TestSubagentPhase2BSuite(t *testing.T) {
 			t.Fatalf("expected peak=3 ok=3 limited=1, got peak=%d ok=%d limited=%d", peakInRound, okCount, limitCount)
 		}
 
-		antiRecurFilter := sessionToolFilter(true, false)
+		antiRecurFilter := sessionToolFilter(true, false, false)
 		for _, name := range orch.tools.NamesFiltered(antiRecurFilter) {
 			if name == SpawnReadonlySubagentToolName {
 				t.Fatalf("anti-recursion violated: spawn_readonly_subagent present in subagent tool names")

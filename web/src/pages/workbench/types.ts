@@ -19,6 +19,7 @@ import type {
 import type { NodeAvailability, NodeColorToken, RiskLevel } from "@/lib/semantics";
 import type { SkillLoadCardModel } from "@/pages/workbench/skillToolCard";
 import type { SubagentRunCardModel } from "@/pages/workbench/subagentToolCard";
+import type { LogInspectCardModel } from "@/pages/workbench/logInspectToolCard";
 import {
   isTerminalToolCardStatus,
   mapExecutionStatus,
@@ -66,9 +67,15 @@ export interface ToolCardItem {
   id: string;
   taskId: string;
   toolCallId?: string;
-  toolName?: "execute_command" | "load_skill" | "spawn_readonly_subagent" | string;
+  toolName?:
+    | "execute_command"
+    | "load_skill"
+    | "spawn_readonly_subagent"
+    | "inspect_log_attachment"
+    | string;
   skillLoad?: SkillLoadCardModel;
   subagentRun?: SubagentRunCardModel;
+  logInspectCard?: LogInspectCardModel;
   sessionId: string;
   messageId?: string | null;
   groupKey: string;
@@ -99,6 +106,7 @@ export type DraftAttachmentStatus = "preparing" | "uploading" | "ready" | "error
 
 export interface DraftAttachment {
   localId: string;
+  kind: "image" | "text_log";
   file: File;
   preparedFile?: File;
   previewUrl: string;
@@ -107,9 +115,22 @@ export interface DraftAttachment {
   sizeBytes: number;
   width: number;
   height: number;
+  encoding?: string;
+  lineCount?: number;
+  redactionCount?: number;
+  hydrationMode?: "inline_full" | "digest_tool" | string;
+  pasteUndoText?: string;
   status: DraftAttachmentStatus;
   error?: string;
   attachment?: MessageAttachment;
+}
+
+export interface LogPreviewDrawerState {
+  open: boolean;
+  sessionId: string | null;
+  attachment: MessageAttachment | null;
+  highlightStartLine?: number;
+  highlightEndLine?: number;
 }
 
 export interface TimelineMessageItem {

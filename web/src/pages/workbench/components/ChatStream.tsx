@@ -24,10 +24,12 @@ import type {
 } from "@/lib/api";
 import type { ForkAnchorTarget } from "@/pages/workbench/components/ForkSessionModal";
 import type { LightboxImageItem } from "@/pages/workbench/components/ImageLightbox";
+import { LogAttachmentCard } from "@/pages/workbench/components/LogAttachmentCard";
 import { ReasoningPanel } from "@/pages/workbench/components/ReasoningPanel";
 import { StepLimitCard } from "@/pages/workbench/components/StepLimitCard";
 import { ToolCallGroup } from "@/pages/workbench/components/ToolCallGroup";
 import { TriageHandoffCard } from "@/pages/workbench/components/TriageHandoffCard";
+import { isLogAttachment } from "@/pages/workbench/attachmentUpload";
 import { computeImageBoxSize } from "@/pages/workbench/imageUpload";
 import { extractHandoffMetaFromMessage } from "@/pages/workbench/subagentToolCard";
 import type { ReasoningExpandedMap } from "@/pages/workbench/timelineHelpers";
@@ -61,6 +63,15 @@ interface ChatStreamProps {
   localPreviewUrlByAttachmentId?: Record<string, string>;
   onRemotePreviewLoaded?: (attachmentId: string) => void;
   onOpenLightbox?: (items: LightboxImageItem[], initialIndex: number) => void;
+  onOpenLogPreview?: (attachment: MessageAttachment) => void;
+  onOpenLogPreviewById?: (
+    attachmentId: string,
+    options?: {
+      filename?: string;
+      highlightStartLine?: number;
+      highlightEndLine?: number;
+    }
+  ) => void;
   onSubmitApproval: (
     taskId: string,
     decision: ApprovalDecisionRequest
@@ -245,6 +256,7 @@ interface ChatMessageBubbleProps {
   localPreviewUrlByAttachmentId?: Record<string, string>;
   onRemotePreviewLoaded?: (attachmentId: string) => void;
   onOpenLightbox?: (items: LightboxImageItem[], initialIndex: number) => void;
+  onOpenLogPreview?: (attachment: MessageAttachment) => void;
   isHighlighted?: boolean;
   isStreaming?: boolean;
   isError?: boolean;
@@ -277,6 +289,7 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
     localPreviewUrlByAttachmentId,
     onRemotePreviewLoaded,
     onOpenLightbox,
+    onOpenLogPreview,
     isHighlighted = false,
     isStreaming,
     isError,
@@ -294,13 +307,24 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
 
     const showForkButton = Boolean(canFork && !isStreaming && onRequestFork);
 
+    const imageAttachments = useMemo(
+      () => (attachments ?? []).filter((att) => !isLogAttachment(att)),
+      [attachments]
+    );
+    const logAttachments = useMemo(
+      () => (attachments ?? []).filter((att) => isLogAttachment(att)),
+      [attachments]
+    );
+
     const handleTriggerFork = useCallback(() => {
       if (!showForkButton || forkDisabled || !onRequestFork) return;
       const preview =
         content.trim() ||
-        (attachments && attachments.length > 0
-          ? `[${attachments.length} 张排障截图]`
-          : reasoningContent?.trim() || "(系统消息)");
+        (logAttachments.length > 0 && imageAttachments.length === 0
+          ? `[${logAttachments.length} 份日志附件]`
+          : attachments && attachments.length > 0
+            ? `[${attachments.length} 个附件]`
+            : reasoningContent?.trim() || "(系统消息)");
       onRequestFork({
         messageId: id,
         role,
@@ -315,6 +339,8 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
       forkDisabled,
       forkMessageCount,
       id,
+      imageAttachments.length,
+      logAttachments.length,
       onRequestFork,
       reasoningContent,
       role,
@@ -323,20 +349,22 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
 
     const handleOpenAttachment = useCallback(
       (index: number) => {
-        if (!attachments || attachments.length === 0 || !onOpenLightbox) return;
-        const lightboxItems: LightboxImageItem[] = attachments.map((att) => ({
-          id: att.id,
-          src: localPreviewUrlByAttachmentId?.[att.id] || att.url,
-          downloadUrl: att.url,
-          filename: att.filename,
-          mimeType: att.mime_type,
-          width: att.width,
-          height: att.height,
-          sizeBytes: att.size_bytes,
-        }));
+        if (imageAttachments.length === 0 || !onOpenLightbox) return;
+        const lightboxItems: LightboxImageItem[] = imageAttachments.map(
+          (att) => ({
+            id: att.id,
+            src: localPreviewUrlByAttachmentId?.[att.id] || att.url,
+            downloadUrl: att.url,
+            filename: att.filename,
+            mimeType: att.mime_type,
+            width: att.width,
+            height: att.height,
+            sizeBytes: att.size_bytes,
+          })
+        );
         onOpenLightbox(lightboxItems, index);
       },
-      [attachments, localPreviewUrlByAttachmentId, onOpenLightbox]
+      [imageAttachments, localPreviewUrlByAttachmentId, onOpenLightbox]
     );
 
     // System Scope-Change / Auto-mode Divider or Verified Handoff Context Card
@@ -409,9 +437,10 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
 
     // User Bubble
     if (role === "user") {
-      const hasAttachments = Boolean(attachments && attachments.length > 0);
+      const hasImages = imageAttachments.length > 0;
+      const hasLogs = logAttachments.length > 0;
       const hasText = content.trim().length > 0;
-      const attCount = attachments?.length ?? 0;
+      const imgCount = imageAttachments.length;
 
       return (
         <div
@@ -425,29 +454,45 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = memo(
             <div
               className={cn(
                 "min-w-0 max-w-full rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/15 text-sm leading-relaxed text-foreground transition-shadow duration-300",
-                hasAttachments && !hasText ? "p-2" : "space-y-2 px-3.5 py-2.5",
+                hasImages && !hasLogs && !hasText
+                  ? "p-2"
+                  : "space-y-2 px-3.5 py-2.5",
                 isHighlighted && "apis-turn-highlight"
               )}
             >
-              {hasAttachments && attachments && (
+              {hasImages && (
                 <div
                   data-testid={`chat-user-attachments-${id}`}
                   className={cn(
-                    attCount === 1
+                    imgCount === 1
                       ? "max-w-full"
-                      : attCount === 2
+                      : imgCount === 2
                         ? "grid w-[340px] max-w-full grid-cols-2 gap-1.5"
                         : "grid w-[380px] max-w-full grid-cols-2 gap-1.5"
                   )}
                 >
-                  {attachments.map((att, idx) => (
+                  {imageAttachments.map((att, idx) => (
                     <AttachmentTile
                       key={att.id}
                       attachment={att}
                       localPreviewUrl={localPreviewUrlByAttachmentId?.[att.id]}
-                      isSingle={attCount === 1}
+                      isSingle={imgCount === 1}
                       onRemoteLoaded={onRemotePreviewLoaded}
                       onClick={() => handleOpenAttachment(idx)}
+                    />
+                  ))}
+                </div>
+              )}
+              {hasLogs && (
+                <div
+                  data-testid={`chat-user-log-attachments-${id}`}
+                  className="flex w-[340px] max-w-full flex-col gap-1.5"
+                >
+                  {logAttachments.map((att) => (
+                    <LogAttachmentCard
+                      key={att.id}
+                      attachment={att}
+                      onOpenPreview={onOpenLogPreview}
                     />
                   ))}
                 </div>
@@ -605,6 +650,8 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   localPreviewUrlByAttachmentId,
   onRemotePreviewLoaded,
   onOpenLightbox,
+  onOpenLogPreview,
+  onOpenLogPreviewById,
   onSubmitApproval,
   onCancelTask,
   onOpenExecutionSnapshot,
@@ -682,6 +729,7 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   onSubmitApproval={onSubmitApproval}
                   onCancelTask={onCancelTask}
                   onOpenExecutionSnapshot={onOpenExecutionSnapshot}
+                  onOpenLogPreviewById={onOpenLogPreviewById}
                   forkBoundaryMessageId={groupForkBoundaryId}
                   forkMessageCount={
                     groupForkBoundaryId
@@ -769,6 +817,7 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   localPreviewUrlByAttachmentId={localPreviewUrlByAttachmentId}
                   onRemotePreviewLoaded={onRemotePreviewLoaded}
                   onOpenLightbox={onOpenLightbox}
+                  onOpenLogPreview={onOpenLogPreview}
                   isHighlighted={
                     item.role === "user"
                       ? highlightedTurnId === item.id ||

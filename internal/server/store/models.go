@@ -358,11 +358,17 @@ type Message struct {
 type AttachmentKind string
 
 const (
-	AttachmentKindImage AttachmentKind = "image"
+	AttachmentKindImage   AttachmentKind = "image"
+	AttachmentKindTextLog AttachmentKind = "text_log"
 )
 
+// IsValid reports whether k is a supported AttachmentKind.
+func (k AttachmentKind) IsValid() bool {
+	return k == AttachmentKindImage || k == AttachmentKindTextLog
+}
+
 // SessionAttachment maps to the `session_attachments` table (persisted metadata only;
-// raw image bytes live on disk under the attachment root directory).
+// raw attachment bytes live on disk under the attachment root directory).
 type SessionAttachment struct {
 	ID               string
 	SessionID        string
@@ -374,6 +380,10 @@ type SessionAttachment struct {
 	SizeBytes        int64
 	Width            int
 	Height           int
+	Encoding         string
+	LineCount        int
+	RedactionCount   int
+	SummaryJSON      string
 	SHA256           string
 	CreatedAt        time.Time
 	BoundAt          *time.Time
@@ -1762,18 +1772,22 @@ type SessionForkSummary struct {
 // SessionDiagnosticsCacheContext summarizes prompt snapshot, rollup, affinity
 // epoch, and token/cache accounting for a single session.
 type SessionDiagnosticsCacheContext struct {
-	PromptFrozen           bool
-	PromptSnapshotMetaJSON string
-	AffinityEpoch          int
-	RollupActive           bool
-	RollupAnchorMessageID  string
-	RollupCutoffMessageID  string
-	SkillsToolEnabled      bool
-	SubagentToolEnabled    bool
-	KnownNodeCount         int
-	CacheStats             SessionCacheStats
-	TotalPromptTokens      int64
-	AvgHitRate             float64
+	PromptFrozen             bool
+	PromptSnapshotMetaJSON   string
+	AffinityEpoch            int
+	RollupActive             bool
+	RollupAnchorMessageID    string
+	RollupCutoffMessageID    string
+	SkillsToolEnabled        bool
+	SubagentToolEnabled      bool
+	LogInspectToolEnabled    bool
+	KnownNodeCount           int
+	LogAttachmentsCount      int
+	LogAttachmentsTotalBytes int64
+	LogInspectCallsCount     int
+	CacheStats               SessionCacheStats
+	TotalPromptTokens        int64
+	AvgHitRate               float64
 }
 
 // SessionDiagnosticsSlowCommand captures one entry in a session's Top 10
