@@ -363,6 +363,7 @@ type Orchestrator struct {
 	stepStates     map[string]*sessionStepState
 	titleInFlight  map[string]struct{}
 	titleAttempts  map[string]int
+	titlePending   map[string]*pendingAutoTitleTrigger
 	timerSeq       uint64
 	bgWG           sync.WaitGroup
 }
@@ -494,6 +495,7 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		stepStates:               make(map[string]*sessionStepState),
 		titleInFlight:            make(map[string]struct{}),
 		titleAttempts:            make(map[string]int),
+		titlePending:             make(map[string]*pendingAutoTitleTrigger),
 	}
 
 	if cfg.Tools != nil {
@@ -1928,6 +1930,9 @@ func (o *Orchestrator) runLoop(
 					Timestamp: o.now(),
 					StepsUsed: stepsUsed,
 				})
+				if stepsUsed > 0 {
+					o.maybeTriggerAutoTitle(o.baseCtx, sessionID, resolved, "", sink)
+				}
 				return &RunResult{
 					SessionID: sessionID,
 					Status:    RunStatusAborted,
@@ -1973,6 +1978,9 @@ func (o *Orchestrator) runLoop(
 					Timestamp: o.now(),
 					StepsUsed: stepsUsed,
 				})
+				if stepsUsed > 0 {
+					o.maybeTriggerAutoTitle(o.baseCtx, sessionID, resolved, "", sink)
+				}
 				return &RunResult{
 					SessionID: sessionID,
 					Status:    RunStatusAborted,
@@ -2217,6 +2225,7 @@ func (o *Orchestrator) runLoop(
 				Timestamp: o.now(),
 				StepsUsed: stepsUsed,
 			})
+			o.maybeTriggerAutoTitle(o.baseCtx, sessionID, resolved, visibleContent, sink)
 			return &RunResult{
 				SessionID: sessionID,
 				Status:    RunStatusAborted,

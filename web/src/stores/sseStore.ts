@@ -260,6 +260,68 @@ function getOrCreateClient(): APISSEClient {
   return sseClientSingleton;
 }
 
+export interface CachedSessionTitleEntry {
+  session_id: string;
+  title: string;
+  title_source?: "default" | "auto" | "manual";
+  updated_at?: string;
+  timestamp?: string;
+}
+
+const MAX_CACHED_SESSION_TITLES = 200;
+
+const CACHED_TITLE_SOURCE_RANK: Record<string, number> = {
+  default: 0,
+  auto: 1,
+  manual: 2,
+};
+
+function mergeCachedSessionTitle(
+  prev: Record<string, CachedSessionTitleEntry>,
+  incoming: CachedSessionTitleEntry
+): Record<string, CachedSessionTitleEntry> {
+  const sessionId = incoming.session_id.trim();
+  const title = incoming.title.trim();
+  if (!sessionId || !title) {
+    return prev;
+  }
+  const existing = prev[sessionId];
+  if (existing) {
+    const existingRank = existing.title_source
+      ? (CACHED_TITLE_SOURCE_RANK[existing.title_source] ?? 0)
+      : 0;
+    const incomingRank = incoming.title_source
+      ? (CACHED_TITLE_SOURCE_RANK[incoming.title_source] ?? 0)
+      : 0;
+    if (existingRank > incomingRank) {
+      return prev;
+    }
+    if (
+      existing.title === title &&
+      existing.title_source === incoming.title_source &&
+      existing.updated_at === incoming.updated_at
+    ) {
+      return prev;
+    }
+  }
+  const next: Record<string, CachedSessionTitleEntry> = { ...prev };
+  delete next[sessionId];
+  next[sessionId] = {
+    session_id: sessionId,
+    title,
+    title_source: incoming.title_source,
+    updated_at: incoming.updated_at,
+    timestamp: incoming.timestamp,
+  };
+  const keys = Object.keys(next);
+  if (keys.length > MAX_CACHED_SESSION_TITLES) {
+    for (let i = 0; i < keys.length - MAX_CACHED_SESSION_TITLES; i++) {
+      delete next[keys[i]];
+    }
+  }
+  return next;
+}
+
 export interface SSEState {
   status: SSEConnectionStatus;
   retryCount: number;
@@ -299,6 +361,9 @@ export interface SSEState {
     key?: string;
     receivedAt: number;
   } | null;
+  // Cached recent session_title_updated payloads so global title updates arriving
+  // during bootstrap, filter resets, or route switches are never lost.
+  sessionTitlesById: Record<string, CachedSessionTitleEntry>;
   // Ring buffer of recent events for debugging & workbench consumption
   recentEvents: SSEEventRecord[];
 
@@ -307,6 +372,7 @@ export interface SSEState {
   disconnect: () => void;
   clearSubagentProgress: () => void;
   markSubagentCanceled: (identifier: string) => void;
+  recordSessionTitle: (entry: CachedSessionTitleEntry) => void;
   hydrateSummary: () => Promise<void>;
   syncExternalPendingApprovals: () => Promise<void>;
   handleEvent: (envelope: APISSEEventEnvelope) => void;
@@ -354,6 +420,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
   pendingApprovalsById: {},
   subagentProgressByKey: {},
   lastSubagentProgressOutcome: null,
+  sessionTitlesById: {},
   recentEvents: [],
 
   connect: (sessionId) => {
@@ -402,6 +469,15 @@ export const useSSEStore = create<SSEState>((set, get) => ({
     }));
   },
 
+  recordSessionTitle: (entry) => {
+    set((state) => ({
+      sessionTitlesById: mergeCachedSessionTitle(
+        state.sessionTitlesById,
+        entry
+      ),
+    }));
+  },
+
   disconnect: () => {
     if (sseClientSingleton) {
       sseClientSingleton.close();
@@ -425,6 +501,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
       pendingApprovalsById: {},
       subagentProgressByKey: {},
       lastSubagentProgressOutcome: null,
+      sessionTitlesById: {},
       recentEvents: [],
     }));
   },
@@ -798,8 +875,21 @@ export const useSSEStore = create<SSEState>((set, get) => ({
         let pendingApprovalsCount = state.pendingApprovalsCount;
         let subagentProgressByKey = state.subagentProgressByKey;
         let lastSubagentProgressOutcome = state.lastSubagentProgressOutcome;
+        let sessionTitlesById = state.sessionTitlesById;
 
-        if (envelope.type === "approval_required") {
+        if (envelope.type === "session_title_updated") {
+          const sid = aiPayload.session_id?.trim();
+          const title = aiPayload.title?.trim();
+          if (sid && title) {
+            sessionTitlesById = mergeCachedSessionTitle(sessionTitlesById, {
+              session_id: sid,
+              title,
+              title_source: aiPayload.title_source,
+              updated_at: aiPayload.updated_at,
+              timestamp: aiPayload.timestamp,
+            });
+          }
+        } else if (envelope.type === "approval_required") {
           const approval = aiPayload.approval;
           const taskId = approval?.task_id ?? aiPayload.task_id;
           if (taskId) {
@@ -854,6 +944,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
           pendingApprovalsCount,
           subagentProgressByKey,
           lastSubagentProgressOutcome,
+          sessionTitlesById,
           recentEvents: [record, ...state.recentEvents].slice(
             0,
             MAX_RECENT_EVENTS

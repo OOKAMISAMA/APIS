@@ -58,8 +58,10 @@ import {
   type StreamingDraftInput,
 } from "@/pages/workbench/timelineHelpers";
 import {
+  applyKnownSessionTitle,
   applySessionTitleUpdate,
   hasDefaultTitledSession,
+  isDefaultTitledSession,
   mergeLoadedSessionListTitles,
   mergeLoadedSessionTitle,
 } from "@/pages/workbench/sessionTitle";
@@ -796,6 +798,107 @@ export function useWorkbenchController() {
     ]);
   }, [autoModeUntil, autoModeRemainingSec, activeSessionId]);
 
+  // Bounded post-turn title reconciliation: if a session still holds the default
+  // placeholder title after reaching a naming boundary (run_completed, approval_required,
+  // step_limit_reached, run_aborted) and the async SSE session_title_updated frame was
+  // lost in transit (e.g. proxy hiccup or switch gap), perform at most 2 lightweight
+  // checks and cancel immediately as soon as SSE delivers the title.
+  const titleReconcileTimersRef = useRef<
+    Map<string, Array<ReturnType<typeof setTimeout>>>
+  >(new Map());
+
+  const cancelTitleReconcile = useCallback((sessionId: string) => {
+    const timers = titleReconcileTimersRef.current.get(sessionId);
+    if (!timers) return;
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    titleReconcileTimersRef.current.delete(sessionId);
+  }, []);
+
+  const scheduleTitleReconcile = useCallback(
+    (sessionId: string | null | undefined) => {
+      if (isDemoMode || !sessionId) return;
+      const target =
+        sessionsRef.current.find((s) => s.id === sessionId) ??
+        (detachedActiveSessionRef.current?.id === sessionId
+          ? detachedActiveSessionRef.current
+          : null);
+      if (!isDefaultTitledSession(target)) {
+        cancelTitleReconcile(sessionId);
+        return;
+      }
+      if (titleReconcileTimersRef.current.has(sessionId)) {
+        return;
+      }
+
+      const delaysMs = [3500, 10000];
+      const timers: Array<ReturnType<typeof setTimeout>> = [];
+      delaysMs.forEach((delay, idx) => {
+        const timer = setTimeout(() => {
+          const current =
+            sessionsRef.current.find((s) => s.id === sessionId) ??
+            (detachedActiveSessionRef.current?.id === sessionId
+              ? detachedActiveSessionRef.current
+              : null);
+          if (!isDefaultTitledSession(current)) {
+            cancelTitleReconcile(sessionId);
+            return;
+          }
+          void api.sessions
+            .get(sessionId)
+            .then((detail) => {
+              const s = detail?.session;
+              if (!s?.title) return;
+              if (
+                s.title_source === "auto" ||
+                s.title_source === "manual" ||
+                (s.title.trim() !== "" && s.title.trim() !== "新排障会话")
+              ) {
+                const patchEvt = {
+                  session_id: s.id,
+                  title: s.title,
+                  title_source: s.title_source ?? ("auto" as const),
+                  updated_at: s.updated_at,
+                };
+                useSSEStore.getState().recordSessionTitle(patchEvt);
+                setSessions((prev) => applySessionTitleUpdate(prev, patchEvt));
+                setDetachedActiveSession((prev) => {
+                  if (!prev || prev.id !== s.id) return prev;
+                  const updated = applySessionTitleUpdate([prev], patchEvt);
+                  return updated[0] ?? prev;
+                });
+                cancelTitleReconcile(sessionId);
+              }
+            })
+            .catch(() => {
+              // Silent best-effort reconciliation.
+            })
+            .finally(() => {
+              if (idx === delaysMs.length - 1) {
+                titleReconcileTimersRef.current.delete(sessionId);
+              }
+            });
+        }, delay);
+        timers.push(timer);
+      });
+      titleReconcileTimersRef.current.set(sessionId, timers);
+    },
+    [cancelTitleReconcile, isDemoMode]
+  );
+
+  useEffect(() => {
+    const timersMap = titleReconcileTimersRef.current;
+    return () => {
+      for (const timers of timersMap.values()) {
+        for (const timer of timers) {
+          clearTimeout(timer);
+        }
+      }
+      timersMap.clear();
+    };
+  }, []);
+
   // Load session detail from real backend API
   const loadSessionDetail = useCallback(
     async (
@@ -937,7 +1040,13 @@ export function useWorkbenchController() {
           setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
           resetStreamingDraft(null);
         }
-        const normalizedLoaded = normalizeSessionItem(detail.session);
+        const normalizedLoaded = applyKnownSessionTitle(
+          normalizeSessionItem(detail.session),
+          useSSEStore.getState().sessionTitlesById
+        );
+        if (!isDefaultTitledSession(normalizedLoaded)) {
+          cancelTitleReconcile(sessionId);
+        }
         const inSidebar = sessionsRef.current.some((s) => s.id === sessionId);
         if (inSidebar) {
           setSessions((prev) =>
@@ -988,7 +1097,7 @@ export function useWorkbenchController() {
         }
       }
     },
-    [clearDemoStreamTimers, isDemoMode, resetStreamingDraft]
+    [cancelTitleReconcile, clearDemoStreamTimers, isDemoMode, resetStreamingDraft]
   );
 
   const buildListQueryFromFilters = useCallback(
@@ -1033,18 +1142,28 @@ export function useWorkbenchController() {
       if (isDemoMode && demoRef.current) {
         const res = filterDemoSessions(demoRef.current, query);
         const normalized = (res.sessions ?? []).map(normalizeSessionItem);
+        const knownTitles = useSSEStore.getState().sessionTitlesById;
+        const prevDetached = detachedActiveSessionRef.current;
+        const mergedNormalized = mergeLoadedSessionListTitles(
+          sessionsRef.current,
+          normalized,
+          { extraExisting: prevDetached, knownTitles }
+        );
         if (!append) {
           const nextDetached = resolveDetachedActiveOnListReplace(
             activeSessionIdRef.current,
             sessionsRef.current,
-            detachedActiveSessionRef.current,
-            normalized
+            prevDetached,
+            mergedNormalized
           );
           detachedActiveSessionRef.current = nextDetached;
           setDetachedActiveSession(nextDetached);
         }
         setSessions((prev) => {
-          const merged = mergeLoadedSessionListTitles(prev, normalized);
+          const merged = mergeLoadedSessionListTitles(prev, normalized, {
+            extraExisting: prevDetached,
+            knownTitles,
+          });
           return append ? mergeUniqueSessions(prev, merged) : merged;
         });
         setSessionsTotal(res.total ?? normalized.length);
@@ -1059,18 +1178,28 @@ export function useWorkbenchController() {
         const res = await api.sessions.list(query, controller.signal);
         if (!coordinator.isLatest(seq)) return;
         const normalized = (res.sessions ?? []).map(normalizeSessionItem);
+        const knownTitles = useSSEStore.getState().sessionTitlesById;
+        const prevDetached = detachedActiveSessionRef.current;
+        const mergedNormalized = mergeLoadedSessionListTitles(
+          sessionsRef.current,
+          normalized,
+          { extraExisting: prevDetached, knownTitles }
+        );
         if (!append) {
           const nextDetached = resolveDetachedActiveOnListReplace(
             activeSessionIdRef.current,
             sessionsRef.current,
-            detachedActiveSessionRef.current,
-            normalized
+            prevDetached,
+            mergedNormalized
           );
           detachedActiveSessionRef.current = nextDetached;
           setDetachedActiveSession(nextDetached);
         }
         setSessions((prev) => {
-          const merged = mergeLoadedSessionListTitles(prev, normalized);
+          const merged = mergeLoadedSessionListTitles(prev, normalized, {
+            extraExisting: prevDetached,
+            knownTitles,
+          });
           return append ? mergeUniqueSessions(prev, merged) : merged;
         });
         const total =
@@ -1191,12 +1320,19 @@ export function useWorkbenchController() {
         setProviders(providersRes.value.providers ?? []);
       }
       if (sessionsRes.status === "fulfilled" && sessionsRes.value) {
-        const list = (sessionsRes.value.sessions ?? []).map(normalizeSessionItem);
+        const rawList = (sessionsRes.value.sessions ?? []).map(normalizeSessionItem);
+        const list = mergeLoadedSessionListTitles([], rawList, {
+          knownTitles: useSSEStore.getState().sessionTitlesById,
+        });
         const total =
           typeof sessionsRes.value.total === "number"
             ? sessionsRes.value.total
             : list.length;
-        setSessions(list);
+        setSessions((prev) =>
+          mergeLoadedSessionListTitles(prev, list, {
+            knownTitles: useSSEStore.getState().sessionTitlesById,
+          })
+        );
         setSessionsTotal(total);
         setSessionsHasMore(
           typeof sessionsRes.value.has_more === "boolean"
@@ -1279,14 +1415,20 @@ export function useWorkbenchController() {
     }
   }, [loadSessionDetail, searchParamsString, showToast]);
 
-  // Bind SSE subscription to active session cleanly via unified sseStore
+  // Bind SSE subscription to active session cleanly via unified sseStore.
+  // Keep unmount cleanup separate from [activeSessionId] so switching A -> B
+  // performs a single switchSession(B) instead of double teardown (null -> B).
+  useEffect(() => {
+    if (isDemoMode) return;
+    useSSEStore.getState().switchSession(activeSessionId);
+  }, [activeSessionId, isDemoMode]);
+
   useEffect(() => {
     if (isDemoMode) return undefined;
-    useSSEStore.getState().switchSession(activeSessionId);
     return () => {
       useSSEStore.getState().switchSession(null);
     };
-  }, [activeSessionId, isDemoMode]);
+  }, [isDemoMode]);
 
   // BUG-02: Rehydrate active session detail + pending approvals safely whenever SSE
   // reconnects (connectedSeq advances) or server flags resync_required (queue overflow / gap).
@@ -1307,7 +1449,9 @@ export function useWorkbenchController() {
 
     const shouldRefreshSidebar =
       resyncAdvanced ||
-      (connectedAdvanced && hasDefaultTitledSession(sessionsRef.current));
+      (connectedAdvanced &&
+        (hasDefaultTitledSession(sessionsRef.current) ||
+          isDefaultTitledSession(detachedActiveSessionRef.current)));
     if (shouldRefreshSidebar) {
       const resyncLimit = Math.min(
         200,
@@ -1353,6 +1497,9 @@ export function useWorkbenchController() {
 
     const unsubscribe = useSSEStore.getState().subscribeAIEvent((evt: SSEAIEventPayload) => {
       if (evt.type === "session_title_updated") {
+        if (evt.session_id) {
+          cancelTitleReconcile(evt.session_id);
+        }
         setSessions((prev) => applySessionTitleUpdate(prev, evt));
         setDetachedActiveSession((prev) => {
           if (!prev || prev.id !== evt.session_id) return prev;
@@ -1466,6 +1613,7 @@ export function useWorkbenchController() {
               }));
             }
           }
+          scheduleTitleReconcile(activeSessionId);
           break;
         }
         case "approval_resolved": {
@@ -1759,6 +1907,7 @@ export function useWorkbenchController() {
             stepsUsed: evt.steps_used ?? 15,
             maxSteps: evt.max_steps ?? 15,
           });
+          scheduleTitleReconcile(activeSessionId);
           break;
         }
         case "run_completed":
@@ -1781,6 +1930,7 @@ export function useWorkbenchController() {
             preserveStoppedRunState: true,
             silent: true,
           });
+          scheduleTitleReconcile(activeSessionId);
           break;
         }
         case "run_error": {
@@ -1934,6 +2084,7 @@ export function useWorkbenchController() {
     return unsubscribe;
   }, [
     activeSessionId,
+    cancelTitleReconcile,
     enqueueDelta,
     flushPendingDelta,
     isDemoMode,
@@ -1941,6 +2092,7 @@ export function useWorkbenchController() {
     patchSessionMetadata,
     promoteDetachedActiveIfUnfiltered,
     resetStreamingDraft,
+    scheduleTitleReconcile,
   ]);
 
   // =========================================================================
@@ -2192,6 +2344,7 @@ export function useWorkbenchController() {
 
   const deleteSession = useCallback(
     async (sessionId: string) => {
+      cancelTitleReconcile(sessionId);
       if (!isDemoMode) {
         try {
           await api.sessions.delete(sessionId);
@@ -2244,6 +2397,7 @@ export function useWorkbenchController() {
     },
     [
       activeSessionId,
+      cancelTitleReconcile,
       isDemoMode,
       loadSessionDetail,
       safeRevokeObjectUrl,
@@ -2256,6 +2410,12 @@ export function useWorkbenchController() {
       const sessionId = targetSessionId ?? activeSessionId;
       const trimmed = title.trim();
       if (!sessionId || !trimmed) return;
+      cancelTitleReconcile(sessionId);
+      useSSEStore.getState().recordSessionTitle({
+        session_id: sessionId,
+        title: trimmed,
+        title_source: "manual",
+      });
       patchSessionMetadata(sessionId, (s) => ({
         ...s,
         title: trimmed,
@@ -2273,6 +2433,7 @@ export function useWorkbenchController() {
               title_source: updated.title_source ?? ("manual" as const),
               updated_at: updated.updated_at,
             };
+            useSSEStore.getState().recordSessionTitle(patchEvt);
             setSessions((prev) => applySessionTitleUpdate(prev, patchEvt));
             setDetachedActiveSession((prev) =>
               prev && prev.id === updated.id
@@ -2285,7 +2446,7 @@ export function useWorkbenchController() {
         }
       }
     },
-    [activeSessionId, isDemoMode, patchSessionMetadata]
+    [activeSessionId, cancelTitleReconcile, isDemoMode, patchSessionMetadata]
   );
 
   const setSessionModel = useCallback(

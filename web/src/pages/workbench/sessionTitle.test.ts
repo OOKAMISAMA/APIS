@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  applyKnownSessionTitle,
   applySessionTitleUpdate,
   hasDefaultTitledSession,
+  isDefaultTitledSession,
   mergeLoadedSessionListTitles,
   mergeLoadedSessionTitle,
   resolveTitleDraftSync,
@@ -218,5 +220,71 @@ describe("workbench sessionTitle helpers", () => {
       hasDefaultTitledSession([{ title: "新排障会话" }]),
       true
     );
+    assert.equal(isDefaultTitledSession(null), false);
+    assert.equal(
+      isDefaultTitledSession({ title: "新排障会话", titleSource: "default" }),
+      true
+    );
+  });
+
+  it("prevents late auto SSE update from overwriting manual title and merges cached SSE titles + detached active session", () => {
+    const manualList: SessionTitlePatchTarget[] = [
+      {
+        id: "sess_manual",
+        title: "人工锁定标题",
+        titleSource: "manual",
+        updatedAt: "2026-12-15T10:05:00Z",
+      },
+    ];
+    const unchanged = applySessionTitleUpdate(manualList, {
+      session_id: "sess_manual",
+      title: "迟到的自动标题",
+      title_source: "auto",
+      updated_at: "2026-12-15T10:05:02Z",
+    });
+    assert.equal(unchanged, manualList);
+    assert.equal(unchanged[0].title, "人工锁定标题");
+
+    const knownTitles = {
+      sess_boot: {
+        session_id: "sess_boot",
+        title: "SSE 缓存中的标题",
+        title_source: "auto" as const,
+        updated_at: "2026-12-15T10:06:00Z",
+      },
+    };
+    const detached: SessionTitlePatchTarget = {
+      id: "sess_detached",
+      title: "脱队会话自动标题",
+      titleSource: "auto",
+      updatedAt: "2026-12-15T10:06:05Z",
+    };
+    const loaded: SessionTitlePatchTarget[] = [
+      {
+        id: "sess_boot",
+        title: "新排障会话",
+        titleSource: "default",
+        updatedAt: "2026-12-15T10:05:50Z",
+      },
+      {
+        id: "sess_detached",
+        title: "新排障会话",
+        titleSource: "default",
+        updatedAt: "2026-12-15T10:05:55Z",
+      },
+    ];
+
+    const merged = mergeLoadedSessionListTitles([], loaded, {
+      extraExisting: detached,
+      knownTitles,
+    });
+    assert.equal(merged[0].title, "SSE 缓存中的标题");
+    assert.equal(merged[0].titleSource, "auto");
+    assert.equal(merged[1].title, "脱队会话自动标题");
+    assert.equal(merged[1].titleSource, "auto");
+
+    const single = applyKnownSessionTitle(loaded[0], knownTitles);
+    assert.equal(single.title, "SSE 缓存中的标题");
+    assert.equal(single.titleSource, "auto");
   });
 });

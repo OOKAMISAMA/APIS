@@ -15,6 +15,16 @@ export interface SessionTitleUpdatedInput {
   timestamp?: string;
 }
 
+const TITLE_SOURCE_RANK: Record<SessionTitleSourceValue, number> = {
+  default: 0,
+  auto: 1,
+  manual: 2,
+};
+
+function titleSourceRank(source?: SessionTitleSourceValue): number {
+  return source ? (TITLE_SOURCE_RANK[source] ?? 0) : 0;
+}
+
 /**
  * Immutably patches a matching session's title in-place without reordering the
  * session list or disrupting sidebar scroll position. Returns the original array
@@ -36,6 +46,13 @@ export function applySessionTitleUpdate<T extends SessionTitlePatchTarget>(
       return session;
     }
     const nextSource = event.title_source ?? session.titleSource;
+    if (
+      event.title_source &&
+      session.titleSource &&
+      titleSourceRank(session.titleSource) > titleSourceRank(event.title_source)
+    ) {
+      return session;
+    }
     const nextUpdatedAt = event.updated_at || event.timestamp || session.updatedAt;
     if (
       session.title === nextTitle &&
@@ -94,12 +111,6 @@ export function resolveTitleDraftSync(
   };
 }
 
-const TITLE_SOURCE_RANK: Record<SessionTitleSourceValue, number> = {
-  default: 0,
-  auto: 1,
-  manual: 2,
-};
-
 /**
  * Prevents a stale in-flight GET /sessions/{id} response (e.g. triggered right
  * at run_completed) from regressing a newer auto/manual title delivered via SSE.
@@ -108,10 +119,8 @@ export function mergeLoadedSessionTitle<T extends SessionTitlePatchTarget>(
   prev: T,
   loaded: T
 ): T {
-  const prevRank = prev.titleSource ? TITLE_SOURCE_RANK[prev.titleSource] : 0;
-  const loadedRank = loaded.titleSource
-    ? TITLE_SOURCE_RANK[loaded.titleSource]
-    : 0;
+  const prevRank = titleSourceRank(prev.titleSource);
+  const loadedRank = titleSourceRank(loaded.titleSource);
   if (prevRank > loadedRank) {
     return {
       ...loaded,
@@ -123,28 +132,82 @@ export function mergeLoadedSessionTitle<T extends SessionTitlePatchTarget>(
 }
 
 /**
+ * Applies any cached global SSE session_title_updated entry that outranks the
+ * freshly loaded session snapshot (preventing lost updates when an SSE frame
+ * arrived during bootstrap, filter reset, or while the session was detached).
+ */
+export function applyKnownSessionTitle<T extends SessionTitlePatchTarget>(
+  session: T,
+  knownTitles: Readonly<Record<string, SessionTitleUpdatedInput>> | null | undefined
+): T {
+  if (!knownTitles) return session;
+  const cached = knownTitles[session.id];
+  const cachedTitle = cached?.title?.trim();
+  if (!cached || !cachedTitle) return session;
+  const cachedRank = titleSourceRank(cached.title_source);
+  const currentRank = titleSourceRank(session.titleSource);
+  if (cachedRank > currentRank) {
+    return {
+      ...session,
+      title: cachedTitle,
+      titleSource: cached.title_source ?? session.titleSource,
+      updatedAt: cached.updated_at || cached.timestamp || session.updatedAt,
+    };
+  }
+  return session;
+}
+
+/**
  * Merges a freshly fetched session list with existing client-side session
- * entries so an in-flight GET /sessions response never regresses a newer
+ * entries (plus optional detached active session and global SSE title cache)
+ * so an in-flight GET /sessions response never regresses or drops a newer
  * auto/manual title already delivered over SSE.
  */
 export function mergeLoadedSessionListTitles<T extends SessionTitlePatchTarget>(
   prev: readonly T[],
-  loaded: readonly T[]
+  loaded: readonly T[],
+  options?: {
+    extraExisting?: T | null;
+    knownTitles?: Readonly<Record<string, SessionTitleUpdatedInput>> | null;
+  }
 ): T[] {
-  if (prev.length === 0 || loaded.length === 0) {
-    return [...loaded];
+  if (loaded.length === 0) {
+    return [];
   }
   const prevById = new Map<string, T>();
   for (const item of prev) {
     prevById.set(item.id, item);
   }
+  if (options?.extraExisting) {
+    const existing = prevById.get(options.extraExisting.id);
+    prevById.set(
+      options.extraExisting.id,
+      existing
+        ? mergeLoadedSessionTitle(options.extraExisting, existing)
+        : options.extraExisting
+    );
+  }
   return loaded.map((item) => {
     const existing = prevById.get(item.id);
-    return existing ? mergeLoadedSessionTitle(existing, item) : item;
+    const merged = existing ? mergeLoadedSessionTitle(existing, item) : item;
+    return applyKnownSessionTitle(merged, options?.knownTitles);
   });
 }
 
 const DEFAULT_SESSION_TITLE = "新排障会话";
+
+/**
+ * Reports whether a single session still holds the default placeholder title.
+ */
+export function isDefaultTitledSession(
+  session: Pick<SessionTitlePatchTarget, "title" | "titleSource"> | null | undefined
+): boolean {
+  if (!session) return false;
+  return (
+    session.titleSource === "default" ||
+    (!session.titleSource && session.title.trim() === DEFAULT_SESSION_TITLE)
+  );
+}
 
 /**
  * Reports whether any session in the sidebar still holds the default placeholder
@@ -154,10 +217,6 @@ const DEFAULT_SESSION_TITLE = "新排障会话";
 export function hasDefaultTitledSession(
   sessions: ReadonlyArray<Pick<SessionTitlePatchTarget, "title" | "titleSource">>
 ): boolean {
-  return sessions.some(
-    (s) =>
-      s.titleSource === "default" ||
-      (!s.titleSource && s.title.trim() === DEFAULT_SESSION_TITLE)
-  );
+  return sessions.some((s) => isDefaultTitledSession(s));
 }
 

@@ -608,10 +608,12 @@ func oaiRespBuildRequest(
 	}
 
 	thinkingLevel := req.ThinkingLevel
-	if thinkingLevel == "" {
+	if req.OmitThinkingConfig {
+		thinkingLevel = ""
+	} else if thinkingLevel == "" {
 		thinkingLevel = cfg.ThinkingLevel
 	}
-	thinkingEnabled := thinkingLevel != "" && thinkingLevel != ThinkingLevelOff
+	thinkingEnabled := !req.OmitThinkingConfig && thinkingLevel != "" && thinkingLevel != ThinkingLevelOff
 
 	promptCachingEnabled := cfg.PromptCaching == nil || *cfg.PromptCaching
 	if req.PromptCaching != nil {

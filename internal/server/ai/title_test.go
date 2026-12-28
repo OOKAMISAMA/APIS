@@ -176,7 +176,7 @@ func TestResolveAutoTitleRequestParams(t *testing.T) {
 			wantBudget: 0,
 		},
 		{
-			name: "gemini 3 model uses minimal",
+			name: "gemini 3 flash model uses minimal",
 			resolved: resolvedLLM{
 				modelID:  "gemini-3-flash-preview",
 				provider: &store.LLMProvider{ProviderType: store.ProviderTypeGemini, WireAPI: store.WireAPIGeminiGenerate},
@@ -184,6 +184,37 @@ func TestResolveAutoTitleRequestParams(t *testing.T) {
 			wantTok:    autoTitleMaxTokensReasoning,
 			wantLevel:  wire.ThinkingLevelMinimal,
 			wantBudget: 0,
+		},
+		{
+			name: "gemini 3 pro model uses low instead of unsupported minimal",
+			resolved: resolvedLLM{
+				modelID:  "gemini-3-pro-preview",
+				provider: &store.LLMProvider{ProviderType: store.ProviderTypeGemini, WireAPI: store.WireAPIGeminiGenerate},
+			},
+			wantTok:    autoTitleMaxTokensReasoning,
+			wantLevel:  wire.ThinkingLevelLow,
+			wantBudget: 0,
+		},
+		{
+			name: "gemini 2.5 pro via third-party openai gateway still gets reasoning headroom",
+			resolved: resolvedLLM{
+				modelID:  "google/gemini-2.5-pro",
+				provider: &store.LLMProvider{ProviderType: store.ProviderTypeOpenAI, WireAPI: store.WireAPIOpenAIChat},
+			},
+			wantTok:    autoTitleMaxTokensReasoning,
+			wantLevel:  wire.ThinkingLevelOff,
+			wantBudget: 0,
+		},
+		{
+			name: "ollama non-reasoning model omits thinking toggle to avoid HTTP 400",
+			resolved: resolvedLLM{
+				modelID:  "llama3.3",
+				provider: &store.LLMProvider{ProviderType: store.ProviderTypeOllamaPro, WireAPI: store.WireAPIOllamaChat},
+			},
+			wantTok:          autoTitleMaxTokensStandard,
+			wantLevel:        "",
+			wantBudget:       0,
+			wantOmitThinking: true,
 		},
 		{
 			name: "gemini 2.5 pro caps thinking budget strictly below max tokens",
@@ -1378,5 +1409,289 @@ func TestAutoTitle_DeterministicFallbackAfterExhaustedAttempts(t *testing.T) {
 
 	if sidecarCalls.Load() != autoTitleMaxAttempts {
 		t.Fatalf("expected exactly %d sidecar attempts, got %d", autoTitleMaxAttempts, sidecarCalls.Load())
+	}
+}
+
+func TestAutoTitle_SelfHealsInvalidRequestByOmittingThinkingConfig(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu              sync.Mutex
+		seenReqs        []wire.ChatRequest
+		titleEventReady = make(chan Event, 2)
+	)
+
+	client := &titleTestUnifiedClient{
+		fn: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			if req.SystemPrompt == autoTitleSystemPrompt {
+				mu.Lock()
+				seenReqs = append(seenReqs, req)
+				callNum := len(seenReqs)
+				mu.Unlock()
+				if callNum == 1 {
+					return nil, wire.NewAPIError(400, "invalid_request_error", "", "model does not support thinking parameter")
+				}
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "Gateway 400 自愈命名"}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			}
+			return &wire.ChatResponse{
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "已开始排查"}},
+				StopReason: wire.StopReasonStop,
+			}, nil
+		},
+	}
+
+	st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+		if ev.Type == EventSessionTitleUpdated {
+			titleEventReady <- ev
+		}
+	})
+
+	sessID := "sess_400_omit_thinking"
+	seedTitleSession(t, st, sessID, store.DefaultSessionTitle, store.SessionTitleSourceDefault)
+
+	if _, err := orch.RunTurn(ctx, sessID, "排查上游网关异常", RunOptions{}); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	select {
+	case ev := <-titleEventReady:
+		if ev.Title != "Gateway 400 自愈命名" {
+			t.Fatalf("unexpected title: %q", ev.Title)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for auto-title after 400 thinking fallback")
+	}
+	_ = orch.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenReqs) != 2 {
+		t.Fatalf("expected 2 in-flight calls, got %d", len(seenReqs))
+	}
+	if seenReqs[0].OmitThinkingConfig {
+		t.Fatalf("expected 1st call OmitThinkingConfig=false")
+	}
+	if !seenReqs[1].OmitThinkingConfig || seenReqs[1].ThinkingLevel != "" || seenReqs[1].ThinkingBudget != 0 {
+		t.Fatalf("expected 2nd call to omit thinking config, got omit=%v level=%q budget=%d",
+			seenReqs[1].OmitThinkingConfig, seenReqs[1].ThinkingLevel, seenReqs[1].ThinkingBudget)
+	}
+}
+
+func TestAutoTitle_RetriesHiddenReasoningInlineThinkAndNetOpError(t *testing.T) {
+	t.Run("hidden_reasoning_tokens_with_stop_reason", func(t *testing.T) {
+		ctx := context.Background()
+		var (
+			mu              sync.Mutex
+			seenMax         []int
+			titleEventReady = make(chan Event, 2)
+		)
+		client := &titleTestUnifiedClient{
+			fn: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if req.SystemPrompt == autoTitleSystemPrompt {
+					mu.Lock()
+					seenMax = append(seenMax, req.MaxTokens)
+					n := len(seenMax)
+					mu.Unlock()
+					if n == 1 {
+						return &wire.ChatResponse{
+							Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: ""}},
+							StopReason: wire.StopReasonStop,
+							Usage:      &wire.TokenUsage{OutputTokens: 512, ReasoningTokens: 512},
+						}, nil
+					}
+					return &wire.ChatResponse{
+						Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "隐藏推理重试成功"}},
+						StopReason: wire.StopReasonStop,
+					}, nil
+				}
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "收到请求"}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			},
+		}
+
+		st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+			if ev.Type == EventSessionTitleUpdated {
+				titleEventReady <- ev
+			}
+		})
+		sessID := "sess_hidden_reasoning"
+		seedTitleSession(t, st, sessID, store.DefaultSessionTitle, store.SessionTitleSourceDefault)
+
+		if _, err := orch.RunTurn(ctx, sessID, "排查数据库连接池满", RunOptions{}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		select {
+		case ev := <-titleEventReady:
+			if ev.Title != "隐藏推理重试成功" {
+				t.Fatalf("unexpected title: %q", ev.Title)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for auto-title after hidden reasoning retry")
+		}
+		_ = orch.Close()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seenMax) != 2 || seenMax[1] <= seenMax[0] {
+			t.Fatalf("expected bumped maxTokens on hidden reasoning retry, got %v", seenMax)
+		}
+	})
+
+	t.Run("inline_think_tag_with_stop_reason", func(t *testing.T) {
+		ctx := context.Background()
+		var (
+			calls           atomic.Int32
+			titleEventReady = make(chan Event, 2)
+		)
+		client := &titleTestUnifiedClient{
+			fn: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				if req.SystemPrompt == autoTitleSystemPrompt {
+					if calls.Add(1) == 1 {
+						return &wire.ChatResponse{
+							Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "<think>still thinking about the problem..."}},
+							StopReason: wire.StopReasonStop,
+						}, nil
+					}
+					return &wire.ChatResponse{
+						Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "内联思考标签重试成功"}},
+						StopReason: wire.StopReasonStop,
+					}, nil
+				}
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "收到请求"}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			},
+		}
+
+		st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+			if ev.Type == EventSessionTitleUpdated {
+				titleEventReady <- ev
+			}
+		})
+		sessID := "sess_inline_think"
+		seedTitleSession(t, st, sessID, store.DefaultSessionTitle, store.SessionTitleSourceDefault)
+
+		if _, err := orch.RunTurn(ctx, sessID, "排查服务内存泄漏", RunOptions{}); err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		select {
+		case ev := <-titleEventReady:
+			if ev.Title != "内联思考标签重试成功" {
+				t.Fatalf("unexpected title: %q", ev.Title)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for auto-title after inline think retry")
+		}
+		_ = orch.Close()
+	})
+}
+
+func TestAutoTitle_RetriggersPendingBoundaryAfterInFlightFailure(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mainStep        atomic.Int32
+		titleCalls      atomic.Int32
+		firstStarted    = make(chan struct{})
+		releaseFirst    = make(chan struct{})
+		titleEventReady = make(chan Event, 2)
+		approvalReady   = make(chan PendingApproval, 2)
+	)
+
+	client := &titleTestUnifiedClient{
+		fn: func(ctx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			if req.SystemPrompt == autoTitleSystemPrompt {
+				n := titleCalls.Add(1)
+				if n == 1 {
+					close(firstStarted)
+					<-releaseFirst
+					// Simulate first attempt (triggered during approval wait) failing.
+					return &wire.ChatResponse{
+						Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: ""}},
+						StopReason: wire.StopReasonStop,
+					}, nil
+				}
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "Nginx 重载审批排障"}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			}
+			if mainStep.Add(1) == 1 {
+				return &wire.ChatResponse{
+					Blocks: []wire.ContentBlock{
+						{Type: wire.BlockTypeText, Text: "准备重载 nginx"},
+						{Type: wire.BlockTypeToolCall, ToolCallID: "call_1", ToolName: ExecuteCommandToolName, Arguments: `{"node_id":"node_web1","command":"systemctl reload nginx","reason":"reload"}`},
+					},
+					StopReason: wire.StopReasonToolUse,
+				}, nil
+			}
+			return &wire.ChatResponse{
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "已取消重载并完成检查"}},
+				StopReason: wire.StopReasonStop,
+			}, nil
+		},
+	}
+
+	st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+		switch ev.Type {
+		case EventSessionTitleUpdated:
+			titleEventReady <- ev
+		case EventApprovalRequired:
+			if ev.Approval != nil {
+				approvalReady <- *ev.Approval
+			}
+		}
+	})
+
+	sessID := "sess_pending_retrigger"
+	seedTitleSession(t, st, sessID, store.DefaultSessionTitle, store.SessionTitleSourceDefault)
+
+	runDone := make(chan error, 1)
+	go func() {
+		_, err := orch.RunTurn(ctx, sessID, "帮我重载 nginx 配置", RunOptions{})
+		runDone <- err
+	}()
+
+	var ap PendingApproval
+	select {
+	case ap = <-approvalReady:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for approval")
+	}
+
+	// Ensure attempt 1 is actively in flight before resolving approval & finishing turn.
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for attempt 1 to start")
+	}
+
+	// Reject approval so the turn finishes (calling maybeTriggerAutoTitle while attempt 1 is still busy).
+	if err := orch.SubmitApproval(ctx, ApprovalDecision{TaskID: ap.TaskID, Action: ApprovalActionReject, RejectReason: "暂不执行"}); err != nil {
+		t.Fatalf("SubmitApproval: %v", err)
+	}
+	if err := <-runDone; err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+
+	// Now let attempt 1 fail; the recorded pending completion trigger must automatically re-run attempt 2!
+	close(releaseFirst)
+
+	select {
+	case ev := <-titleEventReady:
+		if ev.Title != "Nginx 重载审批排障" {
+			t.Fatalf("unexpected auto title: %q", ev.Title)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for retriggered auto-title after in-flight failure")
+	}
+	_ = orch.Close()
+
+	if titleCalls.Load() != 2 {
+		t.Fatalf("expected 2 sidecar calls (1 failed approval-wait + 1 retriggered completion), got %d", titleCalls.Load())
 	}
 }

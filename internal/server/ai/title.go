@@ -20,15 +20,18 @@ import (
 )
 
 const (
-	// DefaultAutoTitleTimeout bounds the independent sidecar LLM request used
-	// for automatic session title generation.
-	DefaultAutoTitleTimeout = 25 * time.Second
+	// DefaultAutoTitleTimeout bounds the independent sidecar LLM request budget
+	// (including bounded in-flight retries) for automatic session title generation.
+	DefaultAutoTitleTimeout = 45 * time.Second
 
-	autoTitleMaxTokensStandard         = 256
-	autoTitleMaxTokensReasoning        = 1024
-	autoTitleMaxTokensRetry            = 1536
+	autoTitlePerTryMaxTimeout          = 25 * time.Second
+	autoTitleMaxTokensStandard         = 512
+	autoTitleMaxTokensReasoning        = 1536
+	autoTitleMaxTokensRetry            = 3072
+	autoTitleMaxTokensRetryCeiling     = 4096
 	autoTitleGemini25ProThinkingBudget = 128
 	autoTitleMaxAttempts               = 3
+	autoTitleMaxInFlightTries          = 3
 	autoTitleRetryBackoff              = 600 * time.Millisecond
 	autoTitleMaxRunes                  = 40
 	autoTitleFallbackMaxRunes          = 28
@@ -37,6 +40,12 @@ const (
 	autoTitleMaxNodeNames              = 5
 	autoTitleMaxNodeNameRunes          = 48
 )
+
+type pendingAutoTitleTrigger struct {
+	resolved      resolvedLLM
+	assistantHint string
+	sink          func(Event)
+}
 
 const autoTitleSystemPrompt = `You generate a concise title for an IT operations / server troubleshooting session.
 Rules:
@@ -324,9 +333,14 @@ func resolveAutoTitleRequestParams(resolved resolvedLLM) (maxTokens int, thinkin
 
 	switch {
 	case wireAPI == store.WireAPIGeminiGenerate && isGeminiV3PlusModelName(lowerModel):
-		// Gemini 3+ ignores ThinkingLevelOff (falls back to default thinking); MINIMAL minimizes reasoning overhead.
+		// Gemini 3+ ignores ThinkingLevelOff (falls back to default thinking).
+		// Gemini 3/4 Pro rejects MINIMAL (requires LOW/HIGH), while Flash supports MINIMAL.
 		maxTokens = autoTitleMaxTokensReasoning
-		thinkingLevel = wire.ThinkingLevelMinimal
+		if strings.Contains(lowerModel, "-pro") {
+			thinkingLevel = wire.ThinkingLevelLow
+		} else {
+			thinkingLevel = wire.ThinkingLevelMinimal
+		}
 	case wireAPI == store.WireAPIGeminiGenerate && strings.Contains(lowerModel, "gemini-2.5-pro"):
 		// Gemini 2.5 Pro requires thinking enabled; cap thinkingBudget strictly below
 		// maxOutputTokens (official minimum is 128) so thoughts never starve visible output.
@@ -342,6 +356,10 @@ func resolveAutoTitleRequestParams(resolved resolvedLLM) (maxTokens int, thinkin
 	case isAlwaysReasoningModelName(lowerModel):
 		maxTokens = autoTitleMaxTokensReasoning
 		thinkingLevel = wire.ThinkingLevelOff
+	case wireAPI == store.WireAPIOllamaChat:
+		// Non-reasoning Ollama models reject explicit `"think": false` with HTTP 400.
+		maxTokens = autoTitleMaxTokensStandard
+		omitThinkingConfig = true
 	default:
 		maxTokens = autoTitleMaxTokensStandard
 		thinkingLevel = wire.ThinkingLevelOff
@@ -392,7 +410,18 @@ func isAlwaysReasoningModelName(lowerModel string) bool {
 		strings.Contains(lowerModel, "qwq") ||
 		strings.Contains(lowerModel, "qwen3") ||
 		strings.Contains(lowerModel, "glm-z1") ||
+		strings.Contains(lowerModel, "glm-4.5") ||
+		strings.Contains(lowerModel, "glm-4.6") ||
+		strings.Contains(lowerModel, "glm-4.7") ||
+		strings.Contains(lowerModel, "glm-5") ||
 		strings.Contains(lowerModel, "kimi-k2") ||
+		strings.Contains(lowerModel, "minimax-m2") ||
+		strings.Contains(lowerModel, "doubao-seed") ||
+		strings.Contains(lowerModel, "step-3") ||
+		strings.Contains(lowerModel, "gpt-oss") ||
+		strings.Contains(lowerModel, "gemini-2.5") ||
+		strings.Contains(lowerModel, "gemini-3") ||
+		strings.Contains(lowerModel, "gemini-4") ||
 		strings.Contains(lowerModel, "thinking")
 }
 
@@ -416,6 +445,14 @@ func isRetryableAutoTitleError(err error) bool {
 		errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
@@ -429,10 +466,22 @@ func hasThinkingBlock(blocks []wire.ContentBlock) bool {
 	return false
 }
 
+func hasInlineThinkTag(raw string) bool {
+	return reOrphanThinkTag.MatchString(raw)
+}
+
 func nextRetryAutoTitleMaxTokens(currentMax, providerCap int) int {
-	nextMax := autoTitleMaxTokensRetry
-	if currentMax >= nextMax {
+	var nextMax int
+	switch {
+	case currentMax < autoTitleMaxTokensReasoning:
+		nextMax = autoTitleMaxTokensReasoning
+	case currentMax < autoTitleMaxTokensRetry:
+		nextMax = autoTitleMaxTokensRetry
+	default:
 		nextMax = currentMax * 2
+		if nextMax > autoTitleMaxTokensRetryCeiling {
+			nextMax = autoTitleMaxTokensRetryCeiling
+		}
 	}
 	if providerCap > 0 && providerCap < nextMax {
 		nextMax = providerCap
@@ -440,11 +489,15 @@ func nextRetryAutoTitleMaxTokens(currentMax, providerCap int) int {
 	return nextMax
 }
 
-func shouldRetryEmptyAutoTitle(resp *wire.ChatResponse, currentMax, providerCap int) (int, bool) {
+func shouldRetryEmptyAutoTitle(resp *wire.ChatResponse, rawTitle string, currentMax, providerCap int) (int, bool) {
 	if resp == nil {
 		return currentMax, false
 	}
-	if resp.StopReason != wire.StopReasonLength && !hasThinkingBlock(resp.Blocks) {
+	hasHiddenReasoning := resp.Usage != nil && resp.Usage.ReasoningTokens > 0
+	if resp.StopReason != wire.StopReasonLength &&
+		!hasThinkingBlock(resp.Blocks) &&
+		!hasHiddenReasoning &&
+		!hasInlineThinkTag(rawTitle) {
 		return currentMax, false
 	}
 	nextMax := nextRetryAutoTitleMaxTokens(currentMax, providerCap)
@@ -477,11 +530,19 @@ func (o *Orchestrator) maybeTriggerAutoTitle(
 		o.mu.Unlock()
 		return
 	}
-	if _, busy := o.titleInFlight[sessionID]; busy {
+	if o.titleAttempts[sessionID] >= autoTitleMaxAttempts {
 		o.mu.Unlock()
 		return
 	}
-	if o.titleAttempts[sessionID] >= autoTitleMaxAttempts {
+	if _, busy := o.titleInFlight[sessionID]; busy {
+		// Record the newer boundary trigger (e.g. run completion arriving while an
+		// approval-wait title attempt is still running) so if the in-flight attempt
+		// fails we automatically re-run instead of silently dropping the trigger.
+		o.titlePending[sessionID] = &pendingAutoTitleTrigger{
+			resolved:      resolved,
+			assistantHint: assistantHint,
+			sink:          sink,
+		}
 		o.mu.Unlock()
 		return
 	}
@@ -576,28 +637,50 @@ func (o *Orchestrator) maybeTriggerAutoTitle(
 		o.mu.Unlock()
 		return
 	}
-	if _, busy := o.titleInFlight[sessionID]; busy {
+	if o.titleAttempts[sessionID] >= autoTitleMaxAttempts {
 		o.mu.Unlock()
 		return
 	}
-	if o.titleAttempts[sessionID] >= autoTitleMaxAttempts {
+	if _, busy := o.titleInFlight[sessionID]; busy {
+		o.titlePending[sessionID] = &pendingAutoTitleTrigger{
+			resolved:      resolved,
+			assistantHint: assistantHint,
+			sink:          sink,
+		}
 		o.mu.Unlock()
 		return
 	}
 	attempt := o.titleAttempts[sessionID] + 1
 	o.titleAttempts[sessionID] = attempt
 	o.titleInFlight[sessionID] = struct{}{}
+	delete(o.titlePending, sessionID)
 	o.bgWG.Add(1)
 	o.mu.Unlock()
 
 	go func() {
 		defer o.bgWG.Done()
+		succeeded := false
 		defer func() {
+			var pending *pendingAutoTitleTrigger
 			o.mu.Lock()
 			delete(o.titleInFlight, sessionID)
+			if !succeeded && !o.closed && o.baseCtx.Err() == nil && o.titleAttempts[sessionID] < autoTitleMaxAttempts {
+				pending = o.titlePending[sessionID]
+			}
+			delete(o.titlePending, sessionID)
+			if pending != nil {
+				o.bgWG.Add(1)
+			}
 			o.mu.Unlock()
+
+			if pending != nil {
+				go func(p *pendingAutoTitleTrigger) {
+					defer o.bgWG.Done()
+					o.maybeTriggerAutoTitle(o.baseCtx, sessionID, p.resolved, p.assistantHint, p.sink)
+				}(pending)
+			}
 		}()
-		o.runAutoTitleGeneration(sessionID, resolved, promptInput, firstUserText, firstUserImages, attempt, sink)
+		succeeded = o.runAutoTitleGeneration(sessionID, resolved, promptInput, firstUserText, firstUserImages, attempt, sink)
 	}()
 }
 
@@ -605,6 +688,7 @@ func (o *Orchestrator) markTitleDone(sessionID string) {
 	o.mu.Lock()
 	if !o.closed {
 		o.titleAttempts[sessionID] = autoTitleMaxAttempts
+		delete(o.titlePending, sessionID)
 	}
 	o.mu.Unlock()
 }
@@ -617,7 +701,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 	firstUserImages int,
 	attempt int,
 	sink func(Event),
-) {
+) bool {
 	timeout := o.autoTitleTimeout
 	if timeout <= 0 {
 		timeout = DefaultAutoTitleTimeout
@@ -637,7 +721,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 	maxTokens, thinkingLevel, thinkingBudget, omitThinkingConfig := resolveAutoTitleRequestParams(resolved)
 	title := ""
 
-	for inFlightTry := 0; inFlightTry < 2; inFlightTry++ {
+	for inFlightTry := 0; inFlightTry < autoTitleMaxInFlightTries; inFlightTry++ {
 		titleReq := wire.ChatRequest{
 			// Leave SessionID & AffinityKey empty and PromptCaching=false so the sidecar
 			// request never pollutes or contends with the main session's prefix cache or
@@ -656,7 +740,22 @@ func (o *Orchestrator) runAutoTitleGeneration(
 			PromptCaching:      boolPtrAI(false),
 		}
 
-		resp, err := resolved.client.StreamChat(titleCtx, titleReq, func(wire.StreamEvent) {})
+		// Bound each individual in-flight try when overall timeout exceeds
+		// autoTitlePerTryMaxTimeout so a single stalled upstream call cannot
+		// consume the entire retry budget.
+		reqCtx := titleCtx
+		var reqCancel context.CancelFunc
+		if inFlightTry+1 < autoTitleMaxInFlightTries {
+			if dl, ok := titleCtx.Deadline(); ok && time.Until(dl) > autoTitlePerTryMaxTimeout {
+				reqCtx, reqCancel = context.WithTimeout(titleCtx, autoTitlePerTryMaxTimeout)
+			}
+		}
+
+		resp, err := resolved.client.StreamChat(reqCtx, titleReq, func(wire.StreamEvent) {})
+		perTryTimedOut := reqCancel != nil && errors.Is(err, context.DeadlineExceeded) && titleCtx.Err() == nil
+		if reqCancel != nil {
+			reqCancel()
+		}
 		if err != nil {
 			if o.baseCtx.Err() != nil {
 				if o.logger != nil {
@@ -664,27 +763,53 @@ func (o *Orchestrator) runAutoTitleGeneration(
 						slog.String("session_id", sessionID),
 					)
 				}
-				return
+				return false
 			}
-			if inFlightTry == 0 && titleCtx.Err() == nil && isRetryableAutoTitleError(err) {
+			// Self-heal HTTP 400 caused by providers/gateways rejecting thinking
+			// toggles (e.g. `thinking`, `reasoning_effort`, `enable_thinking`,
+			// `think: false`, or unsupported `thinkingLevel`).
+			if inFlightTry+1 < autoTitleMaxInFlightTries &&
+				titleCtx.Err() == nil &&
+				errors.Is(err, wire.ErrInvalidRequest) &&
+				!omitThinkingConfig {
 				if o.logger != nil {
-					o.logger.Debug("auto session title generation hit retryable error; retrying once",
+					o.logger.Debug("auto session title hit invalid_request; retrying with thinking config omitted",
 						slog.String("session_id", sessionID),
 						slog.String("provider_type", string(providerType)),
 						slog.String("wire_api", string(wireAPI)),
 						slog.String("model", resolved.modelID),
 						slog.Int("attempt", attempt),
+						slog.Int("in_flight_try", inFlightTry+1),
 						slog.Any("err", err),
 					)
 				}
-				timer := time.NewTimer(autoTitleRetryBackoff)
+				omitThinkingConfig = true
+				thinkingLevel = ""
+				thinkingBudget = 0
+				continue
+			}
+			if inFlightTry+1 < autoTitleMaxInFlightTries && titleCtx.Err() == nil && (perTryTimedOut || isRetryableAutoTitleError(err)) {
+				backoff := autoTitleRetryBackoff * time.Duration(inFlightTry+1)
+				if o.logger != nil {
+					o.logger.Debug("auto session title generation hit retryable error; retrying",
+						slog.String("session_id", sessionID),
+						slog.String("provider_type", string(providerType)),
+						slog.String("wire_api", string(wireAPI)),
+						slog.String("model", resolved.modelID),
+						slog.Int("attempt", attempt),
+						slog.Int("in_flight_try", inFlightTry+1),
+						slog.Duration("backoff", backoff),
+						slog.Any("err", err),
+					)
+				}
+				timer := time.NewTimer(backoff)
 				select {
 				case <-timer.C:
 					continue
 				case <-titleCtx.Done():
 					timer.Stop()
 					if o.baseCtx.Err() != nil {
-						return
+						return false
 					}
 				}
 			}
@@ -720,8 +845,8 @@ func (o *Orchestrator) runAutoTitleGeneration(
 			break
 		}
 
-		if inFlightTry == 0 && titleCtx.Err() == nil {
-			if nextMax, retry := shouldRetryEmptyAutoTitle(resp, maxTokens, resolved.maxTokens); retry {
+		if inFlightTry+1 < autoTitleMaxInFlightTries && titleCtx.Err() == nil {
+			if nextMax, retry := shouldRetryEmptyAutoTitle(resp, rawTitle, maxTokens, resolved.maxTokens); retry {
 				if o.logger != nil {
 					o.logger.Debug("auto session title returned empty visible text after thinking/length cap; retrying with higher max_tokens",
 						slog.String("session_id", sessionID),
@@ -760,11 +885,11 @@ func (o *Orchestrator) runAutoTitleGeneration(
 
 	if title == "" {
 		if attempt < autoTitleMaxAttempts {
-			return
+			return false
 		}
 		fallback := BuildFallbackSessionTitle(firstUserText, firstUserImages)
 		if fallback == "" {
-			return
+			return false
 		}
 		title = fallback
 		if o.logger != nil {
@@ -777,7 +902,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 
 	// Re-check shutdown before persisting; use a bounded context derived from baseCtx.
 	if o.baseCtx.Err() != nil {
-		return
+		return false
 	}
 	persistCtx, persistCancel := context.WithTimeout(o.baseCtx, 5*time.Second)
 	defer persistCancel()
@@ -791,7 +916,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 				slog.Any("err", err),
 			)
 		}
-		return
+		return false
 	}
 	o.markTitleDone(sessionID)
 	if !updated {
@@ -800,7 +925,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 				slog.String("session_id", sessionID),
 			)
 		}
-		return
+		return true
 	}
 
 	updatedAt := now
@@ -812,4 +937,5 @@ func (o *Orchestrator) runAutoTitleGeneration(
 		TitleSource: store.SessionTitleSourceAuto,
 		UpdatedAt:   &updatedAt,
 	})
+	return true
 }

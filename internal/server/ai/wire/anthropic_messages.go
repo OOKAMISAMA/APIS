@@ -453,7 +453,7 @@ func anthResolveThinking(
 	maxTokens int,
 ) (*anthThinkingConfig, *anthOutputConfig, bool, int) {
 	// Determine whether thinking is enabled with req.* overriding cfg.*.
-	if req.ThinkingLevel == ThinkingLevelOff && req.ThinkingBudget <= 0 {
+	if req.OmitThinkingConfig || (req.ThinkingLevel == ThinkingLevelOff && req.ThinkingBudget <= 0) {
 		return nil, nil, false, maxTokens
 	}
 

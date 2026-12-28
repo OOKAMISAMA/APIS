@@ -651,11 +651,13 @@ func oaiChatBuildRequestPayload(cfg DriverConfig, req ChatRequest, model string)
 		}
 	}
 
-	thinkingLevel := cfg.ThinkingLevel
-	if req.ThinkingLevel != "" {
-		thinkingLevel = req.ThinkingLevel
+	if !req.OmitThinkingConfig {
+		thinkingLevel := cfg.ThinkingLevel
+		if req.ThinkingLevel != "" {
+			thinkingLevel = req.ThinkingLevel
+		}
+		oaiChatApplyThinkingParams(payload, cfg.Compat.ThinkingFormat, thinkingLevel)
 	}
-	oaiChatApplyThinkingParams(payload, cfg.Compat.ThinkingFormat, thinkingLevel)
 
 	if len(req.Tools) > 0 {
 		wireTools := make([]oaiChatTool, 0, len(req.Tools))

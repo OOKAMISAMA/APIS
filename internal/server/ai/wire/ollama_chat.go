@@ -562,13 +562,15 @@ func ollamaBuildRequest(cfg DriverConfig, req ChatRequest, model string) ollamaC
 		Stream:   true,
 	}
 
-	thinkingLevel := req.ThinkingLevel
-	if thinkingLevel == "" {
-		thinkingLevel = cfg.ThinkingLevel
-	}
-	if thinkingLevel != "" {
-		think := thinkingLevel != ThinkingLevelOff
-		payload.Think = &think
+	if !req.OmitThinkingConfig {
+		thinkingLevel := req.ThinkingLevel
+		if thinkingLevel == "" {
+			thinkingLevel = cfg.ThinkingLevel
+		}
+		if thinkingLevel != "" {
+			think := thinkingLevel != ThinkingLevelOff
+			payload.Think = &think
+		}
 	}
 
 	var temp *float64
