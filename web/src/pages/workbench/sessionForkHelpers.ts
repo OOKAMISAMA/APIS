@@ -735,6 +735,15 @@ export function buildDiagnosticsMarkdownReport(
   lines.push(
     `- **Subagent Token 对比**: Prompt ${formatCompactTokens(subs.total_prompt_tokens)} / Completion ${formatCompactTokens(subs.total_completion_tokens)} / Cached ${formatCompactTokens(subs.total_cached_tokens)}（命中率 ${formatPercentRate(subs.cache_hit_rate)}）`
   );
+  if (diag.token_usage?.ledger_backed) {
+    const tu = diag.token_usage;
+    lines.push(
+      `- **账本累计消耗**: 总计 ${formatCompactTokens(tu.total_tokens)}（输入 ${formatCompactTokens(tu.total_input_tokens)} / 输出 ${formatCompactTokens(tu.output_tokens)}，Reasoning ${formatCompactTokens(tu.reasoning_tokens)}，命中率 ${formatPercentRate(tu.cache_hit_rate)}，精确覆盖 ${tu.exact_usage_requests}/${tu.total_requests}）`
+    );
+    lines.push(
+      `- **账本口径拆分**: 本分支直接消耗 ${formatCompactTokens(tu.direct_branch_tokens)} / 子代理分诊消耗 ${formatCompactTokens(tu.subagent_tokens)}${lin.has_parent ? "（仅统计当前分支，不含父会话历史）" : ""}`
+    );
+  }
 
   lines.push("");
   lines.push("## 3. 命令风险分布与 Top 10 慢命令");

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
@@ -1044,7 +1045,12 @@ func (o *Orchestrator) executeRollupWithCutSelector(
 		PromptCaching:  boolPtrAI(false),
 	}
 
-	resp, err := resolved.client.StreamChat(ctx, summaryReq, func(wire.StreamEvent) {})
+	rollupCtx := usage.WithAttribution(ctx, usage.Attribution{
+		Purpose:   store.UsagePurposeRollup,
+		SessionID: sessionID,
+		ActorType: store.UsageActorSystem,
+	})
+	resp, err := resolved.client.StreamChat(rollupCtx, summaryReq, func(wire.StreamEvent) {})
 	if err != nil {
 		return nil, fmt.Errorf("rollup summarization llm call: %w", err)
 	}

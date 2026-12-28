@@ -22,13 +22,15 @@ export type AuditTabKey =
   | "external-approvals"
   | "triage"
   | "cron"
-  | "upgrades";
+  | "upgrades"
+  | "token_usage";
 
 export interface ParsedAuditSearchParams {
   tab: AuditTabKey;
   approvalId: string | null;
   triageRunId: string | null;
   cronJobId: string | null;
+  sessionId: string | null;
 }
 
 /**
@@ -40,6 +42,7 @@ export interface ParsedAuditSearchParams {
  * - `?cron_job_id=<cron_id>` (without explicit tab) -> triage + cronJobId
  * - `?tab=cron` -> cron
  * - `?tab=upgrades` -> upgrades
+ * - `?tab=token_usage&session_id=<id>&cron_job_id=<id>` (or alias `token-usage`) -> token_usage + sessionId + cronJobId
  * - default / invalid -> commands
  */
 export function parseAuditSearchParams(
@@ -54,9 +57,11 @@ export function parseAuditSearchParams(
   const rawApproval = (sp.get("approval") ?? "").trim();
   const rawRun = (sp.get("run") ?? "").trim();
   const rawCronJobId = (sp.get("cron_job_id") ?? "").trim();
+  const rawSessionId = (sp.get("session_id") ?? "").trim();
   const approvalId = rawApproval || null;
   const triageRunId = rawRun || null;
   const cronJobId = rawCronJobId || null;
+  const sessionId = rawSessionId || null;
 
   if (rawTab === "external-approvals") {
     return {
@@ -64,13 +69,26 @@ export function parseAuditSearchParams(
       approvalId,
       triageRunId: null,
       cronJobId: null,
+      sessionId: null,
     };
   }
   if (rawTab === "triage") {
-    return { tab: "triage", approvalId: null, triageRunId, cronJobId };
+    return {
+      tab: "triage",
+      approvalId: null,
+      triageRunId,
+      cronJobId,
+      sessionId: null,
+    };
   }
   if (rawTab === "cron") {
-    return { tab: "cron", approvalId: null, triageRunId: null, cronJobId: null };
+    return {
+      tab: "cron",
+      approvalId: null,
+      triageRunId: null,
+      cronJobId: null,
+      sessionId: null,
+    };
   }
   if (rawTab === "upgrades") {
     return {
@@ -78,6 +96,16 @@ export function parseAuditSearchParams(
       approvalId: null,
       triageRunId: null,
       cronJobId: null,
+      sessionId: null,
+    };
+  }
+  if (rawTab === "token_usage" || rawTab === "token-usage") {
+    return {
+      tab: "token_usage",
+      approvalId: null,
+      triageRunId: null,
+      cronJobId,
+      sessionId,
     };
   }
   if (rawTab === "commands") {
@@ -86,10 +114,17 @@ export function parseAuditSearchParams(
       approvalId: null,
       triageRunId: null,
       cronJobId: null,
+      sessionId: null,
     };
   }
   if (!rawTab && (triageRunId || cronJobId)) {
-    return { tab: "triage", approvalId: null, triageRunId, cronJobId };
+    return {
+      tab: "triage",
+      approvalId: null,
+      triageRunId,
+      cronJobId,
+      sessionId: null,
+    };
   }
   if (!rawTab && approvalId) {
     return {
@@ -97,6 +132,7 @@ export function parseAuditSearchParams(
       approvalId,
       triageRunId: null,
       cronJobId: null,
+      sessionId: null,
     };
   }
   return {
@@ -104,6 +140,7 @@ export function parseAuditSearchParams(
     approvalId: null,
     triageRunId: null,
     cronJobId: null,
+    sessionId: null,
   };
 }
 

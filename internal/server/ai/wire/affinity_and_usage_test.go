@@ -491,3 +491,76 @@ func TestSupportsAffinityRoutingMatrixAndHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIChatStreamOptionsIncludeUsageAndOllamaMissingDone(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("openai_chat_sends_include_usage_when_supported", func(t *testing.T) {
+		var body []byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, `data: {"id":"cmpl_u","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`+"\n\n")
+			fmt.Fprint(w, `data: {"id":"cmpl_u","model":"gpt-4o","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,"completion_tokens_details":{"reasoning_tokens":10}}}`+"\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		resp, err := NewOpenAIChatDriver().StreamChat(ctx, DriverConfig{
+			ProviderType: store.ProviderTypeOpenAI,
+			WireAPI:      store.WireAPIOpenAIChat,
+			BaseURL:      srv.URL,
+			ModelID:      "gpt-4o",
+			HTTPClient:   srv.Client(),
+			Compat:       CompatFlags{SupportsUsageInStream: true},
+		}, ChatRequest{
+			Messages: []UnifiedMessage{{Role: RoleUser, Blocks: []ContentBlock{{Type: BlockTypeText, Text: "hi"}}}},
+		}, nil)
+		if err != nil {
+			t.Fatalf("StreamChat: %v", err)
+		}
+		var parsed struct {
+			StreamOptions *struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			t.Fatalf("unmarshal body: %v", err)
+		}
+		if parsed.StreamOptions == nil || !parsed.StreamOptions.IncludeUsage {
+			t.Fatalf("expected stream_options.include_usage=true, got body=%s", string(body))
+		}
+		if resp.Usage == nil || resp.Usage.InputTokens != 100 || resp.Usage.OutputTokens != 30 || resp.Usage.ReasoningTokens != 10 {
+			t.Fatalf("unexpected usage: %+v", resp.Usage)
+		}
+	})
+
+	t.Run("ollama_missing_done_frame_returns_eof_without_usage", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			fmt.Fprintln(w, `{"model":"qwen3-coder","message":{"role":"assistant","content":"partial"},"done":false}`)
+		}))
+		defer srv.Close()
+
+		var sawUsageEvent bool
+		resp, err := NewOllamaChatDriver().StreamChat(ctx, DriverConfig{
+			ProviderType: store.ProviderTypeOllamaPro,
+			WireAPI:      store.WireAPIOllamaChat,
+			BaseURL:      srv.URL,
+			ModelID:      "qwen3-coder",
+			HTTPClient:   srv.Client(),
+		}, ChatRequest{
+			Messages: []UnifiedMessage{{Role: RoleUser, Blocks: []ContentBlock{{Type: BlockTypeText, Text: "hi"}}}},
+		}, func(ev StreamEvent) {
+			if ev.Type == StreamEventUsage {
+				sawUsageEvent = true
+			}
+		})
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("ollama StreamChat err = %v, want io.ErrUnexpectedEOF", err)
+		}
+		if resp != nil || sawUsageEvent {
+			t.Fatalf("expected nil resp and no StreamEventUsage when Ollama lacks done:true, got resp=%+v sawUsage=%v", resp, sawUsageEvent)
+		}
+	})
+}

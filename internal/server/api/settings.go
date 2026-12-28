@@ -17,6 +17,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -1779,7 +1780,11 @@ func (s *Server) handleTestSavedLLMProvider(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	res, err := client.TestConnection(r.Context())
+	testCtx := usage.WithAttribution(r.Context(), usage.Attribution{
+		Purpose:   store.UsagePurposeConnectionTest,
+		ActorType: store.UsageActorUser,
+	})
+	res, err := client.TestConnection(testCtx)
 	if err != nil {
 		if errors.Is(err, providers.ErrCredentialDecrypt) || errors.Is(err, oauth.ErrCredentialCrypto) {
 			writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)

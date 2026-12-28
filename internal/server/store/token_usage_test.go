@@ -1,0 +1,882 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+	"time"
+)
+
+func openTokenUsageTestStore(t *testing.T) *SQLiteStore {
+	t.Helper()
+	st, err := OpenSQLite(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite(:memory:) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func assertFloatAlmostEqual(t *testing.T, label string, got, want float64) {
+	t.Helper()
+	if math.Abs(got-want) > 1e-6 {
+		t.Fatalf("%s = %.8f, want %.8f", label, got, want)
+	}
+}
+
+func TestTokenUsage_RecordBatchAndDailyUpsertAccumulation(t *testing.T) {
+	ctx := context.Background()
+	st := openTokenUsageTestStore(t)
+	repo := st.TokenUsage()
+
+	// Empty batch is a clean no-op.
+	if err := repo.RecordBatch(ctx, nil); err != nil {
+		t.Fatalf("RecordBatch(nil) failed: %v", err)
+	}
+	if err := repo.RecordBatch(ctx, []*LLMUsageEvent{}); err != nil {
+		t.Fatalf("RecordBatch(empty) failed: %v", err)
+	}
+
+	base := time.Date(2026, 12, 28, 10, 15, 0, 0, time.UTC)
+
+	// Batch 1: test auto-ID, auto UsageDate, default ActorType, forced TotalTokens & AffinityHit recomputation.
+	ev1 := &LLMUsageEvent{
+		CreatedAt:           base,
+		Purpose:             UsagePurposeChat,
+		SessionID:           "sess_1",
+		ProviderID:          "prov_openai",
+		ProviderName:        "OpenAI Legacy Name",
+		ProviderType:        "openai",
+		WireAPI:             "openai_chat",
+		ModelID:             "gpt-5",
+		UncachedInputTokens: 200,
+		CacheReadTokens:     800,
+		CacheWriteTokens:    100,
+		OutputTokens:        300,
+		ReasoningTokens:     120,
+		TotalTokens:         999999, // must be recomputed to 1400
+		UsageStatus:         UsageStatusExact,
+		Outcome:             UsageOutcomeCompleted,
+		StopReason:          "stop",
+		AffinityHit:         false, // must be forced true because CacheReadTokens > 0
+		LatencyMS:           1000,
+	}
+	ev2 := &LLMUsageEvent{
+		ID:                  "usg_manual_2",
+		CreatedAt:           base.Add(5 * time.Minute),
+		Purpose:             UsagePurposeChat,
+		SessionID:           "sess_1",
+		ActorType:           UsageActorUser,
+		ProviderID:          "prov_openai",
+		ProviderName:        "OpenAI Renamed",
+		ProviderType:        "openai",
+		WireAPI:             "openai_chat",
+		ModelID:             "gpt-5",
+		UncachedInputTokens: 150,
+		CacheReadTokens:     0,
+		CacheWriteTokens:    50,
+		OutputTokens:        100,
+		ReasoningTokens:     0,
+		UsageStatus:         UsageStatusPartial,
+		Outcome:             UsageOutcomeCancelled,
+		StopReason:          "aborted",
+		LatencyMS:           400,
+	}
+	if err := repo.RecordBatch(ctx, []*LLMUsageEvent{ev1, ev2}); err != nil {
+		t.Fatalf("RecordBatch batch 1 failed: %v", err)
+	}
+
+	if !strings.HasPrefix(ev1.ID, "usg_") {
+		t.Fatalf("ev1 auto ID = %q, want usg_ prefix", ev1.ID)
+	}
+	if ev1.UsageDate != "2026-12-28" || ev1.ActorType != UsageActorSystem || ev1.TotalTokens != 1400 || !ev1.AffinityHit {
+		t.Fatalf("ev1 normalization mismatch: %+v", ev1)
+	}
+
+	// Batch 2: unavailable + error event with empty provider_name (must NOT blank out daily provider_name).
+	ev3 := &LLMUsageEvent{
+		ID:           "usg_manual_3",
+		CreatedAt:    base.Add(10 * time.Minute),
+		Purpose:      UsagePurposeChat,
+		SessionID:    "sess_1",
+		ActorType:    UsageActorUser,
+		ProviderID:   "prov_openai",
+		ProviderName: "",
+		ProviderType: "",
+		WireAPI:      "openai_chat",
+		ModelID:      "gpt-5",
+		UsageStatus:  UsageStatusUnavailable,
+		Outcome:      UsageOutcomeError,
+		StopReason:   "error",
+		LatencyMS:    700,
+	}
+	if err := repo.RecordBatch(ctx, []*LLMUsageEvent{ev3}); err != nil {
+		t.Fatalf("RecordBatch batch 2 failed: %v", err)
+	}
+
+	// Verify llm_usage_daily accumulated row directly.
+	var (
+		providerName     string
+		providerType     string
+		reqCount         int64
+		exactCount       int64
+		partialCount     int64
+		unavailableCount int64
+		cacheHitReqs     int64
+		errorCount       int64
+		uncachedIn       int64
+		cacheRead        int64
+		cacheWrite       int64
+		outputTok        int64
+		reasoningTok     int64
+		totalTok         int64
+		totalLatency     int64
+	)
+	if err := st.db.QueryRowContext(
+		ctx,
+		`SELECT
+			provider_name, provider_type,
+			request_count, exact_usage_count, partial_usage_count, unavailable_count,
+			cache_hit_requests, error_count,
+			uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+			output_tokens, reasoning_tokens, total_tokens, total_latency_ms
+		FROM llm_usage_daily
+		WHERE usage_date = '2026-12-28' AND provider_id = 'prov_openai' AND model_id = 'gpt-5' AND purpose = 'chat'`,
+	).Scan(
+		&providerName, &providerType,
+		&reqCount, &exactCount, &partialCount, &unavailableCount,
+		&cacheHitReqs, &errorCount,
+		&uncachedIn, &cacheRead, &cacheWrite,
+		&outputTok, &reasoningTok, &totalTok, &totalLatency,
+	); err != nil {
+		t.Fatalf("query llm_usage_daily: %v", err)
+	}
+	if providerName != "OpenAI Renamed" || providerType != "openai" {
+		t.Fatalf("daily provider snapshot = (%q, %q), want (OpenAI Renamed, openai)", providerName, providerType)
+	}
+	if reqCount != 3 || exactCount != 1 || partialCount != 1 || unavailableCount != 1 || cacheHitReqs != 1 || errorCount != 1 {
+		t.Fatalf("daily counts mismatch: req=%d exact=%d partial=%d unavail=%d cacheHit=%d err=%d",
+			reqCount, exactCount, partialCount, unavailableCount, cacheHitReqs, errorCount)
+	}
+	if uncachedIn != 350 || cacheRead != 800 || cacheWrite != 150 || outputTok != 400 || reasoningTok != 120 || totalTok != 1700 || totalLatency != 2100 {
+		t.Fatalf("daily sums mismatch: uncached=%d cr=%d cw=%d out=%d reason=%d total=%d lat=%d",
+			uncachedIn, cacheRead, cacheWrite, outputTok, reasoningTok, totalTok, totalLatency)
+	}
+
+	// Verify validation rejects malformed events cleanly with ErrInvalidInput.
+	invalidCases := []struct {
+		name string
+		ev   *LLMUsageEvent
+	}{
+		{name: "nil_event", ev: nil},
+		{name: "invalid_purpose", ev: &LLMUsageEvent{Purpose: "bad", UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted}},
+		{name: "invalid_actor", ev: &LLMUsageEvent{Purpose: UsagePurposeChat, ActorType: "ghost", UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted}},
+		{name: "invalid_status", ev: &LLMUsageEvent{Purpose: UsagePurposeChat, UsageStatus: "approx", Outcome: UsageOutcomeCompleted}},
+		{name: "invalid_outcome", ev: &LLMUsageEvent{Purpose: UsagePurposeChat, UsageStatus: UsageStatusExact, Outcome: "panic"}},
+		{name: "negative_input", ev: &LLMUsageEvent{Purpose: UsagePurposeChat, UncachedInputTokens: -1, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted}},
+		{name: "negative_latency", ev: &LLMUsageEvent{Purpose: UsagePurposeChat, LatencyMS: -5, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted}},
+		{name: "reasoning_gt_output", ev: &LLMUsageEvent{Purpose: UsagePurposeChat, OutputTokens: 50, ReasoningTokens: 60, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted}},
+	}
+	for _, tc := range invalidCases {
+		if err := repo.RecordBatch(ctx, []*LLMUsageEvent{tc.ev}); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("%s: expected ErrInvalidInput, got %v", tc.name, err)
+		}
+	}
+
+	// Verify atomicity: duplicate ID in second element rolls back BOTH events and daily increments.
+	dupErr := repo.RecordBatch(ctx, []*LLMUsageEvent{
+		{
+			ID:                  "usg_tx_rollback_1",
+			CreatedAt:           base.Add(20 * time.Minute),
+			Purpose:             UsagePurposeChat,
+			ProviderID:          "prov_openai",
+			ModelID:             "gpt-5",
+			UncachedInputTokens: 500,
+			UsageStatus:         UsageStatusExact,
+			Outcome:             UsageOutcomeCompleted,
+		},
+		{
+			ID:                  "usg_manual_2", // already exists
+			CreatedAt:           base.Add(21 * time.Minute),
+			Purpose:             UsagePurposeChat,
+			ProviderID:          "prov_openai",
+			ModelID:             "gpt-5",
+			UncachedInputTokens: 500,
+			UsageStatus:         UsageStatusExact,
+			Outcome:             UsageOutcomeCompleted,
+		},
+	})
+	if !errors.Is(dupErr, ErrAlreadyExists) {
+		t.Fatalf("duplicate batch expected ErrAlreadyExists, got %v", dupErr)
+	}
+	var afterReqCount int64
+	if err := st.db.QueryRowContext(
+		ctx,
+		`SELECT request_count FROM llm_usage_daily WHERE usage_date = '2026-12-28' AND provider_id = 'prov_openai' AND model_id = 'gpt-5' AND purpose = 'chat'`,
+	).Scan(&afterReqCount); err != nil {
+		t.Fatalf("re-query daily count after rollback: %v", err)
+	}
+	if afterReqCount != 3 {
+		t.Fatalf("daily request_count after rolled-back batch = %d, want 3", afterReqCount)
+	}
+}
+
+func TestTokenUsage_DeleteSessionAndProviderImmunity(t *testing.T) {
+	ctx := context.Background()
+	st := openTokenUsageTestStore(t)
+
+	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	prov := &LLMProvider{
+		ID:              "prov_del",
+		Name:            "Anthropic Prod",
+		ProviderType:    ProviderTypeClaude,
+		WireAPI:         WireAPIAnthropicMessages,
+		AuthType:        AuthTypeAPIKey,
+		BaseURL:         "https://api.anthropic.com",
+		APIKeyEncrypted: "enc_dummy",
+		ModelID:         "claude-sonnet-4-5",
+		ExtraConfigJSON: "{}",
+	}
+	if err := st.LLMProviders().Create(ctx, prov); err != nil {
+		t.Fatalf("create provider: %v", err)
+	}
+
+	provID := prov.ID
+	if err := st.Sessions().Create(ctx, &Session{
+		ID:            "sess_live",
+		Title:         "Live Prod Incident",
+		TitleSource:   SessionTitleSourceManual,
+		LLMProviderID: &provID,
+		CreatedAt:     base,
+		UpdatedAt:     base,
+	}); err != nil {
+		t.Fatalf("create sess_live: %v", err)
+	}
+	if err := st.Sessions().Create(ctx, &Session{
+		ID:            "sess_deleted",
+		Title:         "Soon Deleted Session",
+		TitleSource:   SessionTitleSourceManual,
+		LLMProviderID: &provID,
+		CreatedAt:     base,
+		UpdatedAt:     base,
+	}); err != nil {
+		t.Fatalf("create sess_deleted: %v", err)
+	}
+
+	if err := st.TokenUsage().RecordBatch(ctx, []*LLMUsageEvent{
+		{
+			ID:                  "usg_del_1",
+			CreatedAt:           base.Add(time.Minute),
+			Purpose:             UsagePurposeChat,
+			SessionID:           "sess_deleted",
+			ActorType:           UsageActorUser,
+			ProviderID:          prov.ID,
+			ProviderName:        prov.Name,
+			ProviderType:        string(prov.ProviderType),
+			WireAPI:             string(prov.WireAPI),
+			ModelID:             prov.ModelID,
+			UncachedInputTokens: 1000,
+			CacheReadTokens:     4000,
+			OutputTokens:        500,
+			UsageStatus:         UsageStatusExact,
+			Outcome:             UsageOutcomeCompleted,
+			LatencyMS:           900,
+		},
+		{
+			ID:                  "usg_live_1",
+			CreatedAt:           base.Add(2 * time.Minute),
+			Purpose:             UsagePurposeChat,
+			SessionID:           "sess_live",
+			ActorType:           UsageActorUser,
+			ProviderID:          prov.ID,
+			ProviderName:        prov.Name,
+			ProviderType:        string(prov.ProviderType),
+			WireAPI:             string(prov.WireAPI),
+			ModelID:             prov.ModelID,
+			UncachedInputTokens: 500,
+			CacheReadTokens:     500,
+			OutputTokens:        200,
+			UsageStatus:         UsageStatusExact,
+			Outcome:             UsageOutcomeCompleted,
+			LatencyMS:           600,
+		},
+	}); err != nil {
+		t.Fatalf("RecordBatch failed: %v", err)
+	}
+
+	// Delete both the session and the provider.
+	if err := st.Sessions().Delete(ctx, "sess_deleted"); err != nil {
+		t.Fatalf("delete sess_deleted: %v", err)
+	}
+	if err := st.LLMProviders().Delete(ctx, prov.ID); err != nil {
+		t.Fatalf("delete provider: %v", err)
+	}
+
+	// Verify zero ledger loss in both hot events and daily rollup.
+	page, err := st.TokenUsage().ListEvents(ctx, TokenUsageEventFilter{})
+	if err != nil {
+		t.Fatalf("ListEvents after delete: %v", err)
+	}
+	if page.Total != 2 {
+		t.Fatalf("events total after session/provider delete = %d, want 2", page.Total)
+	}
+
+	summary, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From: base.Add(-time.Hour),
+		To:   base.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary after delete: %v", err)
+	}
+	if summary.Totals.Requests != 2 || summary.Totals.TotalTokens != 6700 {
+		t.Fatalf("totals mismatch after delete: %+v", summary.Totals)
+	}
+	if len(summary.ByProviderModel) != 1 || summary.ByProviderModel[0].ProviderName != "Anthropic Prod" {
+		t.Fatalf("provider snapshot lost after delete: %+v", summary.ByProviderModel)
+	}
+	if len(summary.TopSessions) != 2 {
+		t.Fatalf("TopSessions len = %d, want 2", len(summary.TopSessions))
+	}
+	// sess_deleted consumed 5500 tokens (rank 1), sess_live consumed 1200 tokens (rank 2).
+	top0 := summary.TopSessions[0]
+	if top0.SessionID != "sess_deleted" || !top0.SessionDeleted || top0.Title != "" || top0.TotalTokens != 5500 {
+		t.Fatalf("top0 (deleted session) mismatch: %+v", top0)
+	}
+	top1 := summary.TopSessions[1]
+	if top1.SessionID != "sess_live" || top1.SessionDeleted || top1.Title != "Live Prod Incident" || top1.TotalTokens != 1200 {
+		t.Fatalf("top1 (live session) mismatch: %+v", top1)
+	}
+}
+
+func TestTokenUsage_HotVsColdRoutingAndFilters(t *testing.T) {
+	ctx := context.Background()
+	st := openTokenUsageTestStore(t)
+
+	// Place all events inside the same 24h UTC window so 24h hot query and 30d cold query
+	// must produce strictly identical totals and breakdowns.
+	now := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+	events := []*LLMUsageEvent{
+		{
+			ID:                  "usg_r1",
+			CreatedAt:           now.Add(-5 * time.Hour), // 11:00Z
+			Purpose:             UsagePurposeChat,
+			SessionID:           "sess_a",
+			ActorType:           UsageActorUser,
+			ProviderID:          "p_openai",
+			ProviderName:        "OpenAI",
+			ProviderType:        "openai",
+			ModelID:             "gpt-5",
+			UncachedInputTokens: 400,
+			CacheReadTokens:     600,
+			CacheWriteTokens:    0,
+			OutputTokens:        250,
+			ReasoningTokens:     100,
+			UsageStatus:         UsageStatusExact,
+			Outcome:             UsageOutcomeCompleted,
+			LatencyMS:           1200,
+		},
+		{
+			ID:                  "usg_r2",
+			CreatedAt:           now.Add(-3 * time.Hour), // 13:00Z
+			Purpose:             UsagePurposeCron,
+			TriageRunID:         "trg_cron_1",
+			CronJobID:           "crn_1",
+			ActorType:           UsageActorCron,
+			ProviderID:          "p_claude",
+			ProviderName:        "Claude",
+			ProviderType:        "claude",
+			ModelID:             "claude-sonnet-4-5",
+			UncachedInputTokens: 200,
+			CacheReadTokens:     1000,
+			CacheWriteTokens:    300,
+			OutputTokens:        400,
+			ReasoningTokens:     0,
+			UsageStatus:         UsageStatusExact,
+			Outcome:             UsageOutcomeCompleted,
+			LatencyMS:           1800,
+		},
+		{
+			ID:                  "usg_r3",
+			CreatedAt:           now.Add(-3*time.Hour + 15*time.Minute), // 13:15Z (same hour bucket as r2)
+			Purpose:             UsagePurposeRollup,
+			SessionID:           "sess_a",
+			ActorType:           UsageActorSystem,
+			ProviderID:          "p_openai",
+			ProviderName:        "OpenAI",
+			ProviderType:        "openai",
+			ModelID:             "gpt-5",
+			UncachedInputTokens: 100,
+			CacheReadTokens:     0,
+			CacheWriteTokens:    0,
+			OutputTokens:        50,
+			ReasoningTokens:     0,
+			UsageStatus:         UsageStatusPartial,
+			Outcome:             UsageOutcomeError,
+			LatencyMS:           600,
+		},
+	}
+	if err := st.TokenUsage().RecordBatch(ctx, events); err != nil {
+		t.Fatalf("RecordBatch failed: %v", err)
+	}
+
+	// 1. 24h window -> hot table ("events"), hourly granularity.
+	hotSummary, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From: now.Add(-24 * time.Hour),
+		To:   now,
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary 24h failed: %v", err)
+	}
+	if hotSummary.Source != "events" || hotSummary.Granularity != "hour" {
+		t.Fatalf("24h routing = (%s, %s), want (events, hour)", hotSummary.Source, hotSummary.Granularity)
+	}
+	if len(hotSummary.Series) != 2 ||
+		hotSummary.Series[0].Bucket != "2026-12-28T11:00:00Z" ||
+		hotSummary.Series[1].Bucket != "2026-12-28T13:00:00Z" {
+		t.Fatalf("24h hourly series mismatch: %+v", hotSummary.Series)
+	}
+
+	// 2. 30d window -> cold table ("daily_rollup"), daily granularity.
+	coldSummary, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From: now.Add(-30 * 24 * time.Hour),
+		To:   now,
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary 30d failed: %v", err)
+	}
+	if coldSummary.Source != "daily_rollup" || coldSummary.Granularity != "day" {
+		t.Fatalf("30d routing = (%s, %s), want (daily_rollup, day)", coldSummary.Source, coldSummary.Granularity)
+	}
+	if len(coldSummary.Series) != 1 || coldSummary.Series[0].Bucket != "2026-12-28" {
+		t.Fatalf("30d daily series mismatch: %+v", coldSummary.Series)
+	}
+
+	// 3. Hot vs cold totals and breakdowns must match strictly.
+	if hotSummary.Totals != coldSummary.Totals {
+		t.Fatalf("hot vs cold totals drift:\nhot = %+v\ncold = %+v", hotSummary.Totals, coldSummary.Totals)
+	}
+	if hotSummary.Totals.Requests != 3 ||
+		hotSummary.Totals.ExactUsageRequests != 2 ||
+		hotSummary.Totals.PartialUsageRequests != 1 ||
+		hotSummary.Totals.CacheHitRequests != 2 ||
+		hotSummary.Totals.ErrorRequests != 1 ||
+		hotSummary.Totals.TotalInputTokens != 2600 ||
+		hotSummary.Totals.OutputTokens != 700 ||
+		hotSummary.Totals.ReasoningTokens != 100 ||
+		hotSummary.Totals.TotalTokens != 3300 ||
+		hotSummary.Totals.AvgLatencyMS != 1200 {
+		t.Fatalf("unexpected totals: %+v", hotSummary.Totals)
+	}
+	assertFloatAlmostEqual(t, "cache_hit_rate", hotSummary.Totals.CacheHitRate, 1600.0/2600.0)
+
+	if len(hotSummary.ByPurpose) != len(coldSummary.ByPurpose) || len(hotSummary.ByProviderModel) != len(coldSummary.ByProviderModel) {
+		t.Fatalf("hot vs cold breakdown lengths differ")
+	}
+	for i := range hotSummary.ByPurpose {
+		if hotSummary.ByPurpose[i] != coldSummary.ByPurpose[i] {
+			t.Fatalf("ByPurpose[%d] hot=%+v cold=%+v", i, hotSummary.ByPurpose[i], coldSummary.ByPurpose[i])
+		}
+	}
+	for i := range hotSummary.ByProviderModel {
+		if hotSummary.ByProviderModel[i] != coldSummary.ByProviderModel[i] {
+			t.Fatalf("ByProviderModel[%d] hot=%+v cold=%+v", i, hotSummary.ByProviderModel[i], coldSummary.ByProviderModel[i])
+		}
+	}
+
+	// 4. 30d window WITH session_id / cron_job_id routes to hot table with daily granularity.
+	sessSummary, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From:      now.Add(-30 * 24 * time.Hour),
+		To:        now,
+		SessionID: "sess_a",
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary by session_id failed: %v", err)
+	}
+	if sessSummary.Source != "events" || sessSummary.Granularity != "day" {
+		t.Fatalf("30d+session_id routing = (%s, %s), want (events, day)", sessSummary.Source, sessSummary.Granularity)
+	}
+	if sessSummary.Totals.Requests != 2 || sessSummary.Totals.TotalTokens != 1400 {
+		t.Fatalf("session_id filtered totals mismatch: %+v", sessSummary.Totals)
+	}
+
+	cronSummary, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From:      now.Add(-30 * 24 * time.Hour),
+		To:        now,
+		CronJobID: "crn_1",
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary by cron_job_id failed: %v", err)
+	}
+	if cronSummary.Source != "events" || cronSummary.Totals.Requests != 1 || cronSummary.Totals.TotalTokens != 1900 {
+		t.Fatalf("cron_job_id filtered summary mismatch: %+v", cronSummary)
+	}
+
+	// 5. Cold table filtered by provider_id, model_id, purpose.
+	filteredCold, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From:       now.Add(-30 * 24 * time.Hour),
+		To:         now,
+		ProviderID: "p_openai",
+		ModelID:    "gpt-5",
+		Purpose:    UsagePurposeChat,
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary filtered cold failed: %v", err)
+	}
+	if filteredCold.Source != "daily_rollup" || filteredCold.Totals.Requests != 1 || filteredCold.Totals.TotalTokens != 1250 {
+		t.Fatalf("filtered cold summary mismatch: %+v", filteredCold)
+	}
+
+	// 6. Invalid windows must return ErrInvalidInput.
+	if _, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From: now,
+		To:   now.Add(-time.Hour),
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("from > to expected ErrInvalidInput, got %v", err)
+	}
+	if _, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From: now.Add(-367 * 24 * time.Hour),
+		To:   now,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("span > 366d expected ErrInvalidInput, got %v", err)
+	}
+	if _, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From:    now.Add(-time.Hour),
+		To:      now,
+		Purpose: "not_real",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid purpose expected ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestTokenUsage_GetSessionBreakdownAndForkIsolation(t *testing.T) {
+	ctx := context.Background()
+	st := openTokenUsageTestStore(t)
+
+	if _, err := st.TokenUsage().GetSessionBreakdown(ctx, "   "); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("empty session_id expected ErrInvalidInput, got %v", err)
+	}
+
+	// Legacy / empty session with zero ledger events.
+	emptyBreakdown, err := st.TokenUsage().GetSessionBreakdown(ctx, "sess_legacy_empty")
+	if err != nil {
+		t.Fatalf("GetSessionBreakdown empty failed: %v", err)
+	}
+	if emptyBreakdown.LedgerBacked || emptyBreakdown.TotalRequests != 0 ||
+		emptyBreakdown.ByPurpose == nil || emptyBreakdown.ByModel == nil {
+		t.Fatalf("empty breakdown mismatch: %+v", emptyBreakdown)
+	}
+
+	base := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+	if err := st.Sessions().Create(ctx, &Session{
+		ID:        "sess_parent",
+		Title:     "Parent Session",
+		CreatedAt: base,
+		UpdatedAt: base,
+	}); err != nil {
+		t.Fatalf("create parent session: %v", err)
+	}
+	if err := st.Messages().Create(ctx, &Message{
+		ID:        "msg_p1",
+		SessionID: "sess_parent",
+		Role:      RoleUser,
+		Content:   "Investigate CPU spike",
+		CreatedAt: base,
+	}); err != nil {
+		t.Fatalf("create parent message: %v", err)
+	}
+
+	// Record diverse purposes on parent session.
+	if err := st.TokenUsage().RecordBatch(ctx, []*LLMUsageEvent{
+		{
+			ID: "usg_p_chat", CreatedAt: base.Add(time.Second), Purpose: UsagePurposeChat,
+			SessionID: "sess_parent", ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 300, CacheReadTokens: 700, OutputTokens: 200, ReasoningTokens: 50,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 800,
+		},
+		{
+			ID: "usg_p_rollup", CreatedAt: base.Add(2 * time.Second), Purpose: UsagePurposeRollup,
+			SessionID: "sess_parent", ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 100, CacheReadTokens: 0, OutputTokens: 50,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 300,
+		},
+		{
+			ID: "usg_p_warmer", CreatedAt: base.Add(3 * time.Second), Purpose: UsagePurposeWarmer,
+			SessionID: "sess_parent", ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 50, CacheReadTokens: 450, OutputTokens: 10,
+			UsageStatus: UsageStatusPartial, Outcome: UsageOutcomeCompleted, LatencyMS: 200,
+		},
+		{
+			ID: "usg_p_title", CreatedAt: base.Add(4 * time.Second), Purpose: UsagePurposeTitle,
+			SessionID: "sess_parent", ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5-mini",
+			UncachedInputTokens: 80, OutputTokens: 20,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 150,
+		},
+		{
+			ID: "usg_p_subagent", CreatedAt: base.Add(5 * time.Second), Purpose: UsagePurposeTriageSubagent,
+			SessionID: "sess_parent", TriageRunID: "trg_sub_1", ProviderID: "p2", ProviderName: "Claude", ProviderType: "claude", ModelID: "claude-sonnet-4-5",
+			UncachedInputTokens: 400, CacheReadTokens: 600, CacheWriteTokens: 200, OutputTokens: 300,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 1100,
+		},
+		{
+			ID: "usg_p_unavail", CreatedAt: base.Add(6 * time.Second), Purpose: UsagePurposeChat,
+			SessionID: "sess_parent", ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UsageStatus: UsageStatusUnavailable, Outcome: UsageOutcomeError, LatencyMS: 500,
+		},
+	}); err != nil {
+		t.Fatalf("record parent usage: %v", err)
+	}
+
+	// Fork parent into child session and record 1 independent event on child.
+	if _, err := st.Sessions().ForkSession(ctx, ForkSessionParams{
+		SourceSessionID:          "sess_parent",
+		UpToMessageID:            "msg_p1",
+		ExpectedMessageCount:     1,
+		ExpectedSourceMessageIDs: []string{"msg_p1"},
+		NewSession: &Session{
+			ID:        "sess_child",
+			Title:     "Child Fork",
+			CreatedAt: base.Add(time.Minute),
+			UpdatedAt: base.Add(time.Minute),
+		},
+		Messages: []*Message{
+			{ID: "msg_c1", Role: RoleUser, Content: "Investigate CPU spike"},
+		},
+	}); err != nil {
+		t.Fatalf("ForkSession failed: %v", err)
+	}
+
+	// Before child runs any LLM calls, child breakdown must be zero & LedgerBacked=false.
+	childBefore, err := st.TokenUsage().GetSessionBreakdown(ctx, "sess_child")
+	if err != nil {
+		t.Fatalf("GetSessionBreakdown child before call: %v", err)
+	}
+	if childBefore.LedgerBacked || childBefore.TotalTokens != 0 {
+		t.Fatalf("fork child inherited parent usage: %+v", childBefore)
+	}
+
+	if err := st.TokenUsage().RecordBatch(ctx, []*LLMUsageEvent{
+		{
+			ID: "usg_c_chat", CreatedAt: base.Add(2 * time.Minute), Purpose: UsagePurposeChat,
+			SessionID: "sess_child", ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 100, OutputTokens: 50,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 400,
+		},
+	}); err != nil {
+		t.Fatalf("record child usage: %v", err)
+	}
+
+	// Verify parent breakdown:
+	// DirectBranchTokens = chat(1200+0) + rollup(150) + warmer(510) + title(100) = 1960
+	// SubagentTokens     = triage_subagent(1500)
+	// TotalTokens        = 3460
+	// TotalInputTokens   = uncached(930) + cache_read(1750) + cache_write(200) = 2880
+	parentBD, err := st.TokenUsage().GetSessionBreakdown(ctx, "sess_parent")
+	if err != nil {
+		t.Fatalf("GetSessionBreakdown parent failed: %v", err)
+	}
+	if !parentBD.LedgerBacked ||
+		parentBD.TotalRequests != 6 ||
+		parentBD.ExactUsageRequests != 4 ||
+		parentBD.PartialUsageRequests != 1 ||
+		parentBD.UnavailableRequests != 1 ||
+		parentBD.ErrorRequests != 1 ||
+		parentBD.DirectBranchTokens != 1960 ||
+		parentBD.SubagentTokens != 1500 ||
+		parentBD.TotalTokens != 3460 ||
+		parentBD.TotalInputTokens != 2880 ||
+		parentBD.OutputTokens != 580 ||
+		parentBD.ReasoningTokens != 50 {
+		t.Fatalf("parent breakdown mismatch: %+v", parentBD)
+	}
+	assertFloatAlmostEqual(t, "parent cache_hit_rate", parentBD.CacheHitRate, 1750.0/2880.0)
+	if len(parentBD.ByPurpose) != 5 {
+		t.Fatalf("parent ByPurpose len = %d, want 5", len(parentBD.ByPurpose))
+	}
+	if len(parentBD.ByModel) != 3 {
+		t.Fatalf("parent ByModel len = %d, want 3", len(parentBD.ByModel))
+	}
+
+	// Verify child breakdown only contains its own 150 tokens.
+	childAfter, err := st.TokenUsage().GetSessionBreakdown(ctx, "sess_child")
+	if err != nil {
+		t.Fatalf("GetSessionBreakdown child after call: %v", err)
+	}
+	if !childAfter.LedgerBacked || childAfter.TotalRequests != 1 || childAfter.DirectBranchTokens != 150 || childAfter.SubagentTokens != 0 || childAfter.TotalTokens != 150 {
+		t.Fatalf("child breakdown mismatch: %+v", childAfter)
+	}
+}
+
+func TestTokenUsage_ListEventsPaginationClampingAndFilters(t *testing.T) {
+	ctx := context.Background()
+	st := openTokenUsageTestStore(t)
+
+	base := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	batch := make([]*LLMUsageEvent, 0, 25)
+	for i := 0; i < 25; i++ {
+		purpose := UsagePurposeChat
+		status := UsageStatusExact
+		outcome := UsageOutcomeCompleted
+		sessID := "sess_list_1"
+		triageID := ""
+		cronID := ""
+		if i%5 == 0 {
+			purpose = UsagePurposeCron
+			sessID = ""
+			triageID = "trg_list_1"
+			cronID = "crn_list_1"
+		}
+		if i%7 == 0 {
+			status = UsageStatusPartial
+			outcome = UsageOutcomeCancelled
+		}
+		batch = append(batch, &LLMUsageEvent{
+			ID:                  fmt.Sprintf("usg_list_%02d", i),
+			CreatedAt:           base.Add(time.Duration(i) * time.Minute),
+			Purpose:             purpose,
+			SessionID:           sessID,
+			TriageRunID:         triageID,
+			CronJobID:           cronID,
+			ProviderID:          "prov_list",
+			ProviderName:        "Provider List",
+			ModelID:             "model_a",
+			UncachedInputTokens: int64(100 + i),
+			OutputTokens:        50,
+			UsageStatus:         status,
+			Outcome:             outcome,
+			LatencyMS:           200,
+		})
+	}
+	if err := st.TokenUsage().RecordBatch(ctx, batch); err != nil {
+		t.Fatalf("RecordBatch 25 events failed: %v", err)
+	}
+
+	// Default limit (<=0 -> 20) and negative offset (-> 0).
+	p1, err := st.TokenUsage().ListEvents(ctx, TokenUsageEventFilter{Limit: 0, Offset: -10})
+	if err != nil {
+		t.Fatalf("ListEvents default failed: %v", err)
+	}
+	if p1.Total != 25 || p1.Limit != 20 || p1.Offset != 0 || len(p1.Items) != 20 {
+		t.Fatalf("default page mismatch: total=%d limit=%d offset=%d len=%d", p1.Total, p1.Limit, p1.Offset, len(p1.Items))
+	}
+	// Must be ordered created_at DESC.
+	if p1.Items[0].ID != "usg_list_24" || p1.Items[19].ID != "usg_list_05" {
+		t.Fatalf("order mismatch: first=%s last=%s", p1.Items[0].ID, p1.Items[19].ID)
+	}
+
+	// Second page.
+	p2, err := st.TokenUsage().ListEvents(ctx, TokenUsageEventFilter{Limit: 20, Offset: 20})
+	if err != nil {
+		t.Fatalf("ListEvents page 2 failed: %v", err)
+	}
+	if p2.Total != 25 || len(p2.Items) != 5 || p2.Items[0].ID != "usg_list_04" || p2.Items[4].ID != "usg_list_00" {
+		t.Fatalf("page 2 mismatch: total=%d len=%d", p2.Total, len(p2.Items))
+	}
+
+	// Clamping upper bounds: Limit > 100 -> 100, Offset > 10000 -> 10000.
+	pClamped, err := st.TokenUsage().ListEvents(ctx, TokenUsageEventFilter{Limit: 9999, Offset: 50000})
+	if err != nil {
+		t.Fatalf("ListEvents clamped failed: %v", err)
+	}
+	if pClamped.Limit != 100 || pClamped.Offset != 10000 || pClamped.Total != 25 || len(pClamped.Items) != 0 {
+		t.Fatalf("clamped bounds mismatch: %+v", pClamped)
+	}
+
+	// Multi-dimensional filter.
+	from := base.Add(5 * time.Minute)
+	to := base.Add(20 * time.Minute)
+	pFiltered, err := st.TokenUsage().ListEvents(ctx, TokenUsageEventFilter{
+		From:        &from,
+		To:          &to,
+		ProviderID:  "prov_list",
+		ModelID:     "model_a",
+		Purpose:     UsagePurposeCron,
+		TriageRunID: "trg_list_1",
+		CronJobID:   "crn_list_1",
+		UsageStatus: UsageStatusExact,
+		Outcome:     UsageOutcomeCompleted,
+	})
+	if err != nil {
+		t.Fatalf("ListEvents filtered failed: %v", err)
+	}
+	// Indices in [5, 20] divisible by 5 are 5, 10, 15, 20 (none divisible by 7) -> 4 items.
+	if pFiltered.Total != 4 || len(pFiltered.Items) != 4 {
+		t.Fatalf("filtered events mismatch: total=%d len=%d", pFiltered.Total, len(pFiltered.Items))
+	}
+
+	// Invalid enum filters rejected.
+	if _, err := st.TokenUsage().ListEvents(ctx, TokenUsageEventFilter{UsageStatus: "bogus"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid usage_status expected ErrInvalidInput, got %v", err)
+	}
+	if _, err := st.TokenUsage().ListEvents(ctx, TokenUsageEventFilter{Outcome: "bogus"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid outcome expected ErrInvalidInput, got %v", err)
+	}
+	if _, err := st.TokenUsage().ListEvents(ctx, TokenUsageEventFilter{From: &to, To: &from}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("from > to expected ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestTokenUsage_PurgeEventsBeforePreservesDailyRollup(t *testing.T) {
+	ctx := context.Background()
+	st := openTokenUsageTestStore(t)
+
+	if _, err := st.TokenUsage().PurgeEventsBefore(ctx, time.Time{}, 100); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("zero cutoff expected ErrInvalidInput, got %v", err)
+	}
+
+	cutoff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	events := []*LLMUsageEvent{
+		// 5 expired events before cutoff
+		{ID: "usg_old_1", CreatedAt: cutoff.Add(-5 * 24 * time.Hour), Purpose: UsagePurposeChat, ProviderID: "p1", ModelID: "m1", UncachedInputTokens: 100, OutputTokens: 50, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted},
+		{ID: "usg_old_2", CreatedAt: cutoff.Add(-4 * 24 * time.Hour), Purpose: UsagePurposeChat, ProviderID: "p1", ModelID: "m1", UncachedInputTokens: 100, OutputTokens: 50, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted},
+		{ID: "usg_old_3", CreatedAt: cutoff.Add(-3 * 24 * time.Hour), Purpose: UsagePurposeChat, ProviderID: "p1", ModelID: "m1", UncachedInputTokens: 100, OutputTokens: 50, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted},
+		{ID: "usg_old_4", CreatedAt: cutoff.Add(-2 * 24 * time.Hour), Purpose: UsagePurposeChat, ProviderID: "p1", ModelID: "m1", UncachedInputTokens: 100, OutputTokens: 50, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted},
+		{ID: "usg_old_5", CreatedAt: cutoff.Add(-1 * time.Hour), Purpose: UsagePurposeChat, ProviderID: "p1", ModelID: "m1", UncachedInputTokens: 100, OutputTokens: 50, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted},
+		// 2 fresh events at/after cutoff (must survive)
+		{ID: "usg_new_1", CreatedAt: cutoff, Purpose: UsagePurposeChat, ProviderID: "p1", ModelID: "m1", UncachedInputTokens: 200, OutputTokens: 100, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted},
+		{ID: "usg_new_2", CreatedAt: cutoff.Add(24 * time.Hour), Purpose: UsagePurposeChat, ProviderID: "p1", ModelID: "m1", UncachedInputTokens: 200, OutputTokens: 100, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted},
+	}
+	if err := st.TokenUsage().RecordBatch(ctx, events); err != nil {
+		t.Fatalf("RecordBatch failed: %v", err)
+	}
+
+	// Purge in batches of 2: expect 2, 2, 1, 0.
+	wantDeleted := []int64{2, 2, 1, 0}
+	for i, want := range wantDeleted {
+		deleted, err := st.TokenUsage().PurgeEventsBefore(ctx, cutoff, 2)
+		if err != nil {
+			t.Fatalf("PurgeEventsBefore pass %d failed: %v", i+1, err)
+		}
+		if deleted != want {
+			t.Fatalf("PurgeEventsBefore pass %d deleted = %d, want %d", i+1, deleted, want)
+		}
+	}
+
+	// Verify only the 2 fresh events remain in llm_usage_events.
+	remaining, err := st.TokenUsage().ListEvents(ctx, TokenUsageEventFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListEvents after purge: %v", err)
+	}
+	if remaining.Total != 2 || remaining.Items[0].ID != "usg_new_2" || remaining.Items[1].ID != "usg_new_1" {
+		t.Fatalf("unexpected remaining events after purge: total=%d items=%+v", remaining.Total, remaining.Items)
+	}
+
+	// Verify llm_usage_daily still holds ALL 7 events' aggregated totals untouched!
+	dailySummary, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From: cutoff.Add(-10 * 24 * time.Hour),
+		To:   cutoff.Add(5 * 24 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary after purge: %v", err)
+	}
+	if dailySummary.Source != "daily_rollup" {
+		t.Fatalf("summary source = %q, want daily_rollup", dailySummary.Source)
+	}
+	// 5 * 150 + 2 * 300 = 1350 total tokens across 7 requests.
+	if dailySummary.Totals.Requests != 7 || dailySummary.Totals.TotalTokens != 1350 {
+		t.Fatalf("llm_usage_daily was affected by purge: %+v", dailySummary.Totals)
+	}
+}

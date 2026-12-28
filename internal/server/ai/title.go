@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
@@ -919,7 +920,12 @@ func (o *Orchestrator) runAutoTitleGeneration(
 			}
 		}
 
-		resp, err := resolved.client.StreamChat(reqCtx, titleReq, func(wire.StreamEvent) {})
+		titleCallCtx := usage.WithAttribution(reqCtx, usage.Attribution{
+			Purpose:   store.UsagePurposeTitle,
+			SessionID: sessionID,
+			ActorType: store.UsageActorSystem,
+		})
+		resp, err := resolved.client.StreamChat(titleCallCtx, titleReq, func(wire.StreamEvent) {})
 		perTryTimedOut := reqCancel != nil && errors.Is(err, context.DeadlineExceeded) && titleCtx.Err() == nil
 		if reqCancel != nil {
 			reqCancel()

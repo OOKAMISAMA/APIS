@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
@@ -326,7 +327,12 @@ func (o *Orchestrator) startApprovalWarmer(
 			}
 
 			// Single attempt (MaxRetries = 0): no-op stream callback so nothing leaks to ChatStream.
-			resp, err := resolved.client.StreamChat(warmCtx, replayReq, func(wire.StreamEvent) {})
+			warmCallCtx := usage.WithAttribution(warmCtx, usage.Attribution{
+				Purpose:   store.UsagePurposeWarmer,
+				SessionID: sessionID,
+				ActorType: store.UsageActorSystem,
+			})
+			resp, err := resolved.client.StreamChat(warmCallCtx, replayReq, func(wire.StreamEvent) {})
 			if err != nil {
 				if warmCtx.Err() != nil {
 					return

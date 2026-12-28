@@ -1879,3 +1879,294 @@ type SessionDiagnostics struct {
 	Subagents       SessionDiagnosticsSubagents
 	Lineage         SessionDiagnosticsLineage
 }
+
+// UsagePurpose classifies the business origin of an upstream LLM invocation.
+type UsagePurpose string
+
+const (
+	UsagePurposeChat           UsagePurpose = "chat"
+	UsagePurposeRollup         UsagePurpose = "rollup"
+	UsagePurposeTitle          UsagePurpose = "title"
+	UsagePurposeWarmer         UsagePurpose = "warmer"
+	UsagePurposeTriageSubagent UsagePurpose = "triage_subagent"
+	UsagePurposeTriageExternal UsagePurpose = "triage_external"
+	UsagePurposeCron           UsagePurpose = "cron"
+	UsagePurposeConnectionTest UsagePurpose = "connection_test"
+	UsagePurposeUnknown        UsagePurpose = "unknown"
+)
+
+// IsValid reports whether p is one of the supported UsagePurpose values.
+func (p UsagePurpose) IsValid() bool {
+	switch p {
+	case UsagePurposeChat,
+		UsagePurposeRollup,
+		UsagePurposeTitle,
+		UsagePurposeWarmer,
+		UsagePurposeTriageSubagent,
+		UsagePurposeTriageExternal,
+		UsagePurposeCron,
+		UsagePurposeConnectionTest,
+		UsagePurposeUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// UsageActorType identifies the actor category that initiated an LLM request.
+type UsageActorType string
+
+const (
+	UsageActorUser         UsageActorType = "user"
+	UsageActorServiceToken UsageActorType = "service_token"
+	UsageActorCron         UsageActorType = "cron"
+	UsageActorSystem       UsageActorType = "system"
+)
+
+// IsValid reports whether a is one of the supported UsageActorType values.
+func (a UsageActorType) IsValid() bool {
+	switch a {
+	case UsageActorUser,
+		UsageActorServiceToken,
+		UsageActorCron,
+		UsageActorSystem:
+		return true
+	default:
+		return false
+	}
+}
+
+// UsageStatus indicates the fidelity of token usage metrics reported by the upstream provider.
+type UsageStatus string
+
+const (
+	UsageStatusExact       UsageStatus = "exact"
+	UsageStatusPartial     UsageStatus = "partial"
+	UsageStatusUnavailable UsageStatus = "unavailable"
+)
+
+// IsValid reports whether s is one of the supported UsageStatus values.
+func (s UsageStatus) IsValid() bool {
+	switch s {
+	case UsageStatusExact, UsageStatusPartial, UsageStatusUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// UsageOutcome records the execution result of an upstream LLM request.
+type UsageOutcome string
+
+const (
+	UsageOutcomeCompleted UsageOutcome = "completed"
+	UsageOutcomeCancelled UsageOutcome = "cancelled"
+	UsageOutcomeError     UsageOutcome = "error"
+)
+
+// IsValid reports whether o is one of the supported UsageOutcome values.
+func (o UsageOutcome) IsValid() bool {
+	switch o {
+	case UsageOutcomeCompleted, UsageOutcomeCancelled, UsageOutcomeError:
+		return true
+	default:
+		return false
+	}
+}
+
+// LLMUsageEvent maps to one append-only ledger entry in `llm_usage_events`.
+type LLMUsageEvent struct {
+	ID                  string
+	CreatedAt           time.Time
+	UsageDate           string
+	Purpose             UsagePurpose
+	SessionID           string
+	TriageRunID         string
+	CronJobID           string
+	ActorType           UsageActorType
+	ActorID             string
+	ProviderID          string
+	ProviderName        string
+	ProviderType        string
+	WireAPI             string
+	ModelID             string
+	UncachedInputTokens int64
+	CacheReadTokens     int64
+	CacheWriteTokens    int64
+	OutputTokens        int64
+	ReasoningTokens     int64
+	TotalTokens         int64
+	UsageStatus         UsageStatus
+	Outcome             UsageOutcome
+	StopReason          string
+	AffinityHit         bool
+	LatencyMS           int64
+}
+
+// TokenUsageSummaryFilter specifies the time window and dimension filters for
+// TokenUsageRepository.QuerySummary.
+type TokenUsageSummaryFilter struct {
+	From        time.Time
+	To          time.Time
+	ProviderID  string
+	ModelID     string
+	Purpose     UsagePurpose
+	SessionID   string
+	TriageRunID string
+	CronJobID   string
+}
+
+// TokenUsageTotals holds aggregated KPI metrics and coverage counters.
+type TokenUsageTotals struct {
+	Requests             int64
+	ExactUsageRequests   int64
+	PartialUsageRequests int64
+	UnavailableRequests  int64
+	CacheHitRequests     int64
+	ErrorRequests        int64
+	UncachedInputTokens  int64
+	CacheReadTokens      int64
+	CacheWriteTokens     int64
+	TotalInputTokens     int64
+	OutputTokens         int64
+	ReasoningTokens      int64
+	TotalTokens          int64
+	CacheHitRate         float64
+	TotalLatencyMS       int64
+	AvgLatencyMS         int64
+}
+
+// TokenUsageSeriesPoint represents one hourly or daily bucket in a usage trend series.
+type TokenUsageSeriesPoint struct {
+	Bucket              string
+	Requests            int64
+	UncachedInputTokens int64
+	CacheReadTokens     int64
+	CacheWriteTokens    int64
+	TotalInputTokens    int64
+	OutputTokens        int64
+	ReasoningTokens     int64
+	TotalTokens         int64
+	CacheHitRate        float64
+}
+
+// TokenUsagePurposeBreakdown aggregates token usage metrics for a single UsagePurpose.
+type TokenUsagePurposeBreakdown struct {
+	Purpose              UsagePurpose
+	Requests             int64
+	ExactUsageRequests   int64
+	PartialUsageRequests int64
+	UnavailableRequests  int64
+	CacheHitRequests     int64
+	ErrorRequests        int64
+	UncachedInputTokens  int64
+	CacheReadTokens      int64
+	CacheWriteTokens     int64
+	TotalInputTokens     int64
+	OutputTokens         int64
+	ReasoningTokens      int64
+	TotalTokens          int64
+	CacheHitRate         float64
+	AvgLatencyMS         int64
+}
+
+// TokenUsageProviderModelBreakdown aggregates token usage metrics for a (ProviderID, ModelID) pair.
+type TokenUsageProviderModelBreakdown struct {
+	ProviderID           string
+	ProviderName         string
+	ProviderType         string
+	ModelID              string
+	Requests             int64
+	ExactUsageRequests   int64
+	PartialUsageRequests int64
+	UnavailableRequests  int64
+	CacheHitRequests     int64
+	ErrorRequests        int64
+	UncachedInputTokens  int64
+	CacheReadTokens      int64
+	CacheWriteTokens     int64
+	TotalInputTokens     int64
+	OutputTokens         int64
+	ReasoningTokens      int64
+	TotalTokens          int64
+	CacheHitRate         float64
+	AvgLatencyMS         int64
+}
+
+// TokenUsageTopSession summarizes a top-consuming session in the queried window.
+type TokenUsageTopSession struct {
+	SessionID           string
+	Title               string
+	SessionDeleted      bool
+	Requests            int64
+	UncachedInputTokens int64
+	CacheReadTokens     int64
+	CacheWriteTokens    int64
+	TotalInputTokens    int64
+	OutputTokens        int64
+	ReasoningTokens     int64
+	TotalTokens         int64
+	CacheHitRate        float64
+	LastActivityAt      time.Time
+}
+
+// TokenUsageSummary is the composite result returned by TokenUsageRepository.QuerySummary.
+type TokenUsageSummary struct {
+	From            time.Time
+	To              time.Time
+	Granularity     string // "hour" | "day"
+	Source          string // "events" | "daily_rollup"
+	Totals          TokenUsageTotals
+	Series          []TokenUsageSeriesPoint
+	ByPurpose       []TokenUsagePurposeBreakdown
+	ByProviderModel []TokenUsageProviderModelBreakdown
+	TopSessions     []TokenUsageTopSession
+}
+
+// TokenUsageEventFilter specifies filtering and pagination for TokenUsageRepository.ListEvents.
+type TokenUsageEventFilter struct {
+	From        *time.Time
+	To          *time.Time
+	ProviderID  string
+	ModelID     string
+	Purpose     UsagePurpose
+	SessionID   string
+	TriageRunID string
+	CronJobID   string
+	UsageStatus UsageStatus
+	Outcome     UsageOutcome
+	Limit       int
+	Offset      int
+}
+
+// TokenUsageEventPage holds one page of append-only usage events and total match count.
+type TokenUsageEventPage struct {
+	Items  []*LLMUsageEvent
+	Total  int
+	Limit  int
+	Offset int
+}
+
+// SessionTokenUsageBreakdown summarizes direct-branch vs subagent token consumption
+// and dimension breakdowns for a single session (isolated from fork ancestors).
+type SessionTokenUsageBreakdown struct {
+	TotalRequests        int64
+	ExactUsageRequests   int64
+	PartialUsageRequests int64
+	UnavailableRequests  int64
+	CacheHitRequests     int64
+	ErrorRequests        int64
+	UncachedInputTokens  int64
+	CacheReadTokens      int64
+	CacheWriteTokens     int64
+	TotalInputTokens     int64
+	OutputTokens         int64
+	ReasoningTokens      int64
+	TotalTokens          int64
+	CacheHitRate         float64
+	DirectBranchTokens   int64
+	SubagentTokens       int64
+	ByPurpose            []TokenUsagePurposeBreakdown
+	ByModel              []TokenUsageProviderModelBreakdown
+	LedgerBacked         bool
+}

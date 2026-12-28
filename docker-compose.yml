@@ -45,6 +45,8 @@ services:
       # Outbound LLM SSRF policy (balanced | strict | allow_private) and private target allowlist.
       APIS_LLM_SSRF_POLICY: ${APIS_LLM_SSRF_POLICY:-balanced}
       APIS_LLM_ALLOWED_PRIVATE_HOSTS: ${APIS_LLM_ALLOWED_PRIVATE_HOSTS:-}
+      # Retention window in days for detailed LLM token usage events (7..365; 0 disables pruning; daily rollups kept permanently).
+      APIS_TOKEN_USAGE_RETENTION_DAYS: ${APIS_TOKEN_USAGE_RETENTION_DAYS:-90}
       APIS_LOG_LEVEL: ${APIS_LOG_LEVEL:-info}
     volumes:
       - ./data:/data

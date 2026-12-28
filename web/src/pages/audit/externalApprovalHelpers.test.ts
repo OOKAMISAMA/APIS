@@ -10,7 +10,7 @@ import {
 } from "./externalApprovalHelpers.ts";
 
 describe("externalApprovalHelpers URL deep-link parsing", () => {
-  it("parses external-approvals, triage (?tab=triage&run=<id>&cron_job_id=<id>), cron, upgrades, and commands deep links", () => {
+  it("parses external-approvals, triage (?tab=triage&run=<id>&cron_job_id=<id>), cron, upgrades, token_usage, and commands deep links", () => {
     assert.deepEqual(
       parseAuditSearchParams("?tab=external-approvals&approval=ext_01abc"),
       {
@@ -18,6 +18,7 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
         approvalId: "ext_01abc",
         triageRunId: null,
         cronJobId: null,
+        sessionId: null,
       }
     );
 
@@ -27,6 +28,7 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       approvalId: "ext_02def",
       triageRunId: null,
       cronJobId: null,
+      sessionId: null,
     });
 
     // Triage deep link: ?tab=triage&run=<triage_id>, ?tab=triage&cron_job_id=<cron_id>, and standalone params
@@ -35,6 +37,7 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       approvalId: null,
       triageRunId: "trg_01xyz",
       cronJobId: null,
+      sessionId: null,
     });
     assert.deepEqual(
       parseAuditSearchParams("?tab=triage&cron_job_id=crn_01abc"),
@@ -43,6 +46,7 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
         approvalId: null,
         triageRunId: null,
         cronJobId: "crn_01abc",
+        sessionId: null,
       }
     );
     assert.deepEqual(parseAuditSearchParams("?run=trg_02uvw"), {
@@ -50,12 +54,14 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       approvalId: null,
       triageRunId: "trg_02uvw",
       cronJobId: null,
+      sessionId: null,
     });
     assert.deepEqual(parseAuditSearchParams("?tab=triage"), {
       tab: "triage",
       approvalId: null,
       triageRunId: null,
       cronJobId: null,
+      sessionId: null,
     });
 
     // Cron jobs tab deep link
@@ -64,18 +70,51 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       approvalId: null,
       triageRunId: null,
       cronJobId: null,
+      sessionId: null,
     });
 
-    // Explicit commands or upgrades tab ignores/clears approvalId, triageRunId, and cronJobId
+    // Token usage tab deep links (?tab=token_usage, alias ?tab=token-usage, optional session_id & cron_job_id)
+    assert.deepEqual(parseAuditSearchParams("?tab=token_usage"), {
+      tab: "token_usage",
+      approvalId: null,
+      triageRunId: null,
+      cronJobId: null,
+      sessionId: null,
+    });
+    assert.deepEqual(
+      parseAuditSearchParams("?tab=token_usage&session_id=sess_123"),
+      {
+        tab: "token_usage",
+        approvalId: null,
+        triageRunId: null,
+        cronJobId: null,
+        sessionId: "sess_123",
+      }
+    );
     assert.deepEqual(
       parseAuditSearchParams(
-        "?tab=commands&approval=ext_stale&run=trg_stale&cron_job_id=crn_stale"
+        "?tab=token-usage&session_id=sess_123&cron_job_id=crn_456"
+      ),
+      {
+        tab: "token_usage",
+        approvalId: null,
+        triageRunId: null,
+        cronJobId: "crn_456",
+        sessionId: "sess_123",
+      }
+    );
+
+    // Explicit commands or upgrades tab ignores/clears approvalId, triageRunId, cronJobId, and sessionId
+    assert.deepEqual(
+      parseAuditSearchParams(
+        "?tab=commands&approval=ext_stale&run=trg_stale&cron_job_id=crn_stale&session_id=sess_stale"
       ),
       {
         tab: "commands",
         approvalId: null,
         triageRunId: null,
         cronJobId: null,
+        sessionId: null,
       }
     );
     assert.deepEqual(parseAuditSearchParams("?tab=upgrades"), {
@@ -83,12 +122,14 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       approvalId: null,
       triageRunId: null,
       cronJobId: null,
+      sessionId: null,
     });
     assert.deepEqual(parseAuditSearchParams(""), {
       tab: "commands",
       approvalId: null,
       triageRunId: null,
       cronJobId: null,
+      sessionId: null,
     });
   });
 

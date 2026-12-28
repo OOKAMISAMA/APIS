@@ -35,6 +35,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/api"
 	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/cron"
@@ -51,8 +52,9 @@ import (
 )
 
 const (
-	fallbackDownloadsDir   = "/app/downloads"
-	envApprovalWaitTimeout = "APIS_APPROVAL_WAIT_TIMEOUT"
+	fallbackDownloadsDir       = "/app/downloads"
+	envApprovalWaitTimeout     = "APIS_APPROVAL_WAIT_TIMEOUT"
+	envTokenUsageRetentionDays = "APIS_TOKEN_USAGE_RETENTION_DAYS"
 )
 
 type serverRunOptions struct {
@@ -137,6 +139,7 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 	const (
 		httpShutdownBudget   = 8 * time.Second
 		cronShutdownBudget   = 8 * time.Second
+		usageShutdownBudget  = 5 * time.Second
 		notifyShutdownBudget = 8 * time.Second
 	)
 
@@ -144,6 +147,7 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 	budgets := shutdownBudgets{
 		HTTP:   httpShutdownBudget,
 		Cron:   cronShutdownBudget,
+		Usage:  usageShutdownBudget,
 		Notify: notifyShutdownBudget,
 	}
 	defer func() {
@@ -182,6 +186,14 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 			"approval_wait_timeout", approvalWaitTimeout.String(),
 		)
 	}
+
+	tokenUsageRetentionDays, err := resolveTokenUsageRetentionDays()
+	if err != nil {
+		return err
+	}
+	logger.Info("token usage ledger retention configured",
+		"retention_days", tokenUsageRetentionDays,
+	)
 
 	masterKey, err := resolveMasterKey(opts.DBPath)
 	if err != nil {
@@ -323,11 +335,18 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 		return fmt.Errorf("init codex oauth manager: %w", err)
 	}
 
+	usageCfg := usage.DefaultRecorderConfig()
+	usageCfg.RetentionDays = tokenUsageRetentionDays
+	usageCfg.Logger = logger.With("component", "token-usage")
+	usageRecorder := usage.NewAsyncRecorder(st.TokenUsage(), usageCfg)
+	hooks.UsageShutdown = usageRecorder.Shutdown
+
 	llmClientFactory, err := providers.NewClientFactory(
 		llmNetCfg,
 		encryptor,
 		codexOAuthMgr,
 		providers.WithTransportPool(llmTransportPool),
+		providers.WithUsageRecorder(usageRecorder),
 	)
 	if err != nil {
 		return fmt.Errorf("init llm client factory: %w", err)
@@ -506,9 +525,10 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 		Orchestrator:     orch,
 		ExecBus:          execBus,
 		TriageEngine:     triageEngine,
-		NotifyDispatcher: notifyDispatcher,
-		CronScheduler:    cronScheduler,
-		SSEBroker:        broker,
+		NotifyDispatcher:    notifyDispatcher,
+		CronScheduler:       cronScheduler,
+		UsageHealthProvider: usageRecorder,
+		SSEBroker:           broker,
 		Attachments:      attCfg,
 		ReleaseCatalog:   releaseCatalog,
 		ReleaseSyncer:    releaseSyncer,
@@ -593,6 +613,7 @@ type shutdownHooks struct {
 	TriageEngineClose  func() error
 	CleanupTempAttDir  func() error
 	TransportPoolClose func() error
+	UsageShutdown      func(ctx context.Context) error
 	StopNodeNotifyHook func()
 	NotifyShutdown     func(ctx context.Context) error
 	HubClose           func() error
@@ -603,16 +624,17 @@ type shutdownHooks struct {
 type shutdownBudgets struct {
 	HTTP   time.Duration
 	Cron   time.Duration
+	Usage  time.Duration
 	Notify time.Duration
 }
 
 // executeOrderedShutdown tears down server subsystems in strict dependency order:
-// HTTP -> Cron -> apiSrv/execBus/upgradeMgr/releaseSyncer/orch/triage -> Notify -> Hub/Broker -> SQLiteStore.
-// H-03 invariant: StoreClose is ONLY invoked when neither CronShutdown nor
-// NotifyShutdown returns ErrShutdownIncomplete (confirming 100% of background
-// write goroutines have exited). If any writer remains active, StoreClose is
-// skipped and a non-nil error is returned so the process exits non-zero without
-// triggering a `database is closed` race.
+// HTTP -> Cron -> apiSrv/execBus/upgradeMgr/releaseSyncer/orch/triage/transportPool -> UsageShutdown -> Notify -> Hub/Broker -> SQLiteStore.
+// H-03 invariant: StoreClose is ONLY invoked when none of CronShutdown,
+// UsageShutdown, or NotifyShutdown returns ErrShutdownIncomplete (confirming 100%
+// of background write goroutines have exited). If any writer remains active,
+// StoreClose is skipped and a non-nil error is returned so the process exits
+// non-zero without triggering a `database is closed` race.
 func executeOrderedShutdown(logger *slog.Logger, hooks shutdownHooks, budgets shutdownBudgets) error {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -622,6 +644,9 @@ func executeOrderedShutdown(logger *slog.Logger, hooks shutdownHooks, budgets sh
 	}
 	if budgets.Cron <= 0 {
 		budgets.Cron = 8 * time.Second
+	}
+	if budgets.Usage <= 0 {
+		budgets.Usage = 5 * time.Second
 	}
 	if budgets.Notify <= 0 {
 		budgets.Notify = 8 * time.Second
@@ -667,6 +692,19 @@ func executeOrderedShutdown(logger *slog.Logger, hooks shutdownHooks, budgets sh
 	closeStep("autonomous triage engine", hooks.TriageEngineClose)
 	closeStep("temp attachments dir", hooks.CleanupTempAttDir)
 	closeStep("llm transport pool", hooks.TransportPoolClose)
+
+	if hooks.UsageShutdown != nil {
+		usageCtx, usageCancel := context.WithTimeout(context.Background(), budgets.Usage)
+		if uerr := hooks.UsageShutdown(usageCtx); uerr != nil {
+			if errors.Is(uerr, usage.ErrShutdownIncomplete) {
+				logger.Error("token usage recorder shutdown incomplete; background writer still active", "err", uerr)
+				incompleteErrs = append(incompleteErrs, uerr)
+			} else {
+				logger.Warn("token usage recorder graceful shutdown error", "err", uerr)
+			}
+		}
+		usageCancel()
+	}
 
 	if hooks.StopNodeNotifyHook != nil {
 		hooks.StopNodeNotifyHook()
@@ -970,6 +1008,24 @@ func resolveApprovalWaitTimeout() (time.Duration, error) {
 		return 0, fmt.Errorf("invalid %s=%q: duration must be >= 0", envApprovalWaitTimeout, raw)
 	}
 	return d, nil
+}
+
+func resolveTokenUsageRetentionDays() (int, error) {
+	raw := strings.TrimSpace(os.Getenv(envTokenUsageRetentionDays))
+	if raw == "" {
+		return usage.DefaultRetentionDays, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q: expected integer (0 to disable, or 7..365): %w", envTokenUsageRetentionDays, raw, err)
+	}
+	if v == 0 {
+		return 0, nil
+	}
+	if v < 7 || v > 365 {
+		return 0, fmt.Errorf("invalid %s=%d: must be 0 (disable retention GC) or between 7 and 365", envTokenUsageRetentionDays, v)
+	}
+	return v, nil
 }
 
 func resolveLLMNetGuardConfig() (netguard.Config, error) {

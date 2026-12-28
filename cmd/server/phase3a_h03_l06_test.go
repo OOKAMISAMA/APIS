@@ -46,12 +46,13 @@ func TestH03_ExecuteOrderedShutdown_StrictOrderAndStoreCloseGuard(t *testing.T) 
 			TriageEngineClose:  func() error { rec("triage"); return nil },
 			CleanupTempAttDir:  func() error { rec("tmp_att"); return nil },
 			TransportPoolClose: func() error { rec("transport_pool"); return nil },
+			UsageShutdown:      func(ctx context.Context) error { rec("usage"); return nil },
 			StopNodeNotifyHook: func() { rec("stop_node_notify") },
 			NotifyShutdown:     func(ctx context.Context) error { rec("notify"); return nil },
 			HubClose:           func() error { rec("hub"); return nil },
 			BrokerClose:        func() { rec("broker") },
 			StoreClose:         func() error { rec("sqlite_close"); return nil },
-		}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Notify: time.Second})
+		}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: time.Second, Notify: time.Second})
 		if err != nil {
 			t.Fatalf("executeOrderedShutdown unexpected err: %v", err)
 		}
@@ -59,6 +60,7 @@ func TestH03_ExecuteOrderedShutdown_StrictOrderAndStoreCloseGuard(t *testing.T) 
 		want := []string{
 			"http", "cron", "api", "execbus", "upgrade", "release_syncer",
 			"orch", "triage", "tmp_att", "transport_pool",
+			"usage",
 			"stop_node_notify", "notify", "hub", "broker", "sqlite_close",
 		}
 		if !reflect.DeepEqual(order, want) {

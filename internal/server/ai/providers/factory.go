@@ -11,6 +11,7 @@ import (
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
@@ -76,14 +77,23 @@ func WithDriver(wireAPI store.WireAPI, driver wire.Driver) FactoryOption {
 	}
 }
 
+// WithUsageRecorder configures an asynchronous usage.EventSink that wraps every
+// client returned by BuildFromProvider (never BuildFromDraft) with usage.RecordingClient.
+func WithUsageRecorder(sink usage.EventSink) FactoryOption {
+	return func(f *ClientFactory) {
+		f.usageRecorder = sink
+	}
+}
+
 // ClientFactory assembles protocol-agnostic wire.LLMClient instances for all 7 provider
 // presets, binding provider-specific CompatFlags, netguard.SafeHTTPClient policies, and
 // Codex OAuth dynamic token injection + 401 single-retry wrapping.
 type ClientFactory struct {
-	netCfg    netguard.Config
-	encryptor *store.Encryptor
-	oauthMgr  CodexTokenProvider
-	drivers   map[store.WireAPI]wire.Driver
+	netCfg        netguard.Config
+	encryptor     *store.Encryptor
+	oauthMgr      CodexTokenProvider
+	usageRecorder usage.EventSink
+	drivers       map[store.WireAPI]wire.Driver
 
 	pool     *netguard.TransportPool
 	ownsPool bool
@@ -202,6 +212,7 @@ func (f *ClientFactory) BuildFromProvider(provider *store.LLMProvider) (wire.LLM
 		httpClient,
 	)
 
+	var client wire.LLMClient
 	switch cp.AuthType {
 	case store.AuthTypeAPIKey:
 		if strings.TrimSpace(cp.APIKeyEncrypted) != "" {
@@ -218,11 +229,11 @@ func (f *ClientFactory) BuildFromProvider(provider *store.LLMProvider) (wire.LLM
 			}
 			cfg.APIKey = strings.TrimSpace(plaintext)
 		}
-		return &driverLLMClient{driver: driver, cfg: cfg}, nil
+		client = &driverLLMClient{driver: driver, cfg: cfg}
 
 	case store.AuthTypeNone:
 		cfg.APIKey = ""
-		return &driverLLMClient{driver: driver, cfg: cfg}, nil
+		client = &driverLLMClient{driver: driver, cfg: cfg}
 
 	case store.AuthTypeOAuthCodex:
 		if f.oauthMgr == nil {
@@ -231,16 +242,27 @@ func (f *ClientFactory) BuildFromProvider(provider *store.LLMProvider) (wire.LLM
 		if strings.TrimSpace(cp.ID) == "" {
 			return nil, fmt.Errorf("build codex llm client: missing provider_id: %w", ErrInvalidProviderSpec)
 		}
-		return &codexLLMClient{
+		client = &codexLLMClient{
 			driver:     driver,
 			baseCfg:    cfg,
 			providerID: strings.TrimSpace(cp.ID),
 			oauthMgr:   f.oauthMgr,
-		}, nil
+		}
 
 	default:
 		return nil, fmt.Errorf("build llm client: unsupported auth_type %q: %w", cp.AuthType, ErrInvalidProviderSpec)
 	}
+
+	if f.usageRecorder != nil {
+		return usage.NewRecordingClient(client, usage.ProviderMeta{
+			ProviderID:     strings.TrimSpace(cp.ID),
+			ProviderName:   strings.TrimSpace(cp.Name),
+			ProviderType:   string(cp.ProviderType),
+			WireAPI:        string(cp.WireAPI),
+			DefaultModelID: modelID,
+		}, f.usageRecorder), nil
+	}
+	return client, nil
 }
 
 // validateAPIKeyBoundOrigin enforces B-2 defense-in-depth: before decrypting or

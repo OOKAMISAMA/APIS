@@ -776,6 +776,223 @@ export interface SessionDiagnosticsLineageDTO {
   total_child_forks: number;
 }
 
+export type TokenUsagePurpose =
+  | "chat"
+  | "rollup"
+  | "title"
+  | "warmer"
+  | "triage_subagent"
+  | "triage_external"
+  | "cron"
+  | "connection_test"
+  | "unknown";
+
+export type TokenUsageActorType = "user" | "service_token" | "cron" | "system";
+
+export type TokenUsageStatus = "exact" | "partial" | "unavailable";
+
+export type TokenUsageOutcome = "completed" | "cancelled" | "error";
+
+export type TokenUsageRangePreset = "24h" | "7d" | "30d" | "90d" | "custom";
+
+export interface TokenUsageRangeDTO {
+  from: string;
+  to: string;
+  granularity: "hour" | "day" | string;
+  source: "events" | "daily_rollup" | string;
+}
+
+export interface TokenUsageTotalsDTO {
+  requests: number;
+  exact_usage_requests: number;
+  partial_usage_requests: number;
+  unavailable_requests: number;
+  cache_hit_requests: number;
+  error_requests: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  avg_latency_ms: number;
+}
+
+export interface TokenUsageSeriesPointDTO {
+  bucket: string;
+  requests: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+}
+
+export interface TokenUsagePurposeBreakdownDTO {
+  purpose: TokenUsagePurpose;
+  requests: number;
+  exact_usage_requests: number;
+  partial_usage_requests: number;
+  unavailable_requests: number;
+  cache_hit_requests: number;
+  error_requests: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  avg_latency_ms: number;
+}
+
+export interface TokenUsageProviderModelBreakdownDTO {
+  provider_id: string;
+  provider_name: string;
+  provider_type: string;
+  model_id: string;
+  requests: number;
+  exact_usage_requests: number;
+  partial_usage_requests: number;
+  unavailable_requests: number;
+  cache_hit_requests: number;
+  error_requests: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  avg_latency_ms: number;
+}
+
+export interface TokenUsageTopSessionDTO {
+  session_id: string;
+  title: string;
+  session_deleted: boolean;
+  requests: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  last_activity_at?: string | null;
+}
+
+export interface TokenUsageRecorderHealthDTO {
+  dropped_events: number;
+  write_errors: number;
+  retention_days: number;
+}
+
+export interface TokenUsageSummaryResponse {
+  range: TokenUsageRangeDTO;
+  totals: TokenUsageTotalsDTO;
+  series: TokenUsageSeriesPointDTO[];
+  by_purpose: TokenUsagePurposeBreakdownDTO[];
+  by_provider_model: TokenUsageProviderModelBreakdownDTO[];
+  top_sessions: TokenUsageTopSessionDTO[];
+  recorder_health: TokenUsageRecorderHealthDTO;
+  server_time: string;
+}
+
+export interface TokenUsageEventDTO {
+  id: string;
+  created_at: string;
+  usage_date: string;
+  purpose: TokenUsagePurpose;
+  session_id?: string;
+  triage_run_id?: string;
+  cron_job_id?: string;
+  actor_type: TokenUsageActorType;
+  actor_id?: string;
+  provider_id: string;
+  provider_name: string;
+  provider_type: string;
+  wire_api: string;
+  model_id: string;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  usage_status: TokenUsageStatus;
+  outcome: TokenUsageOutcome;
+  stop_reason?: string;
+  affinity_hit: boolean;
+  latency_ms: number;
+}
+
+export interface TokenUsageEventsResponse {
+  items: TokenUsageEventDTO[];
+  total: number;
+  limit: number;
+  offset: number;
+  server_time: string;
+}
+
+export interface TokenUsageSummaryQuery {
+  range?: TokenUsageRangePreset;
+  from?: string;
+  to?: string;
+  provider_id?: string;
+  model_id?: string;
+  purpose?: TokenUsagePurpose | "";
+  session_id?: string;
+  triage_run_id?: string;
+  cron_job_id?: string;
+}
+
+export interface TokenUsageEventsQuery {
+  from?: string;
+  to?: string;
+  provider_id?: string;
+  model_id?: string;
+  purpose?: TokenUsagePurpose | "";
+  session_id?: string;
+  triage_run_id?: string;
+  cron_job_id?: string;
+  usage_status?: TokenUsageStatus | "";
+  outcome?: TokenUsageOutcome | "";
+  limit?: number;
+  offset?: number;
+}
+
+export interface SessionDiagnosticsTokenUsageDTO {
+  total_requests: number;
+  exact_usage_requests: number;
+  partial_usage_requests: number;
+  unavailable_requests: number;
+  cache_hit_requests: number;
+  error_requests: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  direct_branch_tokens: number;
+  subagent_tokens: number;
+  by_purpose: TokenUsagePurposeBreakdownDTO[];
+  by_model: TokenUsageProviderModelBreakdownDTO[];
+  ledger_backed: boolean;
+}
+
 export interface SessionDiagnosticsResponse {
   session_id: string;
   title: string;
@@ -786,6 +1003,7 @@ export interface SessionDiagnosticsResponse {
   commands: SessionDiagnosticsCommandsDTO;
   subagents: SessionDiagnosticsSubagentsDTO;
   lineage: SessionDiagnosticsLineageDTO;
+  token_usage?: SessionDiagnosticsTokenUsageDTO;
 }
 
 export interface ListSessionsQuery {
@@ -2782,6 +3000,24 @@ export const api = {
         }
       ),
   },
+
+  getTokenUsageSummary: (
+    query?: TokenUsageSummaryQuery,
+    signal?: AbortSignal
+  ): Promise<TokenUsageSummaryResponse> =>
+    request<TokenUsageSummaryResponse>("/api/v1/usage/summary", {
+      query: query as Record<string, string | number | undefined>,
+      signal,
+    }),
+
+  listTokenUsageEvents: (
+    query?: TokenUsageEventsQuery,
+    signal?: AbortSignal
+  ): Promise<TokenUsageEventsResponse> =>
+    request<TokenUsageEventsResponse>("/api/v1/usage/events", {
+      query: query as Record<string, string | number | undefined>,
+      signal,
+    }),
 };
 
 export function uploadSessionAttachment(

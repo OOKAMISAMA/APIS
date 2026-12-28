@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -123,6 +124,30 @@ type SessionDiagnosticsLineageDTO struct {
 	TotalChildForks     int                     `json:"total_child_forks"`
 }
 
+// SessionDiagnosticsTokenUsageDTO exposes ledger-backed per-session token usage
+// breakdowns isolated to the queried session branch (without ancestor double-counting).
+type SessionDiagnosticsTokenUsageDTO struct {
+	TotalRequests        int64                                 `json:"total_requests"`
+	ExactUsageRequests   int64                                 `json:"exact_usage_requests"`
+	PartialUsageRequests int64                                 `json:"partial_usage_requests"`
+	UnavailableRequests  int64                                 `json:"unavailable_requests"`
+	CacheHitRequests     int64                                 `json:"cache_hit_requests"`
+	ErrorRequests        int64                                 `json:"error_requests"`
+	UncachedInputTokens  int64                                 `json:"uncached_input_tokens"`
+	CacheReadTokens      int64                                 `json:"cache_read_tokens"`
+	CacheWriteTokens     int64                                 `json:"cache_write_tokens"`
+	TotalInputTokens     int64                                 `json:"total_input_tokens"`
+	OutputTokens         int64                                 `json:"output_tokens"`
+	ReasoningTokens      int64                                 `json:"reasoning_tokens"`
+	TotalTokens          int64                                 `json:"total_tokens"`
+	CacheHitRate         float64                               `json:"cache_hit_rate"`
+	DirectBranchTokens   int64                                 `json:"direct_branch_tokens"`
+	SubagentTokens       int64                                 `json:"subagent_tokens"`
+	ByPurpose            []TokenUsagePurposeBreakdownDTO       `json:"by_purpose"`
+	ByModel              []TokenUsageProviderModelBreakdownDTO `json:"by_model"`
+	LedgerBacked         bool                                  `json:"ledger_backed"`
+}
+
 // SessionDiagnosticsResponse is returned by GET /api/v1/sessions/{id}/diagnostics.
 type SessionDiagnosticsResponse struct {
 	SessionID       string                            `json:"session_id"`
@@ -134,6 +159,7 @@ type SessionDiagnosticsResponse struct {
 	Commands        SessionDiagnosticsCommandsDTO     `json:"commands"`
 	Subagents       SessionDiagnosticsSubagentsDTO    `json:"subagents"`
 	Lineage         SessionDiagnosticsLineageDTO      `json:"lineage"`
+	TokenUsage      SessionDiagnosticsTokenUsageDTO   `json:"token_usage"`
 }
 
 func computeRateClamped(numerator, denominator int64) float64 {
@@ -150,7 +176,38 @@ func computeRateClamped(numerator, denominator int64) float64 {
 	return rate
 }
 
-func toSessionDiagnosticsResponse(diag *store.SessionDiagnostics) SessionDiagnosticsResponse {
+func toSessionDiagnosticsTokenUsageDTO(b *store.SessionTokenUsageBreakdown) SessionDiagnosticsTokenUsageDTO {
+	if b == nil {
+		return SessionDiagnosticsTokenUsageDTO{
+			ByPurpose: []TokenUsagePurposeBreakdownDTO{},
+			ByModel:   []TokenUsageProviderModelBreakdownDTO{},
+		}
+	}
+	totalInput := b.UncachedInputTokens + b.CacheReadTokens + b.CacheWriteTokens
+	return SessionDiagnosticsTokenUsageDTO{
+		TotalRequests:        b.TotalRequests,
+		ExactUsageRequests:   b.ExactUsageRequests,
+		PartialUsageRequests: b.PartialUsageRequests,
+		UnavailableRequests:  b.UnavailableRequests,
+		CacheHitRequests:     b.CacheHitRequests,
+		ErrorRequests:        b.ErrorRequests,
+		UncachedInputTokens:  b.UncachedInputTokens,
+		CacheReadTokens:      b.CacheReadTokens,
+		CacheWriteTokens:     b.CacheWriteTokens,
+		TotalInputTokens:     totalInput,
+		OutputTokens:         b.OutputTokens,
+		ReasoningTokens:      b.ReasoningTokens,
+		TotalTokens:          b.TotalTokens,
+		CacheHitRate:         computeRateClamped(b.CacheReadTokens, totalInput),
+		DirectBranchTokens:   b.DirectBranchTokens,
+		SubagentTokens:       b.SubagentTokens,
+		ByPurpose:            toTokenUsagePurposeBreakdownDTOs(b.ByPurpose),
+		ByModel:              toTokenUsageProviderModelBreakdownDTOs(b.ByModel),
+		LedgerBacked:         b.LedgerBacked,
+	}
+}
+
+func toSessionDiagnosticsResponse(diag *store.SessionDiagnostics, breakdown *store.SessionTokenUsageBreakdown) SessionDiagnosticsResponse {
 	cc := diag.CacheAndContext
 	cacheHitRate := computeRateClamped(cc.CacheStats.TotalCacheReadTokens, cc.TotalPromptTokens)
 
@@ -291,6 +348,7 @@ func toSessionDiagnosticsResponse(diag *store.SessionDiagnostics) SessionDiagnos
 			ChildForks:          childForks,
 			TotalChildForks:     diag.Lineage.TotalChildForks,
 		},
+		TokenUsage: toSessionDiagnosticsTokenUsageDTO(breakdown),
 	}
 }
 
@@ -301,7 +359,24 @@ func (s *Server) handleGetSessionDiagnostics(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	diag, err := s.store.Sessions().GetSessionDiagnostics(r.Context(), sessionID)
+	var (
+		diag      *store.SessionDiagnostics
+		breakdown *store.SessionTokenUsageBreakdown
+	)
+	err := s.store.WithReadTx(r.Context(), func(txCtx context.Context) error {
+		var txErr error
+		diag, txErr = s.store.Sessions().GetSessionDiagnostics(txCtx, sessionID)
+		if txErr != nil {
+			return txErr
+		}
+		if s.store.TokenUsage() != nil {
+			breakdown, txErr = s.store.TokenUsage().GetSessionBreakdown(txCtx, sessionID)
+			if txErr != nil {
+				return txErr
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
@@ -314,5 +389,5 @@ func (s *Server) handleGetSessionDiagnostics(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	writeAPIJSON(w, http.StatusOK, toSessionDiagnosticsResponse(diag))
+	writeAPIJSON(w, http.StatusOK, toSessionDiagnosticsResponse(diag, breakdown))
 }

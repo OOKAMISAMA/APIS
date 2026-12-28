@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom";
 import {
   Activity,
+  ArrowRight,
+  BarChart3,
   Bot,
   Check,
   Clock,
@@ -9,6 +11,7 @@ import {
   ExternalLink,
   GitBranch,
   GitFork,
+  Info,
   Layers,
   Loader2,
   RefreshCw,
@@ -42,6 +45,14 @@ import {
   getTriageOriginMeta,
   getTriageStatusMeta,
 } from "@/pages/audit/triageHelpers";
+import {
+  computeExactCoverageRate,
+  computeReasoningShare,
+  formatExactCoverageBadge,
+  formatExactTokenCount,
+  formatUsageRatePct,
+  getUsagePurposeMeta,
+} from "@/pages/audit/tokenUsageHelpers";
 import {
   buildDiagnosticsMarkdownReport,
   formatPercentRate,
@@ -298,6 +309,13 @@ export const SessionDiagnosticsDrawer: React.FC<
   const cmds = activeDiag?.commands;
   const subs = activeDiag?.subagents;
   const lineage = activeDiag?.lineage;
+  const tokenUsage = activeDiag?.token_usage;
+  const ledgerBacked = Boolean(tokenUsage?.ledger_backed);
+  const ledgerCoverageRate = computeExactCoverageRate(tokenUsage);
+  const ledgerReasoningShare = computeReasoningShare(
+    tokenUsage?.output_tokens,
+    tokenUsage?.reasoning_tokens
+  );
 
   const cacheHitPct = cc
     ? Math.round(Math.min(1, Math.max(0, cc.cache_hit_rate)) * 100)
@@ -617,8 +635,15 @@ export const SessionDiagnosticsDrawer: React.FC<
                   >
                     Log Inspect {cc.log_inspect_tool_enabled ? "启用" : "关闭"}
                   </span>
-                  <span className="rounded-md border border-border bg-muted/60 px-2 py-0.5 font-mono text-muted-foreground">
+                    <span className="rounded-md border border-border bg-muted/60 px-2 py-0.5 font-mono text-muted-foreground">
                     已知节点 {cc.known_node_count}
+                  </span>
+                  <span
+                    data-testid="diagnostics-last-context-tokens"
+                    title="瞬时指标：最近一次请求发送给模型的上下文窗口占用量，区别于下方账本累计消耗"
+                    className="rounded-md border border-border bg-muted/60 px-2 py-0.5 font-mono tabular-nums text-foreground"
+                  >
+                    当前上下文窗口（瞬时） {formatCompactTokens(cc.last_context_tokens)}
                   </span>
                   <span
                     data-testid="diagnostics-log-attachments-stat"
@@ -661,6 +686,263 @@ export const SessionDiagnosticsDrawer: React.FC<
                       </span>
                     </div>
                   </div>
+                </div>
+              </section>
+
+              {/* Section 1B: Ledger-Backed Token Usage Breakdown */}
+              <section
+                aria-label="账本级 Token 消耗明细"
+                data-testid="diagnostics-section-token-usage"
+                className="min-w-0 space-y-3 rounded-xl border border-border bg-background/60 p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-foreground">
+                    <BarChart3 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>账本累计 Token 消耗</span>
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      title="瞬时上下文窗口占用量 vs 账本累计消耗"
+                      className="rounded-md border border-border bg-muted/60 px-2 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground"
+                    >
+                      瞬时上下文 {formatCompactTokens(cc.last_context_tokens)}
+                    </span>
+                    {ledgerBacked && tokenUsage && (
+                      <span
+                        data-testid="diagnostics-token-usage-coverage"
+                        title={`精确统计 ${tokenUsage.exact_usage_requests} / ${tokenUsage.total_requests} 次上游请求`}
+                        className={cn(
+                          "rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums",
+                          ledgerCoverageRate >= 0.95
+                            ? SEMANTIC_STYLES.emerald.badge
+                            : ledgerCoverageRate >= 0.7
+                              ? SEMANTIC_STYLES.amber.badge
+                              : SEMANTIC_STYLES.slate.badge
+                        )}
+                      >
+                        {formatExactCoverageBadge(tokenUsage)} (
+                        {tokenUsage.exact_usage_requests}/
+                        {tokenUsage.total_requests})
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Fork Branch Isolation Notice */}
+                {lineage.has_parent && (
+                  <div
+                    data-testid="diagnostics-token-usage-fork-notice"
+                    className={cn(
+                      "flex items-start gap-2 rounded-lg px-3 py-2 text-xs",
+                      SEMANTIC_STYLES.blue.bg,
+                      "border",
+                      SEMANTIC_STYLES.blue.border,
+                      "text-blue-700 dark:text-blue-300"
+                    )}
+                  >
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      仅统计当前分支实际产生的上游调用，不含父会话历史消耗
+                    </span>
+                  </div>
+                )}
+
+                {!ledgerBacked || !tokenUsage ? (
+                  <div
+                    data-testid="diagnostics-token-usage-legacy-fallback"
+                    className="rounded-lg border border-dashed border-border bg-card/70 px-3.5 py-3 text-xs text-muted-foreground"
+                  >
+                    该会话暂无账本明细（账本统计自 v1.13.0
+                    启用），上方仍展示历史缓存统计
+                  </div>
+                ) : (
+                  <>
+                    {/* Ledger KPI Row */}
+                    <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+                      <div className="rounded-lg border border-border/80 bg-card p-2.5">
+                        <div className="text-[11px] text-muted-foreground">
+                          累计总 Token
+                        </div>
+                        <div
+                          className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground"
+                          title={`精确总计：${formatExactTokenCount(tokenUsage.total_tokens)}`}
+                        >
+                          {formatCompactTokens(tokenUsage.total_tokens)}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10px] tabular-nums text-emerald-700 dark:text-emerald-400">
+                          命中 {formatUsageRatePct(tokenUsage.cache_hit_rate)}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-border/80 bg-card p-2.5">
+                        <div className="text-[11px] text-muted-foreground">
+                          本分支直接消耗
+                        </div>
+                        <div
+                          className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-blue-700 dark:text-blue-400"
+                          title={`Chat / Rollup / Warmer / Title：${formatExactTokenCount(tokenUsage.direct_branch_tokens)}`}
+                        >
+                          {formatCompactTokens(tokenUsage.direct_branch_tokens)}
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-muted-foreground">
+                          主对话 / 后台
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-border/80 bg-card p-2.5">
+                        <div className="text-[11px] text-muted-foreground">
+                          子代理分诊消耗
+                        </div>
+                        <div
+                          className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-emerald-700 dark:text-emerald-400"
+                          title={`Subagent：${formatExactTokenCount(tokenUsage.subagent_tokens)}`}
+                        >
+                          {formatCompactTokens(tokenUsage.subagent_tokens)}
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-muted-foreground">
+                          只读子代理
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-border/80 bg-card p-2.5">
+                        <div className="text-[11px] text-muted-foreground">
+                          推理思考 Token
+                        </div>
+                        <div
+                          className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-amber-700 dark:text-amber-400"
+                          title={`Reasoning：${formatExactTokenCount(tokenUsage.reasoning_tokens)}`}
+                        >
+                          {formatCompactTokens(tokenUsage.reasoning_tokens)}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+                          占输出 {formatUsageRatePct(ledgerReasoningShare)}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Compact Breakdown: By Purpose & By Model */}
+                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                      {tokenUsage.by_purpose.length > 0 && (
+                        <div className="rounded-lg border border-border/80 bg-card p-3">
+                          <div className="mb-2 text-[11px] font-medium text-muted-foreground">
+                            按业务来源拆解
+                          </div>
+                          <div className="space-y-1.5">
+                            {tokenUsage.by_purpose.map((row) => {
+                              const meta = getUsagePurposeMeta(row.purpose);
+                              const sharePct =
+                                tokenUsage.total_tokens > 0
+                                  ? Math.min(
+                                      100,
+                                      Math.max(
+                                        0,
+                                        (row.total_tokens /
+                                          tokenUsage.total_tokens) *
+                                          100
+                                      )
+                                    )
+                                  : 0;
+                              return (
+                                <div key={row.purpose} className="space-y-1">
+                                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span
+                                      className={cn(
+                                        "inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium",
+                                        meta.style.badge
+                                      )}
+                                    >
+                                      {meta.label}
+                                    </span>
+                                    <span className="font-mono tabular-nums text-foreground">
+                                      {formatCompactTokens(row.total_tokens)}
+                                      <span className="ml-1 text-[10px] text-muted-foreground">
+                                        ({row.requests}次)
+                                      </span>
+                                    </span>
+                                  </div>
+                                  <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                                    <div
+                                      className="h-full rounded-full bg-blue-500"
+                                      style={{ width: `${sharePct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {tokenUsage.by_model.length > 0 && (
+                        <div className="rounded-lg border border-border/80 bg-card p-3">
+                          <div className="mb-2 text-[11px] font-medium text-muted-foreground">
+                            按模型拆解
+                          </div>
+                          <div className="space-y-1.5">
+                            {tokenUsage.by_model.map((row) => {
+                              const modelKey = `${row.provider_id}::${row.model_id}`;
+                              const sharePct =
+                                tokenUsage.total_tokens > 0
+                                  ? Math.min(
+                                      100,
+                                      Math.max(
+                                        0,
+                                        (row.total_tokens /
+                                          tokenUsage.total_tokens) *
+                                          100
+                                      )
+                                    )
+                                  : 0;
+                              return (
+                                <div key={modelKey} className="space-y-1">
+                                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span
+                                      className="min-w-0 truncate font-mono text-[10px] text-foreground"
+                                      title={`${row.provider_name || row.provider_id} / ${row.model_id}`}
+                                    >
+                                      {row.model_id ||
+                                        row.provider_name ||
+                                        row.provider_id}
+                                    </span>
+                                    <span className="shrink-0 font-mono tabular-nums text-foreground">
+                                      {formatCompactTokens(row.total_tokens)}
+                                      <span className="ml-1 text-[10px] text-muted-foreground">
+                                        ({row.requests}次)
+                                      </span>
+                                    </span>
+                                  </div>
+                                  <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                                    <div
+                                      className="h-full rounded-full bg-emerald-500"
+                                      style={{ width: `${sharePct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {/* Quick Jump to Audit Token Usage Ledger */}
+                <div className="flex justify-end pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      navigate(
+                        `/audit?tab=token_usage&session_id=${encodeURIComponent(activeDiag.session_id)}`
+                      );
+                    }}
+                    data-testid="diagnostics-view-usage-audit-btn"
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium text-primary transition-colors hover:border-primary/50 hover:bg-accent dark:text-blue-400 md:min-h-[34px] md:w-auto"
+                  >
+                    <span>在审计中查看完整流水</span>
+                    <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                  </button>
                 </div>
               </section>
 

@@ -854,6 +854,92 @@ var schemaMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_session_attachments_orphans ON session_attachments(created_at) WHERE message_id IS NULL;`,
 		},
 	},
+	{
+		version: 20,
+		name:    "020_token_usage_ledger",
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS llm_usage_events (
+				id                    TEXT    PRIMARY KEY,
+				created_at            INTEGER NOT NULL,
+				usage_date            TEXT    NOT NULL,
+
+				purpose               TEXT    NOT NULL CHECK (purpose IN (
+				                          'chat', 'rollup', 'title', 'warmer',
+				                          'triage_subagent', 'triage_external', 'cron',
+				                          'connection_test', 'unknown'
+				                      )),
+				session_id            TEXT    NOT NULL DEFAULT '',
+				triage_run_id         TEXT    NOT NULL DEFAULT '',
+				cron_job_id           TEXT    NOT NULL DEFAULT '',
+				actor_type            TEXT    NOT NULL DEFAULT 'system' CHECK (actor_type IN (
+				                          'user', 'service_token', 'cron', 'system'
+				                      )),
+				actor_id              TEXT    NOT NULL DEFAULT '',
+
+				provider_id           TEXT    NOT NULL DEFAULT '',
+				provider_name         TEXT    NOT NULL DEFAULT '',
+				provider_type         TEXT    NOT NULL DEFAULT '',
+				wire_api              TEXT    NOT NULL DEFAULT '',
+				model_id              TEXT    NOT NULL DEFAULT '',
+
+				uncached_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (uncached_input_tokens >= 0),
+				cache_read_tokens     INTEGER NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0),
+				cache_write_tokens    INTEGER NOT NULL DEFAULT 0 CHECK (cache_write_tokens >= 0),
+				output_tokens         INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+				reasoning_tokens      INTEGER NOT NULL DEFAULT 0 CHECK (reasoning_tokens >= 0 AND reasoning_tokens <= output_tokens),
+				total_tokens          INTEGER NOT NULL DEFAULT 0 CHECK (total_tokens >= 0),
+
+				usage_status          TEXT    NOT NULL CHECK (usage_status IN ('exact', 'partial', 'unavailable')),
+				outcome               TEXT    NOT NULL CHECK (outcome IN ('completed', 'cancelled', 'error')),
+				stop_reason           TEXT    NOT NULL DEFAULT '',
+				affinity_hit          INTEGER NOT NULL DEFAULT 0 CHECK (affinity_hit IN (0, 1)),
+				latency_ms            INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms >= 0)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_created_at
+				ON llm_usage_events(created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_session
+				ON llm_usage_events(session_id, created_at DESC)
+				WHERE session_id != '';`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_triage
+				ON llm_usage_events(triage_run_id)
+				WHERE triage_run_id != '';`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_cron
+				ON llm_usage_events(cron_job_id, created_at DESC)
+				WHERE cron_job_id != '';`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_date_dims
+				ON llm_usage_events(usage_date, provider_id, model_id, purpose);`,
+			`CREATE TABLE IF NOT EXISTS llm_usage_daily (
+				usage_date            TEXT    NOT NULL,
+				provider_id           TEXT    NOT NULL DEFAULT '',
+				provider_name         TEXT    NOT NULL DEFAULT '',
+				provider_type         TEXT    NOT NULL DEFAULT '',
+				model_id              TEXT    NOT NULL DEFAULT '',
+				purpose               TEXT    NOT NULL,
+
+				request_count         INTEGER NOT NULL DEFAULT 0 CHECK (request_count >= 0),
+				exact_usage_count     INTEGER NOT NULL DEFAULT 0 CHECK (exact_usage_count >= 0),
+				partial_usage_count   INTEGER NOT NULL DEFAULT 0 CHECK (partial_usage_count >= 0),
+				unavailable_count     INTEGER NOT NULL DEFAULT 0 CHECK (unavailable_count >= 0),
+				cache_hit_requests    INTEGER NOT NULL DEFAULT 0 CHECK (cache_hit_requests >= 0),
+				error_count           INTEGER NOT NULL DEFAULT 0 CHECK (error_count >= 0),
+
+				uncached_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (uncached_input_tokens >= 0),
+				cache_read_tokens     INTEGER NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0),
+				cache_write_tokens    INTEGER NOT NULL DEFAULT 0 CHECK (cache_write_tokens >= 0),
+				output_tokens         INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+				reasoning_tokens      INTEGER NOT NULL DEFAULT 0 CHECK (reasoning_tokens >= 0),
+				total_tokens          INTEGER NOT NULL DEFAULT 0 CHECK (total_tokens >= 0),
+				total_latency_ms      INTEGER NOT NULL DEFAULT 0 CHECK (total_latency_ms >= 0),
+
+				updated_at            INTEGER NOT NULL,
+				PRIMARY KEY (usage_date, provider_id, model_id, purpose)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_daily_provider
+				ON llm_usage_daily(provider_id, usage_date);`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_daily_purpose
+				ON llm_usage_daily(purpose, usage_date);`,
+		},
+	},
 }
 
 func ensureSessionForkLineageSchemaTx(ctx context.Context, tx *sql.Tx) error {

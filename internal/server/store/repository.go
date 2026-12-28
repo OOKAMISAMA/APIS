@@ -22,6 +22,7 @@ type Store interface {
 	Triage() TriageRepository
 	Notifications() NotificationRepository
 	CronJobs() CronJobRepository
+	TokenUsage() TokenUsageRepository
 	WithReadTx(ctx context.Context, fn func(ctx context.Context) error) error
 	Close() error
 }
@@ -257,4 +258,14 @@ type CronJobRepository interface {
 	RecordRunCanceled(ctx context.Context, id, runID string, runAt time.Time) error
 	DisableJobWithError(ctx context.Context, id, status, errCode string, updatedAt time.Time) error
 	Delete(ctx context.Context, id string) error
+}
+
+// TokenUsageRepository manages the append-only LLM token usage ledger
+// (`llm_usage_events`) and its daily materialized rollup (`llm_usage_daily`).
+type TokenUsageRepository interface {
+	RecordBatch(ctx context.Context, events []*LLMUsageEvent) error
+	QuerySummary(ctx context.Context, filter TokenUsageSummaryFilter) (*TokenUsageSummary, error)
+	ListEvents(ctx context.Context, filter TokenUsageEventFilter) (*TokenUsageEventPage, error)
+	GetSessionBreakdown(ctx context.Context, sessionID string) (*SessionTokenUsageBreakdown, error)
+	PurgeEventsBefore(ctx context.Context, cutoff time.Time, batchLimit int) (int64, error)
 }

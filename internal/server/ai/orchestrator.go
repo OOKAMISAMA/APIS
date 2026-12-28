@@ -22,6 +22,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
@@ -3727,7 +3728,12 @@ func (o *Orchestrator) streamChatWithAffinityBreaker(
 		req.AffinityKey = wire.DeriveAffinityKey(sessionID, currentEpoch, AffinityMaxKeyRunes)
 
 		emittedStreamData := false
-		resp, err := resolved.client.StreamChat(runCtx, req, func(ev wire.StreamEvent) {
+		callCtx := usage.WithAttribution(runCtx, usage.Attribution{
+			Purpose:   store.UsagePurposeChat,
+			SessionID: sessionID,
+			ActorType: store.UsageActorUser,
+		})
+		resp, err := resolved.client.StreamChat(callCtx, req, func(ev wire.StreamEvent) {
 			if delta, ok := mapStreamEventToDelta(ev); ok {
 				emittedStreamData = true
 				d := delta

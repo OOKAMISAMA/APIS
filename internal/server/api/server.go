@@ -15,6 +15,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/cron"
 	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
@@ -47,6 +48,14 @@ type CodexOAuthService interface {
 
 var _ CodexOAuthService = (*oauth.CodexOAuthManager)(nil)
 
+// UsageHealthProvider exposes lock-free health metrics for the asynchronous
+// token usage ledger recorder. *usage.AsyncRecorder satisfies this interface.
+type UsageHealthProvider interface {
+	Health() usage.HealthSnapshot
+}
+
+var _ UsageHealthProvider = (*usage.AsyncRecorder)(nil)
+
 // ServerConfig configures the APIS HTTP REST API and unified SSE gateway.
 type ServerConfig struct {
 	Store            store.Store
@@ -55,9 +64,10 @@ type ServerConfig struct {
 	Orchestrator     *ai.Orchestrator
 	ExecBus          *execbus.Bus
 	TriageEngine     *triage.Engine
-	NotifyDispatcher *notify.Dispatcher
-	CronScheduler    *cron.Scheduler
-	SSEBroker        *SSEBroker
+	NotifyDispatcher    *notify.Dispatcher
+	CronScheduler       *cron.Scheduler
+	UsageHealthProvider UsageHealthProvider
+	SSEBroker           *SSEBroker
 
 	// RegistrationService may be injected; if nil, NewServer initializes one using Store, Hub, and RegisterConfig.
 	RegistrationService *RegistrationService
@@ -147,6 +157,7 @@ type Server struct {
 	ownsNotifyDispatcher bool
 	cronScheduler        *cron.Scheduler
 	ownsCronScheduler    bool
+	usageHealth          UsageHealthProvider
 	externalSvc          *mcp.Service
 	mcpHandler       *mcp.Handler
 	approvalChangedFn func(ctx context.Context, execID string)
@@ -547,6 +558,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		ownsNotifyDispatcher: ownsNotifyDispatcher,
 		cronScheduler:        cronScheduler,
 		ownsCronScheduler:    ownsCronScheduler,
+		usageHealth:          cfg.UsageHealthProvider,
 		approvalChangedFn:    approvalChangedFn,
 		attachments:       attStore,
 		ownedAttDir:       ownedAttDir,
@@ -846,6 +858,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// 6. Audit logs & Autonomous Triage Traces (Web Admin Domain)
 	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
 	mux.HandleFunc("GET /api/v1/audit/{id}", s.handleGetAudit)
+	mux.HandleFunc("GET /api/v1/usage/summary", s.handleGetTokenUsageSummary)
+	mux.HandleFunc("GET /api/v1/usage/events", s.handleListTokenUsageEvents)
 	mux.HandleFunc("GET /api/v1/triages", s.handleListTriages)
 	mux.HandleFunc("GET /api/v1/triages/{id}", s.handleGetTriage)
 	mux.HandleFunc("POST /api/v1/triages/{id}/cancel", s.handleCancelTriage)

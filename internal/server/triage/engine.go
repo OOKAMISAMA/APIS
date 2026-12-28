@@ -20,6 +20,7 @@ import (
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
+	aiusage "github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
@@ -1641,6 +1642,8 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 
 	emitProgress(StatusRunning, "")
 
+	usageAttr := triageUsageAttribution(norm, active.runID)
+
 	runWrapUp := func(reason string) *RunResult {
 		// Independent 15s wrap-up timeout derived ONLY from parentCancelCtx (never the expiring runCtx).
 		wrapCtx, wrapCancel := context.WithTimeout(parentCancelCtx, e.wrapUpTimeout)
@@ -1652,7 +1655,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 				{Type: wire.BlockTypeText, Text: BuildWrapUpPromptForOrigin(norm.origin, reason)},
 			},
 		})
-		resp, err := prep.model.client.StreamChat(wrapCtx, wire.ChatRequest{
+		resp, err := prep.model.client.StreamChat(aiusage.WithAttribution(wrapCtx, usageAttr), wire.ChatRequest{
 			Model:        prep.model.modelID,
 			SystemPrompt: systemPrompt,
 			Messages:     wrapMsgs,
@@ -1712,7 +1715,7 @@ func (e *Engine) executeRun(prep *preparedRun, norm *normalizedRequest) (finalRe
 			}
 		}
 
-		resp, err := prep.model.client.StreamChat(runCtx, wire.ChatRequest{
+		resp, err := prep.model.client.StreamChat(aiusage.WithAttribution(runCtx, usageAttr), wire.ChatRequest{
 			Model:        prep.model.modelID,
 			SystemPrompt: systemPrompt,
 			Messages:     messages,
@@ -2608,4 +2611,31 @@ func cloneRunResult(res *RunResult) *RunResult {
 		cp.SuggestedActions = append([]SuggestedAction(nil), res.SuggestedActions...)
 	}
 	return &cp
+}
+
+func triageUsageAttribution(norm *normalizedRequest, runID string) aiusage.Attribution {
+	attr := aiusage.Attribution{
+		Purpose:     store.UsagePurposeUnknown,
+		TriageRunID: runID,
+		ActorType:   store.UsageActorSystem,
+	}
+	if norm == nil {
+		return attr
+	}
+	attr.SessionID = norm.parentSessionID
+	attr.CronJobID = norm.cronJobID
+
+	switch norm.origin {
+	case OriginWebSubagent:
+		attr.Purpose = store.UsagePurposeTriageSubagent
+		attr.ActorType = store.UsageActorUser
+	case OriginCronTriage:
+		attr.Purpose = store.UsagePurposeCron
+		attr.ActorType = store.UsageActorCron
+	case OriginExternalMCP, OriginExternalREST:
+		attr.Purpose = store.UsagePurposeTriageExternal
+		attr.ActorType = store.UsageActorServiceToken
+		attr.ActorID = norm.serviceTokenID
+	}
+	return attr
 }
