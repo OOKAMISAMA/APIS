@@ -230,3 +230,19 @@ func TestLinuxSetsidEscapedDescendantKilledOnTimeout(t *testing.T) {
 	_ = syscall.Kill(escapedPID, syscall.SIGKILL)
 	t.Fatalf("BUG-06 FAILURE: setsid escaped descendant pid=%d survived terminateProcessGroup", escapedPID)
 }
+
+// isolateProcRootForMemoryTest redirects linuxProcRoot to an empty temp dir
+// during tests that measure process-wide runtime.MemStats.TotalAlloc on the
+// output-streaming path. This prevents periodic host /proc scans (hundreds of
+// unrelated PIDs on shared Linux CI runners) from skewing cumulative allocation
+// checks while keeping real subprocess pipes and streamCollector fully active.
+// Callers must not use t.Parallel() and must complete all Execute calls before
+// test cleanup runs.
+func isolateProcRootForMemoryTest(t *testing.T) {
+	t.Helper()
+	orig := linuxProcRoot
+	linuxProcRoot = t.TempDir()
+	t.Cleanup(func() {
+		linuxProcRoot = orig
+	})
+}

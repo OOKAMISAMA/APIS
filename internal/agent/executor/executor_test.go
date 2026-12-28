@@ -758,6 +758,7 @@ func TestExactMaxOutputBytesNotTruncated(t *testing.T) {
 }
 
 func TestHugeOutput1MBHardCapAndBoundedMemory(t *testing.T) {
+	isolateProcRootForMemoryTest(t)
 	exec := newHelperExecutor(Config{})
 
 	var (
