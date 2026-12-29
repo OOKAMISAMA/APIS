@@ -698,3 +698,198 @@ func TestRedactText_R2M01_DotlessHostHTTPURLAndUnclosedJSON(t *testing.T) {
 		t.Fatalf("unclosed JSON not idempotent: (%q, %d)", again, c2)
 	}
 }
+
+// TestRedactText_R4H01_SensitiveXMLOwnAttributesAndNamespaces verifies R4-H-01 and
+// adjacent XML attribute boundaries:
+//   - All non-empty attributes on sensitive XML elements (both self-closing and open tags,
+//     regardless of attribute name) are redacted with strict second-pass idempotency.
+//   - XML namespace prefixes (prefix:localName) are recognized for both attributes and bodies.
+//   - Unquoted attribute values, multiline/whitespace-separated attributes, and unclosed
+//     sensitive open tags fail closed cleanly in strictly linear O(n) time.
+//   - <property name="password" ...> preserves identifier attributes (name/key) while
+//     redacting extra non-identifier attributes such as default="...".
+//   - Benign XML containing dotless-host URLs with '@' remains untouched (count == 0).
+func TestRedactText_R4H01_SensitiveXMLOwnAttributesAndNamespaces(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		want     string
+		minCount int
+		mustNot  []string
+		mustKeep []string
+	}{
+		{
+			name:     "self_closing_password_value",
+			input:    `<password value="SelfClosingSecretR4"/>`,
+			want:     `<password value="[REDACTED]"/>`,
+			minCount: 1,
+			mustNot:  []string{"SelfClosingSecretR4"},
+		},
+		{
+			name:     "open_tag_password_value",
+			input:    `<password value="OpenTagAttrSecretR4"></password>`,
+			want:     `<password value="[REDACTED]"></password>`,
+			minCount: 1,
+			mustNot:  []string{"OpenTagAttrSecretR4"},
+		},
+		{
+			name:     "open_tag_password_single_quoted_val",
+			input:    `<password val='OpenTagValSecretR4'></password>`,
+			want:     `<password val='[REDACTED]'></password>`,
+			minCount: 1,
+			mustNot:  []string{"OpenTagValSecretR4"},
+		},
+		{
+			name:     "self_closing_secret_value",
+			input:    `<secret value="SecretValueR4"/>`,
+			want:     `<secret value="[REDACTED]"/>`,
+			minCount: 1,
+			mustNot:  []string{"SecretValueR4"},
+		},
+		{
+			name:     "open_tag_password_custom_attr",
+			input:    `<password data-x="NonSensitiveNameAttrR4"></password>`,
+			want:     `<password data-x="[REDACTED]"></password>`,
+			minCount: 1,
+			mustNot:  []string{"NonSensitiveNameAttrR4"},
+		},
+		{
+			name:     "dual_attr_and_body",
+			input:    `<password value="DualAttrSecretR4">DualBodySecretR4</password>`,
+			want:     `<password value="[REDACTED]">[REDACTED]</password>`,
+			minCount: 2,
+			mustNot:  []string{"DualAttrSecretR4", "DualBodySecretR4"},
+		},
+		{
+			name:     "namespaced_self_closing_attr",
+			input:    `<sec:password value="NsAttrSecretR4"/>`,
+			want:     `<sec:password value="[REDACTED]"/>`,
+			minCount: 1,
+			mustNot:  []string{"NsAttrSecretR4"},
+		},
+		{
+			name:     "namespaced_body",
+			input:    `<ns:secret>NsBodySecretR4</ns:secret>`,
+			want:     `<ns:secret>[REDACTED]</ns:secret>`,
+			minCount: 1,
+			mustNot:  []string{"NsBodySecretR4"},
+		},
+		{
+			name:     "unquoted_attr_value",
+			input:    `<password value=UnquotedSecretR4/>`,
+			want:     `<password value=[REDACTED]/>`,
+			minCount: 1,
+			mustNot:  []string{"UnquotedSecretR4"},
+		},
+		{
+			name:     "multiline_whitespace_attr",
+			input:    "<PASSWORD\n  VALUE = \"MultilineAttrSecretR4\"\n/>",
+			want:     "<PASSWORD\n  VALUE = \"[REDACTED]\"\n/>",
+			minCount: 1,
+			mustNot:  []string{"MultilineAttrSecretR4"},
+		},
+		{
+			name:     "unclosed_sensitive_open_tag_eof",
+			input:    `<password value="UnclosedAttrSecretR4`,
+			want:     `<password value="[REDACTED]`,
+			minCount: 1,
+			mustNot:  []string{"UnclosedAttrSecretR4"},
+		},
+		{
+			name:     "unclosed_sensitive_open_tag_followed_by_next_line",
+			input:    "<password value=\"UnclosedLineSecretR4\n<other msg=\"healthy\"/>",
+			want:     "<password value=\"[REDACTED]\n<other msg=\"healthy\"/>",
+			minCount: 1,
+			mustNot:  []string{"UnclosedLineSecretR4"},
+			mustKeep: []string{`<other msg="healthy"/>`},
+		},
+		{
+			name:     "unclosed_sensitive_open_tag_missing_gt_only",
+			input:    `<password value="NoGTSecretR4"`,
+			want:     `<password value="[REDACTED]"`,
+			minCount: 1,
+			mustNot:  []string{"NoGTSecretR4"},
+		},
+		{
+			name:     "property_name_password_extra_default_attr",
+			input:    `<property name="password" default="PropDefaultSecretR4"/>`,
+			want:     `<property name="password" default="[REDACTED]"/>`,
+			minCount: 1,
+			mustNot:  []string{"PropDefaultSecretR4"},
+			mustKeep: []string{`name="password"`},
+		},
+		{
+			name:     "property_name_password_value_preserved_behavior",
+			input:    `<property name="password" value="PropValSecretR4"/>`,
+			want:     `<property name="password" value="[REDACTED]"/>`,
+			minCount: 1,
+			mustNot:  []string{"PropValSecretR4"},
+			mustKeep: []string{`name="password"`},
+		},
+		{
+			name:     "fake_close_in_quote_comment_cdata_still_opaque",
+			input:    `<password><wrap x="</password>">InQuoteR4</wrap><!-- </password> -->InCommentR4<![CDATA[</password>]]>InCDataR4</password>`,
+			want:     `<password>[REDACTED]</password>`,
+			minCount: 1,
+			mustNot:  []string{"InQuoteR4", "InCommentR4", "InCDataR4"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, count := RedactText(tc.input)
+			if count < tc.minCount {
+				t.Fatalf("expected count >= %d, got %d (out=%q)", tc.minCount, count, out)
+			}
+			if out != tc.want {
+				t.Fatalf("got %q, want %q", out, tc.want)
+			}
+			for _, leak := range tc.mustNot {
+				if strings.Contains(out, leak) {
+					t.Errorf("R4-H-01 leaked %q in %q", leak, out)
+				}
+			}
+			for _, keep := range tc.mustKeep {
+				if !strings.Contains(out, keep) {
+					t.Errorf("R4-H-01 missing preserved %q in %q", keep, out)
+				}
+			}
+			second, count2 := RedactText(out)
+			if second != out || count2 != 0 {
+				t.Fatalf("R4-H-01 not idempotent: (%q, %d)", second, count2)
+			}
+		})
+	}
+
+	// Control case: normal non-sensitive XML with dotless-host URL containing '@' must have 0 redactions.
+	benign := `<config><endpoint>https://host:8443/api/users/alice@example.com</endpoint></config>`
+	if out, count := RedactText(benign); out != benign || count != 0 {
+		t.Fatalf("R4-H-01 false positive on benign XML: got (%q, %d), want (%q, 0)", out, count, benign)
+	}
+
+	// Linear O(n) latency check on 5,000 malformed unclosed sensitive & non-sensitive open tags.
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{"5k_unclosed_tag_attr", strings.Repeat(`<tag a="unclosed`, 5_000)},
+		{"5k_unclosed_tag_attr_with_gt", strings.Repeat(`<tag a="unclosed`, 5_000) + ">"},
+		{"5k_unclosed_password_attr_lines", strings.Repeat("<password value=\"UnclosedSecret\n", 5_000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			out, _ := RedactText(tc.payload)
+			elapsed := time.Since(start)
+			t.Logf("R4-H-01 %s (%d bytes): elapsed=%v", tc.name, len(tc.payload), elapsed)
+			if elapsed > 200*time.Millisecond {
+				t.Fatalf("R4-H-01 non-linear latency on %s: %v", tc.name, elapsed)
+			}
+			if strings.Contains(out, "UnclosedSecret") {
+				t.Fatalf("R4-H-01 leaked UnclosedSecret in %s", tc.name)
+			}
+			if again, count2 := RedactText(out); again != out || count2 != 0 {
+				t.Fatalf("R4-H-01 %s not idempotent: count2=%d", tc.name, count2)
+			}
+		})
+	}
+}
