@@ -968,3 +968,142 @@ func TestM01_M12_DailyRollupUTCDayBoundaryAlignmentAndTopSessionsPartial(t *test
 		t.Fatalf("M-12: expected TopSessionsPartial=false when RetentionDays=0")
 	}
 }
+
+// TestR2M03_SingleEventCapDailySaturationAndOverflowSafeSummary verifies all three
+// defense-in-depth layers for R2-M-03:
+//  1. Single-event token/latency caps reject extreme values with ErrInvalidInput.
+//  2. Daily rollup UPSERT saturates at math.MaxInt64 without promoting to REAL or overflowing.
+//  3. QuerySummary (hot events & cold daily) and GetSessionBreakdown safely scan extreme
+//     legacy rows without SQLite "integer overflow" or float64 Scan errors.
+func TestR2M03_SingleEventCapDailySaturationAndOverflowSafeSummary(t *testing.T) {
+	ctx := context.Background()
+	st := openTokenUsageTestStore(t)
+	repo := st.TokenUsage()
+
+	// Layer 1: Single-event cap rejects math.MaxInt64 and > MaxSingleEventTokens.
+	overCapCases := []struct {
+		name string
+		ev   *LLMUsageEvent
+	}{
+		{
+			name: "max_int64_uncached",
+			ev: &LLMUsageEvent{
+				Purpose: UsagePurposeChat, UncachedInputTokens: math.MaxInt64,
+				UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+			},
+		},
+		{
+			name: "over_cap_cache_read",
+			ev: &LLMUsageEvent{
+				Purpose: UsagePurposeChat, CacheReadTokens: MaxSingleEventTokens + 1,
+				UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+			},
+		},
+		{
+			name: "over_cap_output",
+			ev: &LLMUsageEvent{
+				Purpose: UsagePurposeChat, OutputTokens: MaxSingleEventTokens + 1,
+				UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+			},
+		},
+		{
+			name: "over_cap_latency",
+			ev: &LLMUsageEvent{
+				Purpose: UsagePurposeChat, LatencyMS: MaxSingleEventLatencyMS + 1,
+				UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+			},
+		},
+	}
+	for _, tc := range overCapCases {
+		if err := ValidateTokenUsageEvent(tc.ev); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("ValidateTokenUsageEvent(%s) = %v, want ErrInvalidInput", tc.name, err)
+		}
+		if err := repo.RecordBatch(ctx, []*LLMUsageEvent{tc.ev}); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("RecordBatch(%s) = %v, want ErrInvalidInput", tc.name, err)
+		}
+	}
+
+	// Layer 2: Daily rollup UPSERT saturates cleanly at math.MaxInt64.
+	now := time.Now().UTC().Truncate(time.Second)
+	usageDate := now.Format("2006-01-02")
+	nearMax := int64(math.MaxInt64) - 50
+	if _, err := st.db.ExecContext(ctx, `
+		INSERT INTO llm_usage_daily (
+			usage_date, provider_id, provider_name, provider_type, model_id, purpose,
+			request_count, exact_usage_count, partial_usage_count, unavailable_count,
+			cache_hit_requests, error_count,
+			uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+			output_tokens, reasoning_tokens, total_tokens, total_latency_ms, updated_at
+		) VALUES (?, 'prov_sat', 'Sat', 'openai', 'gpt-5', 'chat', 1, 1, 0, 0, 0, 0, ?, 0, 0, 0, 0, ?, ?, ?)`,
+		usageDate, nearMax, nearMax, nearMax, now.UnixMilli(),
+	); err != nil {
+		t.Fatalf("seed near-max daily row: %v", err)
+	}
+
+	if err := repo.RecordBatch(ctx, []*LLMUsageEvent{
+		{
+			ID: "usg_r2m03_sat_1", CreatedAt: now, Purpose: UsagePurposeChat,
+			SessionID: "sess_r2m03_sat", ActorType: UsageActorUser,
+			ProviderID: "prov_sat", ProviderName: "Sat", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 200, OutputTokens: 50,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 100,
+		},
+	}); err != nil {
+		t.Fatalf("RecordBatch into near-max daily row failed: %v", err)
+	}
+
+	var storedType string
+	var storedUncached, storedTotal int64
+	if err := st.db.QueryRowContext(ctx, `
+		SELECT typeof(uncached_input_tokens), uncached_input_tokens, total_tokens
+		FROM llm_usage_daily
+		WHERE usage_date = ? AND provider_id = 'prov_sat' AND model_id = 'gpt-5' AND purpose = 'chat'`,
+		usageDate,
+	).Scan(&storedType, &storedUncached, &storedTotal); err != nil {
+		t.Fatalf("query saturated daily row: %v", err)
+	}
+	if storedType != "integer" || storedUncached != math.MaxInt64 || storedTotal != math.MaxInt64 {
+		t.Fatalf("daily UPSERT saturation failed: typeof=%q uncached=%d total=%d, want integer/MaxInt64",
+			storedType, storedUncached, storedTotal)
+	}
+
+	// Layer 3: Legacy MaxInt64 rows in BOTH events and daily tables must never trigger
+	// SQLite "integer overflow" or float64 Scan errors during QuerySummary / GetSessionBreakdown.
+	if _, err := st.db.ExecContext(ctx, `
+		INSERT INTO llm_usage_events (
+			id, created_at, usage_date, purpose, session_id, triage_run_id, cron_job_id,
+			actor_type, actor_id, provider_id, provider_name, provider_type, wire_api, model_id,
+			uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, total_tokens,
+			usage_status, outcome, stop_reason, affinity_hit, latency_ms
+		) VALUES ('usg_r2m03_legacy_max', ?, ?, 'chat', 'sess_r2m03_sat', '', '',
+			'user', '', 'prov_sat', 'Sat', 'openai', 'openai_chat', 'gpt-5',
+			?, 0, 0, 0, 0, ?, 'exact', 'completed', 'stop', 0, ?)`,
+		now.Add(-time.Minute).UnixMilli(), usageDate, int64(math.MaxInt64), int64(math.MaxInt64), int64(math.MaxInt64),
+	); err != nil {
+		t.Fatalf("seed legacy MaxInt64 event row: %v", err)
+	}
+
+	hotSum, err := repo.QuerySummary(ctx, TokenUsageSummaryFilter{From: now.Add(-24 * time.Hour), To: now.Add(time.Minute)})
+	if err != nil {
+		t.Fatalf("QuerySummary(hot) failed on legacy MaxInt64 rows: %v", err)
+	}
+	if hotSum.Totals.UncachedInputTokens != math.MaxInt64 || hotSum.Totals.TotalTokens != math.MaxInt64 {
+		t.Fatalf("QuerySummary(hot) saturation mismatch: %+v", hotSum.Totals)
+	}
+
+	coldSum, err := repo.QuerySummary(ctx, TokenUsageSummaryFilter{From: now.Add(-30 * 24 * time.Hour), To: now.Add(time.Minute)})
+	if err != nil {
+		t.Fatalf("QuerySummary(cold) failed on saturated daily rows: %v", err)
+	}
+	if coldSum.Totals.UncachedInputTokens != math.MaxInt64 || coldSum.Totals.TotalTokens != math.MaxInt64 {
+		t.Fatalf("QuerySummary(cold) saturation mismatch: %+v", coldSum.Totals)
+	}
+
+	bd, err := repo.GetSessionBreakdown(ctx, "sess_r2m03_sat")
+	if err != nil {
+		t.Fatalf("GetSessionBreakdown failed on legacy MaxInt64 rows: %v", err)
+	}
+	if bd.UncachedInputTokens != math.MaxInt64 || bd.TotalTokens != math.MaxInt64 {
+		t.Fatalf("GetSessionBreakdown saturation mismatch: %+v", bd)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRedactText_CoversAllSecretClassesAndIsIdempotent(t *testing.T) {
@@ -402,5 +403,181 @@ func TestRedactText_M02_UnifiedTelegramFeishuAndQuerySecrets(t *testing.T) {
 	second, count2 := RedactText(out)
 	if second != out || count2 != 0 {
 		t.Fatalf("M-02 not idempotent: count2=%d\n%s", count2, second)
+	}
+}
+
+// TestRedactText_R2H02_R2M02_PEMShortLowercaseAndLinear100kHeaders verifies:
+//   - R2-H-02: Short-wrapped all-lowercase Base64 lines (e.g. "abcd", "efgh") inside a
+//     PEM private key block are fully redacted with zero key-body leakage.
+//   - R2-M-02: 100,000 forged unclosed `-----BEGIN PRIVATE KEY-----` headers (~2.7 MiB)
+//     complete in strictly linear O(n) time (< 500ms) instead of quadratic CPU DoS.
+func TestRedactText_R2H02_R2M02_PEMShortLowercaseAndLinear100kHeaders(t *testing.T) {
+	// 1. R2-H-02: 4-char all-lowercase Base64 wrapped lines.
+	shortPEM := "-----BEGIN RSA PRIVATE KEY-----\nMIIE\nabcd\nefgh\nijkl\nmnop\n"
+	out, count := RedactText(shortPEM)
+	want := "[REDACTED_PRIVATE_KEY]\n"
+	if out != want || count != 1 {
+		t.Fatalf("R2-H-02 short lowercase PEM: got (%q, %d), want (%q, 1)", out, count, want)
+	}
+	for _, leak := range []string{"MIIE", "abcd", "efgh", "ijkl", "mnop"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("R2-H-02 leaked %q in %q", leak, out)
+		}
+	}
+	if again, count2 := RedactText(out); again != out || count2 != 0 {
+		t.Fatalf("R2-H-02 not idempotent: (%q, %d)", again, count2)
+	}
+
+	// Encrypted PEM with Proc-Type/DEK-Info + blank line + short lowercase base64.
+	encPEM := "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIE\nabcd\nefgh\n2026-12-29 INFO after\n"
+	encOut, encCount := RedactText(encPEM)
+	if encCount != 1 || strings.Contains(encOut, "abcd") || strings.Contains(encOut, "efgh") || !strings.Contains(encOut, "2026-12-29 INFO after") {
+		t.Fatalf("R2-H-02 encrypted PEM mismatch: count=%d out=%q", encCount, encOut)
+	}
+
+	// 2. R2-M-02: 100,000 forged unclosed PEM headers (~2.7 MiB) must finish in linear time.
+	forged := strings.Repeat("-----BEGIN PRIVATE KEY-----", 100_000)
+	start := time.Now()
+	forgedOut, forgedCount := RedactText(forged)
+	elapsed := time.Since(start)
+	t.Logf("R2-M-02 100k forged PEM headers (%d bytes): count=%d elapsed=%v", len(forged), forgedCount, elapsed)
+	if forgedCount != 100_000 {
+		t.Fatalf("R2-M-02 forged count = %d, want 100000", forgedCount)
+	}
+	if strings.Contains(forgedOut, "BEGIN PRIVATE KEY") {
+		t.Fatalf("R2-M-02 left unredacted PEM header")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("R2-M-02 non-linear latency regression: 100k headers took %v (limit 2s, target <500ms)", elapsed)
+	}
+
+	// Also verify newline-separated 100k forged PEM headers stay strictly linear.
+	forgedLines := strings.Repeat("-----BEGIN PRIVATE KEY-----\n", 100_000)
+	startLines := time.Now()
+	_, forgedLinesCount := RedactText(forgedLines)
+	elapsedLines := time.Since(startLines)
+	t.Logf("R2-M-02 100k newline PEM headers (%d bytes): count=%d elapsed=%v", len(forgedLines), forgedLinesCount, elapsedLines)
+	if forgedLinesCount != 100_000 {
+		t.Fatalf("R2-M-02 newline forged count = %d, want 100000", forgedLinesCount)
+	}
+	if elapsedLines > 2*time.Second {
+		t.Fatalf("R2-M-02 newline non-linear latency regression: took %v", elapsedLines)
+	}
+}
+
+// TestRedactText_R2H01_XMLNestedWrapperAndCDATARecursive verifies R2-H-01:
+// Sensitive XML elements containing nested wrapper tags, CDATA leaves, or unclosed
+// structures are recursively / fail-closed redacted with strict idempotency.
+func TestRedactText_R2H01_XMLNestedWrapperAndCDATARecursive(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		want     string
+		mustNot  []string
+	}{
+		{
+			name:    "nested_wrapper_cdata",
+			input:   `<config><password><wrap><![CDATA[NestedWrapperR2Secret123]]></wrap></password></config>`,
+			want:    `<config><password><wrap><![CDATA[[REDACTED]]]></wrap></password></config>`,
+			mustNot: []string{"NestedWrapperR2Secret123"},
+		},
+		{
+			name:    "nested_inner_tag",
+			input:   `<password><inner>NestedTagR2Secret123</inner></password>`,
+			want:    `<password><inner>[REDACTED]</inner></password>`,
+			mustNot: []string{"NestedTagR2Secret123"},
+		},
+		{
+			name:    "property_name_password_nested_value_tag",
+			input:   `<property name="password"><value>PropValSecret123</value></property>`,
+			want:    `<property name="password"><value>[REDACTED]</value></property>`,
+			mustNot: []string{"PropValSecret123"},
+		},
+		{
+			name:    "same_name_nested_sensitive_tags",
+			input:   `<secret><secret>DeepSameNameSecret999</secret></secret>`,
+			want:    `<secret><secret>[REDACTED]</secret></secret>`,
+			mustNot: []string{"DeepSameNameSecret999"},
+		},
+		{
+			name:    "unclosed_sensitive_xml_fail_closed",
+			input:   `<config><password><wrap><![CDATA[UnclosedXmlSecret777`,
+			want:    `<config><password>[REDACTED]`,
+			mustNot: []string{"UnclosedXmlSecret777"},
+		},
+		{
+			name:    "malformed_lt_inside_sensitive_tag_fail_closed",
+			input:   `<password>My<BrokenPass456</password>`,
+			want:    `<password>[REDACTED]</password>`,
+			mustNot: []string{"My<BrokenPass456", "BrokenPass456"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, count := RedactText(tc.input)
+			if count < 1 {
+				t.Fatalf("expected count >= 1, got 0 (out=%q)", out)
+			}
+			if out != tc.want {
+				t.Fatalf("got %q, want %q", out, tc.want)
+			}
+			for _, leak := range tc.mustNot {
+				if strings.Contains(out, leak) {
+					t.Errorf("R2-H-01 leaked %q in %q", leak, out)
+				}
+			}
+			second, count2 := RedactText(out)
+			if second != out || count2 != 0 {
+				t.Fatalf("R2-H-01 not idempotent: (%q, %d)", second, count2)
+			}
+		})
+	}
+}
+
+// TestRedactText_R2M01_DotlessHostHTTPURLAndUnclosedJSON verifies:
+//   - R2-M-01: Dotless-host HTTP(S)/WS(S) URLs with '@' in path/query are not falsely
+//     redacted, while real authority credentials on dotless hosts ARE redacted without
+//     disturbing '@' in the path.
+//   - Observation: Unclosed sensitive JSON double-quoted strings fail closed to line/EOF.
+func TestRedactText_R2M01_DotlessHostHTTPURLAndUnclosedJSON(t *testing.T) {
+	// 1. Safe dotless-host URL with email in path must remain untouched with count == 0.
+	safeURLs := []string{
+		"https://host:8443/api/users/alice@example.com",
+		"http://internal-svc:8080/v1/users/bob@corp.local?notify=ops@corp.local",
+		"ws://gateway:9000/events/alice@example.com",
+		"wss://gateway:9443/events/alice@example.com",
+		"<config><endpoint>https://host:8443/api/users/alice@example.com</endpoint></config>",
+	}
+	for _, u := range safeURLs {
+		out, count := RedactText(u)
+		if out != u || count != 0 {
+			t.Errorf("R2-M-01 false positive on %q: got (%q, %d)", u, out, count)
+		}
+	}
+
+	// 2. Real authority user:pass on dotless host must redact ONLY the password and keep path email intact.
+	credURL := "https://admin:SecretPass@host:8443/api/users/alice@example.com"
+	wantCredURL := "https://admin:[REDACTED]@host:8443/api/users/alice@example.com"
+	gotCred, credCount := RedactText(credURL)
+	if gotCred != wantCredURL || credCount != 1 {
+		t.Fatalf("R2-M-01 authority credential: got (%q, %d), want (%q, 1)", gotCred, credCount, wantCredURL)
+	}
+	if again, c2 := RedactText(gotCred); again != gotCred || c2 != 0 {
+		t.Fatalf("R2-M-01 not idempotent: (%q, %d)", again, c2)
+	}
+
+	// 3. Unclosed sensitive JSON string fails closed to line end / EOF while remaining idempotent.
+	unclosedJSON := `{"password":"UnclosedR2SecretValue1234567890`
+	gotJSON, jsonCount := RedactText(unclosedJSON)
+	wantJSON := `{"password":"[REDACTED]`
+	if gotJSON != wantJSON || jsonCount != 1 {
+		t.Fatalf("unclosed JSON fail-closed: got (%q, %d), want (%q, 1)", gotJSON, jsonCount, wantJSON)
+	}
+	if strings.Contains(gotJSON, "UnclosedR2SecretValue1234567890") {
+		t.Fatalf("unclosed JSON leaked secret: %q", gotJSON)
+	}
+	if again, c2 := RedactText(gotJSON); again != gotJSON || c2 != 0 {
+		t.Fatalf("unclosed JSON not idempotent: (%q, %d)", again, c2)
 	}
 }

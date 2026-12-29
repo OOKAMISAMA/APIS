@@ -345,8 +345,9 @@ func (r *repeatByteReader) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// TestL03_WindowedBinaryMagicBlocksTextPrefixedPolyglots verifies L-03:
-// Text-prefixed PDF (within first 1 KiB), ELF, and ZIP (within first 4 KiB) are rejected.
+// TestL03_WindowedBinaryMagicBlocksTextPrefixedPolyglots verifies L-03 & R2-L-01:
+// Text-prefixed PDF, ELF, and ZIP signatures anywhere within the 64 KiB probe window
+// (including 2 KiB PDF, 5 KiB ELF/ZIP, and 32 KiB prefixes) are rejected with 415.
 func TestL03_WindowedBinaryMagicBlocksTextPrefixedPolyglots(t *testing.T) {
 	cases := []struct {
 		name string
@@ -355,6 +356,12 @@ func TestL03_WindowedBinaryMagicBlocksTextPrefixedPolyglots(t *testing.T) {
 		{"prefixed_pdf", []byte("junk line before header\n%PDF-1.7\n1 0 obj\nendobj\n")},
 		{"prefixed_elf", append([]byte("junk line\n\x7fELF"), []byte("payload text")...)},
 		{"prefixed_zip", append([]byte("junk line\nPK\x03\x04"), []byte("payload text")...)},
+		{"pdf_2KiB_prefix", append(bytes.Repeat([]byte("A"), 2048), []byte("\n%PDF-1.7\n1 0 obj\nendobj\n")...)},
+		{"elf_5KiB_prefix", append(bytes.Repeat([]byte("A"), 5000), []byte("\n\x7fELFrest\n")...)},
+		{"zip_5KiB_prefix", append(bytes.Repeat([]byte("A"), 5000), []byte("\nPK\x03\x04rest\n")...)},
+		{"pdf_32KiB_prefix", append(bytes.Repeat([]byte("A"), 32*1024), []byte("\n%PDF-1.7\n")...)},
+		{"elf_32KiB_prefix", append(bytes.Repeat([]byte("A"), 32*1024), []byte("\n\x7fELFrest\n")...)},
+		{"zip_32KiB_prefix", append(bytes.Repeat([]byte("A"), 32*1024), []byte("\nPK\x03\x04rest\n")...)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -363,4 +370,68 @@ func TestL03_WindowedBinaryMagicBlocksTextPrefixedPolyglots(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestR2L02_DeferredEncodingAfter64KiBASCIIPrefix verifies R2-L-02:
+// Logs starting with >64 KiB of pure ASCII followed by either GB18030 or UTF-8
+// Chinese text are classified dynamically without false 415 rejections or full-file buffering.
+func TestR2L02_DeferredEncodingAfter64KiBASCIIPrefix(t *testing.T) {
+	// 70,000 bytes of pure ASCII lines (> 64 KiB probe window).
+	asciiPrefix := bytes.Repeat([]byte("2026-12-29 10:00:00 INFO normal ascii log line 0123456789abcdef\n"), 1100)
+	if len(asciiPrefix) <= logEncodingSampleBytes {
+		t.Fatalf("test fixture prefix too short: %d <= %d", len(asciiPrefix), logEncodingSampleBytes)
+	}
+
+	t.Run("gb18030_after_70KB_ascii_prefix", func(t *testing.T) {
+		gbTail, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte("2026-12-29 10:01:00 ERROR 中文日志内容正常解码\n"))
+		if err != nil {
+			t.Fatalf("encode gb18030 tail: %v", err)
+		}
+		payload := append(append([]byte(nil), asciiPrefix...), gbTail...)
+
+		got, err := ValidateLogBytes(payload, DefaultMaxLogBytes)
+		if err != nil {
+			t.Fatalf("R2-L-02 ValidateLogBytes(70KB ASCII + GB18030) failed: %v", err)
+		}
+		if got.Encoding != "gb18030" {
+			t.Fatalf("Encoding = %q, want gb18030", got.Encoding)
+		}
+		if !utf8.Valid(got.Data) || !strings.Contains(string(got.Data), "中文日志内容正常解码") {
+			t.Fatalf("decoded GB18030 Chinese tail missing or invalid UTF-8")
+		}
+	})
+
+	t.Run("utf8_after_70KB_ascii_prefix", func(t *testing.T) {
+		utf8Tail := []byte("2026-12-29 10:01:00 ERROR 中文UTF8日志正常通过\n")
+		payload := append(append([]byte(nil), asciiPrefix...), utf8Tail...)
+
+		got, err := ValidateLogBytes(payload, DefaultMaxLogBytes)
+		if err != nil {
+			t.Fatalf("R2-L-02 ValidateLogBytes(70KB ASCII + UTF-8) failed: %v", err)
+		}
+		if got.Encoding != "utf-8" {
+			t.Fatalf("Encoding = %q, want utf-8", got.Encoding)
+		}
+		if !utf8.Valid(got.Data) || !strings.Contains(string(got.Data), "中文UTF8日志正常通过") {
+			t.Fatalf("decoded UTF-8 Chinese tail missing or invalid UTF-8")
+		}
+	})
+
+	t.Run("gb18030_after_70KB_single_line_ascii_prefix", func(t *testing.T) {
+		gbTail, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte("\n中文\n"))
+		if err != nil {
+			t.Fatalf("encode gb18030: %v", err)
+		}
+		payload := append(bytes.Repeat([]byte("A"), 70_000), gbTail...)
+		got, err := ValidateLogBytes(payload, DefaultMaxLogBytes)
+		if err != nil {
+			t.Fatalf("R2-L-02 single-line 70KB ASCII + GB18030 failed: %v", err)
+		}
+		if got.Encoding != "gb18030" {
+			t.Fatalf("Encoding = %q, want gb18030", got.Encoding)
+		}
+		if !strings.Contains(string(got.Data), "中文") {
+			t.Fatalf("missing decoded Chinese text in output")
+		}
+	})
 }

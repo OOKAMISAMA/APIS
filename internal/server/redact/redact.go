@@ -16,11 +16,8 @@ const (
 )
 
 var (
-	// 1. PEM private key header/footer markers (scanned by state machine).
-	rePEMPrivateKeyBegin = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
-	rePEMPrivateKeyEnd   = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-
-	// 2. URI scheme and Oracle JDBC prefix anchors (parsed by authority-aware scanners).
+	// 1. URI scheme and Oracle JDBC prefix anchors (parsed by authority-aware scanners).
+	//    Note: PEM private key BEGIN/END markers are scanned by a zero-regex O(n) state machine.
 	reURISchemeAnchor  = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]{1,20}://`)
 	reJDBCOracleAnchor = regexp.MustCompile(`(?i)\bjdbc:oracle:(?:thin|oci|oci8):`)
 
@@ -51,9 +48,6 @@ var (
 
 	// 7. APIS AES-256-GCM ciphertext prefix (v1:<base64>).
 	reCiphertextV1 = regexp.MustCompile(`\bv1:[A-Za-z0-9+/=_-]{6,}`)
-
-	// 8. Key-separator anchor for structured KV / JSON / YAML / query parameter scanning.
-	reKVKeySep = regexp.MustCompile(`(["']?[A-Za-z][A-Za-z0-9_.-]{0,63}["']?)[ \t]*([:=])[ \t]*`)
 )
 
 // RedactText scrubs credentials and private keys from input, returning the redacted
@@ -79,7 +73,7 @@ func RedactText(input string) (string, int) {
 		out, n = replaceURICredentials(out)
 		total += n
 	}
-	if strings.Contains(strings.ToLower(out), "jdbc:oracle:") {
+	if containsFoldASCII(out, "jdbc:oracle:") {
 		out, n = replaceJDBCOracleCredentials(out)
 		total += n
 	}
@@ -93,16 +87,24 @@ func RedactText(input string) (string, int) {
 		out, n = replaceFeishuHookPaths(out)
 		total += n
 	}
-	out, n = replaceAllCounting(out, reTelegramRawToken, RedactedPlaceholder)
-	total += n
+	if strings.Contains(out, ":") {
+		out, n = replaceAllCounting(out, reTelegramRawToken, RedactedPlaceholder)
+		total += n
+	}
 
 	// 4. HTTP Authorization (Bearer / Basic) and standalone Bearer / Basic.
-	out, n = replaceAuthHeaders(out)
-	total += n
-	out, n = replaceBearerTokens(out)
-	total += n
-	out, n = replaceStandaloneBasic(out)
-	total += n
+	if strings.ContainsAny(out, ":=") && containsFoldASCII(out, "authorization") {
+		out, n = replaceAuthHeaders(out)
+		total += n
+	}
+	if containsFoldASCII(out, "bearer") {
+		out, n = replaceBearerTokens(out)
+		total += n
+	}
+	if containsFoldASCII(out, "basic") {
+		out, n = replaceStandaloneBasic(out)
+		total += n
+	}
 
 	// 5. JWT tokens.
 	if strings.Contains(out, "eyJ") {
@@ -111,22 +113,38 @@ func RedactText(input string) (string, int) {
 	}
 
 	// 6. Common API keys (order matters: sk-ant- before sk-).
-	out, n = replaceAllCounting(out, reAnthropicKey, RedactedPlaceholder)
-	total += n
-	out, n = replaceAllCounting(out, reOpenAIKey, RedactedPlaceholder)
-	total += n
-	out, n = replaceAllCounting(out, reGoogleAPIKey, RedactedPlaceholder)
-	total += n
-	out, n = replaceAllCounting(out, reGitHubPAT, RedactedPlaceholder)
-	total += n
-	out, n = replaceAllCounting(out, reGitHubFine, RedactedPlaceholder)
-	total += n
-	out, n = replaceAllCounting(out, reGitLabPAT, RedactedPlaceholder)
-	total += n
-	out, n = replaceAllCounting(out, reAWSAccessKey, RedactedPlaceholder)
-	total += n
-	out, n = replaceAllCounting(out, reSlackToken, RedactedPlaceholder)
-	total += n
+	if strings.Contains(out, "sk-ant-") {
+		out, n = replaceAllCounting(out, reAnthropicKey, RedactedPlaceholder)
+		total += n
+	}
+	if strings.Contains(out, "sk-") {
+		out, n = replaceAllCounting(out, reOpenAIKey, RedactedPlaceholder)
+		total += n
+	}
+	if strings.Contains(out, "AIza") {
+		out, n = replaceAllCounting(out, reGoogleAPIKey, RedactedPlaceholder)
+		total += n
+	}
+	if strings.Contains(out, "gh") {
+		out, n = replaceAllCounting(out, reGitHubPAT, RedactedPlaceholder)
+		total += n
+	}
+	if strings.Contains(out, "github_pat_") {
+		out, n = replaceAllCounting(out, reGitHubFine, RedactedPlaceholder)
+		total += n
+	}
+	if strings.Contains(out, "glpat-") {
+		out, n = replaceAllCounting(out, reGitLabPAT, RedactedPlaceholder)
+		total += n
+	}
+	if strings.Contains(out, "AKIA") {
+		out, n = replaceAllCounting(out, reAWSAccessKey, RedactedPlaceholder)
+		total += n
+	}
+	if strings.Contains(out, "xox") {
+		out, n = replaceAllCounting(out, reSlackToken, RedactedPlaceholder)
+		total += n
+	}
 
 	// 7. APIS v1: ciphertext.
 	if strings.Contains(out, "v1:") {
@@ -141,10 +159,38 @@ func RedactText(input string) (string, int) {
 	}
 
 	// 9. Sensitive key-value pairs (env, logfmt, INI, query params, JSON escaped strings, YAML block scalars).
-	out, n = replaceKVSecrets(out)
-	total += n
+	if strings.ContainsAny(out, ":=") {
+		out, n = replaceKVSecrets(out)
+		total += n
+	}
 
 	return out, total
+}
+
+func containsFoldASCII(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	c0Lower := lowerNeedle[0]
+	c0Upper := c0Lower
+	if c0Lower >= 'a' && c0Lower <= 'z' {
+		c0Upper = c0Lower - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != c0Lower && c != c0Upper {
+			continue
+		}
+		if strings.EqualFold(s[i:i+n], lowerNeedle) {
+			return true
+		}
+	}
+	return false
 }
 
 // RedactSecrets scrubs credentials from input and returns only the redacted string.
@@ -235,12 +281,10 @@ func replacePEMPrivateKeys(s string) (string, int) {
 	count := 0
 
 	for pos < len(s) {
-		loc := rePEMPrivateKeyBegin.FindStringIndex(s[pos:])
-		if loc == nil {
+		beginStart, headerEnd, ok := findNextPEMBegin(s, pos)
+		if !ok {
 			break
 		}
-		beginStart := pos + loc[0]
-		headerEnd := pos + loc[1]
 		blockEnd := consumePEMPrivateKeyBlock(s, headerEnd)
 
 		if count == 0 {
@@ -258,6 +302,52 @@ func replacePEMPrivateKeys(s string) (string, int) {
 	}
 	b.WriteString(s[last:])
 	return b.String(), count
+}
+
+func matchPEMMarkerPrefix(s string, idx int, prefix string) (int, bool) {
+	const (
+		suffix      = "PRIVATE KEY-----"
+		maxLabelLen = 64
+	)
+	if !strings.HasPrefix(s[idx:], prefix) {
+		return 0, false
+	}
+	p := idx + len(prefix)
+	limit := p + maxLabelLen
+	if limit > len(s) {
+		limit = len(s)
+	}
+	for p <= limit {
+		if strings.HasPrefix(s[p:], suffix) {
+			return p + len(suffix), true
+		}
+		if p == limit {
+			return 0, false
+		}
+		c := s[p]
+		if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' {
+			p++
+			continue
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+func findNextPEMBegin(s string, pos int) (int, int, bool) {
+	const prefix = "-----BEGIN "
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], prefix)
+		if rel < 0 {
+			return 0, 0, false
+		}
+		start := pos + rel
+		if end, ok := matchPEMMarkerPrefix(s, start, prefix); ok {
+			return start, end, true
+		}
+		pos = start + len(prefix)
+	}
+	return 0, 0, false
 }
 
 // consumePEMPrivateKeyBlock advances from immediately after `-----BEGIN ... PRIVATE KEY-----`
@@ -283,7 +373,7 @@ func consumePEMPrivateKeyBlock(s string, headerEnd int) int {
 		wsEnd++
 	}
 	if wsEnd < len(s) && s[wsEnd] != '\r' && s[wsEnd] != '\n' {
-		if endOffset, ok := consumePEMInlineBody(s, wsEnd); ok {
+		if endOffset, ok := consumePEMInlineBody(s, wsEnd, wsEnd > headerEnd); ok {
 			cur = endOffset
 			// If inline body ended with an explicit END marker, we're done.
 			if strings.HasSuffix(s[headerEnd:cur], "PRIVATE KEY-----") {
@@ -310,6 +400,31 @@ func consumePEMPrivateKeyBlock(s string, headerEnd int) int {
 	return headerEnd
 }
 
+// matchPEMEndPrefix matches `-----END [A-Z0-9 ]*PRIVATE KEY-----` strictly anchored
+// at s[idx:], bounded to O(1) (at most 64 label bytes) so it never scans the remaining
+// suffix of s (fixes R2-M-02 O(n^2) CPU DoS).
+func matchPEMEndPrefix(s string, idx int) (int, bool) {
+	return matchPEMMarkerPrefix(s, idx, "-----END ")
+}
+
+// findPEMEndInSlice locates the first `-----END [A-Z0-9 ]*PRIVATE KEY-----` within a
+// single line or literal-newline segment in strictly linear O(len(slice)) time.
+func findPEMEndInSlice(slice string) (int, int, bool) {
+	pos := 0
+	for pos < len(slice) {
+		rel := strings.Index(slice[pos:], "-----END ")
+		if rel < 0 {
+			return 0, 0, false
+		}
+		start := pos + rel
+		if end, ok := matchPEMEndPrefix(slice, start); ok {
+			return start, end, true
+		}
+		pos = start + len("-----END ")
+	}
+	return 0, 0, false
+}
+
 func hasLiteralNewlineAt(s string, idx int) bool {
 	if idx+1 < len(s) && s[idx] == '\\' && s[idx+1] == 'n' {
 		return true
@@ -330,14 +445,17 @@ func skipLiteralNewlineAt(s string, idx int) int {
 	return idx
 }
 
-func consumePEMInlineBody(s string, start int) (int, bool) {
+func consumePEMInlineBody(s string, start int, afterWhitespace bool) (int, bool) {
 	if start >= len(s) {
 		return start, false
 	}
-	if loc := rePEMPrivateKeyEnd.FindStringIndex(s[start:]); loc != nil && loc[0] == 0 {
-		return start + loc[1], true
+	if endIdx, ok := matchPEMEndPrefix(s, start); ok {
+		return endIdx, true
 	}
 	if !isBase64Byte(s[start]) {
+		return start, false
+	}
+	if afterWhitespace && looksLikeNewKVOrProse(s, start) {
 		return start, false
 	}
 	i := start
@@ -348,8 +466,8 @@ func consumePEMInlineBody(s string, start int) (int, bool) {
 		}
 		// Check for inline `-----END ... PRIVATE KEY-----` right after base64.
 		if s[i] == '-' {
-			if loc := rePEMPrivateKeyEnd.FindStringIndex(s[i:]); loc != nil && loc[0] == 0 {
-				return i + loc[1], true
+			if endIdx, ok := matchPEMEndPrefix(s, i); ok {
+				return endIdx, true
 			}
 		}
 		// Allow single/multiple horizontal spaces if immediately followed by more base64 or END.
@@ -359,8 +477,8 @@ func consumePEMInlineBody(s string, start int) (int, bool) {
 				j++
 			}
 			if j < len(s) {
-				if loc := rePEMPrivateKeyEnd.FindStringIndex(s[j:]); loc != nil && loc[0] == 0 {
-					return j + loc[1], true
+				if endIdx, ok := matchPEMEndPrefix(s, j); ok {
+					return endIdx, true
 				}
 				if isBase64Byte(s[j]) && !looksLikeNewKVOrProse(s, j) {
 					i = j
@@ -420,10 +538,10 @@ func consumePEMLiteralNewlineBlock(s string, start int) int {
 		seg := s[segStart:segEnd]
 		trimmed := strings.Trim(seg, " \t")
 
-		if endLoc := rePEMPrivateKeyEnd.FindStringIndex(seg); endLoc != nil {
-			prefix := strings.Trim(seg[:endLoc[0]], " \t")
-			if prefix == "" || isPEMBodyChunk(prefix, false) {
-				return segStart + endLoc[1]
+		if endStart, endEnd, ok := findPEMEndInSlice(seg); ok {
+			prefix := strings.Trim(seg[:endStart], " \t")
+			if prefix == "" || isPEMBodyChunk(prefix) {
+				return segStart + endEnd
 			}
 		}
 		if strings.HasPrefix(trimmed, "-----BEGIN ") {
@@ -437,7 +555,7 @@ func consumePEMLiteralNewlineBlock(s string, start int) int {
 			cur = segEnd
 			continue
 		}
-		if isPEMHeaderLine(trimmed) || isPEMBodyChunk(trimmed, blankRun > 0) {
+		if isPEMHeaderLine(trimmed) || isPEMBodyChunk(trimmed) {
 			blankRun = 0
 			lastConsumed = segEnd
 			cur = segEnd
@@ -474,10 +592,10 @@ func consumePEMMultilineBlock(s string, start int) int {
 		line := s[lineStart:lineEnd]
 		trimmed := strings.Trim(line, " \t")
 
-		if endLoc := rePEMPrivateKeyEnd.FindStringIndex(line); endLoc != nil {
-			prefix := strings.Trim(line[:endLoc[0]], " \t")
-			if prefix == "" || isPEMBodyChunk(prefix, false) {
-				return lineStart + endLoc[1]
+		if endStart, endEnd, ok := findPEMEndInSlice(line); ok {
+			prefix := strings.Trim(line[:endStart], " \t")
+			if prefix == "" || isPEMBodyChunk(prefix) {
+				return lineStart + endEnd
 			}
 		}
 		if strings.HasPrefix(trimmed, "-----BEGIN ") {
@@ -491,7 +609,7 @@ func consumePEMMultilineBlock(s string, start int) int {
 			cur = lineEnd
 			continue
 		}
-		if isPEMHeaderLine(trimmed) || isPEMBodyChunk(trimmed, blankRun > 0) {
+		if isPEMHeaderLine(trimmed) || isPEMBodyChunk(trimmed) {
 			blankRun = 0
 			lastConsumed = lineEnd
 			cur = lineEnd
@@ -507,52 +625,44 @@ func isPEMHeaderLine(trimmed string) bool {
 	return strings.HasPrefix(lower, "proc-type:") || strings.HasPrefix(lower, "dek-info:")
 }
 
-func isPEMBodyChunk(trimmed string, afterBlank bool) bool {
-	if len(trimmed) < 2 {
+// isPEMBodyChunk returns true for any non-empty line consisting strictly of Base64
+// characters with optional trailing '=' padding (at most 2 '=' at the end).
+// Unlike the previous uppercase/digit heuristic, this consumes short-wrapped
+// all-lowercase Base64 lines (e.g. "abcd", "efgh") while still rejecting mid-token
+// '=' log fields (like "key=val") and separator lines ("====") (fixes R2-H-02).
+func isPEMBodyChunk(trimmed string) bool {
+	if len(trimmed) == 0 {
 		return false
 	}
-	hasUpper := false
-	hasDigit := false
-	hasSymbol := false
-	hasEq := false
+	eqCount := 0
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
-		if !isBase64Byte(c) {
+		if c == '=' {
+			eqCount++
+			if eqCount > 2 {
+				return false
+			}
+			continue
+		}
+		if eqCount > 0 {
 			return false
 		}
-		switch {
-		case c >= 'A' && c <= 'Z':
-			hasUpper = true
-		case c >= '0' && c <= '9':
-			hasDigit = true
-		case c == '+' || c == '/':
-			hasSymbol = true
-		case c == '=':
-			hasEq = true
+		if !isBase64DataByte(c) {
+			return false
 		}
 	}
-	if afterBlank {
-		// Require stronger base64 signal after a blank line to avoid swallowing unrelated prose.
-		if len(trimmed) >= 16 {
-			return true
-		}
-		return len(trimmed) >= 8 && (hasUpper || hasDigit || hasSymbol || hasEq)
-	}
-	if hasEq && strings.HasSuffix(trimmed, "=") {
-		return true
-	}
-	if len(trimmed) >= 8 {
-		return true
-	}
-	// Short-wrapped PEM chunks (4..7 chars): accept if mixed/upper/digit/symbol so plain lowercase words like "done" don't get eaten.
-	return len(trimmed) >= 4 && (hasUpper || hasDigit || hasSymbol)
+	return eqCount < len(trimmed)
 }
 
-func isBase64Byte(c byte) bool {
+func isBase64DataByte(c byte) bool {
 	return (c >= 'A' && c <= 'Z') ||
 		(c >= 'a' && c <= 'z') ||
 		(c >= '0' && c <= '9') ||
-		c == '+' || c == '/' || c == '='
+		c == '+' || c == '/'
+}
+
+func isBase64Byte(c byte) bool {
+	return isBase64DataByte(c) || c == '='
 }
 
 // ============================================================================
@@ -583,14 +693,26 @@ func replaceURICredentials(s string) (string, int) {
 			}
 		}
 
-		// Scan forward until URI token boundary (stop before whitespace, quotes except single-quote inside pass,
-		// brackets, commas, semicolons, and query/fragment delimiters '?' / '#').
+		scheme := strings.ToLower(s[schemeStart : afterScheme-3])
+		isWebScheme := scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss"
+
+		// R2-M-01: Dispatch strictly by scheme semantics:
+		//   - HTTP(S) / WS(S): follow RFC 3986 strictly — inspect ONLY the authority
+		//     section between `//` and the first `/`, `?`, `#`, or delimiter so `@`
+		//     inside path/query (e.g. `https://host:8443/api/users/alice@example.com`)
+		//     never triggers userinfo redaction.
+		//   - Database / middleware connection strings (postgres, mysql, redis, mongodb,
+		//     amqp, jdbc:*, etc.): keep last-'@' splitting across unencoded '/', '@', '\''
+		//     in passwords so H-03 remains 100% closed.
 		searchEnd := afterScheme
 		for searchEnd < len(s) {
 			c := s[searchEnd]
 			if c <= ' ' || c == '"' || c == '`' || c == '<' || c == '>' ||
 				c == ',' || c == ';' || c == ')' || c == ']' || c == '}' ||
 				c == '?' || c == '#' {
+				break
+			}
+			if isWebScheme && (c == '/' || c == '\'') {
 				break
 			}
 			searchEnd++
@@ -616,11 +738,6 @@ func replaceURICredentials(s string) (string, int) {
 			continue
 		}
 		if !isValidURIUser(user) {
-			continue
-		}
-		// Guard against HTTP(S) `host:port/path/email@domain` false positives.
-		scheme := strings.ToLower(s[schemeStart : afterScheme-3])
-		if (scheme == "http" || scheme == "https") && looksLikeHostPortPath(user, pass) {
 			continue
 		}
 
@@ -665,22 +782,6 @@ func isValidURIUser(user string) bool {
 	for i := 0; i < len(user); i++ {
 		c := user[i]
 		if c <= ' ' || c == '/' || c == '\\' || c == '"' || c == '\'' || c == '`' || c == '<' || c == '>' {
-			return false
-		}
-	}
-	return true
-}
-
-func looksLikeHostPortPath(user, pass string) bool {
-	if user == "" || (!strings.Contains(user, ".") && !strings.EqualFold(user, "localhost")) {
-		return false
-	}
-	slashIdx := strings.IndexByte(pass, '/')
-	if slashIdx <= 0 || slashIdx > 5 {
-		return false
-	}
-	for i := 0; i < slashIdx; i++ {
-		if pass[i] < '0' || pass[i] > '9' {
 			return false
 		}
 	}
@@ -1051,6 +1152,7 @@ type xmlAttr struct {
 
 func replaceXMLSecrets(s string) (string, int) {
 	var edits []spanEdit
+	noCloseTag := make(map[string]bool)
 
 	i := 0
 	for i < len(s) {
@@ -1069,80 +1171,12 @@ func replaceXMLSecrets(s string) (string, int) {
 			continue
 		}
 
-		// Parse tag name.
-		nameStart := tagStart + 1
-		nameEnd := nameStart
-		for nameEnd < len(s) && isXMLNameByte(s[nameEnd]) {
-			nameEnd++
-		}
-		tagName := s[nameStart:nameEnd]
-
-		// Scan attributes until closing '>' or '/>'.
-		p := nameEnd
-		var attrs []xmlAttr
-		selfClosing := false
-		foundClose := false
-
-		for p < len(s) {
-			for p < len(s) && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n') {
-				p++
-			}
-			if p >= len(s) {
-				break
-			}
-			if s[p] == '>' {
-				foundClose = true
-				p++
-				break
-			}
-			if s[p] == '/' && p+1 < len(s) && s[p+1] == '>' {
-				selfClosing = true
-				foundClose = true
-				p += 2
-				break
-			}
-			if !isXMLNameStart(s[p]) {
-				// Not a valid XML tag; bail out of this '<'.
-				break
-			}
-			aNameStart := p
-			for p < len(s) && isXMLNameByte(s[p]) {
-				p++
-			}
-			aName := s[aNameStart:p]
-			for p < len(s) && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n') {
-				p++
-			}
-			if p >= len(s) || s[p] != '=' {
-				continue
-			}
-			p++ // skip '='
-			for p < len(s) && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n') {
-				p++
-			}
-			if p >= len(s) || (s[p] != '"' && s[p] != '\'') {
-				break
-			}
-			quote := s[p]
-			p++
-			valStart := p
-			for p < len(s) && s[p] != quote {
-				p++
-			}
-			if p >= len(s) {
-				break
-			}
-			valEnd := p
-			p++ // skip closing quote
-			attrs = append(attrs, xmlAttr{name: aName, valStart: valStart, valEnd: valEnd})
-		}
-
+		tagName, attrs, selfClosing, tagEnd, foundClose := parseXMLOpenTag(s, tagStart, len(s))
 		if !foundClose {
 			i = tagStart + 1
 			continue
 		}
 
-		tagEnd := p
 		// Evaluate attributes (supports any attribute order and case-insensitivity).
 		var propKeySensitive bool
 		var valueAttr *xmlAttr
@@ -1171,32 +1205,43 @@ func replaceXMLSecrets(s string) (string, int) {
 			}
 		}
 
-		// Evaluate element body if not self-closing and either tag name or name/key attribute is sensitive.
+		// R2-H-01: Evaluate element body if not self-closing and either tag name or name/key attribute is sensitive.
+		// Uses depth-counted matching for nested tags and recursively redacts all leaf text & CDATA nodes
+		// (or fails closed to line end / EOF if unclosed or unparseable).
 		if !selfClosing && (isSensitiveKey(tagName) || (propKeySensitive && valueAttr == nil)) {
-			closeTag := "</" + tagName + ">"
-			if bodyEnd, afterClose, ok := findXMLClosingTag(s, tagEnd, closeTag); ok {
-				rawBody := s[tagEnd:bodyEnd]
-				// Handle CDATA body `<![CDATA[...]]>`.
-				trimmedBody := strings.TrimSpace(rawBody)
-				if strings.HasPrefix(trimmedBody, "<![CDATA[") && strings.HasSuffix(trimmedBody, "]]>") {
-					cdataRel := strings.Index(rawBody, "<![CDATA[")
-					innerStart := tagEnd + cdataRel + len("<![CDATA[")
-					innerEnd := tagEnd + strings.LastIndex(rawBody, "]]>")
-					if innerEnd > innerStart {
-						inner := s[innerStart:innerEnd]
-						if !isAlreadyRedacted(inner) && !isNonSecretLiteral(inner) {
-							edits = append(edits, spanEdit{start: innerStart, end: innerEnd})
-						}
+			lowerTag := strings.ToLower(tagName)
+			var (
+				bodyEnd     int
+				afterClose  int
+				ok          bool
+				sawAnyClose bool
+			)
+			if !noCloseTag[lowerTag] {
+				bodyEnd, afterClose, ok, sawAnyClose = findMatchingXMLCloseTag(s, tagEnd, tagName)
+				if !ok && !sawAnyClose {
+					noCloseTag[lowerTag] = true
+				}
+			}
+			if ok {
+				redactSensitiveXMLBody(s, tagEnd, bodyEnd, &edits)
+				i = afterClose
+				continue
+			}
+			// Fail-closed for unclosed sensitive XML element: redact remainder of current line / EOF.
+			lineEnd := tagEnd
+			for lineEnd < len(s) && s[lineEnd] != '\r' && s[lineEnd] != '\n' {
+				lineEnd++
+			}
+			if lineEnd > tagEnd {
+				spanStart, spanEnd := trimSpaceBounds(s, tagEnd, lineEnd)
+				if spanEnd > spanStart {
+					raw := s[spanStart:spanEnd]
+					if !isAlreadyRedacted(raw) && !isNonSecretLiteral(raw) {
+						edits = append(edits, spanEdit{start: spanStart, end: spanEnd})
 					}
-					i = afterClose
-					continue
 				}
-				// Plain text body without nested tags.
-				if !strings.Contains(rawBody, "<") && !isAlreadyRedacted(rawBody) && !isNonSecretLiteral(rawBody) {
-					edits = append(edits, spanEdit{start: tagEnd, end: bodyEnd})
-					i = afterClose
-					continue
-				}
+				i = lineEnd
+				continue
 			}
 		}
 
@@ -1228,22 +1273,284 @@ func replaceXMLSecrets(s string) (string, int) {
 	return b.String(), count
 }
 
-func findXMLClosingTag(s string, from int, closeTag string) (int, int, bool) {
-	// Case-insensitive search for `</tagName>` (allowing optional whitespace before `>`).
-	tagLower := strings.ToLower(closeTag[:len(closeTag)-1]) // `</tagname`
-	search := strings.ToLower(s[from:])
-	idx := strings.Index(search, tagLower)
-	if idx < 0 {
-		return 0, 0, false
+func parseXMLOpenTag(s string, tagStart, limit int) (string, []xmlAttr, bool, int, bool) {
+	nameStart := tagStart + 1
+	nameEnd := nameStart
+	for nameEnd < limit && isXMLNameByte(s[nameEnd]) {
+		nameEnd++
 	}
-	endPos := from + idx + len(tagLower)
-	for endPos < len(s) && (s[endPos] == ' ' || s[endPos] == '\t') {
-		endPos++
+	if nameEnd == nameStart {
+		return "", nil, false, 0, false
 	}
-	if endPos >= len(s) || s[endPos] != '>' {
-		return 0, 0, false
+	tagName := s[nameStart:nameEnd]
+
+	p := nameEnd
+	var attrs []xmlAttr
+	selfClosing := false
+	foundClose := false
+
+	for p < limit {
+		for p < limit && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n') {
+			p++
+		}
+		if p >= limit {
+			break
+		}
+		if s[p] == '>' {
+			foundClose = true
+			p++
+			break
+		}
+		if s[p] == '/' && p+1 < limit && s[p+1] == '>' {
+			selfClosing = true
+			foundClose = true
+			p += 2
+			break
+		}
+		if !isXMLNameStart(s[p]) {
+			break
+		}
+		aNameStart := p
+		for p < limit && isXMLNameByte(s[p]) {
+			p++
+		}
+		aName := s[aNameStart:p]
+		for p < limit && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n') {
+			p++
+		}
+		if p >= limit || s[p] != '=' {
+			continue
+		}
+		p++ // skip '='
+		for p < limit && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n') {
+			p++
+		}
+		if p >= limit || (s[p] != '"' && s[p] != '\'') {
+			break
+		}
+		quote := s[p]
+		p++
+		valStart := p
+		for p < limit && s[p] != quote {
+			p++
+		}
+		if p >= limit {
+			break
+		}
+		valEnd := p
+		p++ // skip closing quote
+		attrs = append(attrs, xmlAttr{name: aName, valStart: valStart, valEnd: valEnd})
 	}
-	return from + idx, endPos + 1, true
+	return tagName, attrs, selfClosing, p, foundClose
+}
+
+func parseXMLCloseTag(s string, tagStart, limit int) (string, int, bool) {
+	if tagStart+2 >= limit || s[tagStart] != '<' || s[tagStart+1] != '/' {
+		return "", 0, false
+	}
+	nameStart := tagStart + 2
+	if !isXMLNameStart(s[nameStart]) {
+		return "", 0, false
+	}
+	nameEnd := nameStart
+	for nameEnd < limit && isXMLNameByte(s[nameEnd]) {
+		nameEnd++
+	}
+	p := nameEnd
+	for p < limit && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n') {
+		p++
+	}
+	if p >= limit || s[p] != '>' {
+		return "", 0, false
+	}
+	return s[nameStart:nameEnd], p + 1, true
+}
+
+// findMatchingXMLCloseTag locates the depth-matched closing `</tagName>` starting
+// from `from`, safely skipping CDATA sections, XML comments, processing instructions,
+// and nested same-name elements.
+func findMatchingXMLCloseTag(s string, from int, tagName string) (bodyEnd int, afterClose int, ok bool, sawAnyClose bool) {
+	depth := 1
+	p := from
+	for p < len(s) {
+		rel := strings.IndexByte(s[p:], '<')
+		if rel < 0 {
+			return 0, 0, false, sawAnyClose
+		}
+		lt := p + rel
+		if lt+1 >= len(s) {
+			return 0, 0, false, sawAnyClose
+		}
+		if strings.HasPrefix(s[lt:], "<![CDATA[") {
+			endRel := strings.Index(s[lt+len("<![CDATA["):], "]]>")
+			if endRel < 0 {
+				return 0, 0, false, sawAnyClose
+			}
+			p = lt + len("<![CDATA[") + endRel + len("]]>")
+			continue
+		}
+		if strings.HasPrefix(s[lt:], "<!--") {
+			endRel := strings.Index(s[lt+len("<!--"):], "-->")
+			if endRel < 0 {
+				return 0, 0, false, sawAnyClose
+			}
+			p = lt + len("<!--") + endRel + len("-->")
+			continue
+		}
+		if strings.HasPrefix(s[lt:], "<?") {
+			endRel := strings.Index(s[lt+len("<?"):], "?>")
+			if endRel < 0 {
+				return 0, 0, false, sawAnyClose
+			}
+			p = lt + len("<?") + endRel + len("?>")
+			continue
+		}
+		if s[lt+1] == '/' {
+			closeName, closeEnd, valid := parseXMLCloseTag(s, lt, len(s))
+			if valid {
+				if strings.EqualFold(closeName, tagName) {
+					sawAnyClose = true
+					depth--
+					if depth == 0 {
+						return lt, closeEnd, true, true
+					}
+				}
+				p = closeEnd
+				continue
+			}
+			p = lt + 1
+			continue
+		}
+		if isXMLNameStart(s[lt+1]) {
+			openName, _, selfClosing, openEnd, valid := parseXMLOpenTag(s, lt, len(s))
+			if valid {
+				if !selfClosing && strings.EqualFold(openName, tagName) {
+					depth++
+				}
+				p = openEnd
+				continue
+			}
+		}
+		p = lt + 1
+	}
+	return 0, 0, false, sawAnyClose
+}
+
+// redactSensitiveXMLBody walks the body of a sensitive XML element, redacting all
+// leaf text nodes, CDATA contents, and sensitive/value attributes on nested wrapper
+// tags while preserving the inner tag skeleton. If unparseable or malformed markup
+// is encountered inside the body, it fails closed by replacing the entire body.
+func redactSensitiveXMLBody(s string, bodyStart, bodyEnd int, edits *[]spanEdit) {
+	if bodyEnd <= bodyStart {
+		return
+	}
+	baseLen := len(*edits)
+	failClosed := func() {
+		*edits = (*edits)[:baseLen]
+		spanStart, spanEnd := trimSpaceBounds(s, bodyStart, bodyEnd)
+		if spanEnd > spanStart {
+			raw := s[spanStart:spanEnd]
+			if !isAlreadyRedacted(raw) && !isNonSecretLiteral(raw) {
+				*edits = append(*edits, spanEdit{start: spanStart, end: spanEnd})
+			}
+		}
+	}
+
+	p := bodyStart
+	for p < bodyEnd {
+		rel := strings.IndexByte(s[p:bodyEnd], '<')
+		textEnd := bodyEnd
+		if rel >= 0 {
+			textEnd = p + rel
+		}
+		if textEnd > p {
+			spanStart, spanEnd := trimSpaceBounds(s, p, textEnd)
+			if spanEnd > spanStart {
+				txt := s[spanStart:spanEnd]
+				if !isAlreadyRedacted(txt) && !isNonSecretLiteral(txt) {
+					*edits = append(*edits, spanEdit{start: spanStart, end: spanEnd})
+				}
+			}
+		}
+		if rel < 0 {
+			break
+		}
+
+		lt := textEnd
+		// CDATA section `<![CDATA[...]]>`: redact inner content while preserving wrapper.
+		if strings.HasPrefix(s[lt:bodyEnd], "<![CDATA[") {
+			cdataContentStart := lt + len("<![CDATA[")
+			endRel := strings.Index(s[cdataContentStart:bodyEnd], "]]>")
+			if endRel < 0 {
+				failClosed()
+				return
+			}
+			cdataContentEnd := cdataContentStart + endRel
+			if cdataContentEnd > cdataContentStart {
+				inner := s[cdataContentStart:cdataContentEnd]
+				if !isAlreadyRedacted(inner) && !isNonSecretLiteral(inner) {
+					*edits = append(*edits, spanEdit{start: cdataContentStart, end: cdataContentEnd})
+				}
+			}
+			p = cdataContentEnd + len("]]>")
+			continue
+		}
+		// XML comment `<!-- ... -->`: skip over comment cleanly.
+		if strings.HasPrefix(s[lt:bodyEnd], "<!--") {
+			commentStart := lt + len("<!--")
+			endRel := strings.Index(s[commentStart:bodyEnd], "-->")
+			if endRel < 0 {
+				failClosed()
+				return
+			}
+			p = commentStart + endRel + len("-->")
+			continue
+		}
+		// Closing inner tag `</inner>`.
+		if lt+1 < bodyEnd && s[lt+1] == '/' {
+			_, closeEnd, valid := parseXMLCloseTag(s, lt, bodyEnd)
+			if !valid {
+				failClosed()
+				return
+			}
+			p = closeEnd
+			continue
+		}
+		// Opening or self-closing inner wrapper tag `<wrap ...>`.
+		if lt+1 < bodyEnd && isXMLNameStart(s[lt+1]) {
+			_, attrs, _, openEnd, valid := parseXMLOpenTag(s, lt, bodyEnd)
+			if !valid {
+				failClosed()
+				return
+			}
+			for idx := range attrs {
+				a := &attrs[idx]
+				lowerName := strings.ToLower(a.name)
+				if lowerName == "value" || lowerName == "val" || isSensitiveKey(a.name) {
+					val := s[a.valStart:a.valEnd]
+					if !isAlreadyRedacted(val) && !isNonSecretLiteral(val) {
+						*edits = append(*edits, spanEdit{start: a.valStart, end: a.valEnd})
+					}
+				}
+			}
+			p = openEnd
+			continue
+		}
+
+		// Unrecognized '<' inside sensitive element body (e.g. raw '<' inside password): fail-closed.
+		failClosed()
+		return
+	}
+}
+
+func trimSpaceBounds(s string, start, end int) (int, int) {
+	for start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
+		start++
+	}
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\r' || s[end-1] == '\n') {
+		end--
+	}
+	return start, end
 }
 
 func isXMLNameStart(c byte) bool {
@@ -1259,25 +1566,62 @@ func isXMLNameByte(c byte) bool {
 // ============================================================================
 
 func replaceKVSecrets(s string) (string, int) {
-	locs := reKVKeySep.FindAllStringSubmatchIndex(s, -1)
-	if len(locs) == 0 {
-		return s, 0
-	}
-
 	var b strings.Builder
 	last := 0
 	count := 0
-	skipUntil := 0
+	pos := 0
 
-	for _, loc := range locs {
-		matchStart := loc[0]
-		if matchStart < skipUntil {
+	for pos < len(s) {
+		rel := strings.IndexAny(s[pos:], ":=")
+		if rel < 0 {
+			break
+		}
+		sepIdx := pos + rel
+		sep := s[sepIdx]
+		pos = sepIdx + 1
+
+		// Extract key immediately preceding optional horizontal whitespace before ':' / '='.
+		keyEnd := sepIdx
+		for keyEnd > 0 && (s[keyEnd-1] == ' ' || s[keyEnd-1] == '\t') {
+			keyEnd--
+		}
+		if keyEnd == 0 {
 			continue
 		}
 
-		rawKey := s[loc[2]:loc[3]]
-		sep := s[loc[4]]
-		valStart := loc[1]
+		quoted := false
+		var quoteChar byte
+		identEnd := keyEnd
+		if s[keyEnd-1] == '"' || s[keyEnd-1] == '\'' {
+			quoted = true
+			quoteChar = s[keyEnd-1]
+			identEnd = keyEnd - 1
+		}
+
+		identStart := identEnd
+		for identStart > 0 && isKVKeyByte(s[identStart-1]) {
+			identStart--
+		}
+		identLen := identEnd - identStart
+		if identLen == 0 || identLen > 64 {
+			continue
+		}
+		firstIdent := s[identStart]
+		if !((firstIdent >= 'A' && firstIdent <= 'Z') || (firstIdent >= 'a' && firstIdent <= 'z')) {
+			continue
+		}
+
+		matchStart := identStart
+		if quoted {
+			if identStart == 0 || s[identStart-1] != quoteChar {
+				continue
+			}
+			matchStart = identStart - 1
+		}
+
+		if matchStart < last {
+			continue
+		}
 
 		// Reject filesystem path segments such as "/var/run/.../token: permission denied"
 		// or "C:\app\secret: not found".
@@ -1286,30 +1630,17 @@ func replaceKVSecrets(s string) (string, int) {
 			if prev == '/' || prev == '\\' {
 				continue
 			}
-			first := s[matchStart]
-			if first != '"' && first != '\'' && (isIdentByte(prev) || prev == '-' || prev == '.') {
+			if !quoted && (isIdentByte(prev) || prev == '-' || prev == '.') {
 				continue
 			}
-		}
-
-		// If quoted key, opening and closing quote must match.
-		quoted := false
-		unquotedKey := rawKey
-		if rawKey[0] == '"' || rawKey[0] == '\'' {
-			if len(rawKey) < 2 || rawKey[len(rawKey)-1] != rawKey[0] {
-				continue
-			}
-			quoted = true
-			unquotedKey = rawKey[1 : len(rawKey)-1]
-		} else if rawKey[len(rawKey)-1] == '"' || rawKey[len(rawKey)-1] == '\'' {
-			continue
 		}
 
 		// Guard against URL schemes like `secret://...`.
-		if sep == ':' && strings.HasPrefix(s[loc[5]:], "//") {
+		if sep == ':' && strings.HasPrefix(s[sepIdx+1:], "//") {
 			continue
 		}
 
+		unquotedKey := s[identStart:identEnd]
 		isQueryParamOnly := false
 		if !isSensitiveKey(unquotedKey) {
 			if quoted || sep != '=' || !isSensitiveQueryParamKey(unquotedKey) {
@@ -1318,17 +1649,36 @@ func replaceKVSecrets(s string) (string, int) {
 			isQueryParamOnly = true
 		}
 
+		valStart := sepIdx + 1
+		for valStart < len(s) && (s[valStart] == ' ' || s[valStart] == '\t') {
+			valStart++
+		}
 		if valStart >= len(s) {
 			continue
 		}
 
-		// Case 1: Double-quoted value (JSON escape-aware: handles \" and \\).
+		// Case 1: Double-quoted value (JSON escape-aware: handles \" and \\; fail-closed on unclosed quotes).
 		if s[valStart] == '"' {
 			if isQueryParamOnly {
 				continue
 			}
 			endQuote, ok := scanDoubleQuotedValue(s, valStart)
 			if !ok {
+				lineEnd := valStart + 1
+				for lineEnd < len(s) && s[lineEnd] != '\r' && s[lineEnd] != '\n' {
+					lineEnd++
+				}
+				inner := s[valStart+1 : lineEnd]
+				if !isAlreadyRedacted(inner) && !isNonSecretLiteral(inner) {
+					if count == 0 {
+						b.Grow(len(s))
+					}
+					b.WriteString(s[last : valStart+1])
+					b.WriteString(RedactedPlaceholder)
+					last = lineEnd
+					count++
+				}
+				pos = lineEnd
 				continue
 			}
 			inner := s[valStart+1 : endQuote]
@@ -1341,17 +1691,32 @@ func replaceKVSecrets(s string) (string, int) {
 				last = endQuote
 				count++
 			}
-			skipUntil = endQuote + 1
+			pos = endQuote + 1
 			continue
 		}
 
-		// Case 2: Single-quoted value (handles YAML '' and \' escapes).
+		// Case 2: Single-quoted value (handles YAML '' and \' escapes; fail-closed on unclosed quotes).
 		if s[valStart] == '\'' {
 			if isQueryParamOnly {
 				continue
 			}
 			endQuote, ok := scanSingleQuotedValue(s, valStart)
 			if !ok {
+				lineEnd := valStart + 1
+				for lineEnd < len(s) && s[lineEnd] != '\r' && s[lineEnd] != '\n' {
+					lineEnd++
+				}
+				inner := s[valStart+1 : lineEnd]
+				if !isAlreadyRedacted(inner) && !isNonSecretLiteral(inner) {
+					if count == 0 {
+						b.Grow(len(s))
+					}
+					b.WriteString(s[last : valStart+1])
+					b.WriteString(RedactedPlaceholder)
+					last = lineEnd
+					count++
+				}
+				pos = lineEnd
 				continue
 			}
 			inner := s[valStart+1 : endQuote]
@@ -1364,7 +1729,7 @@ func replaceKVSecrets(s string) (string, int) {
 				last = endQuote
 				count++
 			}
-			skipUntil = endQuote + 1
+			pos = endQuote + 1
 			continue
 		}
 
@@ -1382,7 +1747,7 @@ func replaceKVSecrets(s string) (string, int) {
 					last = bodyEnd
 					count++
 				}
-				skipUntil = bodyEnd
+				pos = bodyEnd
 				continue
 			}
 		}
@@ -1406,7 +1771,7 @@ func replaceKVSecrets(s string) (string, int) {
 		}
 		val := s[valStart:valEnd]
 		if isAlreadyRedacted(val) || isNonSecretLiteral(val) {
-			skipUntil = valEnd
+			pos = valEnd
 			continue
 		}
 
@@ -1416,7 +1781,7 @@ func replaceKVSecrets(s string) (string, int) {
 		b.WriteString(s[last:valStart])
 		b.WriteString(RedactedPlaceholder)
 		last = valEnd
-		skipUntil = valEnd
+		pos = valEnd
 		count++
 	}
 
@@ -1425,6 +1790,10 @@ func replaceKVSecrets(s string) (string, int) {
 	}
 	b.WriteString(s[last:])
 	return b.String(), count
+}
+
+func isKVKeyByte(c byte) bool {
+	return isIdentByte(c) || c == '-' || c == '.'
 }
 
 func scanDoubleQuotedValue(s string, openQuote int) (int, bool) {

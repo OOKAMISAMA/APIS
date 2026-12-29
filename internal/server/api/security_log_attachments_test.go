@@ -455,6 +455,12 @@ func TestSecurityRegression_LogAttachments_SECL04_BinaryDisguiseAndSingleLineDoS
 		{"gzip", []byte{0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00}},
 		{"pdf", []byte("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n")},
 		{"ole2", []byte{0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0x00, 0x00}},
+		{"pdf_2kib_prefix", append(bytes.Repeat([]byte("A"), 2048), []byte("\n%PDF-1.7\n")...)},
+		{"elf_5kib_prefix", append(bytes.Repeat([]byte("A"), 5000), []byte("\n\x7fELFrest\n")...)},
+		{"zip_5kib_prefix", append(bytes.Repeat([]byte("A"), 5000), []byte("\nPK\x03\x04rest\n")...)},
+		{"pdf_32kib_prefix", append(bytes.Repeat([]byte("A"), 32*1024), []byte("\n%PDF-1.7\n")...)},
+		{"elf_32kib_prefix", append(bytes.Repeat([]byte("A"), 32*1024), []byte("\n\x7fELFrest\n")...)},
+		{"zip_32kib_prefix", append(bytes.Repeat([]byte("A"), 32*1024), []byte("\nPK\x03\x04rest\n")...)},
 	}
 	for _, tc := range binaries {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
@@ -1021,8 +1027,13 @@ func TestSecurityRegression_LogAttachments_H01_H02_H03_M02_AdversarialFivePaths(
 		"cdSecretTailRT120",
 		"YAMLBlockSecretRT120",
 		"PropSecretRT120",
+		"NestedWrapperR2Secret123",
+		"NestedTagR2Secret123",
+		"PropValSecret123",
+		"UnclosedR2SecretValue1234567890",
 		"MIIEowIBAAKCAQEART120KEYMATERIAL",
 		"MIIEowIBLitEscapeRT120",
+		"abcd\nefgh\nijkl\nmnop",
 		"Pa/ssw0rdRT120",
 		"p@ssw0rdRT120",
 		"pa'ssw0rdRT120",
@@ -1043,8 +1054,14 @@ func TestSecurityRegression_LogAttachments_H01_H02_H03_M02_AdversarialFivePaths(
 		"  YAMLBlockSecretRT120",
 		"host: 10.0.0.5",
 		`<property name="password" value="PropSecretRT120"/>`,
+		`<config><password><wrap><![CDATA[NestedWrapperR2Secret123]]></wrap></password></config>`,
+		`<password><inner>NestedTagR2Secret123</inner></password>`,
+		`<property name="password"><value>PropValSecret123</value></property>`,
+		`{"password":"UnclosedR2SecretValue1234567890`,
 		"-----BEGIN RSA PRIVATE KEY-----MIIEowIBAAKCAQEART120KEYMATERIAL",
 		`-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBLitEscapeRT120`,
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIE\nabcd\nefgh\nijkl\nmnop",
+		"2026-12-29 INFO endpoint=https://host:8443/api/users/alice@example.com",
 		"postgres://appuser:Pa/ssw0rdRT120@10.0.0.5:5432/prod",
 		"postgres://appuser:p@ssw0rdRT120@10.0.0.5:5432/prod",
 		"postgres://appuser:pa'ssw0rdRT120@10.0.0.5:5432/prod",
@@ -1118,6 +1135,9 @@ func TestSecurityRegression_LogAttachments_H01_H02_H03_M02_AdversarialFivePaths(
 			if strings.Contains(content, sec) {
 				t.Errorf("secret %q leaked in path %s:\n%s", sec, name, content)
 			}
+		}
+		if !strings.Contains(content, "https://host:8443/api/users/alice@example.com") {
+			t.Errorf("R2-M-01 false positive: dotless-host URL damaged in path %s:\n%s", name, content)
 		}
 	}
 }

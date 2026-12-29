@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1441,4 +1442,111 @@ func TestSecurityRegression_TokenUsage_SECTU06_MalformedUpstreamOrthogonalInvari
 		t.Fatalf("aggregate cache_hit_rate %.6f exceeds 1.0", sumResp.Totals.CacheHitRate)
 	}
 	assertRateClose(t, sumResp.Totals.CacheHitRate, 1220.0/1570.0, "aggregate cache_hit_rate")
+}
+
+// TestSecurityRegression_TokenUsage_R2M03_MaxInt64PoisonEventIsolatedHotAndColdSummary200
+// verifies end-to-end that a MaxInt64 poison event batched alongside a healthy event is
+// isolated (write_failed_events == 1) and both hot (24h) and cold (30d) HTTP summary
+// endpoints return 200 with exact healthy totals.
+func TestSecurityRegression_TokenUsage_R2M03_MaxInt64PoisonEventIsolatedHotAndColdSummary200(t *testing.T) {
+	var call atomic.Int32
+	env := newTUSecEnv(t, tuSecEnvOpts{
+		flushInterval: 40 * time.Millisecond,
+		maxBatchSize:  32,
+		driverHandler: func(_ context.Context, cfg wire.DriverConfig, _ wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			if call.Add(1) == 1 {
+				// Poison upstream response with math.MaxInt input tokens.
+				return &wire.ChatResponse{
+					Model:      cfg.ModelID,
+					StopReason: wire.StopReasonStop,
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "poison"}},
+					Usage: &wire.TokenUsage{
+						InputTokens:     math.MaxInt,
+						CacheReadTokens: 100,
+						OutputTokens:    50,
+						TotalTokens:     math.MaxInt,
+					},
+				}, nil
+			}
+			// Healthy upstream response.
+			return &wire.ChatResponse{
+				Model:      cfg.ModelID,
+				StopReason: wire.StopReasonStop,
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "healthy"}},
+				Usage: &wire.TokenUsage{
+					InputTokens:     300,
+					CacheReadTokens: 100,
+					OutputTokens:    80,
+					TotalTokens:     480,
+				},
+			}, nil
+		},
+	})
+
+	client, err := env.factory.BuildFromProvider(env.provider)
+	if err != nil {
+		t.Fatalf("BuildFromProvider: %v", err)
+	}
+	req := wire.ChatRequest{
+		Model: env.provider.ModelID,
+		Messages: []wire.UnifiedMessage{
+			{Role: wire.RoleUser, Blocks: []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "probe"}}},
+		},
+	}
+
+	for _, sid := range []string{"sess_r2m03_poison", "sess_r2m03_healthy"} {
+		callCtx := usage.WithAttribution(context.Background(), usage.Attribution{
+			Purpose:   store.UsagePurposeChat,
+			SessionID: sid,
+			ActorType: store.UsageActorUser,
+		})
+		if _, err := client.StreamChat(callCtx, req, nil); err != nil {
+			t.Fatalf("StreamChat(%s): %v", sid, err)
+		}
+	}
+
+	env.waitForEventCount(1)
+
+	// Wait briefly to ensure recorder batch flush & health counters have updated.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if env.recorder.Health().WriteFailedEvents >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	health := env.recorder.Health()
+	if health.WriteFailedEvents != 1 || health.WriteErrors != 1 {
+		t.Fatalf("R2-M-03 health = %+v, want WriteErrors=1 WriteFailedEvents=1", health)
+	}
+
+	// Hot table (24h) summary -> HTTP 200 and exact healthy totals.
+	hotRec := env.doAdmin(http.MethodGet, "/api/v1/usage/summary?range=24h", nil)
+	if hotRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage/summary?range=24h got %d %s, want 200", hotRec.Code, hotRec.Body.String())
+	}
+	var hotResp TokenUsageSummaryResponse
+	if err := json.Unmarshal(hotRec.Body.Bytes(), &hotResp); err != nil {
+		t.Fatalf("decode 24h summary: %v", err)
+	}
+	if hotResp.Range.Source != "events" || hotResp.Totals.Requests != 1 ||
+		hotResp.Totals.UncachedInputTokens != 300 || hotResp.Totals.CacheReadTokens != 100 ||
+		hotResp.Totals.OutputTokens != 80 || hotResp.Totals.TotalTokens != 480 {
+		t.Fatalf("R2-M-03 24h hot summary mismatch: source=%s totals=%+v", hotResp.Range.Source, hotResp.Totals)
+	}
+
+	// Cold table (30d) summary -> HTTP 200 and exact healthy totals.
+	coldRec := env.doAdmin(http.MethodGet, "/api/v1/usage/summary?range=30d", nil)
+	if coldRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage/summary?range=30d got %d %s, want 200", coldRec.Code, coldRec.Body.String())
+	}
+	var coldResp TokenUsageSummaryResponse
+	if err := json.Unmarshal(coldRec.Body.Bytes(), &coldResp); err != nil {
+		t.Fatalf("decode 30d summary: %v", err)
+	}
+	if coldResp.Range.Source != "daily_rollup" || coldResp.Totals.Requests != 1 ||
+		coldResp.Totals.UncachedInputTokens != 300 || coldResp.Totals.CacheReadTokens != 100 ||
+		coldResp.Totals.OutputTokens != 80 || coldResp.Totals.TotalTokens != 480 {
+		t.Fatalf("R2-M-03 30d cold summary mismatch: source=%s totals=%+v", coldResp.Range.Source, coldResp.Totals)
+	}
 }

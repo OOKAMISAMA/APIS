@@ -973,3 +973,103 @@ func (alwaysFailUsageRepo) GetSessionBreakdown(_ context.Context, _ string) (*st
 func (alwaysFailUsageRepo) PurgeEventsBefore(_ context.Context, _ time.Time, _ int) (int64, error) {
 	return 0, nil
 }
+
+// TestR2M03_MaxInt64PoisonEventIsolatedAndSummaryUnaffected verifies R2-M-03:
+// When a MaxInt64 poison event is enqueued in the same batch as a healthy event,
+// AsyncRecorder isolates and drops the poison event (WriteFailedEvents == 1) while
+// persisting the healthy peer cleanly, and both hot (24h) and cold (30d) QuerySummary
+// return exact healthy totals without overflow or Scan errors.
+func TestR2M03_MaxInt64PoisonEventIsolatedAndSummaryUnaffected(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, t.TempDir()+"/r2m03_maxint.db")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := DefaultRecorderConfig()
+	cfg.MaxBatchSize = 32
+	cfg.FlushInterval = 25 * time.Millisecond
+	cfg.RetentionDays = 0
+	rec := NewAsyncRecorder(st.TokenUsage(), cfg)
+
+	now := time.Now().UTC()
+	poisonNorm := NormalizeUsage(&wire.TokenUsage{
+		InputTokens:     math.MaxInt,
+		CacheReadTokens: 100,
+		OutputTokens:    50,
+	})
+	rec.Enqueue(&store.LLMUsageEvent{
+		CreatedAt:           now,
+		Purpose:             store.UsagePurposeChat,
+		SessionID:           "sess_r2m03",
+		ActorType:           store.UsageActorUser,
+		ProviderID:          "prov_r2",
+		ProviderName:        "OpenAI",
+		ProviderType:        "openai",
+		ModelID:             "gpt-4o",
+		UncachedInputTokens: int64(poisonNorm.UncachedInput),
+		CacheReadTokens:     int64(poisonNorm.CacheRead),
+		OutputTokens:        int64(poisonNorm.Output),
+		TotalTokens:         int64(poisonNorm.TotalTokens),
+		UsageStatus:         store.UsageStatusExact,
+		Outcome:             store.UsageOutcomeCompleted,
+		LatencyMS:           20,
+	})
+	rec.Enqueue(&store.LLMUsageEvent{
+		CreatedAt:           now,
+		Purpose:             store.UsagePurposeChat,
+		SessionID:           "sess_r2m03",
+		ActorType:           store.UsageActorUser,
+		ProviderID:          "prov_r2",
+		ProviderName:        "OpenAI",
+		ProviderType:        "openai",
+		ModelID:             "gpt-4o",
+		UncachedInputTokens: 200,
+		CacheReadTokens:     50,
+		OutputTokens:        100,
+		TotalTokens:         350,
+		UsageStatus:         store.UsageStatusExact,
+		Outcome:             store.UsageOutcomeCompleted,
+		LatencyMS:           40,
+	})
+
+	if err := rec.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	h := rec.Health()
+	if h.WriteErrors != 1 || h.WriteFailedEvents != 1 {
+		t.Fatalf("R2-M-03 health = %+v, want WriteErrors=1 WriteFailedEvents=1", h)
+	}
+
+	page, err := st.TokenUsage().ListEvents(ctx, store.TokenUsageEventFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	if page.Total != 1 {
+		t.Fatalf("persisted events = %d, want 1 (only healthy event)", page.Total)
+	}
+
+	hotSum, err := st.TokenUsage().QuerySummary(ctx, store.TokenUsageSummaryFilter{
+		From: now.Add(-24 * time.Hour),
+		To:   now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary(24h hot) failed: %v", err)
+	}
+	if hotSum.Source != "events" || hotSum.Totals.Requests != 1 || hotSum.Totals.TotalTokens != 350 || hotSum.Totals.UncachedInputTokens != 200 {
+		t.Fatalf("R2-M-03 hot summary mismatch: source=%s totals=%+v", hotSum.Source, hotSum.Totals)
+	}
+
+	coldSum, err := st.TokenUsage().QuerySummary(ctx, store.TokenUsageSummaryFilter{
+		From: now.Add(-30 * 24 * time.Hour),
+		To:   now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary(30d cold) failed: %v", err)
+	}
+	if coldSum.Source != "daily_rollup" || coldSum.Totals.Requests != 1 || coldSum.Totals.TotalTokens != 350 || coldSum.Totals.UncachedInputTokens != 200 {
+		t.Fatalf("R2-M-03 cold summary mismatch: source=%s totals=%+v", coldSum.Source, coldSum.Totals)
+	}
+}

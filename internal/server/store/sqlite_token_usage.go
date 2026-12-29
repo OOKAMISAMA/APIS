@@ -8,11 +8,23 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
+	// MaxSingleEventTokens caps any single token dimension for one LLM invocation
+	// (1 billion tokens) so malformed extreme upstream values are rejected as poison
+	// events instead of poisoning rollup tables or overflowing aggregations (R2-M-03).
+	MaxSingleEventTokens int64 = 1_000_000_000
+	// MaxSingleEventTotalTokens caps the orthogonal sum of a single LLM invocation.
+	MaxSingleEventTotalTokens int64 = 4 * MaxSingleEventTokens
+	// MaxSingleEventLatencyMS caps single invocation latency (~30 days in ms).
+	MaxSingleEventLatencyMS int64 = 30 * 24 * 60 * 60 * 1000
+
+	maxSafeFloat64ToInt64 = float64(1 << 63)
+
 	maxTokenUsageSummarySpan         = 366 * 24 * time.Hour
 	hotTableSummaryMaxSpan           = 48 * time.Hour
 	defaultTokenUsageSummarySpan     = 7 * 24 * time.Hour
@@ -72,6 +84,68 @@ func saturatingAddInt64(a, b int64) int64 {
 	return a + b
 }
 
+// saturatingInt64 implements sql.Scanner for SQLite aggregate columns (SUM / TOTAL)
+// so that int64, float64 (SQLite TOTAL or promoted REAL on legacy extreme rows),
+// or numeric text values are safely clamped into [0, math.MaxInt64] without Scan errors (R2-M-03).
+type saturatingInt64 int64
+
+func (s *saturatingInt64) Scan(src any) error {
+	switch v := src.(type) {
+	case nil:
+		*s = 0
+		return nil
+	case int64:
+		if v < 0 {
+			*s = 0
+		} else {
+			*s = saturatingInt64(v)
+		}
+		return nil
+	case float64:
+		*s = clampFloat64ToSaturatingInt64(v)
+		return nil
+	case []byte:
+		return s.scanString(string(v))
+	case string:
+		return s.scanString(v)
+	default:
+		return fmt.Errorf("scan saturating int64: unsupported driver value type %T", src)
+	}
+}
+
+func (s *saturatingInt64) scanString(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		*s = 0
+		return nil
+	}
+	if iv, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if iv < 0 {
+			*s = 0
+		} else {
+			*s = saturatingInt64(iv)
+		}
+		return nil
+	}
+	fv, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil {
+		return fmt.Errorf("scan saturating int64 from %q: %w", raw, err)
+	}
+	*s = clampFloat64ToSaturatingInt64(fv)
+	return nil
+}
+
+func clampFloat64ToSaturatingInt64(v float64) saturatingInt64 {
+	switch {
+	case math.IsNaN(v) || v <= 0:
+		return 0
+	case math.IsInf(v, 1) || v >= maxSafeFloat64ToInt64:
+		return saturatingInt64(math.MaxInt64)
+	default:
+		return saturatingInt64(int64(v))
+	}
+}
+
 // ValidateTokenUsageEvent validates a single LLMUsageEvent before persistence so
 // async batch writers can isolate malformed poison events without losing healthy
 // peers in the same batch (L-04).
@@ -112,6 +186,16 @@ func normalizeTokenUsageEvent(ev *LLMUsageEvent, idx int) (LLMUsageEvent, error)
 	if ev.ReasoningTokens > ev.OutputTokens {
 		return LLMUsageEvent{}, fmt.Errorf("record token usage batch: event[%d] reasoning_tokens (%d) exceeds output_tokens (%d): %w", idx, ev.ReasoningTokens, ev.OutputTokens, ErrInvalidInput)
 	}
+	if ev.UncachedInputTokens > MaxSingleEventTokens ||
+		ev.CacheReadTokens > MaxSingleEventTokens ||
+		ev.CacheWriteTokens > MaxSingleEventTokens ||
+		ev.OutputTokens > MaxSingleEventTokens ||
+		ev.ReasoningTokens > MaxSingleEventTokens {
+		return LLMUsageEvent{}, fmt.Errorf("record token usage batch: event[%d] token metric exceeds single-event cap (%d): %w", idx, MaxSingleEventTokens, ErrInvalidInput)
+	}
+	if ev.LatencyMS > MaxSingleEventLatencyMS {
+		return LLMUsageEvent{}, fmt.Errorf("record token usage batch: event[%d] latency_ms (%d) exceeds single-event cap (%d): %w", idx, ev.LatencyMS, MaxSingleEventLatencyMS, ErrInvalidInput)
+	}
 
 	createdMS := timeOrNowMillis(ev.CreatedAt)
 	createdAt := time.UnixMilli(createdMS).UTC()
@@ -130,6 +214,9 @@ func normalizeTokenUsageEvent(ev *LLMUsageEvent, idx int) (LLMUsageEvent, error)
 		saturatingAddInt64(ev.UncachedInputTokens, ev.CacheReadTokens),
 		saturatingAddInt64(ev.CacheWriteTokens, ev.OutputTokens),
 	)
+	if totalTokens > MaxSingleEventTotalTokens {
+		return LLMUsageEvent{}, fmt.Errorf("record token usage batch: event[%d] total_tokens (%d) exceeds single-event cap (%d): %w", idx, totalTokens, MaxSingleEventTotalTokens, ErrInvalidInput)
+	}
 	affinityHit := ev.CacheReadTokens > 0
 
 	return LLMUsageEvent{
@@ -205,19 +292,19 @@ func (r *sqliteTokenUsageRepo) RecordBatch(ctx context.Context, events []*LLMUsa
 			ON CONFLICT(usage_date, provider_id, model_id, purpose) DO UPDATE SET
 				provider_name         = CASE WHEN excluded.provider_name != '' THEN excluded.provider_name ELSE llm_usage_daily.provider_name END,
 				provider_type         = CASE WHEN excluded.provider_type != '' THEN excluded.provider_type ELSE llm_usage_daily.provider_type END,
-				request_count         = llm_usage_daily.request_count + excluded.request_count,
-				exact_usage_count     = llm_usage_daily.exact_usage_count + excluded.exact_usage_count,
-				partial_usage_count   = llm_usage_daily.partial_usage_count + excluded.partial_usage_count,
-				unavailable_count     = llm_usage_daily.unavailable_count + excluded.unavailable_count,
-				cache_hit_requests    = llm_usage_daily.cache_hit_requests + excluded.cache_hit_requests,
-				error_count           = llm_usage_daily.error_count + excluded.error_count,
-				uncached_input_tokens = llm_usage_daily.uncached_input_tokens + excluded.uncached_input_tokens,
-				cache_read_tokens     = llm_usage_daily.cache_read_tokens + excluded.cache_read_tokens,
-				cache_write_tokens    = llm_usage_daily.cache_write_tokens + excluded.cache_write_tokens,
-				output_tokens         = llm_usage_daily.output_tokens + excluded.output_tokens,
-				reasoning_tokens      = llm_usage_daily.reasoning_tokens + excluded.reasoning_tokens,
-				total_tokens          = llm_usage_daily.total_tokens + excluded.total_tokens,
-				total_latency_ms      = llm_usage_daily.total_latency_ms + excluded.total_latency_ms,
+				request_count         = CASE WHEN llm_usage_daily.request_count >= 9223372036854775807 - excluded.request_count THEN 9223372036854775807 ELSE llm_usage_daily.request_count + excluded.request_count END,
+				exact_usage_count     = CASE WHEN llm_usage_daily.exact_usage_count >= 9223372036854775807 - excluded.exact_usage_count THEN 9223372036854775807 ELSE llm_usage_daily.exact_usage_count + excluded.exact_usage_count END,
+				partial_usage_count   = CASE WHEN llm_usage_daily.partial_usage_count >= 9223372036854775807 - excluded.partial_usage_count THEN 9223372036854775807 ELSE llm_usage_daily.partial_usage_count + excluded.partial_usage_count END,
+				unavailable_count     = CASE WHEN llm_usage_daily.unavailable_count >= 9223372036854775807 - excluded.unavailable_count THEN 9223372036854775807 ELSE llm_usage_daily.unavailable_count + excluded.unavailable_count END,
+				cache_hit_requests    = CASE WHEN llm_usage_daily.cache_hit_requests >= 9223372036854775807 - excluded.cache_hit_requests THEN 9223372036854775807 ELSE llm_usage_daily.cache_hit_requests + excluded.cache_hit_requests END,
+				error_count           = CASE WHEN llm_usage_daily.error_count >= 9223372036854775807 - excluded.error_count THEN 9223372036854775807 ELSE llm_usage_daily.error_count + excluded.error_count END,
+				uncached_input_tokens = CASE WHEN llm_usage_daily.uncached_input_tokens >= 9223372036854775807 - excluded.uncached_input_tokens THEN 9223372036854775807 ELSE llm_usage_daily.uncached_input_tokens + excluded.uncached_input_tokens END,
+				cache_read_tokens     = CASE WHEN llm_usage_daily.cache_read_tokens >= 9223372036854775807 - excluded.cache_read_tokens THEN 9223372036854775807 ELSE llm_usage_daily.cache_read_tokens + excluded.cache_read_tokens END,
+				cache_write_tokens    = CASE WHEN llm_usage_daily.cache_write_tokens >= 9223372036854775807 - excluded.cache_write_tokens THEN 9223372036854775807 ELSE llm_usage_daily.cache_write_tokens + excluded.cache_write_tokens END,
+				output_tokens         = CASE WHEN llm_usage_daily.output_tokens >= 9223372036854775807 - excluded.output_tokens THEN 9223372036854775807 ELSE llm_usage_daily.output_tokens + excluded.output_tokens END,
+				reasoning_tokens      = CASE WHEN llm_usage_daily.reasoning_tokens >= 9223372036854775807 - excluded.reasoning_tokens THEN 9223372036854775807 ELSE llm_usage_daily.reasoning_tokens + excluded.reasoning_tokens END,
+				total_tokens          = CASE WHEN llm_usage_daily.total_tokens >= 9223372036854775807 - excluded.total_tokens THEN 9223372036854775807 ELSE llm_usage_daily.total_tokens + excluded.total_tokens END,
+				total_latency_ms      = CASE WHEN llm_usage_daily.total_latency_ms >= 9223372036854775807 - excluded.total_latency_ms THEN 9223372036854775807 ELSE llm_usage_daily.total_latency_ms + excluded.total_latency_ms END,
 				updated_at            = MAX(llm_usage_daily.updated_at, excluded.updated_at)`)
 		if err != nil {
 			return fmt.Errorf("record token usage batch: prepare daily upsert: %w", err)
@@ -513,33 +600,33 @@ func querySummaryFromEvents(
 			COALESCE(SUM(CASE WHEN usage_status = 'unavailable' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN affinity_hit = 1 THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(uncached_input_tokens), 0),
-			COALESCE(SUM(cache_read_tokens), 0),
-			COALESCE(SUM(cache_write_tokens), 0),
-			COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(reasoning_tokens), 0),
-			COALESCE(SUM(total_tokens), 0),
-			COALESCE(SUM(latency_ms), 0)
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens),
+			TOTAL(latency_ms)
 		FROM llm_usage_events`+whereSQL,
 		args...,
 	).Scan(
-		&t.Requests,
-		&t.ExactUsageRequests,
-		&t.PartialUsageRequests,
-		&t.UnavailableRequests,
-		&t.CacheHitRequests,
-		&t.ErrorRequests,
-		&t.UncachedInputTokens,
-		&t.CacheReadTokens,
-		&t.CacheWriteTokens,
-		&t.OutputTokens,
-		&t.ReasoningTokens,
-		&t.TotalTokens,
-		&t.TotalLatencyMS,
+		(*saturatingInt64)(&t.Requests),
+		(*saturatingInt64)(&t.ExactUsageRequests),
+		(*saturatingInt64)(&t.PartialUsageRequests),
+		(*saturatingInt64)(&t.UnavailableRequests),
+		(*saturatingInt64)(&t.CacheHitRequests),
+		(*saturatingInt64)(&t.ErrorRequests),
+		(*saturatingInt64)(&t.UncachedInputTokens),
+		(*saturatingInt64)(&t.CacheReadTokens),
+		(*saturatingInt64)(&t.CacheWriteTokens),
+		(*saturatingInt64)(&t.OutputTokens),
+		(*saturatingInt64)(&t.ReasoningTokens),
+		(*saturatingInt64)(&t.TotalTokens),
+		(*saturatingInt64)(&t.TotalLatencyMS),
 	); err != nil {
 		return fmt.Errorf("query token usage summary (events totals): %w", err)
 	}
-	t.TotalInputTokens = t.UncachedInputTokens + t.CacheReadTokens + t.CacheWriteTokens
+	t.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(t.UncachedInputTokens, t.CacheReadTokens), t.CacheWriteTokens)
 	t.CacheHitRate = computeTokenCacheHitRate(t.CacheReadTokens, t.TotalInputTokens)
 	t.AvgLatencyMS = computeTokenAvgLatencyMS(t.TotalLatencyMS, t.Requests)
 	out.Totals = t
@@ -557,12 +644,12 @@ func querySummaryFromEvents(
 		`SELECT
 			`+bucketExpr+` AS bucket,
 			COUNT(1),
-			COALESCE(SUM(uncached_input_tokens), 0),
-			COALESCE(SUM(cache_read_tokens), 0),
-			COALESCE(SUM(cache_write_tokens), 0),
-			COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(reasoning_tokens), 0),
-			COALESCE(SUM(total_tokens), 0)
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens)
 		FROM llm_usage_events`+whereSQL+`
 		GROUP BY bucket
 		ORDER BY bucket ASC`,
@@ -575,18 +662,18 @@ func querySummaryFromEvents(
 		var pt TokenUsageSeriesPoint
 		if scanErr := seriesRows.Scan(
 			&pt.Bucket,
-			&pt.Requests,
-			&pt.UncachedInputTokens,
-			&pt.CacheReadTokens,
-			&pt.CacheWriteTokens,
-			&pt.OutputTokens,
-			&pt.ReasoningTokens,
-			&pt.TotalTokens,
+			(*saturatingInt64)(&pt.Requests),
+			(*saturatingInt64)(&pt.UncachedInputTokens),
+			(*saturatingInt64)(&pt.CacheReadTokens),
+			(*saturatingInt64)(&pt.CacheWriteTokens),
+			(*saturatingInt64)(&pt.OutputTokens),
+			(*saturatingInt64)(&pt.ReasoningTokens),
+			(*saturatingInt64)(&pt.TotalTokens),
 		); scanErr != nil {
 			_ = seriesRows.Close()
 			return fmt.Errorf("scan token usage series (events): %w", scanErr)
 		}
-		pt.TotalInputTokens = pt.UncachedInputTokens + pt.CacheReadTokens + pt.CacheWriteTokens
+		pt.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(pt.UncachedInputTokens, pt.CacheReadTokens), pt.CacheWriteTokens)
 		pt.CacheHitRate = computeTokenCacheHitRate(pt.CacheReadTokens, pt.TotalInputTokens)
 		out.Series = append(out.Series, pt)
 	}
@@ -628,16 +715,16 @@ func queryPurposeBreakdownFromEvents(
 			COALESCE(SUM(CASE WHEN usage_status = 'unavailable' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN affinity_hit = 1 THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(uncached_input_tokens), 0),
-			COALESCE(SUM(cache_read_tokens), 0),
-			COALESCE(SUM(cache_write_tokens), 0),
-			COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(reasoning_tokens), 0),
-			COALESCE(SUM(total_tokens), 0),
-			COALESCE(SUM(latency_ms), 0)
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens),
+			TOTAL(latency_ms)
 		FROM llm_usage_events`+whereSQL+`
 		GROUP BY purpose
-		ORDER BY SUM(total_tokens) DESC, COUNT(1) DESC, purpose ASC`,
+		ORDER BY TOTAL(total_tokens) DESC, COUNT(1) DESC, purpose ASC`,
 		args...,
 	)
 	if err != nil {
@@ -654,24 +741,24 @@ func queryPurposeBreakdownFromEvents(
 		)
 		if scanErr := rows.Scan(
 			&purpose,
-			&item.Requests,
-			&item.ExactUsageRequests,
-			&item.PartialUsageRequests,
-			&item.UnavailableRequests,
-			&item.CacheHitRequests,
-			&item.ErrorRequests,
-			&item.UncachedInputTokens,
-			&item.CacheReadTokens,
-			&item.CacheWriteTokens,
-			&item.OutputTokens,
-			&item.ReasoningTokens,
-			&item.TotalTokens,
-			&totalLatencyMS,
+			(*saturatingInt64)(&item.Requests),
+			(*saturatingInt64)(&item.ExactUsageRequests),
+			(*saturatingInt64)(&item.PartialUsageRequests),
+			(*saturatingInt64)(&item.UnavailableRequests),
+			(*saturatingInt64)(&item.CacheHitRequests),
+			(*saturatingInt64)(&item.ErrorRequests),
+			(*saturatingInt64)(&item.UncachedInputTokens),
+			(*saturatingInt64)(&item.CacheReadTokens),
+			(*saturatingInt64)(&item.CacheWriteTokens),
+			(*saturatingInt64)(&item.OutputTokens),
+			(*saturatingInt64)(&item.ReasoningTokens),
+			(*saturatingInt64)(&item.TotalTokens),
+			(*saturatingInt64)(&totalLatencyMS),
 		); scanErr != nil {
 			return nil, fmt.Errorf("scan token usage by purpose (events): %w", scanErr)
 		}
 		item.Purpose = UsagePurpose(purpose)
-		item.TotalInputTokens = item.UncachedInputTokens + item.CacheReadTokens + item.CacheWriteTokens
+		item.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(item.UncachedInputTokens, item.CacheReadTokens), item.CacheWriteTokens)
 		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
 		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.Requests)
 		result = append(result, item)
@@ -701,16 +788,16 @@ func queryProviderModelBreakdownFromEvents(
 			COALESCE(SUM(CASE WHEN usage_status = 'unavailable' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN affinity_hit = 1 THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(uncached_input_tokens), 0),
-			COALESCE(SUM(cache_read_tokens), 0),
-			COALESCE(SUM(cache_write_tokens), 0),
-			COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(reasoning_tokens), 0),
-			COALESCE(SUM(total_tokens), 0),
-			COALESCE(SUM(latency_ms), 0)
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens),
+			TOTAL(latency_ms)
 		FROM llm_usage_events`+whereSQL+`
 		GROUP BY provider_id, model_id
-		ORDER BY SUM(total_tokens) DESC, COUNT(1) DESC, provider_id ASC, model_id ASC`,
+		ORDER BY TOTAL(total_tokens) DESC, COUNT(1) DESC, provider_id ASC, model_id ASC`,
 		args...,
 	)
 	if err != nil {
@@ -729,23 +816,23 @@ func queryProviderModelBreakdownFromEvents(
 			&item.ProviderName,
 			&item.ProviderType,
 			&item.ModelID,
-			&item.Requests,
-			&item.ExactUsageRequests,
-			&item.PartialUsageRequests,
-			&item.UnavailableRequests,
-			&item.CacheHitRequests,
-			&item.ErrorRequests,
-			&item.UncachedInputTokens,
-			&item.CacheReadTokens,
-			&item.CacheWriteTokens,
-			&item.OutputTokens,
-			&item.ReasoningTokens,
-			&item.TotalTokens,
-			&totalLatencyMS,
+			(*saturatingInt64)(&item.Requests),
+			(*saturatingInt64)(&item.ExactUsageRequests),
+			(*saturatingInt64)(&item.PartialUsageRequests),
+			(*saturatingInt64)(&item.UnavailableRequests),
+			(*saturatingInt64)(&item.CacheHitRequests),
+			(*saturatingInt64)(&item.ErrorRequests),
+			(*saturatingInt64)(&item.UncachedInputTokens),
+			(*saturatingInt64)(&item.CacheReadTokens),
+			(*saturatingInt64)(&item.CacheWriteTokens),
+			(*saturatingInt64)(&item.OutputTokens),
+			(*saturatingInt64)(&item.ReasoningTokens),
+			(*saturatingInt64)(&item.TotalTokens),
+			(*saturatingInt64)(&totalLatencyMS),
 		); scanErr != nil {
 			return nil, fmt.Errorf("scan token usage by provider/model (events): %w", scanErr)
 		}
-		item.TotalInputTokens = item.UncachedInputTokens + item.CacheReadTokens + item.CacheWriteTokens
+		item.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(item.UncachedInputTokens, item.CacheReadTokens), item.CacheWriteTokens)
 		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
 		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.Requests)
 		result = append(result, item)
@@ -767,39 +854,39 @@ func querySummaryFromDaily(
 	if err := q.QueryRowContext(
 		ctx,
 		`SELECT
-			COALESCE(SUM(request_count), 0),
-			COALESCE(SUM(exact_usage_count), 0),
-			COALESCE(SUM(partial_usage_count), 0),
-			COALESCE(SUM(unavailable_count), 0),
-			COALESCE(SUM(cache_hit_requests), 0),
-			COALESCE(SUM(error_count), 0),
-			COALESCE(SUM(uncached_input_tokens), 0),
-			COALESCE(SUM(cache_read_tokens), 0),
-			COALESCE(SUM(cache_write_tokens), 0),
-			COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(reasoning_tokens), 0),
-			COALESCE(SUM(total_tokens), 0),
-			COALESCE(SUM(total_latency_ms), 0)
+			TOTAL(request_count),
+			TOTAL(exact_usage_count),
+			TOTAL(partial_usage_count),
+			TOTAL(unavailable_count),
+			TOTAL(cache_hit_requests),
+			TOTAL(error_count),
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens),
+			TOTAL(total_latency_ms)
 		FROM llm_usage_daily`+whereSQL,
 		args...,
 	).Scan(
-		&t.Requests,
-		&t.ExactUsageRequests,
-		&t.PartialUsageRequests,
-		&t.UnavailableRequests,
-		&t.CacheHitRequests,
-		&t.ErrorRequests,
-		&t.UncachedInputTokens,
-		&t.CacheReadTokens,
-		&t.CacheWriteTokens,
-		&t.OutputTokens,
-		&t.ReasoningTokens,
-		&t.TotalTokens,
-		&t.TotalLatencyMS,
+		(*saturatingInt64)(&t.Requests),
+		(*saturatingInt64)(&t.ExactUsageRequests),
+		(*saturatingInt64)(&t.PartialUsageRequests),
+		(*saturatingInt64)(&t.UnavailableRequests),
+		(*saturatingInt64)(&t.CacheHitRequests),
+		(*saturatingInt64)(&t.ErrorRequests),
+		(*saturatingInt64)(&t.UncachedInputTokens),
+		(*saturatingInt64)(&t.CacheReadTokens),
+		(*saturatingInt64)(&t.CacheWriteTokens),
+		(*saturatingInt64)(&t.OutputTokens),
+		(*saturatingInt64)(&t.ReasoningTokens),
+		(*saturatingInt64)(&t.TotalTokens),
+		(*saturatingInt64)(&t.TotalLatencyMS),
 	); err != nil {
 		return fmt.Errorf("query token usage summary (daily totals): %w", err)
 	}
-	t.TotalInputTokens = t.UncachedInputTokens + t.CacheReadTokens + t.CacheWriteTokens
+	t.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(t.UncachedInputTokens, t.CacheReadTokens), t.CacheWriteTokens)
 	t.CacheHitRate = computeTokenCacheHitRate(t.CacheReadTokens, t.TotalInputTokens)
 	t.AvgLatencyMS = computeTokenAvgLatencyMS(t.TotalLatencyMS, t.Requests)
 	out.Totals = t
@@ -812,13 +899,13 @@ func querySummaryFromDaily(
 		ctx,
 		`SELECT
 			usage_date,
-			COALESCE(SUM(request_count), 0),
-			COALESCE(SUM(uncached_input_tokens), 0),
-			COALESCE(SUM(cache_read_tokens), 0),
-			COALESCE(SUM(cache_write_tokens), 0),
-			COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(reasoning_tokens), 0),
-			COALESCE(SUM(total_tokens), 0)
+			TOTAL(request_count),
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens)
 		FROM llm_usage_daily`+whereSQL+`
 		GROUP BY usage_date
 		ORDER BY usage_date ASC`,
@@ -831,18 +918,18 @@ func querySummaryFromDaily(
 		var pt TokenUsageSeriesPoint
 		if scanErr := seriesRows.Scan(
 			&pt.Bucket,
-			&pt.Requests,
-			&pt.UncachedInputTokens,
-			&pt.CacheReadTokens,
-			&pt.CacheWriteTokens,
-			&pt.OutputTokens,
-			&pt.ReasoningTokens,
-			&pt.TotalTokens,
+			(*saturatingInt64)(&pt.Requests),
+			(*saturatingInt64)(&pt.UncachedInputTokens),
+			(*saturatingInt64)(&pt.CacheReadTokens),
+			(*saturatingInt64)(&pt.CacheWriteTokens),
+			(*saturatingInt64)(&pt.OutputTokens),
+			(*saturatingInt64)(&pt.ReasoningTokens),
+			(*saturatingInt64)(&pt.TotalTokens),
 		); scanErr != nil {
 			_ = seriesRows.Close()
 			return fmt.Errorf("scan token usage series (daily): %w", scanErr)
 		}
-		pt.TotalInputTokens = pt.UncachedInputTokens + pt.CacheReadTokens + pt.CacheWriteTokens
+		pt.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(pt.UncachedInputTokens, pt.CacheReadTokens), pt.CacheWriteTokens)
 		pt.CacheHitRate = computeTokenCacheHitRate(pt.CacheReadTokens, pt.TotalInputTokens)
 		out.Series = append(out.Series, pt)
 	}
@@ -858,22 +945,22 @@ func querySummaryFromDaily(
 		ctx,
 		`SELECT
 			purpose,
-			COALESCE(SUM(request_count), 0),
-			COALESCE(SUM(exact_usage_count), 0),
-			COALESCE(SUM(partial_usage_count), 0),
-			COALESCE(SUM(unavailable_count), 0),
-			COALESCE(SUM(cache_hit_requests), 0),
-			COALESCE(SUM(error_count), 0),
-			COALESCE(SUM(uncached_input_tokens), 0),
-			COALESCE(SUM(cache_read_tokens), 0),
-			COALESCE(SUM(cache_write_tokens), 0),
-			COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(reasoning_tokens), 0),
-			COALESCE(SUM(total_tokens), 0),
-			COALESCE(SUM(total_latency_ms), 0)
+			TOTAL(request_count),
+			TOTAL(exact_usage_count),
+			TOTAL(partial_usage_count),
+			TOTAL(unavailable_count),
+			TOTAL(cache_hit_requests),
+			TOTAL(error_count),
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens),
+			TOTAL(total_latency_ms)
 		FROM llm_usage_daily`+whereSQL+`
 		GROUP BY purpose
-		ORDER BY SUM(total_tokens) DESC, SUM(request_count) DESC, purpose ASC`,
+		ORDER BY TOTAL(total_tokens) DESC, TOTAL(request_count) DESC, purpose ASC`,
 		args...,
 	)
 	if err != nil {
@@ -887,25 +974,25 @@ func querySummaryFromDaily(
 		)
 		if scanErr := purposeRows.Scan(
 			&purpose,
-			&item.Requests,
-			&item.ExactUsageRequests,
-			&item.PartialUsageRequests,
-			&item.UnavailableRequests,
-			&item.CacheHitRequests,
-			&item.ErrorRequests,
-			&item.UncachedInputTokens,
-			&item.CacheReadTokens,
-			&item.CacheWriteTokens,
-			&item.OutputTokens,
-			&item.ReasoningTokens,
-			&item.TotalTokens,
-			&totalLatencyMS,
+			(*saturatingInt64)(&item.Requests),
+			(*saturatingInt64)(&item.ExactUsageRequests),
+			(*saturatingInt64)(&item.PartialUsageRequests),
+			(*saturatingInt64)(&item.UnavailableRequests),
+			(*saturatingInt64)(&item.CacheHitRequests),
+			(*saturatingInt64)(&item.ErrorRequests),
+			(*saturatingInt64)(&item.UncachedInputTokens),
+			(*saturatingInt64)(&item.CacheReadTokens),
+			(*saturatingInt64)(&item.CacheWriteTokens),
+			(*saturatingInt64)(&item.OutputTokens),
+			(*saturatingInt64)(&item.ReasoningTokens),
+			(*saturatingInt64)(&item.TotalTokens),
+			(*saturatingInt64)(&totalLatencyMS),
 		); scanErr != nil {
 			_ = purposeRows.Close()
 			return fmt.Errorf("scan token usage by purpose (daily): %w", scanErr)
 		}
 		item.Purpose = UsagePurpose(purpose)
-		item.TotalInputTokens = item.UncachedInputTokens + item.CacheReadTokens + item.CacheWriteTokens
+		item.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(item.UncachedInputTokens, item.CacheReadTokens), item.CacheWriteTokens)
 		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
 		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.Requests)
 		out.ByPurpose = append(out.ByPurpose, item)
@@ -925,22 +1012,22 @@ func querySummaryFromDaily(
 			COALESCE(substr(MAX(CASE WHEN provider_name != '' THEN usage_date || printf('%020d', updated_at) || provider_name END), 31), ''),
 			COALESCE(substr(MAX(CASE WHEN provider_type != '' THEN usage_date || printf('%020d', updated_at) || provider_type END), 31), ''),
 			model_id,
-			COALESCE(SUM(request_count), 0),
-			COALESCE(SUM(exact_usage_count), 0),
-			COALESCE(SUM(partial_usage_count), 0),
-			COALESCE(SUM(unavailable_count), 0),
-			COALESCE(SUM(cache_hit_requests), 0),
-			COALESCE(SUM(error_count), 0),
-			COALESCE(SUM(uncached_input_tokens), 0),
-			COALESCE(SUM(cache_read_tokens), 0),
-			COALESCE(SUM(cache_write_tokens), 0),
-			COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(reasoning_tokens), 0),
-			COALESCE(SUM(total_tokens), 0),
-			COALESCE(SUM(total_latency_ms), 0)
+			TOTAL(request_count),
+			TOTAL(exact_usage_count),
+			TOTAL(partial_usage_count),
+			TOTAL(unavailable_count),
+			TOTAL(cache_hit_requests),
+			TOTAL(error_count),
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens),
+			TOTAL(total_latency_ms)
 		FROM llm_usage_daily`+whereSQL+`
 		GROUP BY provider_id, model_id
-		ORDER BY SUM(total_tokens) DESC, SUM(request_count) DESC, provider_id ASC, model_id ASC`,
+		ORDER BY TOTAL(total_tokens) DESC, TOTAL(request_count) DESC, provider_id ASC, model_id ASC`,
 		args...,
 	)
 	if err != nil {
@@ -958,23 +1045,23 @@ func querySummaryFromDaily(
 			&item.ProviderName,
 			&item.ProviderType,
 			&item.ModelID,
-			&item.Requests,
-			&item.ExactUsageRequests,
-			&item.PartialUsageRequests,
-			&item.UnavailableRequests,
-			&item.CacheHitRequests,
-			&item.ErrorRequests,
-			&item.UncachedInputTokens,
-			&item.CacheReadTokens,
-			&item.CacheWriteTokens,
-			&item.OutputTokens,
-			&item.ReasoningTokens,
-			&item.TotalTokens,
-			&totalLatencyMS,
+			(*saturatingInt64)(&item.Requests),
+			(*saturatingInt64)(&item.ExactUsageRequests),
+			(*saturatingInt64)(&item.PartialUsageRequests),
+			(*saturatingInt64)(&item.UnavailableRequests),
+			(*saturatingInt64)(&item.CacheHitRequests),
+			(*saturatingInt64)(&item.ErrorRequests),
+			(*saturatingInt64)(&item.UncachedInputTokens),
+			(*saturatingInt64)(&item.CacheReadTokens),
+			(*saturatingInt64)(&item.CacheWriteTokens),
+			(*saturatingInt64)(&item.OutputTokens),
+			(*saturatingInt64)(&item.ReasoningTokens),
+			(*saturatingInt64)(&item.TotalTokens),
+			(*saturatingInt64)(&totalLatencyMS),
 		); scanErr != nil {
 			return fmt.Errorf("scan token usage by provider/model (daily): %w", scanErr)
 		}
-		item.TotalInputTokens = item.UncachedInputTokens + item.CacheReadTokens + item.CacheWriteTokens
+		item.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(item.UncachedInputTokens, item.CacheReadTokens), item.CacheWriteTokens)
 		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
 		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.Requests)
 		out.ByProviderModel = append(out.ByProviderModel, item)
@@ -1002,17 +1089,17 @@ func queryTopSessionsFromEvents(
 			s.id,
 			COALESCE(s.title, ''),
 			COUNT(1),
-			COALESCE(SUM(e.uncached_input_tokens), 0),
-			COALESCE(SUM(e.cache_read_tokens), 0),
-			COALESCE(SUM(e.cache_write_tokens), 0),
-			COALESCE(SUM(e.output_tokens), 0),
-			COALESCE(SUM(e.reasoning_tokens), 0),
-			COALESCE(SUM(e.total_tokens), 0),
+			TOTAL(e.uncached_input_tokens),
+			TOTAL(e.cache_read_tokens),
+			TOTAL(e.cache_write_tokens),
+			TOTAL(e.output_tokens),
+			TOTAL(e.reasoning_tokens),
+			TOTAL(e.total_tokens),
 			COALESCE(MAX(e.created_at), 0)
 		FROM llm_usage_events e
 		LEFT JOIN sessions s ON s.id = e.session_id`+whereSQL+`
 		GROUP BY e.session_id
-		ORDER BY SUM(e.total_tokens) DESC, COUNT(1) DESC, e.session_id ASC
+		ORDER BY TOTAL(e.total_tokens) DESC, COUNT(1) DESC, e.session_id ASC
 		LIMIT ?`,
 		args...,
 	)
@@ -1033,13 +1120,13 @@ func queryTopSessionsFromEvents(
 			&item.SessionID,
 			&liveSessionID,
 			&liveTitle,
-			&item.Requests,
-			&item.UncachedInputTokens,
-			&item.CacheReadTokens,
-			&item.CacheWriteTokens,
-			&item.OutputTokens,
-			&item.ReasoningTokens,
-			&item.TotalTokens,
+			(*saturatingInt64)(&item.Requests),
+			(*saturatingInt64)(&item.UncachedInputTokens),
+			(*saturatingInt64)(&item.CacheReadTokens),
+			(*saturatingInt64)(&item.CacheWriteTokens),
+			(*saturatingInt64)(&item.OutputTokens),
+			(*saturatingInt64)(&item.ReasoningTokens),
+			(*saturatingInt64)(&item.TotalTokens),
 			&lastActivityMS,
 		); scanErr != nil {
 			return nil, fmt.Errorf("scan token usage top session: %w", scanErr)
@@ -1051,7 +1138,7 @@ func queryTopSessionsFromEvents(
 			item.SessionDeleted = false
 			item.Title = liveTitle
 		}
-		item.TotalInputTokens = item.UncachedInputTokens + item.CacheReadTokens + item.CacheWriteTokens
+		item.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(item.UncachedInputTokens, item.CacheReadTokens), item.CacheWriteTokens)
 		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
 		if lastActivityMS > 0 {
 			item.LastActivityAt = time.UnixMilli(lastActivityMS).UTC()
@@ -1277,32 +1364,32 @@ func (r *sqliteTokenUsageRepo) GetSessionBreakdown(ctx context.Context, sessionI
 				COALESCE(SUM(CASE WHEN usage_status = 'unavailable' THEN 1 ELSE 0 END), 0),
 				COALESCE(SUM(CASE WHEN affinity_hit = 1 THEN 1 ELSE 0 END), 0),
 				COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(uncached_input_tokens), 0),
-				COALESCE(SUM(cache_read_tokens), 0),
-				COALESCE(SUM(cache_write_tokens), 0),
-				COALESCE(SUM(output_tokens), 0),
-				COALESCE(SUM(reasoning_tokens), 0),
-				COALESCE(SUM(total_tokens), 0),
-				COALESCE(SUM(CASE WHEN purpose IN ('chat', 'rollup', 'warmer', 'title') THEN total_tokens ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN purpose = 'triage_subagent' THEN total_tokens ELSE 0 END), 0)
+				TOTAL(uncached_input_tokens),
+				TOTAL(cache_read_tokens),
+				TOTAL(cache_write_tokens),
+				TOTAL(output_tokens),
+				TOTAL(reasoning_tokens),
+				TOTAL(total_tokens),
+				TOTAL(CASE WHEN purpose IN ('chat', 'rollup', 'warmer', 'title') THEN total_tokens ELSE 0 END),
+				TOTAL(CASE WHEN purpose = 'triage_subagent' THEN total_tokens ELSE 0 END)
 			FROM llm_usage_events
 			WHERE session_id = ?`,
 			sessionID,
 		).Scan(
-			&out.TotalRequests,
-			&out.ExactUsageRequests,
-			&out.PartialUsageRequests,
-			&out.UnavailableRequests,
-			&out.CacheHitRequests,
-			&out.ErrorRequests,
-			&out.UncachedInputTokens,
-			&out.CacheReadTokens,
-			&out.CacheWriteTokens,
-			&out.OutputTokens,
-			&out.ReasoningTokens,
-			&out.TotalTokens,
-			&out.DirectBranchTokens,
-			&out.SubagentTokens,
+			(*saturatingInt64)(&out.TotalRequests),
+			(*saturatingInt64)(&out.ExactUsageRequests),
+			(*saturatingInt64)(&out.PartialUsageRequests),
+			(*saturatingInt64)(&out.UnavailableRequests),
+			(*saturatingInt64)(&out.CacheHitRequests),
+			(*saturatingInt64)(&out.ErrorRequests),
+			(*saturatingInt64)(&out.UncachedInputTokens),
+			(*saturatingInt64)(&out.CacheReadTokens),
+			(*saturatingInt64)(&out.CacheWriteTokens),
+			(*saturatingInt64)(&out.OutputTokens),
+			(*saturatingInt64)(&out.ReasoningTokens),
+			(*saturatingInt64)(&out.TotalTokens),
+			(*saturatingInt64)(&out.DirectBranchTokens),
+			(*saturatingInt64)(&out.SubagentTokens),
 		); err != nil {
 			return fmt.Errorf("get session token usage breakdown: aggregate: %w", err)
 		}
@@ -1313,7 +1400,7 @@ func (r *sqliteTokenUsageRepo) GetSessionBreakdown(ctx context.Context, sessionI
 		}
 
 		out.LedgerBacked = true
-		out.TotalInputTokens = out.UncachedInputTokens + out.CacheReadTokens + out.CacheWriteTokens
+		out.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(out.UncachedInputTokens, out.CacheReadTokens), out.CacheWriteTokens)
 		out.CacheHitRate = computeTokenCacheHitRate(out.CacheReadTokens, out.TotalInputTokens)
 
 		whereSQL := " WHERE session_id = ?"

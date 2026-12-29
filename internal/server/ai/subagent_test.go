@@ -995,7 +995,17 @@ func TestSubagentPhase2BSuite(t *testing.T) {
 						}
 						close(startedCancel)
 						select {
-						case <-handle.Done():
+						case res := <-handle.Done():
+							if runCtx.Err() != nil || res.Status == "canceled" {
+								_ = disp.CancelCommand(context.Background(), "node_p2b06_card", remoteTaskID)
+								return &SubagentRunResult{
+									TriageID:     "trg_cancel_card",
+									Status:       "canceled",
+									StepsUsed:    1,
+									MaxSteps:     req.MaxSteps,
+									ErrorMessage: "canceled by user",
+								}, nil
+							}
 							return &SubagentRunResult{TriageID: "trg_cancel_card", Status: "completed"}, nil
 						case <-runCtx.Done():
 							_ = disp.CancelCommand(context.Background(), "node_p2b06_card", remoteTaskID)
@@ -1018,7 +1028,14 @@ func TestSubagentPhase2BSuite(t *testing.T) {
 						}
 						close(startedByCallID)
 						select {
-						case <-handle.Done():
+						case res := <-handle.Done():
+							if runCtx.Err() != nil || res.Status == "canceled" {
+								_ = disp.CancelCommand(context.Background(), "node_p2b06_card", remoteTaskID)
+								if runCtx.Err() != nil {
+									return nil, runCtx.Err()
+								}
+								return nil, context.Canceled
+							}
 							return &SubagentRunResult{TriageID: "trg_late", Status: "completed"}, nil
 						case <-runCtx.Done():
 							_ = disp.CancelCommand(context.Background(), "node_p2b06_card", remoteTaskID)
@@ -1166,7 +1183,14 @@ func TestSubagentPhase2BSuite(t *testing.T) {
 					}
 					close(subStarted)
 					select {
-					case <-handle.Done():
+					case res := <-handle.Done():
+						if runCtx.Err() != nil || res.Status == "canceled" {
+							_ = disp.CancelCommand(context.Background(), "node_p2b06_abort", remoteTaskID)
+							if runCtx.Err() != nil {
+								return nil, runCtx.Err()
+							}
+							return nil, context.Canceled
+						}
 						return &SubagentRunResult{TriageID: "trg_abort_me", Status: "completed"}, nil
 					case <-runCtx.Done():
 						_ = disp.CancelCommand(context.Background(), "node_p2b06_abort", remoteTaskID)

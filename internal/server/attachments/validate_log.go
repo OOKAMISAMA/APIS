@@ -34,9 +34,10 @@ const (
 	// DefaultLogInlineMaxLines is the maximum line count for Track 1 (inline_full) hydration.
 	DefaultLogInlineMaxLines = 400
 
-	logLineTruncatedSuffix  = "[...line truncated]"
-	logEncodingSampleBytes  = 64 * 1024
-	maxControlCharRatio     = 0.02
+	logLineTruncatedSuffix      = "[...line truncated]"
+	logEncodingSampleBytes      = 64 * 1024
+	deferredEncodingSampleBytes = 8 * 1024
+	maxControlCharRatio         = 0.02
 	maxTopErrorFingerprints = 10
 	maxTrackedFingerprints  = 4096
 	maxFingerprintBytes     = 200
@@ -194,19 +195,20 @@ func ValidateLogReader(r io.Reader, maxBytes int64) (*ValidatedLog, error) {
 		rest = clr
 	}
 
-	stream, encodingName, strictUTF8, requireEvenBytes, checkReplacement, err := openDecodedLogStream(head, rest, hitEOFInProbe)
+	stream, err := openDecodedLogStream(head, rest, hitEOFInProbe)
 	if err != nil {
 		return nil, err
 	}
 
-	normalized, err := streamNormalizeAndTruncateLines(stream, strictUTF8, checkReplacement, MaxLogLineBytes)
+	normalized, err := streamNormalizeAndTruncateLines(stream, MaxLogLineBytes)
 	if err != nil {
 		return nil, err
 	}
+	encodingName := stream.encodingName
 	if clr.exceeded || clr.read > maxBytes {
 		return nil, fmt.Errorf("log payload size exceeds %d bytes: %w", maxBytes, ErrTooLarge)
 	}
-	if requireEvenBytes && clr.read%2 != 0 {
+	if stream.requireEvenBytes && clr.read%2 != 0 {
 		return nil, fmt.Errorf("odd byte length for UTF-16 payload: %w", ErrUnsupportedMediaType)
 	}
 
@@ -249,26 +251,171 @@ func ValidateLogBytes(data []byte, maxBytes int64) (*ValidatedLog, error) {
 	return ValidateLogReader(bytes.NewReader(data), maxBytes)
 }
 
-func openDecodedLogStream(head []byte, rest io.Reader, hitEOF bool) (io.Reader, string, bool, bool, bool, error) {
+type decodedLogStream struct {
+	reader           io.Reader
+	encodingName     string
+	strictUTF8       bool
+	requireEvenBytes bool
+	checkReplacement bool
+
+	// R2-L-02: Deferred UTF-8 vs GB18030 detection when the initial 64 KiB probe
+	// window is pure ASCII (100% byte-identical in UTF-8 and GB18030).
+	deferred bool
+	headRem  []byte
+	rest     io.Reader
+	pending  []byte
+	srcEOF   bool
+}
+
+func (d *decodedLogStream) Read(p []byte) (int, error) {
+	if !d.deferred {
+		return d.reader.Read(p)
+	}
+	if len(d.headRem) > 0 {
+		n := copy(p, d.headRem)
+		d.headRem = d.headRem[n:]
+		return n, nil
+	}
+	if len(d.pending) > 0 {
+		if err := d.resolveDeferred(); err != nil {
+			return 0, err
+		}
+		return d.reader.Read(p)
+	}
+	if d.srcEOF {
+		d.deferred = false
+		return 0, io.EOF
+	}
+
+	n, err := d.rest.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return n, err
+	}
+	if errors.Is(err, io.EOF) {
+		d.srcEOF = true
+	}
+	if n == 0 {
+		if d.srcEOF {
+			d.deferred = false
+			return 0, io.EOF
+		}
+		return 0, nil
+	}
+
+	firstNonASCII := -1
+	for i := 0; i < n; i++ {
+		b := p[i]
+		if b == 0x00 {
+			return 0, fmt.Errorf("nul byte detected in log payload: %w", ErrUnsupportedMediaType)
+		}
+		if b >= 0x80 {
+			firstNonASCII = i
+			break
+		}
+	}
+	if firstNonASCII < 0 {
+		if d.srcEOF {
+			d.deferred = false
+			return n, io.EOF
+		}
+		return n, nil
+	}
+	if firstNonASCII > 0 {
+		d.pending = append([]byte(nil), p[firstNonASCII:n]...)
+		return firstNonASCII, nil
+	}
+
+	d.pending = append([]byte(nil), p[:n]...)
+	if rerr := d.resolveDeferred(); rerr != nil {
+		return 0, rerr
+	}
+	return d.reader.Read(p)
+}
+
+func (d *decodedLogStream) resolveDeferred() error {
+	if !d.srcEOF && len(d.pending) < deferredEncodingSampleBytes {
+		extra := make([]byte, deferredEncodingSampleBytes-len(d.pending))
+		rn, rerr := io.ReadFull(d.rest, extra)
+		if rn > 0 {
+			d.pending = append(d.pending, extra[:rn]...)
+		}
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+			d.srcEOF = true
+		} else if rerr != nil {
+			return rerr
+		}
+	}
+	if bytes.IndexByte(d.pending, 0x00) >= 0 {
+		return fmt.Errorf("nul byte detected in log payload: %w", ErrUnsupportedMediaType)
+	}
+
+	sample := d.pending
+	hitSampleEOF := d.srcEOF
+	if len(sample) > deferredEncodingSampleBytes {
+		sample = sample[:deferredEncodingSampleBytes]
+		hitSampleEOF = false
+	}
+	if !hitSampleEOF {
+		sample = trimIncompleteTrailingUTF8(sample)
+	}
+
+	var tail io.Reader = bytes.NewReader(d.pending)
+	if !d.srcEOF {
+		tail = io.MultiReader(tail, d.rest)
+	}
+	d.pending = nil
+	d.deferred = false
+
+	if utf8.Valid(sample) {
+		d.encodingName = "utf-8"
+		d.strictUTF8 = true
+		d.checkReplacement = false
+		d.reader = tail
+		return nil
+	}
+	if err := checkRawControlBytes(sample); err != nil {
+		return err
+	}
+	d.encodingName = "gb18030"
+	d.strictUTF8 = false
+	d.checkReplacement = true
+	d.reader = transform.NewReader(tail, simplifiedchinese.GB18030.NewDecoder())
+	return nil
+}
+
+func isAllASCII(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func openDecodedLogStream(head []byte, rest io.Reader, hitEOF bool) (*decodedLogStream, error) {
 	// 1. UTF-8 BOM.
 	if len(head) >= 3 && head[0] == 0xef && head[1] == 0xbb && head[2] == 0xbf {
 		body := head[3:]
 		if len(body) == 0 && hitEOF {
-			return nil, "", false, false, false, fmt.Errorf("empty log payload after UTF-8 BOM: %w", ErrUnsupportedMediaType)
+			return nil, fmt.Errorf("empty log payload after UTF-8 BOM: %w", ErrUnsupportedMediaType)
 		}
 		if bytes.IndexByte(body, 0x00) >= 0 {
-			return nil, "", false, false, false, fmt.Errorf("nul byte detected in UTF-8 log: %w", ErrUnsupportedMediaType)
+			return nil, fmt.Errorf("nul byte detected in UTF-8 log: %w", ErrUnsupportedMediaType)
 		}
-		return io.MultiReader(bytes.NewReader(body), rest), "utf-8", true, false, false, nil
+		return &decodedLogStream{
+			reader:       io.MultiReader(bytes.NewReader(body), rest),
+			encodingName: "utf-8",
+			strictUTF8:   true,
+		}, nil
 	}
 
 	// 2. UTF-16LE / UTF-16BE BOM.
 	if len(head) >= 2 && ((head[0] == 0xff && head[1] == 0xfe) || (head[0] == 0xfe && head[1] == 0xff)) {
 		if len(head) == 2 && hitEOF {
-			return nil, "", false, false, false, fmt.Errorf("empty log payload after UTF-16 BOM: %w", ErrUnsupportedMediaType)
+			return nil, fmt.Errorf("empty log payload after UTF-16 BOM: %w", ErrUnsupportedMediaType)
 		}
 		if hitEOF && len(head)%2 != 0 {
-			return nil, "", false, false, false, fmt.Errorf("odd byte length for UTF-16 payload: %w", ErrUnsupportedMediaType)
+			return nil, fmt.Errorf("odd byte length for UTF-16 payload: %w", ErrUnsupportedMediaType)
 		}
 		endian := unicode.LittleEndian
 		encName := "utf-16le"
@@ -277,29 +424,55 @@ func openDecodedLogStream(head []byte, rest io.Reader, hitEOF bool) (io.Reader, 
 			encName = "utf-16be"
 		}
 		dec := unicode.UTF16(endian, unicode.UseBOM).NewDecoder()
-		return transform.NewReader(io.MultiReader(bytes.NewReader(head), rest), dec), encName, false, true, true, nil
+		return &decodedLogStream{
+			reader:           transform.NewReader(io.MultiReader(bytes.NewReader(head), rest), dec),
+			encodingName:     encName,
+			requireEvenBytes: true,
+			checkReplacement: true,
+		}, nil
 	}
 
 	// 3. No BOM: any NUL byte in sample immediately disqualifies the file as binary.
 	if bytes.IndexByte(head, 0x00) >= 0 {
-		return nil, "", false, false, false, fmt.Errorf("nul byte detected in log payload: %w", ErrUnsupportedMediaType)
+		return nil, fmt.Errorf("nul byte detected in log payload: %w", ErrUnsupportedMediaType)
 	}
 
-	// 4. Valid UTF-8 (fast path; ignore up to 3 trailing incomplete UTF-8 bytes if not at EOF).
+	// 4. Pure-ASCII probe window without EOF: defer UTF-8 vs GB18030 classification
+	//    until the first >= 0x80 byte appears in the stream (fixes R2-L-02 without
+	//    buffering the full payload).
+	if !hitEOF && isAllASCII(head) {
+		return &decodedLogStream{
+			encodingName: "utf-8",
+			strictUTF8:   true,
+			deferred:     true,
+			headRem:      head,
+			rest:         rest,
+		}, nil
+	}
+
+	// 5. Valid UTF-8 (fast path; ignore up to 3 trailing incomplete UTF-8 bytes if not at EOF).
 	utf8Sample := head
 	if !hitEOF {
 		utf8Sample = trimIncompleteTrailingUTF8(head)
 	}
 	if utf8.Valid(utf8Sample) {
-		return io.MultiReader(bytes.NewReader(head), rest), "utf-8", true, false, false, nil
+		return &decodedLogStream{
+			reader:       io.MultiReader(bytes.NewReader(head), rest),
+			encodingName: "utf-8",
+			strictUTF8:   true,
+		}, nil
 	}
 
-	// 5. Non-UTF-8 fallback: probe raw control bytes and stream-decode as GB18030.
+	// 6. Non-UTF-8 fallback: probe raw control bytes and stream-decode as GB18030.
 	if err := checkRawControlBytes(head); err != nil {
-		return nil, "", false, false, false, err
+		return nil, err
 	}
 	dec := simplifiedchinese.GB18030.NewDecoder()
-	return transform.NewReader(io.MultiReader(bytes.NewReader(head), rest), dec), "gb18030", false, false, true, nil
+	return &decodedLogStream{
+		reader:           transform.NewReader(io.MultiReader(bytes.NewReader(head), rest), dec),
+		encodingName:     "gb18030",
+		checkReplacement: true,
+	}, nil
 }
 
 func trimIncompleteTrailingUTF8(b []byte) []byte {
@@ -334,7 +507,7 @@ const (
 // strips ANSI CSI/OSC/short escape sequences, enforces NUL / UTF-8 / control-char /
 // replacement-char gates, and caps every line to maxLineBytes by discarding excess tail
 // bytes immediately during streaming (preventing 4x memory amplification on huge single lines).
-func streamNormalizeAndTruncateLines(r io.Reader, strictUTF8, checkReplacement bool, maxLineBytes int) (string, error) {
+func streamNormalizeAndTruncateLines(stream *decodedLogStream, maxLineBytes int) (string, error) {
 	truncLimit := maxLineBytes - len(logLineTruncatedSuffix)
 	if truncLimit < 0 {
 		truncLimit = 0
@@ -381,7 +554,7 @@ func streamNormalizeAndTruncateLines(r io.Reader, strictUTF8, checkReplacement b
 		}
 
 		totalRunes++
-		if checkReplacement && ru == utf8.RuneError {
+		if stream.checkReplacement && ru == utf8.RuneError {
 			replacementRunes++
 		}
 		disallowed := isDisallowedControlRune(ru, false)
@@ -435,7 +608,7 @@ func streamNormalizeAndTruncateLines(r io.Reader, strictUTF8, checkReplacement b
 	flushRawBytes := func(raw []byte) error {
 		for len(raw) > 0 {
 			ru, sz := utf8.DecodeRune(raw)
-			if strictUTF8 && ru == utf8.RuneError && sz == 1 {
+			if stream.strictUTF8 && ru == utf8.RuneError && sz == 1 {
 				return fmt.Errorf("invalid UTF-8 byte sequence in log: %w", ErrUnsupportedMediaType)
 			}
 			if err := emitCleanRune(ru, raw[:sz]); err != nil {
@@ -581,10 +754,10 @@ func streamNormalizeAndTruncateLines(r io.Reader, strictUTF8, checkReplacement b
 	carryLen := 0
 
 	for {
-		n, rerr := r.Read(readBuf)
+		n, rerr := stream.Read(readBuf)
 		eof := errors.Is(rerr, io.EOF)
 		if rerr != nil && !eof {
-			if errors.Is(rerr, ErrTooLarge) {
+			if errors.Is(rerr, ErrTooLarge) || errors.Is(rerr, ErrUnsupportedMediaType) {
 				return "", rerr
 			}
 			var maxBytesErr *http.MaxBytesError
@@ -638,7 +811,7 @@ func streamNormalizeAndTruncateLines(r io.Reader, strictUTF8, checkReplacement b
 				break
 			}
 			ru, sz := utf8.DecodeRune(work[pos:])
-			if strictUTF8 && ru == utf8.RuneError && sz == 1 {
+			if stream.strictUTF8 && ru == utf8.RuneError && sz == 1 {
 				return "", fmt.Errorf("invalid UTF-8 bytes in log payload: %w", ErrUnsupportedMediaType)
 			}
 			if err := emitCleanRune(ru, work[pos:pos+sz]); err != nil {
@@ -683,7 +856,7 @@ func streamNormalizeAndTruncateLines(r io.Reader, strictUTF8, checkReplacement b
 	if totalRunes > 0 && float64(totalCtrl)/float64(totalRunes) > maxControlCharRatio {
 		return "", fmt.Errorf("control character ratio %.2f%% exceeds %.0f%%: %w", float64(totalCtrl)*100/float64(totalRunes), maxControlCharRatio*100, ErrUnsupportedMediaType)
 	}
-	if checkReplacement && totalRunes > 0 && float64(replacementRunes)/float64(totalRunes) > maxControlCharRatio {
+	if stream.checkReplacement && totalRunes > 0 && float64(replacementRunes)/float64(totalRunes) > maxControlCharRatio {
 		return "", fmt.Errorf("undecodable character ratio %.2f%% exceeds %.0f%%: %w", float64(replacementRunes)*100/float64(totalRunes), maxControlCharRatio*100, ErrUnsupportedMediaType)
 	}
 
@@ -765,24 +938,19 @@ func detectBlockedBinaryMagic(data []byte) (string, bool) {
 		return "sqlite", true
 	}
 
-	// L-03: Windowed scan for text-prefixed binary/archive polyglots.
-	// PDF allows leading junk up to 1 KiB; scan first 1 KiB for %PDF-,
-	// and first 4 KiB for ELF (\x7fELF) or ZIP (PK\x03\x04) headers.
-	pdfWindow := data
-	if len(pdfWindow) > 1024 {
-		pdfWindow = data[:1024]
+	// L-03 / R2-L-01: Windowed scan across the full 64 KiB probe buffer for
+	// text-prefixed binary/archive polyglots (%PDF-, \x7fELF, PK\x03\x04).
+	scanWindow := data
+	if len(scanWindow) > logEncodingSampleBytes {
+		scanWindow = data[:logEncodingSampleBytes]
 	}
-	if bytes.Contains(pdfWindow, []byte("%PDF-")) {
+	if bytes.Contains(scanWindow, []byte("%PDF-")) {
 		return "pdf", true
 	}
-	binWindow := data
-	if len(binWindow) > 4096 {
-		binWindow = data[:4096]
-	}
-	if bytes.Contains(binWindow, []byte{0x7f, 'E', 'L', 'F'}) {
+	if bytes.Contains(scanWindow, []byte{0x7f, 'E', 'L', 'F'}) {
 		return "elf", true
 	}
-	if bytes.Contains(binWindow, []byte{'P', 'K', 0x03, 0x04}) {
+	if bytes.Contains(scanWindow, []byte{'P', 'K', 0x03, 0x04}) {
 		return "zip", true
 	}
 	return "", false
