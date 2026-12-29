@@ -333,9 +333,12 @@ export function AppShell() {
     relayLostNodesCount > 0 ||
     !hasLLMProvider;
 
-  // Automatically close mobile drawer whenever route changes.
+  // Automatically close mobile drawer and reset document scroll when switching modules.
   useEffect(() => {
     closeMobileDrawer();
+    if (typeof window !== "undefined") {
+      window.scrollTo(0, 0);
+    }
   }, [location.pathname, closeMobileDrawer]);
 
   // Close mobile drawer on Escape key press and lock background scroll while open.
@@ -369,21 +372,21 @@ export function AppShell() {
   };
 
   return (
-    <div className="flex min-h-screen w-full max-w-full overflow-x-hidden bg-background text-foreground">
+    <div className="flex min-h-screen w-full max-w-full overflow-x-clip bg-background text-foreground">
       {/* Desktop / Tablet Sidebar (>= 768px) */}
       <aside
         aria-label="主导航栏"
         data-testid="desktop-sidebar"
         data-collapsed={sidebarCollapsed ? "true" : "false"}
         className={cn(
-          "hidden shrink-0 flex-col border-r border-border bg-card/80 backdrop-blur-sm transition-[width] duration-200 md:flex",
+          "hidden shrink-0 flex-col border-r border-border bg-card/80 backdrop-blur-sm transition-[width] duration-200 md:sticky md:top-0 md:flex md:h-screen md:max-h-screen md:self-start md:overflow-hidden",
           sidebarCollapsed ? "w-[68px]" : "w-60"
         )}
       >
         {/* Brand Header */}
         <div
           className={cn(
-            "flex h-14 items-center border-b border-border px-3",
+            "flex h-14 shrink-0 items-center border-b border-border px-3",
             sidebarCollapsed ? "justify-center" : "justify-between"
           )}
         >
@@ -420,7 +423,7 @@ export function AppShell() {
 
         {/* Expand Toggle when Collapsed */}
         {sidebarCollapsed && (
-          <div className="flex justify-center border-b border-border/60 py-2">
+          <div className="flex shrink-0 justify-center border-b border-border/60 py-2">
             <Button
               type="button"
               variant="ghost"
@@ -437,7 +440,10 @@ export function AppShell() {
         )}
 
         {/* Primary 4-Module Navigation */}
-        <nav className="flex-1 space-y-1 p-2.5" aria-label="一级模块导航">
+        <nav
+          className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2.5"
+          aria-label="一级模块导航"
+        >
           {NAV_MODULES.map((item) => (
             <SidebarNavItem
               key={item.key}
@@ -449,7 +455,7 @@ export function AppShell() {
         </nav>
 
         {/* Bottom Status & Controls */}
-        <div className="space-y-2 border-t border-border p-2.5">
+        <div className="shrink-0 space-y-2 border-t border-border p-2.5">
           <SSEStatusPill
             collapsed={sidebarCollapsed}
             onReconnect={handleReconnect}
@@ -520,7 +526,7 @@ export function AppShell() {
       </aside>
 
       {/* Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-x-hidden">
+      <div className="flex min-w-0 flex-1 flex-col overflow-x-clip">
         {/* Mobile Top Bar (< 768px) */}
         <header
           data-testid="mobile-topbar"
@@ -715,7 +721,7 @@ export function AppShell() {
         )}
 
         {/* Active Module Content */}
-        <main className="min-w-0 flex-1 overflow-x-hidden">
+        <main className="min-w-0 flex-1 overflow-x-clip">
           <Outlet />
         </main>
       </div>

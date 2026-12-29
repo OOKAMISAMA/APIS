@@ -170,6 +170,9 @@ export function SettingsPage() {
 
   const handleSelectTab = (tab: SettingsTabKey) => {
     setSearchParams({ tab }, { replace: true });
+    if (typeof window !== "undefined" && window.scrollY > 0) {
+      window.scrollTo(0, 0);
+    }
   };
 
   return (
@@ -220,7 +223,7 @@ export function SettingsPage() {
         {/* Desktop Left Secondary Navigation (>= 768px) */}
         <aside
           aria-label="系统设置二级导航"
-          className="hidden w-64 shrink-0 space-y-1.5 rounded-xl border border-border bg-card p-2.5 shadow-sm md:block"
+          className="hidden w-64 shrink-0 space-y-1.5 rounded-xl border border-border bg-card p-2.5 shadow-sm md:sticky md:top-5 md:block md:max-h-[calc(100vh-2.5rem)] md:overflow-y-auto"
         >
           {SETTINGS_TABS.map((item) => {
             const Icon = item.icon;

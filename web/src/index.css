@@ -61,7 +61,11 @@
     width: 100%;
     max-width: 100%;
     min-height: 100%;
-    overflow-x: hidden;
+  }
+
+  body,
+  #root {
+    overflow-x: clip;
   }
 
   code,

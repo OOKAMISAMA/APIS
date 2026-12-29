@@ -1085,7 +1085,7 @@ export const NodesPage: React.FC = () => {
   return (
     <section
       data-testid="nodes-page"
-      className="mx-auto flex min-h-full w-full max-w-[1440px] flex-col gap-4 overflow-x-hidden p-4 sm:p-6"
+      className="mx-auto flex min-h-full w-full max-w-[1440px] flex-col gap-4 overflow-x-clip p-4 sm:p-6"
     >
       {/* Page Title Row */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
