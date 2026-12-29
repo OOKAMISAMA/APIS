@@ -181,7 +181,29 @@ func (s *LocalStore) assertContained(absTarget string) error {
 	return nil
 }
 
-// Save atomically persists r to <rootDir>/<sessionID>/<attachmentID><ext>.
+func (s *LocalStore) openConfinedRoot() (*os.Root, error) {
+	if s == nil || s.rootDir == "" {
+		return nil, fmt.Errorf("uninitialized local store: %w", ErrInvalidPath)
+	}
+	realRoot, err := filepath.EvalSymlinks(s.rootDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("attachments root does not exist: %w", ErrNotFound)
+		}
+		return nil, fmt.Errorf("resolve attachments root symlinks: %w", err)
+	}
+	root, err := os.OpenRoot(filepath.Clean(realRoot))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("open attachments root: %w", ErrNotFound)
+		}
+		return nil, fmt.Errorf("open attachments root: %w", err)
+	}
+	return root, nil
+}
+
+// Save atomically persists r to <rootDir>/<sessionID>/<attachmentID><ext>
+// using os.OpenRoot and Lstat non-symlink verification to prevent symlink escape (L-02).
 func (s *LocalStore) Save(ctx context.Context, sessionID, attachmentID, ext string, r io.Reader) (*StoredBlob, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -200,31 +222,76 @@ func (s *LocalStore) Save(ctx context.Context, sessionID, attachmentID, ext stri
 	}
 
 	storageKey := sessionID + "/" + attachmentID + ext
-	finalPath, err := s.resolveSafeKey(storageKey)
-	if err != nil {
+	if _, err := s.resolveSafeKey(storageKey); err != nil {
 		return nil, err
 	}
 
-	sessionDir := filepath.Dir(finalPath)
-	if err := os.MkdirAll(sessionDir, 0o750); err != nil {
-		return nil, fmt.Errorf("create session attachment dir: %w", err)
+	if err := os.MkdirAll(s.rootDir, 0o750); err != nil {
+		return nil, fmt.Errorf("ensure attachments root dir: %w", err)
+	}
+	root, err := s.openConfinedRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	// Verify session directory is not a symlink (or create it safely inside root).
+	dirInfo, lerr := root.Lstat(sessionID)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			if mkErr := root.Mkdir(sessionID, 0o750); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return nil, fmt.Errorf("create session attachment dir: %w", mkErr)
+			}
+			dirInfo, lerr = root.Lstat(sessionID)
+		}
+		if lerr != nil {
+			if strings.Contains(lerr.Error(), "escapes from parent") {
+				return nil, fmt.Errorf("session directory escapes root: %w", ErrInvalidPath)
+			}
+			return nil, fmt.Errorf("lstat session attachment dir: %w", lerr)
+		}
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("symlink detected in session attachment directory %q: %w", sessionID, ErrInvalidPath)
+	}
+	if !dirInfo.IsDir() {
+		return nil, fmt.Errorf("session attachment path %q is not a directory: %w", sessionID, ErrInvalidPath)
+	}
+
+	sessRoot, err := root.OpenRoot(sessionID)
+	if err != nil {
+		if strings.Contains(err.Error(), "escapes from parent") {
+			return nil, fmt.Errorf("session directory escapes root: %w", ErrInvalidPath)
+		}
+		return nil, fmt.Errorf("open session attachment root: %w", err)
+	}
+	defer func() { _ = sessRoot.Close() }()
+
+	finalName := attachmentID + ext
+	if existingInfo, err := sessRoot.Lstat(finalName); err == nil {
+		if existingInfo.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("symlink detected at target attachment path %q: %w", storageKey, ErrInvalidPath)
+		}
 	}
 
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, fmt.Errorf("generate temp suffix: %w", err)
 	}
-	tmpPath := filepath.Join(sessionDir, ".tmp-"+hex.EncodeToString(rnd[:]))
+	tmpName := ".tmp-" + hex.EncodeToString(rnd[:])
 
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+	f, err := sessRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
 	if err != nil {
+		if strings.Contains(err.Error(), "escapes from parent") {
+			return nil, fmt.Errorf("temp attachment path escapes root: %w", ErrInvalidPath)
+		}
 		return nil, fmt.Errorf("create temp attachment file: %w", err)
 	}
 
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			_ = os.Remove(tmpPath)
+			_ = sessRoot.Remove(tmpName)
 		}
 	}()
 
@@ -242,7 +309,17 @@ func (s *LocalStore) Save(ctx context.Context, sessionID, attachmentID, ext stri
 		return nil, fmt.Errorf("close temp attachment file: %w", err)
 	}
 
-	if err := os.Rename(tmpPath, finalPath); err != nil {
+	// Re-verify session dir and target path are non-symlinks right before atomic rename.
+	reDirInfo, rlerr := root.Lstat(sessionID)
+	if rlerr != nil || reDirInfo.Mode()&os.ModeSymlink != 0 || !reDirInfo.IsDir() {
+		return nil, fmt.Errorf("unsafe session attachment directory %q before commit: %w", sessionID, ErrInvalidPath)
+	}
+	if existingInfo, lstatErr := sessRoot.Lstat(finalName); lstatErr == nil && existingInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("symlink detected at target attachment path %q before commit: %w", storageKey, ErrInvalidPath)
+	}
+
+	absSessionDir := filepath.Join(root.Name(), sessionID)
+	if err := os.Rename(filepath.Join(absSessionDir, tmpName), filepath.Join(absSessionDir, finalName)); err != nil {
 		return nil, fmt.Errorf("commit attachment file: %w", err)
 	}
 	cleanupTmp = false
@@ -254,21 +331,71 @@ func (s *LocalStore) Save(ctx context.Context, sessionID, attachmentID, ext stri
 	}, nil
 }
 
-// Open opens a stored attachment blob for read-only streaming.
+// Open opens a stored attachment blob for read-only streaming using os.OpenRoot,
+// Lstat non-symlink verification on every segment, and SameFile inode check (L-02).
 func (s *LocalStore) Open(ctx context.Context, storageKey string) (io.ReadSeekCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	absPath, err := s.resolveSafeKey(storageKey)
+	if _, err := s.resolveSafeKey(storageKey); err != nil {
+		return nil, err
+	}
+	root, err := s.openConfinedRoot()
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(absPath)
+	defer func() { _ = root.Close() }()
+
+	parts := strings.Split(storageKey, "/")
+	sessionSeg := parts[0]
+	relPath := filepath.FromSlash(storageKey)
+
+	dirInfo, lerr := root.Lstat(sessionSeg)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil, fmt.Errorf("open attachment %q: %w", storageKey, ErrNotFound)
+		}
+		if strings.Contains(lerr.Error(), "escapes from parent") {
+			return nil, fmt.Errorf("attachment directory escapes root: %w", ErrInvalidPath)
+		}
+		return nil, fmt.Errorf("lstat attachment directory %q: %w", storageKey, lerr)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, fmt.Errorf("unsafe attachment directory for %q: %w", storageKey, ErrInvalidPath)
+	}
+
+	lstatInfo, lerr := root.Lstat(relPath)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil, fmt.Errorf("open attachment %q: %w", storageKey, ErrNotFound)
+		}
+		if strings.Contains(lerr.Error(), "escapes from parent") {
+			return nil, fmt.Errorf("attachment path escapes root: %w", ErrInvalidPath)
+		}
+		return nil, fmt.Errorf("lstat attachment %q: %w", storageKey, lerr)
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("symlink or non-regular attachment %q rejected: %w", storageKey, ErrInvalidPath)
+	}
+
+	f, err := root.Open(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("open attachment %q: %w", storageKey, ErrNotFound)
 		}
+		if strings.Contains(err.Error(), "escapes from parent") {
+			return nil, fmt.Errorf("attachment path escapes root: %w", ErrInvalidPath)
+		}
 		return nil, fmt.Errorf("open attachment %q: %w", storageKey, err)
+	}
+	fstatInfo, serr := f.Stat()
+	if serr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat opened attachment %q: %w", storageKey, serr)
+	}
+	if !fstatInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fstatInfo) {
+		_ = f.Close()
+		return nil, fmt.Errorf("attachment %q failed inode verification: %w", storageKey, ErrInvalidPath)
 	}
 	return f, nil
 }

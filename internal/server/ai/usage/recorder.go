@@ -67,9 +67,10 @@ func DefaultRecorderConfig() RecorderConfig {
 
 // HealthSnapshot exposes lock-free observability metrics for AsyncRecorder.
 type HealthSnapshot struct {
-	DroppedEvents int64
-	WriteErrors   int64
-	RetentionDays int
+	DroppedEvents     int64
+	WriteErrors       int64
+	WriteFailedEvents int64
+	RetentionDays     int
 }
 
 // AsyncRecorder buffers LLMUsageEvents in a bounded channel and flushes them in
@@ -95,9 +96,10 @@ type AsyncRecorder struct {
 	gcCancel    context.CancelFunc
 	writeCancel context.CancelFunc
 
-	droppedEvents  atomic.Int64
-	writeErrors    atomic.Int64
-	lastDropWarnNS atomic.Int64
+	droppedEvents     atomic.Int64
+	writeErrors       atomic.Int64
+	writeFailedEvents atomic.Int64
+	lastDropWarnNS    atomic.Int64
 }
 
 var _ EventSink = (*AsyncRecorder)(nil)
@@ -232,9 +234,10 @@ func (r *AsyncRecorder) Health() HealthSnapshot {
 		return HealthSnapshot{}
 	}
 	return HealthSnapshot{
-		DroppedEvents: r.droppedEvents.Load(),
-		WriteErrors:   r.writeErrors.Load(),
-		RetentionDays: r.retentionDays,
+		DroppedEvents:     r.droppedEvents.Load(),
+		WriteErrors:       r.writeErrors.Load(),
+		WriteFailedEvents: r.writeFailedEvents.Load(),
+		RetentionDays:     r.retentionDays,
 	}
 }
 
@@ -381,13 +384,34 @@ func (r *AsyncRecorder) writeBatch(parentCtx context.Context, batch []*store.LLM
 	if len(batch) == 0 {
 		return
 	}
+
+	// L-04: Pre-validate each event before batch persistence so a single malformed
+	// poison event is isolated and dropped without losing healthy peers in the batch.
+	cleanBatch := make([]*store.LLMUsageEvent, 0, len(batch))
+	for i, ev := range batch {
+		if err := store.ValidateTokenUsageEvent(ev); err != nil {
+			r.writeErrors.Add(1)
+			r.writeFailedEvents.Add(1)
+			r.logger.Warn("token usage poison event dropped before batch write",
+				"batch_index", i,
+				"err", err,
+			)
+			continue
+		}
+		cleanBatch = append(cleanBatch, ev)
+	}
+	if len(cleanBatch) == 0 {
+		return
+	}
+
 	batchCtx, cancel := context.WithTimeout(parentCtx, r.writeTimeout)
 	defer cancel()
 
-	if err := r.repo.RecordBatch(batchCtx, batch); err != nil {
+	if err := r.repo.RecordBatch(batchCtx, cleanBatch); err != nil {
 		r.writeErrors.Add(1)
+		r.writeFailedEvents.Add(int64(len(cleanBatch)))
 		r.logger.Error("token usage batch write failed",
-			"batch_size", len(batch),
+			"batch_size", len(cleanBatch),
 			"err", err,
 		)
 	}

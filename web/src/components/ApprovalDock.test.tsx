@@ -2434,4 +2434,122 @@ describe("ApprovalDock Phase 2A — T-P2-C01 ~ T-P2-C09 & SEC-01 ~ SEC-08", () =
       true
     );
   });
+
+  it("H-04 + L-09: blocks RLO/CR Trojan-Source command behind expand gate, renders escaped display, and submits untouched raw command", async () => {
+    const rawCmd = "echo audit-ok \u202E; systemctl stop nginx #";
+    const approvedCommands: string[] = [];
+    const item = makeItem({
+      approvalId: "appr_rlo_1",
+      command: rawCmd,
+      riskLevel: "L2",
+    });
+
+    const h = createApprovalDockHarness({
+      activeSessionId: "sess_1",
+      items: [item],
+      onApprove: async (it) => {
+        approvedCommands.push(it.command);
+        return { ok: true };
+      },
+    });
+
+    const initialTree = h.renderTree();
+    assert.equal(
+      findByTestId(initialTree, "approval-dock-approve-btn")?.props.disabled,
+      true
+    );
+    assert.ok(findByTestId(initialTree, "approval-dock-expand-full-cmd-btn"));
+
+    const preText = extractText(findByTestId(initialTree, "approval-dock-command-pre"));
+    assert.ok(preText.includes("\\u202E"), `expected visible \\u202E escape in <pre>, got: ${preText}`);
+    assert.equal(preText.includes("\u202E"), false, "raw RLO must never reach <pre>");
+
+    // Expand full command -> unlocks approve button, submits raw untouched command
+    fireClick(findByTestId(initialTree, "approval-dock-expand-full-cmd-btn"));
+    const expandedTree = h.renderTree();
+    assert.equal(
+      findByTestId(expandedTree, "approval-dock-approve-btn")?.props.disabled,
+      false
+    );
+    fireClick(findByTestId(expandedTree, "approval-dock-approve-btn"));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(approvedCommands, [rawCmd]);
+  });
+
+  it("M-07: preserves SEC-01 expand gate in edit mode for truncated drafts and resets expansion when draft changes", () => {
+    const longCmd = Array.from({ length: 12 }, (_, i) => `echo line_${i + 1}`).join("\n");
+    const item = makeItem({
+      approvalId: "appr_m07_edit",
+      command: longCmd,
+      riskLevel: "L2",
+      editable: true,
+    });
+
+    const h = createApprovalDockHarness({
+      activeSessionId: "sess_1",
+      items: [item],
+    });
+
+    // Enter edit mode without expanding first -> modify-and-approve MUST remain disabled
+    fireClick(findByTestId(h.renderTree(), "approval-dock-edit-btn"));
+    const editTree = h.renderTree();
+    assert.equal(
+      findByTestId(editTree, "approval-dock-approve-modified-btn")?.props.disabled,
+      true
+    );
+    assert.ok(findByTestId(editTree, "approval-dock-expand-full-cmd-btn"));
+
+    // Expand draft review -> enables modify-and-approve
+    fireClick(findByTestId(editTree, "approval-dock-expand-full-cmd-btn"));
+    const expandedEditTree = h.renderTree();
+    assert.equal(
+      findByTestId(expandedEditTree, "approval-dock-approve-modified-btn")?.props.disabled,
+      false
+    );
+    assert.ok(findByTestId(expandedEditTree, "approval-dock-edit-sanitized-review"));
+
+    // Modify draft again -> resets expansion and re-locks modify-and-approve
+    fireChange(
+      findByTestId(expandedEditTree, "approval-dock-edit-textarea"),
+      longCmd + "\necho appended_13"
+    );
+    const modifiedAgainTree = h.renderTree();
+    assert.equal(
+      findByTestId(modifiedAgainTree, "approval-dock-approve-modified-btn")?.props.disabled,
+      true
+    );
+  });
+
+  it("M-05: ensures >=44px mobile touch targets on batch edit/jump/open-single/quick-reject controls", () => {
+    const agg1 = makeItem({ approvalId: "m05_agg_1", nodeName: "n1", command: "systemctl reload nginx", riskLevel: "L2" });
+    const agg2 = makeItem({ approvalId: "m05_agg_2", nodeName: "n2", command: "systemctl reload nginx", riskLevel: "L2" });
+    const singleL2 = makeItem({ approvalId: "m05_single_l2", nodeName: "n3", command: "systemctl restart redis", riskLevel: "L2" });
+    const singleL3 = makeItem({ approvalId: "m05_single_l3", nodeName: "n4", command: "rm -rf /var/tmp/old", riskLevel: "L3" });
+
+    const h = createApprovalDockHarness({
+      activeSessionId: "sess_1",
+      items: [agg1, agg2, singleL2, singleL3],
+    });
+    // Open reject reason drawer to verify quick-reject tag buttons as well
+    fireClick(findByTestId(h.renderTree(), "approval-dock-toggle-reject-reason-btn"));
+    const tree = h.renderTree();
+
+    const mustHave44 = [
+      "approval-batch-jump-m05_agg_1",
+      "approval-batch-edit-m05_agg_1",
+      "approval-batch-edit-m05_single_l2",
+      "approval-batch-jump-m05_single_l2",
+      "approval-batch-open-single-m05_single_l3",
+      "approval-dock-reject-quick-0",
+    ];
+    for (const tid of mustHave44) {
+      const node = findByTestId(tree, tid);
+      assert.ok(node, `missing control ${tid}`);
+      const cls = String(node.props.className ?? "");
+      assert.ok(
+        cls.includes("min-h-[44px]"),
+        `M-05 mobile touch target <44px on ${tid}: className=${cls}`
+      );
+    }
+  });
 });

@@ -1,6 +1,10 @@
 package usage
 
-import "github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
+import (
+	"math"
+
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
+)
 
 // NormalizedUsage holds orthogonally normalized, non-negative token counts that
 // strictly satisfy:
@@ -20,9 +24,23 @@ type NormalizedUsage struct {
 	AffinityHit   bool
 }
 
+func saturatingAddInt(a, b int) int {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
+}
+
 // NormalizeUsage enforces orthogonal non-negative token accounting across all
 // 5 Wire protocols, clamping negative inputs to zero, clamping reasoning to
-// output, and recomputing TotalInput and TotalTokens without trusting raw.TotalTokens.
+// output, and recomputing TotalInput and TotalTokens with overflow-safe
+// saturating arithmetic without trusting raw.TotalTokens.
 func NormalizeUsage(raw *wire.TokenUsage) NormalizedUsage {
 	if raw == nil {
 		return NormalizedUsage{}
@@ -43,7 +61,7 @@ func NormalizeUsage(raw *wire.TokenUsage) NormalizedUsage {
 		reasoning = output
 	}
 
-	totalInput := uncached + cacheRead + cacheWrite
+	totalInput := saturatingAddInt(saturatingAddInt(uncached, cacheRead), cacheWrite)
 	return NormalizedUsage{
 		UncachedInput: uncached,
 		CacheRead:     cacheRead,
@@ -51,7 +69,7 @@ func NormalizeUsage(raw *wire.TokenUsage) NormalizedUsage {
 		Output:        output,
 		Reasoning:     reasoning,
 		TotalInput:    totalInput,
-		TotalTokens:   totalInput + output,
+		TotalTokens:   saturatingAddInt(totalInput, output),
 		AffinityHit:   cacheRead > 0,
 	}
 }

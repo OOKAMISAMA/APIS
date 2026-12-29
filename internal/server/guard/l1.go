@@ -1216,6 +1216,21 @@ func validatePingL1(args []l3.ResolvedWord) (bool, string, bool) {
 							return false, fmt.Sprintf("ping -i 发包间隔 %q 非法或小于 0.2 秒，降级为 L2", raw), true
 						}
 						j = len(tok) // consumed rest of cluster
+					case 'W', 'w':
+						var raw string
+						if j+1 < len(tok) {
+							raw = tok[j+1:]
+						} else if i+1 < len(args) {
+							i++
+							raw = args[i].Literal
+						} else {
+							return false, fmt.Sprintf("ping 选项 -%c 缺少超时参数，降级为 L2", ch), true
+						}
+						secs, err := strconv.Atoi(raw)
+						if err != nil || secs < 1 || secs > 30 {
+							return false, fmt.Sprintf("ping -%c 超时 %q 必须为 1..30 秒的正整数，降级为 L2", ch, raw), true
+						}
+						j = len(tok) // consumed rest of cluster
 					default:
 						if valShort[ch] {
 							if j == len(tok)-1 {
@@ -1872,39 +1887,50 @@ func isStrictDigits(s string) bool {
 	return true
 }
 
-func validateSysstatIntervalCount(cmdName string, positionals []string, allowNonNumericPrefix bool) (bool, string, bool) {
-	// Count trailing integer tokens representing [interval [count]].
-	trailingNums := 0
-	for i := len(positionals) - 1; i >= 0; i-- {
-		if isStrictDigits(positionals[i]) {
-			trailingNums++
-		} else {
-			break
+func validateIostatPositionals(positionals []string) (bool, string, bool) {
+	// Upstream sysstat iostat parses numeric tokens in order as [interval [count]]
+	// and non-numeric tokens as device names, even when interleaved (e.g. `iostat 1 sda`
+	// means interval=1, count=infinite, device=sda). Enforce strict canonical order:
+	// optional non-numeric device names BEFORE interval, and once numeric interval
+	// appears, ONLY one optional numeric count (1..20) is permitted afterward.
+	sawInterval := false
+	intervalIdx := -1
+	for i, tok := range positionals {
+		if strings.HasPrefix(tok, "-") {
+			return false, fmt.Sprintf("iostat 不允许以 '-' 开头的位置参数 %q，降级为 L2", tok), true
+		}
+		if isStrictDigits(tok) {
+			if !sawInterval {
+				sawInterval = true
+				intervalIdx = i
+			}
+			continue
+		}
+		if sawInterval {
+			return false, fmt.Sprintf("iostat 在采样间隔之后不允许出现非数字设备参数 %q（将触发无限流式输出），降级为 L2", tok), true
 		}
 	}
 
-	prefixCount := len(positionals) - trailingNums
-	if !allowNonNumericPrefix && prefixCount > 0 {
-		return false, fmt.Sprintf("%s 不支持位置参数 %q，降级为 L2", cmdName, positionals[0]), true
+	if !sawInterval {
+		return true, "", false
 	}
 
-	switch trailingNums {
-	case 0:
-		return true, "", false
+	remaining := len(positionals) - intervalIdx
+	switch remaining {
 	case 1:
-		return false, fmt.Sprintf("%s 指定采样间隔但缺少有界次数 count（将无限阻塞），降级为 L2", cmdName), true
+		return false, "iostat 指定采样间隔但缺少有界次数 count（将无限阻塞），降级为 L2", true
 	case 2:
-		interval, err1 := strconv.Atoi(positionals[len(positionals)-2])
-		count, err2 := strconv.Atoi(positionals[len(positionals)-1])
+		interval, err1 := strconv.Atoi(positionals[intervalIdx])
+		count, err2 := strconv.Atoi(positionals[intervalIdx+1])
 		if err1 != nil || interval < 1 || interval > 60 {
-			return false, fmt.Sprintf("%s 采样间隔 %q 必须为 1..60 秒的整数，降级为 L2", cmdName, positionals[len(positionals)-2]), true
+			return false, fmt.Sprintf("iostat 采样间隔 %q 必须为 1..60 秒的整数，降级为 L2", positionals[intervalIdx]), true
 		}
 		if err2 != nil || count < 1 || count > 20 {
-			return false, fmt.Sprintf("%s 采样次数 %q 必须为 1..20 的正整数，降级为 L2", cmdName, positionals[len(positionals)-1]), true
+			return false, fmt.Sprintf("iostat 采样次数 %q 必须为 1..20 的正整数，降级为 L2", positionals[intervalIdx+1]), true
 		}
 		return true, "", false
 	default:
-		return false, fmt.Sprintf("%s 末尾数值参数过多（仅允许 0 个或 interval+count 两个参数），降级为 L2", cmdName), true
+		return false, "iostat 末尾数值参数过多（仅允许 0 个或 interval+count 两个参数），降级为 L2", true
 	}
 }
 
@@ -1980,7 +2006,43 @@ func validateIostatL1(args []l3.ResolvedWord) (bool, string, bool) {
 		}
 		positionals = append(positionals, tok)
 	}
-	return validateSysstatIntervalCount("iostat", positionals, true)
+	return validateIostatPositionals(positionals)
+}
+
+func validateSysstatIntervalCount(cmdName string, positionals []string, allowNonNumericPrefix bool) (bool, string, bool) {
+	// Count trailing integer tokens representing [interval [count]].
+	trailingNums := 0
+	for i := len(positionals) - 1; i >= 0; i-- {
+		if isStrictDigits(positionals[i]) {
+			trailingNums++
+		} else {
+			break
+		}
+	}
+
+	prefixCount := len(positionals) - trailingNums
+	if !allowNonNumericPrefix && prefixCount > 0 {
+		return false, fmt.Sprintf("%s 不支持位置参数 %q，降级为 L2", cmdName, positionals[0]), true
+	}
+
+	switch trailingNums {
+	case 0:
+		return true, "", false
+	case 1:
+		return false, fmt.Sprintf("%s 指定采样间隔但缺少有界次数 count（将无限阻塞），降级为 L2", cmdName), true
+	case 2:
+		interval, err1 := strconv.Atoi(positionals[len(positionals)-2])
+		count, err2 := strconv.Atoi(positionals[len(positionals)-1])
+		if err1 != nil || interval < 1 || interval > 60 {
+			return false, fmt.Sprintf("%s 采样间隔 %q 必须为 1..60 秒的整数，降级为 L2", cmdName, positionals[len(positionals)-2]), true
+		}
+		if err2 != nil || count < 1 || count > 20 {
+			return false, fmt.Sprintf("%s 采样次数 %q 必须为 1..20 的正整数，降级为 L2", cmdName, positionals[len(positionals)-1]), true
+		}
+		return true, "", false
+	default:
+		return false, fmt.Sprintf("%s 末尾数值参数过多（仅允许 0 个或 interval+count 两个参数），降级为 L2", cmdName), true
+	}
 }
 
 func validateMpstatL1(args []l3.ResolvedWord) (bool, string, bool) {
@@ -2356,18 +2418,26 @@ func validateJqL1(args []l3.ResolvedWord) (bool, string, bool) {
 	if len(positionals) == 0 {
 		return false, "jq 缺少只读查询表达式参数，降级为 L2", true
 	}
-	if jqFilterReferencesEnv(positionals[0]) {
-		return false, "jq 过滤器禁止引用 env / $ENV 读取节点环境变量，降级为 L2", true
+	if forbidden, ok := jqFilterForbiddenIdentifier(positionals[0]); ok {
+		return false, fmt.Sprintf("jq 过滤器禁止引用 %s（防环境变量泄露或外部模块加载），降级为 L2", forbidden), true
 	}
 	return true, "", false
 }
 
-// jqFilterReferencesEnv performs a deterministic lexical scan over a jq filter
-// expression (including `\( ... )` string interpolations and `#` line comments)
-// to detect any reference to the built-in `env` filter or `$ENV` variable that
-// could dump host environment secrets. Regular JSON field accesses such as
-// `.env` or `.[0].Config.Env` remain allowed.
+// jqFilterReferencesEnv reports whether filter references forbidden env/$ENV
+// or module-loading directives (include/import/modulemeta).
 func jqFilterReferencesEnv(filter string) bool {
+	_, blocked := jqFilterForbiddenIdentifier(filter)
+	return blocked
+}
+
+// jqFilterForbiddenIdentifier performs a deterministic lexical scan over a jq filter
+// expression (including `\( ... )` string interpolations and `#` line comments)
+// to detect any reference to the built-in `env` filter, `$ENV` variable, or module
+// loading keywords (`include`, `import`, `modulemeta`) that could dump host
+// environment secrets or load external jq modules. Regular JSON field accesses such
+// as `.env`, `.include`, or `.[0].Config.Env` remain allowed.
+func jqFilterForbiddenIdentifier(filter string) (string, bool) {
 	type lexMode int
 	const (
 		modeCode lexMode = iota
@@ -2447,7 +2517,7 @@ func jqFilterReferencesEnv(filter string) bool {
 				end++
 			}
 			if filter[start:end] == "ENV" {
-				return true
+				return "$ENV", true
 			}
 			i = end
 			continue
@@ -2458,10 +2528,12 @@ func jqFilterReferencesEnv(filter string) bool {
 			for end < n && isIdentPart(filter[end]) {
 				end++
 			}
-			if filter[start:end] == "env" {
+			ident := filter[start:end]
+			switch ident {
+			case "env", "include", "import", "modulemeta":
 				isFieldAccess := start > 0 && filter[start-1] == '.' && !(start >= 2 && filter[start-2] == '.')
 				if !isFieldAccess {
-					return true
+					return ident, true
 				}
 			}
 			i = end
@@ -2469,5 +2541,5 @@ func jqFilterReferencesEnv(filter string) bool {
 		}
 		i++
 	}
-	return false
+	return "", false
 }

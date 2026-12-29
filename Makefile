@@ -22,8 +22,10 @@ lint-install-script:
 	bash -n scripts/install-agent.sh
 
 # AGENTS.md static security redline checks (must all return zero matches)
+# Note: guard regexp check targets Go "regexp" package imports and package-qualified
+# calls (regexp.*) so CLI flag string literals like "--regexp" in l1.go do not false-positive.
 redline-audit:
-	@if git grep -n "regexp" -- internal/server/guard/ internal/guard/; then \
+	@if git grep -nE '^[[:space:]]*(import[[:space:]]+)?([a-zA-Z0-9_.]+[[:space:]]+)?"regexp"[[:space:]]*$$|[^a-zA-Z0-9_-]regexp\.' -- internal/server/guard/ internal/guard/; then \
 		echo "ERROR: regexp is forbidden in AST guard packages"; exit 1; \
 	fi
 	@if git grep -n '"crypto/tls"\|"net/http"' -- internal/agent/relay/ ':!internal/agent/relay/*_test.go'; then \

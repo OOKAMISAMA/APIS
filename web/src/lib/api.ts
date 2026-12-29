@@ -893,6 +893,7 @@ export interface TokenUsageTopSessionDTO {
 export interface TokenUsageRecorderHealthDTO {
   dropped_events: number;
   write_errors: number;
+  write_failed_events?: number;
   retention_days: number;
 }
 
@@ -903,6 +904,7 @@ export interface TokenUsageSummaryResponse {
   by_purpose: TokenUsagePurposeBreakdownDTO[];
   by_provider_model: TokenUsageProviderModelBreakdownDTO[];
   top_sessions: TokenUsageTopSessionDTO[];
+  top_sessions_partial?: boolean;
   recorder_health: TokenUsageRecorderHealthDTO;
   server_time: string;
 }

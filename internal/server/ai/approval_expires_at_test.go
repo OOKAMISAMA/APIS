@@ -305,3 +305,88 @@ func TestPendingApproval_ConfiguredWaitTimeout_ConsistentExpiresAtAndAutoExpiry(
 		}
 	})
 }
+
+// TestL08_ApprovalExpiresAtSubSecondPrecisionAligned verifies L-08:
+// When createdAt has sub-second nanoseconds, ExpiresAt uses RFC3339Nano so the wire
+// timestamp has zero drift against the real approval wait timer deadline.
+func TestL08_ApprovalExpiresAtSubSecondPrecisionAligned(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	st := setupTestStore(t)
+	disp := newMockDispatcher()
+	sessionID := seedBasicTopology(t, st, disp)
+
+	fixedNow := time.Date(2026, 12, 28, 12, 0, 0, 987654321, time.UTC)
+	waitTimeout := 10 * time.Minute
+	wantDeadline := fixedNow.Add(waitTimeout).UTC()
+
+	llm := &mockLLMClient{
+		steps: []scriptStepFn{
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{
+					Content: "restarting nginx",
+					ToolCalls: []ToolCall{
+						toolCallJSON("tc_l08", "node_app", "systemctl restart nginx", "restart"),
+					},
+				}, nil
+			},
+			func(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+				return &ChatResponse{Content: "done", FinishReason: "stop"}, nil
+			},
+		},
+	}
+
+	pendingCh := make(chan PendingApproval, 1)
+	orch, err := NewOrchestrator(OrchestratorConfig{
+		Store:               st,
+		Dispatcher:          disp,
+		Guard:               guard.NewDefault(),
+		LLMClient:           llm,
+		ApprovalWaitTimeout: waitTimeout,
+		Now:                 func() time.Time { return fixedNow },
+		EventSink: func(ev Event) {
+			if ev.Type == EventApprovalRequired && ev.Approval != nil {
+				select {
+				case pendingCh <- *ev.Approval:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	defer orch.Close()
+
+	runDone := make(chan error, 1)
+	go func() {
+		_, runErr := orch.RunTurn(ctx, sessionID, "restart nginx", RunOptions{})
+		runDone <- runErr
+	}()
+
+	var ssePending PendingApproval
+	select {
+	case ssePending = <-pendingCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for EventApprovalRequired")
+	}
+
+	parsed, err := time.Parse(time.RFC3339Nano, ssePending.ExpiresAt)
+	if err != nil {
+		t.Fatalf("parse ExpiresAt %q: %v", ssePending.ExpiresAt, err)
+	}
+	if !parsed.Equal(wantDeadline) {
+		t.Fatalf("L-08 drift: parsed ExpiresAt = %s, want exact %s (raw=%q)", parsed.Format(time.RFC3339Nano), wantDeadline.Format(time.RFC3339Nano), ssePending.ExpiresAt)
+	}
+
+	if err := orch.SubmitApproval(ctx, ApprovalDecision{
+		TaskID: ssePending.TaskID,
+		Action: ApprovalActionReject,
+	}); err != nil {
+		t.Fatalf("SubmitApproval: %v", err)
+	}
+	if err := <-runDone; err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+}

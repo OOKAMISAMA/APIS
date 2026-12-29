@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/OOKAMISAMA/APIS/internal/server/ai"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/providers"
 	"github.com/OOKAMISAMA/APIS/internal/server/attachments"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -342,6 +343,15 @@ func (s *Server) handleUploadSessionAttachment(w http.ResponseWriter, r *http.Re
 				return
 			}
 		} else {
+			// M-03: Reject log uploads on frozen legacy sessions (v1.11.1 and earlier) where
+			// LogInspectToolEnabled is false, preventing untrusted log hydration without the
+			// system-level untrusted-data security instruction while preserving KV-Cache prefix.
+			if strings.TrimSpace(sess.SystemPromptSnapshot) != "" &&
+				!ai.ParsePromptSnapshotMeta(sess.PromptSnapshotMetaJSON).LogInspectToolEnabled {
+				_ = part.Close()
+				writeAPIErrorCode(w, http.StatusConflict, "legacy_session_log_unsupported", "历史会话不支持日志附件，请新建或 Fork 会话")
+				return
+			}
 			validatedLog, err = attachments.ValidateLogReader(combined, logMaxBytes)
 			_ = part.Close()
 			if err != nil {

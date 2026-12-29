@@ -499,3 +499,53 @@ func TestGarbageCollector_StageAAndStageB(t *testing.T) {
 		t.Fatalf("fresh temp file should remain: %v", err)
 	}
 }
+
+// TestL02_LocalStoreRejectsSymlinksOnOpenAndSave verifies L-02:
+// LocalStore.Open rejects symlinked files and LocalStore.Save rejects symlinked session directories.
+func TestL02_LocalStoreRejectsSymlinksOnOpenAndSave(t *testing.T) {
+	ctx := context.Background()
+	outerDir := t.TempDir()
+	rootDir := filepath.Join(outerDir, "attachments")
+	outsideSecret := filepath.Join(outerDir, "outside.log")
+	outsideDir := filepath.Join(outerDir, "outside_dir")
+
+	if err := os.WriteFile(outsideSecret, []byte("OUTSIDE_SECRET"), 0o600); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o750); err != nil {
+		t.Fatalf("mkdir outside dir: %v", err)
+	}
+
+	ls, err := NewLocalStore(rootDir)
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+
+	// 1. Symlinked file inside a normal session directory must be rejected by Open.
+	sessDir := filepath.Join(rootDir, "sess_sym_file")
+	if err := os.MkdirAll(sessDir, 0o750); err != nil {
+		t.Fatalf("mkdir sess_sym_file: %v", err)
+	}
+	symFile := filepath.Join(sessDir, "att_symlink01.log")
+	if err := os.Symlink(outsideSecret, symFile); err != nil {
+		t.Skipf("os.Symlink unavailable in current environment: %v", err)
+	}
+	if rc, err := ls.Open(ctx, "sess_sym_file/att_symlink01.log"); !errors.Is(err, ErrInvalidPath) {
+		if rc != nil {
+			_ = rc.Close()
+		}
+		t.Fatalf("Open(file symlink) err = %v, want ErrInvalidPath", err)
+	}
+
+	// 2. Symlinked session directory must be rejected by Save without writing outside root.
+	symSessDir := filepath.Join(rootDir, "sess_sym_dir")
+	if err := os.Symlink(outsideDir, symSessDir); err != nil {
+		t.Skipf("os.Symlink dir unavailable in current environment: %v", err)
+	}
+	if _, err := ls.Save(ctx, "sess_sym_dir", "att_escape01", ".log", strings.NewReader("OUTSIDE_WRITE")); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("Save(symlinked session dir) err = %v, want ErrInvalidPath", err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "att_escape01.log")); !os.IsNotExist(err) {
+		t.Fatalf("Save through symlinked dir wrote outside root!")
+	}
+}

@@ -72,11 +72,43 @@ export interface BatchSummaryBanner {
   message: string;
 }
 
-export type CommandTruncationReason = "lines" | "long_line" | "both";
+export type CommandTruncationReason =
+  | "lines"
+  | "long_line"
+  | "both"
+  | "control_chars";
 
 const SUSPICIOUS_HORIZONTAL_WHITESPACE_RE = new RegExp(
   `[ \\t\\u00A0\\u1680\\u2000-\\u200B\\u202F\\u205F\\u3000]{${PREVIEW_SUSPICIOUS_WHITESPACE_RUN},}`
 );
+
+/**
+ * H-04 + L-09: Matches Unicode bidirectional control characters
+ * (U+202A–U+202E, U+2066–U+2069, U+200E, U+200F), invisible formatting chars
+ * (U+200B–U+200D, U+2060, U+FEFF), and bare CR (\r not followed by \n).
+ */
+const SUSPICIOUS_CONTROL_CHAR_RE =
+  /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u200B-\u200D\u2060\uFEFF]|\r(?!\n)/;
+const SANITIZE_CONTROL_CHAR_RE =
+  /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u200B-\u200D\u2060\uFEFF]|\r(?!\n)/g;
+
+/**
+ * Escapes Unicode bidirectional/invisible control characters and bare CR (\r)
+ * into explicit visible escape markers (e.g. `\u202E`, `\r`) for safe terminal
+ * rendering while keeping the raw command untouched for backend execution.
+ */
+export function sanitizeCommandForDisplay(cmd: string): string {
+  if (typeof cmd !== "string" || cmd.length === 0) {
+    return "";
+  }
+  return cmd.replace(SANITIZE_CONTROL_CHAR_RE, (ch) => {
+    if (ch === "\r") {
+      return "\\r";
+    }
+    const hex = ch.codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0");
+    return `\\u${hex ?? "FFFD"}`;
+  });
+}
 
 export interface PendingApprovalItem {
   /** 审批/执行唯一标识（与后端审批 API 路径参数一致） */
@@ -115,6 +147,8 @@ export interface CommandPreviewMeta {
   maxLineLength: number;
   /** 是否存在异常连续水平空白填充（>= 12 连续空格/制表符等） */
   hasSuspiciousWhitespacePadding: boolean;
+  /** H-04/L-09: 是否存在双向控制符、不可见格式符或裸 CR (\r) */
+  hasSuspiciousControlChars: boolean;
   /** 默认折叠预览是否隐藏或可能横向裁切了部分内容 */
   isTruncated: boolean;
   /** 截断/警示原因：超过行数、超长/空白填充单行、或两者兼有；未截断时为 null */
@@ -386,6 +420,7 @@ export function buildCommandPreviewMeta(
       totalLines: 0,
       maxLineLength: 0,
       hasSuspiciousWhitespacePadding: false,
+      hasSuspiciousControlChars: false,
       isTruncated: false,
       truncationReason: null,
       hiddenLineCount: 0,
@@ -393,7 +428,10 @@ export function buildCommandPreviewMeta(
     };
   }
 
-  const normalized = safeCommand.replace(/\r\n?/g, "\n");
+  const hasSuspiciousControlChars = SUSPICIOUS_CONTROL_CHAR_RE.test(safeCommand);
+  // L-09: Only CRLF and LF are shell line breaks; bare CR (\r) stays on the same
+  // line and is flagged via hasSuspiciousControlChars + escaped in display layer.
+  const normalized = safeCommand.replace(/\r\n/g, "\n");
   const lines = normalized.split("\n");
   // Drop only a single trailing empty element produced by a terminating newline
   // while preserving leading blank lines and extra trailing blank lines so
@@ -420,7 +458,8 @@ export function buildCommandPreviewMeta(
   const exceedsLines = totalLines > safeMaxLines;
   const hasLongOrPaddedLine =
     maxLineLength > safeMaxLineLen || hasSuspiciousWhitespacePadding;
-  const isTruncated = exceedsLines || hasLongOrPaddedLine;
+  const isTruncated =
+    exceedsLines || hasLongOrPaddedLine || hasSuspiciousControlChars;
   const truncationReason: CommandTruncationReason | null =
     exceedsLines && hasLongOrPaddedLine
       ? "both"
@@ -428,7 +467,9 @@ export function buildCommandPreviewMeta(
         ? "lines"
         : hasLongOrPaddedLine
           ? "long_line"
-          : null;
+          : hasSuspiciousControlChars
+            ? "control_chars"
+            : null;
   const hiddenLineCount = exceedsLines ? totalLines - safeMaxLines : 0;
 
   return {
@@ -436,6 +477,7 @@ export function buildCommandPreviewMeta(
     totalLines,
     maxLineLength,
     hasSuspiciousWhitespacePadding,
+    hasSuspiciousControlChars,
     isTruncated,
     truncationReason,
     hiddenLineCount,
@@ -703,6 +745,16 @@ export function applyApprovalDraftChange(
     };
   }
 
+  // M-07: Reset expanded review flag whenever the edited command draft changes
+  // so truncated or control-char-bearing drafts require explicit re-review.
+  let nextExpandedCommandIds = prev.expandedCommandIds;
+  if (draftChanged && prev.expandedCommandIds[approvalId]) {
+    nextExpandedCommandIds = {
+      ...prev.expandedCommandIds,
+      [approvalId]: false,
+    };
+  }
+
   return {
     ...prev,
     draftByApprovalId: {
@@ -711,6 +763,7 @@ export function applyApprovalDraftChange(
     },
     errorByApprovalId: nextErrors,
     l3ConfirmedIds: nextL3ConfirmedIds,
+    expandedCommandIds: nextExpandedCommandIds,
   };
 }
 
@@ -967,8 +1020,9 @@ export function evaluateApproveGuard(input: {
     input.item,
     input.activeSessionId
   );
-  const blockedByTruncation =
-    !input.isEditing && input.isTruncated && !input.isCommandExpanded;
+  // M-07: Enforce SEC-01 truncation/control-char expand gate in BOTH normal and
+  // edit modes so truncated or obfuscated drafts cannot bypass review.
+  const blockedByTruncation = input.isTruncated && !input.isCommandExpanded;
   const blockedByL3Confirm =
     input.item.riskLevel === "L3" && !input.isL3Confirmed;
 

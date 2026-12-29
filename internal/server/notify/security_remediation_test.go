@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
+	"github.com/OOKAMISAMA/APIS/internal/server/redact"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
@@ -679,5 +680,49 @@ func TestH03_Round2_GatedMockStoreIgnoringCancelReturnsErrShutdownIncomplete(t *
 	case <-disp.workerDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not exit after releasing mock store gate")
+	}
+}
+
+// TestM02_NotifyAndSharedRedactKernelParity verifies M-02:
+// notify.RedactText delegates directly to the shared redact kernel so Telegram bot
+// tokens, Feishu hook paths, and query secret params never drift between notify and logs.
+func TestM02_NotifyAndSharedRedactKernelParity(t *testing.T) {
+	samples := []struct {
+		input string
+		leaks []string
+	}{
+		{
+			input: "/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendMessage",
+			leaks: []string{"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"},
+		},
+		{
+			input: "raw token 987654321:BBHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+			leaks: []string{"987654321:BBHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"},
+		},
+		{
+			input: "/open-apis/bot/v2/hook/secretHookID999?signature=QuerySig123&key=QueryKey456&sig=S7",
+			leaks: []string{"secretHookID999", "QuerySig123", "QueryKey456", "S7"},
+		},
+		{
+			input: `{"clientSecret":"OAuthSecret999","password":"ab\"cdTail999"}`,
+			leaks: []string{"OAuthSecret999", "cdTail999"},
+		},
+		{
+			input: "postgres://appuser:Pa/ssw0rd@10.0.0.5:5432/prod",
+			leaks: []string{"Pa/ssw0rd"},
+		},
+	}
+
+	for _, tc := range samples {
+		sharedOut := redact.RedactSecrets(tc.input)
+		notifyOut := RedactText(tc.input)
+		if sharedOut != notifyOut {
+			t.Errorf("rule drift between redact.RedactSecrets and notify.RedactText for %q:\nshared=%q\nnotify=%q", tc.input, sharedOut, notifyOut)
+		}
+		for _, leak := range tc.leaks {
+			if strings.Contains(sharedOut, leak) || strings.Contains(notifyOut, leak) {
+				t.Errorf("leaked %q in shared=%q notify=%q", leak, sharedOut, notifyOut)
+			}
+		}
 	}
 }

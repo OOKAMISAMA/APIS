@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -857,4 +858,118 @@ func (sw *syncWriter) Write(p []byte) (int, error) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 	return sw.w.Write(p)
+}
+
+// TestL04_L05_OverflowSaturationPoisonIsolationAndWriteFailedEvents verifies:
+//   - L-04: NormalizeUsage saturates at math.MaxInt without wrapping to negative.
+//   - L-04: AsyncRecorder isolates malformed poison events individually so healthy
+//     peers in the same 32-event batch still persist cleanly.
+//   - L-05: HealthSnapshot.WriteFailedEvents accurately counts event-level write losses.
+func TestL04_L05_OverflowSaturationPoisonIsolationAndWriteFailedEvents(t *testing.T) {
+	// 1. Saturating addition prevents signed overflow wrap-around.
+	norm := NormalizeUsage(&wire.TokenUsage{
+		InputTokens:      math.MaxInt,
+		CacheReadTokens:  100,
+		CacheWriteTokens: 50,
+		OutputTokens:     200,
+	})
+	if norm.TotalInput != math.MaxInt || norm.TotalTokens != math.MaxInt {
+		t.Fatalf("L-04 overflow wrap-around: TotalInput=%d TotalTokens=%d, want %d", norm.TotalInput, norm.TotalTokens, math.MaxInt)
+	}
+
+	// 2. Poison event isolation inside a single batch.
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, t.TempDir()+"/poison_isolation.db")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := DefaultRecorderConfig()
+	cfg.MaxBatchSize = 32
+	cfg.FlushInterval = 20 * time.Millisecond
+	cfg.RetentionDays = 0
+	rec := NewAsyncRecorder(st.TokenUsage(), cfg)
+
+	// Enqueue 1 malformed poison event (negative tokens) + 5 healthy events in the same batch.
+	rec.Enqueue(&store.LLMUsageEvent{
+		Purpose:             store.UsagePurposeChat,
+		ActorType:           store.UsageActorUser,
+		UsageStatus:         store.UsageStatusExact,
+		Outcome:             store.UsageOutcomeCompleted,
+		UncachedInputTokens: -999,
+	})
+	for i := 0; i < 5; i++ {
+		rec.Enqueue(&store.LLMUsageEvent{
+			Purpose:             store.UsagePurposeChat,
+			ActorType:           store.UsageActorUser,
+			ProviderID:          "prov_ok",
+			ModelID:             "gpt-4o",
+			UncachedInputTokens: 100,
+			OutputTokens:        50,
+			UsageStatus:         store.UsageStatusExact,
+			Outcome:             store.UsageOutcomeCompleted,
+		})
+	}
+	if err := rec.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	page, err := st.TokenUsage().ListEvents(ctx, store.TokenUsageEventFilter{Limit: 20})
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	if page.Total != 5 {
+		t.Fatalf("L-04 poison event broke healthy peers: persisted=%d, want 5", page.Total)
+	}
+	h := rec.Health()
+	if h.WriteErrors != 1 || h.WriteFailedEvents != 1 {
+		t.Fatalf("L-04/L-05 health after 1 poison event = %+v, want WriteErrors=1 WriteFailedEvents=1", h)
+	}
+
+	// 3. L-05: Whole-batch DB write failure counts every lost event in WriteFailedEvents.
+	failRepo := &alwaysFailUsageRepo{}
+	failCfg := DefaultRecorderConfig()
+	failCfg.MaxBatchSize = 10
+	failCfg.FlushInterval = 20 * time.Millisecond
+	failCfg.RetentionDays = 0
+	failRec := NewAsyncRecorder(failRepo, failCfg)
+
+	for i := 0; i < 10; i++ {
+		failRec.Enqueue(&store.LLMUsageEvent{
+			Purpose:             store.UsagePurposeChat,
+			ActorType:           store.UsageActorUser,
+			ProviderID:          "prov_fail",
+			ModelID:             "gpt-4o",
+			UncachedInputTokens: 10,
+			OutputTokens:        5,
+			UsageStatus:         store.UsageStatusExact,
+			Outcome:             store.UsageOutcomeCompleted,
+		})
+	}
+	if err := failRec.Shutdown(ctx); err != nil {
+		t.Fatalf("failRec.Shutdown: %v", err)
+	}
+	fh := failRec.Health()
+	if fh.WriteErrors != 1 || fh.WriteFailedEvents != 10 {
+		t.Fatalf("L-05 health after 10-event batch DB failure = %+v, want WriteErrors=1 WriteFailedEvents=10", fh)
+	}
+}
+
+type alwaysFailUsageRepo struct{}
+
+func (alwaysFailUsageRepo) RecordBatch(_ context.Context, _ []*store.LLMUsageEvent) error {
+	return errors.New("simulated sqlite failure")
+}
+func (alwaysFailUsageRepo) QuerySummary(_ context.Context, _ store.TokenUsageSummaryFilter) (*store.TokenUsageSummary, error) {
+	return nil, errors.New("unimplemented")
+}
+func (alwaysFailUsageRepo) ListEvents(_ context.Context, _ store.TokenUsageEventFilter) (*store.TokenUsageEventPage, error) {
+	return nil, errors.New("unimplemented")
+}
+func (alwaysFailUsageRepo) GetSessionBreakdown(_ context.Context, _ string) (*store.SessionTokenUsageBreakdown, error) {
+	return nil, errors.New("unimplemented")
+}
+func (alwaysFailUsageRepo) PurgeEventsBefore(_ context.Context, _ time.Time, _ int) (int64, error) {
+	return 0, nil
 }

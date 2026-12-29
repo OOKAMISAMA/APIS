@@ -18,6 +18,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/redact"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 const (
@@ -115,8 +116,43 @@ var (
 	reMultiSpace    = regexp.MustCompile(`\s+`)
 )
 
-// ValidateLogReader reads up to maxBytes from r and validates, normalizes, redacts,
-// and summarizes the log payload. When maxBytes <= 0, DefaultMaxLogBytes (10 MiB) is used.
+type countingLimitReader struct {
+	r        io.Reader
+	maxBytes int64
+	read     int64
+	exceeded bool
+}
+
+func (c *countingLimitReader) Read(p []byte) (int, error) {
+	if c.exceeded {
+		return 0, fmt.Errorf("log payload size exceeds %d bytes: %w", c.maxBytes, ErrTooLarge)
+	}
+	rem := (c.maxBytes + 1) - c.read
+	if rem <= 0 {
+		c.exceeded = true
+		return 0, fmt.Errorf("log payload size exceeds %d bytes: %w", c.maxBytes, ErrTooLarge)
+	}
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := c.r.Read(p)
+	c.read += int64(n)
+	if c.read > c.maxBytes {
+		c.exceeded = true
+		return n, fmt.Errorf("log payload size exceeds %d bytes: %w", c.maxBytes, ErrTooLarge)
+	}
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return n, fmt.Errorf("request body limit exceeded: %w", ErrTooLarge)
+		}
+	}
+	return n, err
+}
+
+// ValidateLogReader streams up to maxBytes from r, performing encoding auto-detection,
+// binary magic rejection, line-ending normalization, ANSI stripping, and 32 KiB per-line
+// tail discarding on the fly so pathological single-line inputs do not amplify heap memory (M-09).
 func ValidateLogReader(r io.Reader, maxBytes int64) (*ValidatedLog, error) {
 	if r == nil {
 		return nil, fmt.Errorf("nil log reader: %w", ErrUnsupportedMediaType)
@@ -125,60 +161,54 @@ func ValidateLogReader(r io.Reader, maxBytes int64) (*ValidatedLog, error) {
 		maxBytes = DefaultMaxLogBytes
 	}
 
-	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
-	if err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			return nil, fmt.Errorf("request body limit exceeded: %w", ErrTooLarge)
+	clr := &countingLimitReader{r: r, maxBytes: maxBytes}
+
+	// Read initial probe window (up to 64 KiB) for binary magic & encoding detection.
+	probeCap := logEncodingSampleBytes
+	if int64(probeCap) > maxBytes+1 {
+		probeCap = int(maxBytes + 1)
+	}
+	headBuf := make([]byte, probeCap)
+	headN, headErr := io.ReadFull(clr, headBuf)
+	if headErr != nil && !errors.Is(headErr, io.EOF) && !errors.Is(headErr, io.ErrUnexpectedEOF) {
+		if errors.Is(headErr, ErrTooLarge) {
+			return nil, headErr
 		}
-		return nil, fmt.Errorf("read log attachment payload: %w", err)
+		return nil, fmt.Errorf("read log attachment payload: %w", headErr)
 	}
-	if len(data) == 0 {
+	head := headBuf[:headN]
+	if len(head) == 0 {
 		return nil, fmt.Errorf("empty log payload: %w", ErrUnsupportedMediaType)
 	}
-	if int64(len(data)) > maxBytes {
+	if clr.exceeded || int64(len(head)) > maxBytes {
 		return nil, fmt.Errorf("log payload size exceeds %d bytes: %w", maxBytes, ErrTooLarge)
 	}
+	hitEOFInProbe := errors.Is(headErr, io.EOF) || errors.Is(headErr, io.ErrUnexpectedEOF)
 
-	return ValidateLogBytes(data, maxBytes)
-}
-
-// ValidateLogBytes validates an in-memory log payload against size caps, binary magic
-// headers, NUL/control-character thresholds, encoding auto-detection (UTF-8 / UTF-16 BOM /
-// GB18030 -> UTF-8+LF), ANSI escape stripping, 32 KiB per-line truncation, unified
-// credential redaction, and single-pass deterministic summary generation (<= 4 KiB).
-func ValidateLogBytes(data []byte, maxBytes int64) (*ValidatedLog, error) {
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxLogBytes
-	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("empty log payload: %w", ErrUnsupportedMediaType)
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("log payload size exceeds %d bytes: %w", maxBytes, ErrTooLarge)
-	}
-
-	if magicKind, isBinary := detectBlockedBinaryMagic(data); isBinary {
+	if magicKind, isBinary := detectBlockedBinaryMagic(head); isBinary {
 		return nil, fmt.Errorf("detected binary or archive signature (%s): %w", magicKind, ErrUnsupportedMediaType)
 	}
 
-	decodedText, encodingName, err := decodeAndValidateTextEncoding(data)
+	var rest io.Reader = bytes.NewReader(nil)
+	if !hitEOFInProbe {
+		rest = clr
+	}
+
+	stream, encodingName, strictUTF8, requireEvenBytes, checkReplacement, err := openDecodedLogStream(head, rest, hitEOFInProbe)
 	if err != nil {
 		return nil, err
 	}
 
-	// Normalize CRLF/CR to LF and strip ANSI terminal escape sequences.
-	normalized := normalizeLineEndings(decodedText)
-	normalized = stripANSI(normalized)
-
-	// Re-verify control characters after stripping valid ANSI sequences so bare ESC
-	// byte flooding cannot bypass the 2% control-character gate.
-	if err := checkControlCharRatio(normalized, false); err != nil {
+	normalized, err := streamNormalizeAndTruncateLines(stream, strictUTF8, checkReplacement, MaxLogLineBytes)
+	if err != nil {
 		return nil, err
 	}
-
-	// Enforce 32 KiB per-line cap on valid UTF-8 boundaries before redaction.
-	normalized = truncateLongLines(normalized, MaxLogLineBytes)
+	if clr.exceeded || clr.read > maxBytes {
+		return nil, fmt.Errorf("log payload size exceeds %d bytes: %w", maxBytes, ErrTooLarge)
+	}
+	if requireEvenBytes && clr.read%2 != 0 {
+		return nil, fmt.Errorf("odd byte length for UTF-16 payload: %w", ErrUnsupportedMediaType)
+	}
 
 	// Scrub credentials once before persistence so disk, download, inline, and tool share one truth.
 	redactedText, redactionCount := redact.RedactText(normalized)
@@ -203,6 +233,461 @@ func ValidateLogBytes(data []byte, maxBytes int64) (*ValidatedLog, error) {
 		Summary:        summary,
 		SummaryJSON:    summaryJSON,
 	}, nil
+}
+
+// ValidateLogBytes validates an in-memory log payload via the streaming pipeline.
+func ValidateLogBytes(data []byte, maxBytes int64) (*ValidatedLog, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxLogBytes
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("empty log payload: %w", ErrUnsupportedMediaType)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("log payload size exceeds %d bytes: %w", maxBytes, ErrTooLarge)
+	}
+	return ValidateLogReader(bytes.NewReader(data), maxBytes)
+}
+
+func openDecodedLogStream(head []byte, rest io.Reader, hitEOF bool) (io.Reader, string, bool, bool, bool, error) {
+	// 1. UTF-8 BOM.
+	if len(head) >= 3 && head[0] == 0xef && head[1] == 0xbb && head[2] == 0xbf {
+		body := head[3:]
+		if len(body) == 0 && hitEOF {
+			return nil, "", false, false, false, fmt.Errorf("empty log payload after UTF-8 BOM: %w", ErrUnsupportedMediaType)
+		}
+		if bytes.IndexByte(body, 0x00) >= 0 {
+			return nil, "", false, false, false, fmt.Errorf("nul byte detected in UTF-8 log: %w", ErrUnsupportedMediaType)
+		}
+		return io.MultiReader(bytes.NewReader(body), rest), "utf-8", true, false, false, nil
+	}
+
+	// 2. UTF-16LE / UTF-16BE BOM.
+	if len(head) >= 2 && ((head[0] == 0xff && head[1] == 0xfe) || (head[0] == 0xfe && head[1] == 0xff)) {
+		if len(head) == 2 && hitEOF {
+			return nil, "", false, false, false, fmt.Errorf("empty log payload after UTF-16 BOM: %w", ErrUnsupportedMediaType)
+		}
+		if hitEOF && len(head)%2 != 0 {
+			return nil, "", false, false, false, fmt.Errorf("odd byte length for UTF-16 payload: %w", ErrUnsupportedMediaType)
+		}
+		endian := unicode.LittleEndian
+		encName := "utf-16le"
+		if head[0] == 0xfe && head[1] == 0xff {
+			endian = unicode.BigEndian
+			encName = "utf-16be"
+		}
+		dec := unicode.UTF16(endian, unicode.UseBOM).NewDecoder()
+		return transform.NewReader(io.MultiReader(bytes.NewReader(head), rest), dec), encName, false, true, true, nil
+	}
+
+	// 3. No BOM: any NUL byte in sample immediately disqualifies the file as binary.
+	if bytes.IndexByte(head, 0x00) >= 0 {
+		return nil, "", false, false, false, fmt.Errorf("nul byte detected in log payload: %w", ErrUnsupportedMediaType)
+	}
+
+	// 4. Valid UTF-8 (fast path; ignore up to 3 trailing incomplete UTF-8 bytes if not at EOF).
+	utf8Sample := head
+	if !hitEOF {
+		utf8Sample = trimIncompleteTrailingUTF8(head)
+	}
+	if utf8.Valid(utf8Sample) {
+		return io.MultiReader(bytes.NewReader(head), rest), "utf-8", true, false, false, nil
+	}
+
+	// 5. Non-UTF-8 fallback: probe raw control bytes and stream-decode as GB18030.
+	if err := checkRawControlBytes(head); err != nil {
+		return nil, "", false, false, false, err
+	}
+	dec := simplifiedchinese.GB18030.NewDecoder()
+	return transform.NewReader(io.MultiReader(bytes.NewReader(head), rest), dec), "gb18030", false, false, true, nil
+}
+
+func trimIncompleteTrailingUTF8(b []byte) []byte {
+	n := len(b)
+	for i := 1; i <= 3 && i <= n; i++ {
+		c := b[n-i]
+		if c < 0x80 {
+			return b
+		}
+		if utf8.RuneStart(c) {
+			if !utf8.FullRune(b[n-i:]) {
+				return b[:n-i]
+			}
+			return b
+		}
+	}
+	return b
+}
+
+type ansiState uint8
+
+const (
+	ansiGround ansiState = iota
+	ansiEsc
+	ansiCSI
+	ansiOSC
+	ansiOSCEsc
+	ansiCharset
+)
+
+// streamNormalizeAndTruncateLines reads decoded UTF-8 chunks, normalizes CRLF/CR to LF,
+// strips ANSI CSI/OSC/short escape sequences, enforces NUL / UTF-8 / control-char /
+// replacement-char gates, and caps every line to maxLineBytes by discarding excess tail
+// bytes immediately during streaming (preventing 4x memory amplification on huge single lines).
+func streamNormalizeAndTruncateLines(r io.Reader, strictUTF8, checkReplacement bool, maxLineBytes int) (string, error) {
+	truncLimit := maxLineBytes - len(logLineTruncatedSuffix)
+	if truncLimit < 0 {
+		truncLimit = 0
+	}
+
+	var (
+		outBuf           bytes.Buffer
+		lineBuf          bytes.Buffer
+		lineOverflowed   bool
+		lineTruncatedLen int
+		prevCR           bool
+
+		aState ansiState
+		aBuf   []byte
+
+		sampleBytes      int
+		sampleRunes      int
+		sampleCtrl       int
+		totalRunes       int
+		totalCtrl        int
+		replacementRunes int
+	)
+
+	emitCleanRune := func(ru rune, encoded []byte) error {
+		if ru == 0x00 {
+			return fmt.Errorf("nul character detected: %w", ErrUnsupportedMediaType)
+		}
+
+		// Handle CRLF / CR normalization to LF.
+		if prevCR {
+			prevCR = false
+			if ru == '\n' {
+				return nil
+			}
+		}
+		isNewline := false
+		if ru == '\r' {
+			prevCR = true
+			ru = '\n'
+			encoded = []byte{'\n'}
+			isNewline = true
+		} else if ru == '\n' {
+			isNewline = true
+		}
+
+		totalRunes++
+		if checkReplacement && ru == utf8.RuneError {
+			replacementRunes++
+		}
+		disallowed := isDisallowedControlRune(ru, false)
+		if disallowed {
+			totalCtrl++
+		}
+		if sampleBytes < logEncodingSampleBytes {
+			sampleBytes += len(encoded)
+			sampleRunes++
+			if disallowed {
+				sampleCtrl++
+			}
+		}
+
+		if isNewline {
+			if lineOverflowed {
+				outBuf.Write(lineBuf.Bytes()[:lineTruncatedLen])
+				outBuf.WriteString(logLineTruncatedSuffix)
+			} else {
+				outBuf.Write(lineBuf.Bytes())
+			}
+			outBuf.WriteByte('\n')
+			lineBuf.Reset()
+			lineOverflowed = false
+			lineTruncatedLen = 0
+			return nil
+		}
+
+		if lineOverflowed {
+			// Tail of oversized line: already accounted for validation metrics, drop bytes!
+			return nil
+		}
+		if lineBuf.Len()+len(encoded) > maxLineBytes {
+			// Exceeded 32 KiB cap: freeze UTF-8-aligned prefix up to truncLimit and drop tail.
+			raw := lineBuf.Bytes()
+			cut := len(raw)
+			if cut > truncLimit {
+				cut = truncLimit
+				for cut > 0 && !utf8.RuneStart(raw[cut]) {
+					cut--
+				}
+			}
+			lineTruncatedLen = cut
+			lineOverflowed = true
+			return nil
+		}
+		lineBuf.Write(encoded)
+		return nil
+	}
+
+	flushRawBytes := func(raw []byte) error {
+		for len(raw) > 0 {
+			ru, sz := utf8.DecodeRune(raw)
+			if strictUTF8 && ru == utf8.RuneError && sz == 1 {
+				return fmt.Errorf("invalid UTF-8 byte sequence in log: %w", ErrUnsupportedMediaType)
+			}
+			if err := emitCleanRune(ru, raw[:sz]); err != nil {
+				return err
+			}
+			raw = raw[sz:]
+		}
+		return nil
+	}
+
+	var processByte func(b byte) error
+	processByte = func(b byte) error {
+		switch aState {
+		case ansiGround:
+			if b == 0x1b {
+				aState = ansiEsc
+				aBuf = append(aBuf[:0], b)
+				return nil
+			}
+			return nil // caller handles non-ESC UTF-8 runes directly
+		case ansiEsc:
+			if b == '[' {
+				aState = ansiCSI
+				aBuf = append(aBuf, b)
+				return nil
+			}
+			if b == ']' {
+				aState = ansiOSC
+				aBuf = append(aBuf, b)
+				return nil
+			}
+			if b == '(' || b == ')' {
+				aState = ansiCharset
+				aBuf = append(aBuf, b)
+				return nil
+			}
+			if (b >= '@' && b <= 'Z') || b == '\\' || b == '-' || b == '_' {
+				// Valid 2-byte short ESC sequence -> strip.
+				aState = ansiGround
+				aBuf = aBuf[:0]
+				return nil
+			}
+			// Bare/invalid ESC: flush buffered ESC, then handle b in ground state.
+			aState = ansiGround
+			saved := append([]byte(nil), aBuf...)
+			aBuf = aBuf[:0]
+			if err := flushRawBytes(saved); err != nil {
+				return err
+			}
+			if b == 0x1b {
+				aState = ansiEsc
+				aBuf = append(aBuf[:0], b)
+				return nil
+			}
+			return flushRawBytes([]byte{b})
+		case ansiCharset:
+			if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+				aState = ansiGround
+				aBuf = aBuf[:0]
+				return nil
+			}
+			aState = ansiGround
+			saved := append([]byte(nil), aBuf...)
+			aBuf = aBuf[:0]
+			if err := flushRawBytes(saved); err != nil {
+				return err
+			}
+			if b == 0x1b {
+				aState = ansiEsc
+				aBuf = append(aBuf[:0], b)
+				return nil
+			}
+			return flushRawBytes([]byte{b})
+		case ansiCSI:
+			if b >= 0x40 && b <= 0x7e {
+				// Valid CSI terminator -> strip.
+				aState = ansiGround
+				aBuf = aBuf[:0]
+				return nil
+			}
+			if b >= 0x20 && b <= 0x3f && len(aBuf) < 256 {
+				aBuf = append(aBuf, b)
+				return nil
+			}
+			aState = ansiGround
+			saved := append([]byte(nil), aBuf...)
+			aBuf = aBuf[:0]
+			if err := flushRawBytes(saved); err != nil {
+				return err
+			}
+			if b == 0x1b {
+				aState = ansiEsc
+				aBuf = append(aBuf[:0], b)
+				return nil
+			}
+			return flushRawBytes([]byte{b})
+		case ansiOSC:
+			if b == 0x07 {
+				aState = ansiGround
+				aBuf = aBuf[:0]
+				return nil
+			}
+			if b == 0x1b {
+				aState = ansiOSCEsc
+				aBuf = append(aBuf, b)
+				return nil
+			}
+			if len(aBuf) < 4096 {
+				aBuf = append(aBuf, b)
+				return nil
+			}
+			aState = ansiGround
+			saved := append([]byte(nil), aBuf...)
+			aBuf = aBuf[:0]
+			if err := flushRawBytes(saved); err != nil {
+				return err
+			}
+			return flushRawBytes([]byte{b})
+		case ansiOSCEsc:
+			if b == '\\' {
+				aState = ansiGround
+				aBuf = aBuf[:0]
+				return nil
+			}
+			aState = ansiGround
+			saved := append([]byte(nil), aBuf...)
+			aBuf = aBuf[:0]
+			if err := flushRawBytes(saved); err != nil {
+				return err
+			}
+			if b == 0x1b {
+				aState = ansiEsc
+				aBuf = append(aBuf[:0], b)
+				return nil
+			}
+			return flushRawBytes([]byte{b})
+		}
+		return nil
+	}
+
+	readBuf := make([]byte, 32*1024)
+	var carry [4]byte
+	carryLen := 0
+
+	for {
+		n, rerr := r.Read(readBuf)
+		eof := errors.Is(rerr, io.EOF)
+		if rerr != nil && !eof {
+			if errors.Is(rerr, ErrTooLarge) {
+				return "", rerr
+			}
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(rerr, &maxBytesErr) {
+				return "", fmt.Errorf("request body limit exceeded: %w", ErrTooLarge)
+			}
+			return "", fmt.Errorf("decode log stream: %v: %w", rerr, ErrUnsupportedMediaType)
+		}
+
+		var work []byte
+		if carryLen > 0 {
+			work = make([]byte, carryLen+n)
+			copy(work, carry[:carryLen])
+			copy(work[carryLen:], readBuf[:n])
+			carryLen = 0
+		} else {
+			work = readBuf[:n]
+		}
+
+		pos := 0
+		for pos < len(work) {
+			if aState != ansiGround {
+				b := work[pos]
+				pos++
+				if err := processByte(b); err != nil {
+					return "", err
+				}
+				continue
+			}
+
+			b := work[pos]
+			if b == 0x1b {
+				pos++
+				if err := processByte(b); err != nil {
+					return "", err
+				}
+				continue
+			}
+
+			if b < 0x80 {
+				// Fast path for ASCII byte.
+				if err := emitCleanRune(rune(b), work[pos:pos+1]); err != nil {
+					return "", err
+				}
+				pos++
+				continue
+			}
+
+			if !eof && !utf8.FullRune(work[pos:]) {
+				carryLen = copy(carry[:], work[pos:])
+				break
+			}
+			ru, sz := utf8.DecodeRune(work[pos:])
+			if strictUTF8 && ru == utf8.RuneError && sz == 1 {
+				return "", fmt.Errorf("invalid UTF-8 bytes in log payload: %w", ErrUnsupportedMediaType)
+			}
+			if err := emitCleanRune(ru, work[pos:pos+sz]); err != nil {
+				return "", err
+			}
+			pos += sz
+		}
+
+		if eof {
+			break
+		}
+	}
+
+	// Flush any unfinished ESC sequence at EOF as raw bytes.
+	if aState != ansiGround && len(aBuf) > 0 {
+		if err := flushRawBytes(aBuf); err != nil {
+			return "", err
+		}
+		aBuf = aBuf[:0]
+		aState = ansiGround
+	}
+	if carryLen > 0 {
+		if err := flushRawBytes(carry[:carryLen]); err != nil {
+			return "", err
+		}
+	}
+
+	// Flush final line (if non-empty).
+	if lineOverflowed {
+		outBuf.Write(lineBuf.Bytes()[:lineTruncatedLen])
+		outBuf.WriteString(logLineTruncatedSuffix)
+	} else if lineBuf.Len() > 0 {
+		outBuf.Write(lineBuf.Bytes())
+	}
+
+	if totalRunes == 0 {
+		return "", fmt.Errorf("empty decoded log payload: %w", ErrUnsupportedMediaType)
+	}
+	if sampleRunes > 0 && float64(sampleCtrl)/float64(sampleRunes) > maxControlCharRatio {
+		return "", fmt.Errorf("control character ratio %.2f%% exceeds %.0f%%: %w", float64(sampleCtrl)*100/float64(sampleRunes), maxControlCharRatio*100, ErrUnsupportedMediaType)
+	}
+	if totalRunes > 0 && float64(totalCtrl)/float64(totalRunes) > maxControlCharRatio {
+		return "", fmt.Errorf("control character ratio %.2f%% exceeds %.0f%%: %w", float64(totalCtrl)*100/float64(totalRunes), maxControlCharRatio*100, ErrUnsupportedMediaType)
+	}
+	if checkReplacement && totalRunes > 0 && float64(replacementRunes)/float64(totalRunes) > maxControlCharRatio {
+		return "", fmt.Errorf("undecodable character ratio %.2f%% exceeds %.0f%%: %w", float64(replacementRunes)*100/float64(totalRunes), maxControlCharRatio*100, ErrUnsupportedMediaType)
+	}
+
+	return outBuf.String(), nil
 }
 
 // detectBlockedBinaryMagic checks for common executable, image, archive, document,
@@ -278,6 +763,27 @@ func detectBlockedBinaryMagic(data []byte) (string, bool) {
 	}
 	if len(data) >= 16 && bytes.Equal(data[:16], []byte("SQLite format 3\x00")) {
 		return "sqlite", true
+	}
+
+	// L-03: Windowed scan for text-prefixed binary/archive polyglots.
+	// PDF allows leading junk up to 1 KiB; scan first 1 KiB for %PDF-,
+	// and first 4 KiB for ELF (\x7fELF) or ZIP (PK\x03\x04) headers.
+	pdfWindow := data
+	if len(pdfWindow) > 1024 {
+		pdfWindow = data[:1024]
+	}
+	if bytes.Contains(pdfWindow, []byte("%PDF-")) {
+		return "pdf", true
+	}
+	binWindow := data
+	if len(binWindow) > 4096 {
+		binWindow = data[:4096]
+	}
+	if bytes.Contains(binWindow, []byte{0x7f, 'E', 'L', 'F'}) {
+		return "elf", true
+	}
+	if bytes.Contains(binWindow, []byte{'P', 'K', 0x03, 0x04}) {
+		return "zip", true
 	}
 	return "", false
 }

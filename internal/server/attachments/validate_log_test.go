@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -293,4 +294,73 @@ func TestValidateLog_AdversarialCases(t *testing.T) {
 			t.Fatalf("PEM private key body leaked: %s", string(got.Data))
 		}
 	})
+}
+
+// TestM09_StreamingSingleLine10MiBMemoryBounded verifies M-09:
+// A 10 MiB single-line log streamed through ValidateLogReader drops excess line tail bytes
+// on the fly rather than allocating 4x input memory.
+func TestM09_StreamingSingleLine10MiBMemoryBounded(t *testing.T) {
+	const totalBytes = 10 * 1024 * 1024
+	r := io.LimitReader(&repeatByteReader{b: 'A'}, totalBytes)
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	got, err := ValidateLogReader(r, DefaultMaxLogBytes)
+	if err != nil {
+		t.Fatalf("ValidateLogReader(10MiB single line) failed: %v", err)
+	}
+
+	runtime.ReadMemStats(&after)
+	allocDelta := after.TotalAlloc - before.TotalAlloc
+
+	if got.LineCount != 1 {
+		t.Fatalf("LineCount = %d, want 1", got.LineCount)
+	}
+	if len(got.Data) != MaxLogLineBytes {
+		t.Fatalf("truncated line len = %d, want %d", len(got.Data), MaxLogLineBytes)
+	}
+	if !utf8.Valid(got.Data) {
+		t.Fatalf("truncated line is not valid UTF-8")
+	}
+	if !strings.HasSuffix(string(got.Data), logLineTruncatedSuffix) {
+		t.Fatalf("missing truncation suffix")
+	}
+	// Streaming pipeline should allocate well below 1x input (previous implementation allocated 42.5 MiB / 4.25x).
+	const maxAllowedAlloc = 8 * 1024 * 1024
+	if allocDelta > maxAllowedAlloc {
+		t.Fatalf("M-09 memory amplification regression: TotalAlloc delta = %d bytes (limit %d)", allocDelta, maxAllowedAlloc)
+	}
+}
+
+type repeatByteReader struct {
+	b byte
+}
+
+func (r *repeatByteReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = r.b
+	}
+	return len(p), nil
+}
+
+// TestL03_WindowedBinaryMagicBlocksTextPrefixedPolyglots verifies L-03:
+// Text-prefixed PDF (within first 1 KiB), ELF, and ZIP (within first 4 KiB) are rejected.
+func TestL03_WindowedBinaryMagicBlocksTextPrefixedPolyglots(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"prefixed_pdf", []byte("junk line before header\n%PDF-1.7\n1 0 obj\nendobj\n")},
+		{"prefixed_elf", append([]byte("junk line\n\x7fELF"), []byte("payload text")...)},
+		{"prefixed_zip", append([]byte("junk line\nPK\x03\x04"), []byte("payload text")...)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateLogBytes(tc.raw, DefaultMaxLogBytes); !errors.Is(err, ErrUnsupportedMediaType) {
+				t.Fatalf("ValidateLogBytes(%s) err = %v, want ErrUnsupportedMediaType", tc.name, err)
+			}
+		})
+	}
 }

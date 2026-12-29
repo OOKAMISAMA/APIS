@@ -233,7 +233,43 @@ func (r *sqliteSessionRepo) ForkSession(ctx context.Context, params ForkSessionP
 		}
 
 		// Batch-insert cloned session_attachments rows pointing to independent
-		// physical storage_key files copied outside this transaction.
+		// physical storage_key files copied outside this transaction, enforcing
+		// per-session and global attachment quotas atomically inside the write tx (M-04).
+		if len(params.Attachments) > 0 {
+			if params.MaxAttachmentsPerSession > 0 && len(params.Attachments) > params.MaxAttachmentsPerSession {
+				return fmt.Errorf(
+					"fork session: cloned attachment count %d exceeds per-session quota %d: %w",
+					len(params.Attachments),
+					params.MaxAttachmentsPerSession,
+					ErrSessionQuotaExceeded,
+				)
+			}
+			if params.MaxAttachmentTotalBytes > 0 {
+				var globalBytes int64
+				if err := tx.QueryRowContext(
+					ctx,
+					`SELECT COALESCE(SUM(size_bytes), 0) FROM session_attachments`,
+				).Scan(&globalBytes); err != nil {
+					return fmt.Errorf("fork session: query global attachment bytes: %w", err)
+				}
+				var clonedBytes int64
+				for _, att := range params.Attachments {
+					if att != nil && att.SizeBytes > 0 {
+						clonedBytes += att.SizeBytes
+					}
+				}
+				if globalBytes+clonedBytes > params.MaxAttachmentTotalBytes {
+					return fmt.Errorf(
+						"fork session: global attachment storage quota exceeded (%d + %d > %d): %w",
+						globalBytes,
+						clonedBytes,
+						params.MaxAttachmentTotalBytes,
+						ErrStorageQuotaExceeded,
+					)
+				}
+			}
+		}
+
 		for i, att := range params.Attachments {
 			if err := validateAttachmentFields(att, false); err != nil {
 				return fmt.Errorf("fork session: invalid cloned attachment at index %d: %w", i, err)

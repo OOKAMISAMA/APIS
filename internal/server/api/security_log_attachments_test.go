@@ -767,10 +767,19 @@ func TestSecurityRegression_LogAttachments_SECL06_CrossSessionIDORAndDraftBypass
 		env.llm.mu.Unlock()
 	}()
 
-	legacyLog := env.uploadLogMustSucceed(t, sessLegacy, "legacy.log", []byte("2026-12-28 ERROR legacy issue"))
+	// M-03: Frozen legacy session (LogInspectToolEnabled=false) must reject new log uploads
+	// with 409 Conflict (preserving KV-Cache prefix while closing the untrusted instruction gap)
+	// AND must still never expose inspect_log_attachment in tool definitions on normal messages.
+	legacyUploadRec := env.uploadRaw(t, sessLegacy, "legacy.log", "text/plain", []byte("2026-12-28 ERROR legacy issue"))
+	if legacyUploadRec.Code != http.StatusConflict {
+		t.Fatalf("M-03: frozen legacy session log upload got %d %s, want 409 Conflict", legacyUploadRec.Code, legacyUploadRec.Body.String())
+	}
+	if !strings.Contains(legacyUploadRec.Body.String(), "legacy_session_log_unsupported") {
+		t.Fatalf("M-03: expected legacy_session_log_unsupported error code, got %s", legacyUploadRec.Body.String())
+	}
+
 	recLegacy := env.doJSON(http.MethodPost, "/api/v1/sessions/"+sessLegacy+"/messages", map[string]any{
-		"content":        "legacy check",
-		"attachment_ids": []string{legacyLog.ID},
+		"content": "legacy check",
 	})
 	if recLegacy.Code != http.StatusAccepted {
 		t.Fatalf("post legacy got %d %s", recLegacy.Code, recLegacy.Body.String())
@@ -953,5 +962,293 @@ func TestSecurityRegression_LogAttachments_SECL07_ForkRemapAndParentIsolation(t 
 	if !strings.Contains(childOldIDResult, "LOG_ATTACHMENT_NOT_FOUND") {
 		t.Fatalf("child inspect on deleted parent attachment %s must fail with LOG_ATTACHMENT_NOT_FOUND, got: %s",
 			parentAttID, childOldIDResult)
+	}
+}
+
+// TestSecurityRegression_LogAttachments_H01_H02_H03_M02_AdversarialFivePaths verifies
+// H-01, H-02, H-03, and M-02 across all five log paths (disk, download, /preview,
+// inline hydration, and inspect_log_attachment) with zero secret leakage.
+func TestSecurityRegression_LogAttachments_H01_H02_H03_M02_AdversarialFivePaths(t *testing.T) {
+	ctx := context.Background()
+	var step int32
+	var attID string
+	var inlineSnapshot, toolSnapshot string
+
+	llm := &logTestMockLLM{
+		vision: false,
+		handler: func(_ context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			cur := atomic.AddInt32(&step, 1)
+			if cur == 1 {
+				inlineSnapshot = collectWireMessageText(req.Messages, wire.RoleUser)
+				argsJSON, _ := json.Marshal(map[string]any{
+					"attachment_id": attID,
+					"action":        "slice",
+					"start_line":    1,
+					"limit":         200,
+				})
+				return &wire.ChatResponse{
+					Model:      "deepseek-chat",
+					StopReason: wire.StopReasonToolUse,
+					Blocks: []wire.ContentBlock{
+						{
+							Type:       wire.BlockTypeToolCall,
+							ToolCallID: "tc_adv_slice",
+							ToolName:   ai.InspectLogAttachmentToolName,
+							Arguments:  string(argsJSON),
+						},
+					},
+				}, nil
+			}
+			toolSnapshot = collectWireMessageText(req.Messages, wire.RoleToolResult)
+			return &wire.ChatResponse{
+				Model:      "deepseek-chat",
+				StopReason: wire.StopReasonStop,
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "ok"}},
+			}, nil
+		},
+	}
+
+	env := newLogAPIEnv(t, logAPIEnvOpts{llm: llm})
+	providerID := "llm_text_only"
+	sessID := "sess_adv_five_paths"
+	env.createSession(t, sessID, &providerID)
+
+	secrets := []string{
+		"OAuthSecretValue_RT120",
+		"DbPassw0rdRT120",
+		"PgSecretPassRT120",
+		"wJalrXUtnFEMI/K7MDENG/bPxRfiCYRT120KEY",
+		"cdSecretTailRT120",
+		"YAMLBlockSecretRT120",
+		"PropSecretRT120",
+		"MIIEowIBAAKCAQEART120KEYMATERIAL",
+		"MIIEowIBLitEscapeRT120",
+		"Pa/ssw0rdRT120",
+		"p@ssw0rdRT120",
+		"pa'ssw0rdRT120",
+		"Tiger@2026RT120",
+		"Redis/PassRT120",
+		"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+		"feishuHookRT120",
+		"QuerySigSecretRT120",
+		"QueryKeySecretRT120",
+	}
+
+	rawLog := strings.Join([]string{
+		`{"clientSecret": "OAuthSecretValue_RT120"}`,
+		`dbPassword=DbPassw0rdRT120 PGPASSWORD=PgSecretPassRT120`,
+		`AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYRT120KEY`,
+		`{"password":"ab\"cdSecretTailRT120"}`,
+		"password: |",
+		"  YAMLBlockSecretRT120",
+		"host: 10.0.0.5",
+		`<property name="password" value="PropSecretRT120"/>`,
+		"-----BEGIN RSA PRIVATE KEY-----MIIEowIBAAKCAQEART120KEYMATERIAL",
+		`-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBLitEscapeRT120`,
+		"postgres://appuser:Pa/ssw0rdRT120@10.0.0.5:5432/prod",
+		"postgres://appuser:p@ssw0rdRT120@10.0.0.5:5432/prod",
+		"postgres://appuser:pa'ssw0rdRT120@10.0.0.5:5432/prod",
+		"jdbc:postgresql://appuser:Pa/ssw0rdRT120@10.0.0.5:5432/prod",
+		"jdbc:oracle:thin:scott/Tiger@2026RT120@10.0.0.6:1521/orcl",
+		"redis://:Redis/PassRT120@10.0.0.7:6379/0",
+		"https://api.telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendMessage",
+		"https://open.feishu.cn/open-apis/bot/v2/hook/feishuHookRT120?signature=QuerySigSecretRT120&key=QueryKeySecretRT120",
+	}, "\n")
+
+	uploaded := env.uploadLogMustSucceed(t, sessID, "adversarial_secrets.log", []byte(rawLog))
+	attID = uploaded.ID
+	if uploaded.RedactionCount < 16 {
+		t.Fatalf("expected redaction_count >= 16, got %d", uploaded.RedactionCount)
+	}
+
+	attRec, err := env.store.Attachments().GetByID(ctx, attID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	rc, err := env.attStore.Open(ctx, attRec.StorageKey)
+	if err != nil {
+		t.Fatalf("attStore.Open: %v", err)
+	}
+	diskBytes, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("read disk blob: %v", err)
+	}
+
+	dlRec := env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessID+"/attachments/"+attID, nil)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("download got %d %s", dlRec.Code, dlRec.Body.String())
+	}
+
+	pvRec := env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessID+"/attachments/"+attID+"/preview?start_line=1&limit=200", nil)
+	if pvRec.Code != http.StatusOK {
+		t.Fatalf("preview got %d %s", pvRec.Code, pvRec.Body.String())
+	}
+	var pvResp LogAttachmentPreviewResponse
+	if err := json.Unmarshal(pvRec.Body.Bytes(), &pvResp); err != nil {
+		t.Fatalf("unmarshal preview: %v", err)
+	}
+	var pvBuf strings.Builder
+	for _, ln := range pvResp.Lines {
+		pvBuf.WriteString(ln.Text)
+		pvBuf.WriteByte('\n')
+	}
+
+	msgRec := env.doJSON(http.MethodPost, "/api/v1/sessions/"+sessID+"/messages", map[string]any{
+		"content":        "检查对抗脱敏日志",
+		"attachment_ids": []string{attID},
+	})
+	if msgRec.Code != http.StatusAccepted {
+		t.Fatalf("post message got %d %s", msgRec.Code, msgRec.Body.String())
+	}
+	waitLogSessionIdle(t, env.orch, sessID)
+
+	paths := map[string]string{
+		"disk":             string(diskBytes),
+		"download":         dlRec.Body.String(),
+		"preview":          pvBuf.String(),
+		"inline_hydration": inlineSnapshot,
+		"inspect_tool":     toolSnapshot,
+	}
+	for name, content := range paths {
+		if strings.TrimSpace(content) == "" {
+			t.Fatalf("path %s returned empty content", name)
+		}
+		for _, sec := range secrets {
+			if strings.Contains(content, sec) {
+				t.Errorf("secret %q leaked in path %s:\n%s", sec, name, content)
+			}
+		}
+	}
+}
+
+// TestSecurityRegression_LogAttachments_M04_L01_ForkQuotaAndToolResultRemap verifies:
+//   - M-04: Session fork atomically enforces global attachment storage quota (MaxTotalBytes),
+//     returning 507 and cleaning up cloned files on disk when exceeded.
+//   - L-01: When fork succeeds, RoleTool message Content and BlocksJSON (BlockTypeToolResult.ToolResultText)
+//     have parent attachment IDs remapped to the cloned child attachment IDs.
+func TestSecurityRegression_LogAttachments_M04_L01_ForkQuotaAndToolResultRemap(t *testing.T) {
+	ctx := context.Background()
+	var step int32
+	var parentAttID string
+
+	llm := &logTestMockLLM{
+		vision: false,
+		handler: func(_ context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			if atomic.AddInt32(&step, 1) == 1 {
+				argsJSON, _ := json.Marshal(map[string]any{
+					"attachment_id": parentAttID,
+					"action":        "slice",
+					"start_line":    1,
+					"limit":         5,
+				})
+				return &wire.ChatResponse{
+					Model:      "deepseek-chat",
+					StopReason: wire.StopReasonToolUse,
+					Blocks: []wire.ContentBlock{
+						{
+							Type:       wire.BlockTypeToolCall,
+							ToolCallID: "tc_l01_slice",
+							ToolName:   ai.InspectLogAttachmentToolName,
+							Arguments:  string(argsJSON),
+						},
+					},
+				}, nil
+			}
+			return &wire.ChatResponse{
+				Model:      "deepseek-chat",
+				StopReason: wire.StopReasonStop,
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "analyzed"}},
+			}, nil
+		},
+	}
+
+	// Set MaxTotalBytes to 25 KiB: a 10 KiB log fits once (10 KiB), forks once (20 KiB),
+	// and a second fork (30 KiB > 25 KiB) must be rejected with 507 and roll back disk clones.
+	env := newLogAPIEnv(t, logAPIEnvOpts{llm: llm})
+	env.srv.cfg.Attachments.MaxTotalBytes = 25 * 1024
+	env.srv.cfg.Attachments.MaxTotalBytesSet = true
+	providerID := "llm_text_only"
+	parentSessID := "sess_m04_l01_parent"
+	env.createSession(t, parentSessID, &providerID)
+
+	payload := strings.Repeat("2026-12-28 10:00:00 ERROR quota fork test line\n", 220) // ~10.3 KiB
+	parentAtt := env.uploadLogMustSucceed(t, parentSessID, "quota_fork.log", []byte(payload))
+	parentAttID = parentAtt.ID
+
+	recMsg := env.doJSON(http.MethodPost, "/api/v1/sessions/"+parentSessID+"/messages", map[string]any{
+		"content":        "检查日志",
+		"attachment_ids": []string{parentAttID},
+	})
+	if recMsg.Code != http.StatusAccepted {
+		t.Fatalf("post message got %d %s", recMsg.Code, recMsg.Body.String())
+	}
+	waitLogSessionIdle(t, env.orch, parentSessID)
+
+	parentMsgs, err := env.store.Messages().ListBySession(ctx, parentSessID)
+	if err != nil || len(parentMsgs) == 0 {
+		t.Fatalf("ListBySession parent: err=%v len=%d", err, len(parentMsgs))
+	}
+	boundaryID := parentMsgs[len(parentMsgs)-1].ID
+
+	// Fork #1: within 25 KiB quota -> 201 Created; verify L-01 tool result remapping.
+	fork1Rec := env.doJSON(http.MethodPost, "/api/v1/sessions/"+parentSessID+"/fork", map[string]any{
+		"up_to_message_id": boundaryID,
+		"title":            "Fork 1 OK",
+	})
+	if fork1Rec.Code != http.StatusCreated {
+		t.Fatalf("fork #1 got %d %s, want 201", fork1Rec.Code, fork1Rec.Body.String())
+	}
+	var fork1Resp ForkSessionResponse
+	if err := json.Unmarshal(fork1Rec.Body.Bytes(), &fork1Resp); err != nil {
+		t.Fatalf("unmarshal fork1: %v", err)
+	}
+	childMsgs, err := env.store.Messages().ListBySession(ctx, fork1Resp.Session.ID)
+	if err != nil {
+		t.Fatalf("ListBySession child: %v", err)
+	}
+	childAtts, err := env.store.Attachments().ListBySession(ctx, fork1Resp.Session.ID)
+	if err != nil || len(childAtts) != 1 {
+		t.Fatalf("ListBySession child atts: err=%v len=%d", err, len(childAtts))
+	}
+	childAttID := childAtts[0].ID
+
+	var sawToolMsg bool
+	for _, m := range childMsgs {
+		if m.Role == store.RoleTool {
+			sawToolMsg = true
+			if strings.Contains(m.Content, parentAttID) {
+				t.Errorf("L-01 violation: RoleTool Content still references parentAttID %s: %s", parentAttID, m.Content)
+			}
+			if strings.Contains(m.BlocksJSON, parentAttID) {
+				t.Errorf("L-01 violation: RoleTool BlocksJSON still references parentAttID %s: %s", parentAttID, m.BlocksJSON)
+			}
+			if !strings.Contains(m.Content, childAttID) || !strings.Contains(m.BlocksJSON, childAttID) {
+				t.Errorf("L-01 violation: RoleTool Content/BlocksJSON missing remapped childAttID %s", childAttID)
+			}
+		}
+	}
+	if !sawToolMsg {
+		t.Fatalf("expected at least one RoleTool message in child fork")
+	}
+
+	// Fork #2: would exceed 25 KiB global quota -> must return 507 and clean up cloned session dir.
+	dirsBefore, err := env.attStore.ListSessionDirs(ctx)
+	if err != nil {
+		t.Fatalf("ListSessionDirs before: %v", err)
+	}
+	fork2Rec := env.doJSON(http.MethodPost, "/api/v1/sessions/"+parentSessID+"/fork", map[string]any{
+		"up_to_message_id": boundaryID,
+		"title":            "Fork 2 Over Quota",
+	})
+	if fork2Rec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("M-04 violation: fork exceeding MaxTotalBytes got %d %s, want 507", fork2Rec.Code, fork2Rec.Body.String())
+	}
+	dirsAfter, err := env.attStore.ListSessionDirs(ctx)
+	if err != nil {
+		t.Fatalf("ListSessionDirs after: %v", err)
+	}
+	if len(dirsAfter) != len(dirsBefore) {
+		t.Fatalf("M-04 cleanup violation: leaked cloned attachment dir on failed fork (before=%d after=%d)", len(dirsBefore), len(dirsAfter))
 	}
 }

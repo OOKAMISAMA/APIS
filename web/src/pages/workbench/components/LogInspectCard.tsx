@@ -124,7 +124,7 @@ export const LogInspectCard: React.FC<LogInspectCardProps> = ({
               type="button"
               onClick={handleOpenDrawer}
               data-testid={`log-inspect-range-${card.taskId}`}
-              className="inline-flex items-center rounded-md border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-blue-700 transition-colors hover:bg-blue-500/20 dark:text-blue-300"
+              className="inline-flex min-h-[44px] items-center rounded-md border border-blue-500/35 bg-blue-500/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-blue-700 transition-colors hover:bg-blue-500/20 dark:text-blue-300 md:min-h-0 md:px-1.5"
             >
               {lineRange}
             </button>

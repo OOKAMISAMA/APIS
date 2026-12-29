@@ -2523,7 +2523,7 @@ func (o *Orchestrator) executeCommandToolCall(
 		var approvalExpiresAt time.Time
 		if o.approvalWaitTimeout > 0 {
 			approvalExpiresAt = createdAt.Add(o.approvalWaitTimeout).UTC()
-			pendingInfo.ExpiresAt = approvalExpiresAt.Format(time.RFC3339)
+			pendingInfo.ExpiresAt = approvalExpiresAt.Format(time.RFC3339Nano)
 		}
 
 		outcome, waitErr := o.waitForApproval(runCtx, run, pendingInfo, approvalExpiresAt, sink)

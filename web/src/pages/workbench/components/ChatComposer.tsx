@@ -471,7 +471,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                         data-testid={`composer-draft-retry-${draft.localId}`}
                         title="重试上传"
                         aria-label={`重试上传 ${draft.filename}`}
-                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-rose-600 transition-colors hover:bg-rose-500/15 dark:text-rose-300"
+                        className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-rose-600 transition-colors hover:bg-rose-500/15 dark:text-rose-300 md:h-8 md:w-8 md:min-h-0 md:min-w-0"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
                       </button>
@@ -487,7 +487,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                           : `移除附件 ${draft.filename}`
                       }
                       data-testid={`composer-draft-remove-${draft.localId}`}
-                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-300"
+                      className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-300 md:h-8 md:w-8 md:min-h-0 md:min-w-0"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>

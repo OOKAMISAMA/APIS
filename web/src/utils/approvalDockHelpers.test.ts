@@ -24,6 +24,7 @@ import {
   resolveDockKeyboardAction,
   resolveEffectiveViewMode,
   runBatchWithConcurrency,
+  sanitizeCommandForDisplay,
   selectPendingSessionApprovals,
   summarizeBatchSelection,
   validateModifiedCommandDraft,
@@ -931,5 +932,85 @@ describe("approvalDockHelpers — Phase 2A (T-P2-U01 ~ T-P2-U06)", () => {
       t4: "rejected by ast",
     });
     assert.deepEqual(progressSnapshots, [1, 2, 3, 4, 5]);
+  });
+
+  it("H-04 + L-09: detects all Unicode bidi/invisible control chars and bare CR, forces truncation gate, and escapes visibly", () => {
+    const suspiciousChars = [
+      ["LRE", "\u202A", "\\u202A"],
+      ["RLE", "\u202B", "\\u202B"],
+      ["PDF", "\u202C", "\\u202C"],
+      ["LRO", "\u202D", "\\u202D"],
+      ["RLO", "\u202E", "\\u202E"],
+      ["LRI", "\u2066", "\\u2066"],
+      ["RLI", "\u2067", "\\u2067"],
+      ["FSI", "\u2068", "\\u2068"],
+      ["PDI", "\u2069", "\\u2069"],
+      ["LRM", "\u200E", "\\u200E"],
+      ["RLM", "\u200F", "\\u200F"],
+      ["ZWSP", "\u200B", "\\u200B"],
+      ["ZWNJ", "\u200C", "\\u200C"],
+      ["ZWJ", "\u200D", "\\u200D"],
+      ["WJ", "\u2060", "\\u2060"],
+      ["BOM", "\uFEFF", "\\uFEFF"],
+      ["CR", "\r", "\\r"],
+    ] as const;
+
+    for (const [label, ch, expectedEscape] of suspiciousChars) {
+      const cmd = `echo audit-ok ${ch}; systemctl stop nginx #`;
+      const meta = buildCommandPreviewMeta(cmd);
+      assert.equal(meta.hasSuspiciousControlChars, true, `${label} must set hasSuspiciousControlChars`);
+      assert.equal(meta.isTruncated, true, `${label} must force isTruncated`);
+      assert.equal(meta.truncationReason, "control_chars", `${label} truncationReason`);
+      const sanitized = sanitizeCommandForDisplay(cmd);
+      assert.ok(sanitized.includes(expectedEscape), `${label} expected escape ${expectedEscape}, got ${sanitized}`);
+      assert.equal(sanitized.includes(ch), false, `${label} raw control char remained in display string`);
+    }
+
+    // L-09: bare CR stays on single line; CRLF remains normal line break without false positive.
+    const crMeta = buildCommandPreviewMeta("echo ok\rmalicious");
+    assert.equal(crMeta.totalLines, 1);
+    assert.equal(crMeta.hasSuspiciousControlChars, true);
+    assert.equal(sanitizeCommandForDisplay("echo ok\rmalicious"), "echo ok\\rmalicious");
+
+    const crlfMeta = buildCommandPreviewMeta("echo line1\r\necho line2");
+    assert.equal(crlfMeta.totalLines, 2);
+    assert.equal(crlfMeta.hasSuspiciousControlChars, false);
+    assert.equal(crlfMeta.isTruncated, false);
+  });
+
+  it("M-07: enforces SEC-01 truncation/control-char expand gate during edit mode and resets expansion on draft change", () => {
+    const item = makeP2Item({ approvalId: "m07_1", sessionId: "sess_p2", riskLevel: "L2" });
+    const blocked = evaluateApproveGuard({
+      item,
+      activeSessionId: item.sessionId,
+      isTruncated: true,
+      isCommandExpanded: false,
+      isEditing: true,
+      isSubmitting: false,
+      isL3Confirmed: false,
+    });
+    assert.equal(blocked.canApprove, false);
+    assert.equal(blocked.blockedByTruncation, true);
+
+    const allowedAfterExpand = evaluateApproveGuard({
+      item,
+      activeSessionId: item.sessionId,
+      isTruncated: true,
+      isCommandExpanded: true,
+      isEditing: true,
+      isSubmitting: false,
+      isL3Confirmed: false,
+    });
+    assert.equal(allowedAfterExpand.canApprove, true);
+    assert.equal(allowedAfterExpand.blockedByTruncation, false);
+
+    // Editing draft resets expandedCommandIds so modified truncated draft requires re-review.
+    const state = {
+      ...createInitialApprovalDockState(item.sessionId, [item]),
+      expandedCommandIds: { m07_1: true },
+      draftByApprovalId: { m07_1: "echo 2_orig" },
+    };
+    const afterChange = applyApprovalDraftChange(state, "m07_1", "echo 2");
+    assert.equal(afterChange.expandedCommandIds["m07_1"], false);
   });
 });

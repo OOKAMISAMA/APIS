@@ -788,6 +788,10 @@ func runLogInspectZeroNodeTests(t *testing.T, st store.Store, attStore *attachme
 		t.Fatalf("unexpected RunTurn status: %+v", res)
 	}
 
+	// Wait for background goroutines (e.g. AutoTitle) to finish before inspecting
+	// recorded requests/events, and copy snapshots under mu to avoid data races (M-10).
+	_ = orch.Close()
+
 	// Zero hub dispatches and zero command_executions rows!
 	disp.mu.Lock()
 	hubCalls := disp.execCall
@@ -799,28 +803,33 @@ func runLogInspectZeroNodeTests(t *testing.T, st store.Store, attStore *attachme
 		t.Fatalf("inspect_log_attachment must not write command_executions, got len=%d err=%v", len(execs), err)
 	}
 
+	mu.Lock()
+	requestsSnap := append([]wire.ChatRequest(nil), requests...)
+	eventsSnap := append([]Event(nil), events...)
+	mu.Unlock()
+
 	// Verify frozen prompt included Uploaded Log Attachments section with zero-node exemption,
 	// and tool list included inspect_log_attachment.
-	if len(requests) < 2 {
-		t.Fatalf("expected >= 2 LLM requests, got %d", len(requests))
+	if len(requestsSnap) < 2 {
+		t.Fatalf("expected >= 2 LLM requests, got %d", len(requestsSnap))
 	}
-	if !strings.Contains(requests[0].SystemPrompt, "## 上传日志附件分析 (Uploaded Log Attachments)") ||
-		!strings.Contains(requests[0].SystemPrompt, "零绑定节点豁免") {
-		t.Fatalf("SystemPrompt missing log attachment guidance:\n%s", requests[0].SystemPrompt)
+	if !strings.Contains(requestsSnap[0].SystemPrompt, "## 上传日志附件分析 (Uploaded Log Attachments)") ||
+		!strings.Contains(requestsSnap[0].SystemPrompt, "零绑定节点豁免") {
+		t.Fatalf("SystemPrompt missing log attachment guidance:\n%s", requestsSnap[0].SystemPrompt)
 	}
 	foundInspectDef := false
-	for _, td := range requests[0].Tools {
+	for _, td := range requestsSnap[0].Tools {
 		if td.Name == InspectLogAttachmentToolName {
 			foundInspectDef = true
 		}
 	}
 	if !foundInspectDef {
-		t.Fatalf("expected inspect_log_attachment in LLM tools, got %+v", requests[0].Tools)
+		t.Fatalf("expected inspect_log_attachment in LLM tools, got %+v", requestsSnap[0].Tools)
 	}
 
 	// Verify SSE EventToolResult carried LogInspect metadata without raw log body.
 	foundSSE := false
-	for _, ev := range events {
+	for _, ev := range eventsSnap {
 		if ev.Type == EventToolResult && ev.ToolName == InspectLogAttachmentToolName {
 			foundSSE = true
 			if ev.LogInspect == nil || ev.LogInspect.AttachmentID != draftAtt.ID ||

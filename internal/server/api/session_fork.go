@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -472,6 +473,29 @@ func rewriteToolMessageMetaJSON(raw string, oldToNewAttID map[string]string) (st
 	return string(encoded), true
 }
 
+func buildAttachmentIDReplacer(oldToNewAttID map[string]string) *strings.Replacer {
+	if len(oldToNewAttID) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(oldToNewAttID))
+	for oldID := range oldToNewAttID {
+		if oldID != "" {
+			keys = append(keys, oldID)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	pairs := make([]string, 0, len(keys)*2)
+	for _, oldID := range keys {
+		pairs = append(pairs, oldID, oldToNewAttID[oldID])
+	}
+	return strings.NewReplacer(pairs...)
+}
+
 func buildClonedForkMessages(
 	slice []store.Message,
 	newSessionID string,
@@ -479,6 +503,7 @@ func buildClonedForkMessages(
 	oldToNewAttID map[string]string,
 	clonedSizeByNewAttID map[string]int64,
 ) ([]*store.Message, error) {
+	attIDReplacer := buildAttachmentIDReplacer(oldToNewAttID)
 	out := make([]*store.Message, 0, len(slice))
 	for i := range slice {
 		orig := slice[i]
@@ -502,6 +527,10 @@ func buildClonedForkMessages(
 			case store.RoleTool:
 				if updated, ok := rewriteToolMessageMetaJSON(orig.ToolCallsJSON, oldToNewAttID); ok {
 					cloned.ToolCallsJSON = updated
+				}
+				// L-01: Remap parent attachment IDs embedded inside RoleTool text content.
+				if attIDReplacer != nil && cloned.Content != "" {
+					cloned.Content = attIDReplacer.Replace(cloned.Content)
 				}
 			}
 		}
@@ -560,6 +589,23 @@ func buildClonedForkMessages(
 							if updated, ok := rewriteInspectLogArgsJSON(blk.Arguments, oldToNewAttID); ok {
 								blk.Arguments = updated
 								changed = true
+							}
+						}
+					case wire.BlockTypeToolResult:
+						if orig.Role == store.RoleTool && attIDReplacer != nil {
+							if blk.ToolResultText != "" {
+								replaced := attIDReplacer.Replace(blk.ToolResultText)
+								if replaced != blk.ToolResultText {
+									blk.ToolResultText = replaced
+									changed = true
+								}
+							}
+							if blk.Text != "" {
+								replaced := attIDReplacer.Replace(blk.Text)
+								if replaced != blk.Text {
+									blk.Text = replaced
+									changed = true
+								}
 							}
 						}
 					}
@@ -953,11 +999,17 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 			CreatedAt:              now,
 			UpdatedAt:              now,
 		},
-		Messages:    clonedMessages,
-		Attachments: clonedAttachments,
+		Messages:                 clonedMessages,
+		Attachments:              clonedAttachments,
+		MaxAttachmentsPerSession: s.attachmentMaxPerSession(),
+		MaxAttachmentTotalBytes:  s.attachmentMaxTotalBytes(),
 	})
 	if err != nil {
 		switch {
+		case errors.Is(err, store.ErrStorageQuotaExceeded):
+			writeAPIErrorCode(w, http.StatusInsufficientStorage, "storage_quota_exceeded", "global attachment storage quota reached")
+		case errors.Is(err, store.ErrSessionQuotaExceeded):
+			writeAPIErrorCode(w, http.StatusTooManyRequests, "session_quota_exceeded", "session attachment limit reached")
 		case errors.Is(err, store.ErrSessionPendingApproval):
 			writeAPIErrorCode(w, http.StatusConflict, errCodeSessionPendingApprovalCannotFork, "session has pending approval command(s) and cannot be forked")
 		case errors.Is(err, store.ErrNotFound):

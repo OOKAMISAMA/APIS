@@ -711,3 +711,52 @@ func TestResultIsUndecidable(t *testing.T) {
 		}
 	}
 }
+
+func TestM08_L10_L11_IostatJqAndPingHardening(t *testing.T) {
+	eng := NewDefault()
+
+	mustL1 := []string{
+		`iostat -xz`,
+		`iostat -xz sda`,
+		`iostat -xz sda 1 5`,
+		`iostat 1 5`,
+		`jq -r '.include'`,
+		`jq -r '.import'`,
+		`ping -c 1 -W 5 192.0.2.1`,
+		`ping -c 1 -w 30 192.0.2.1`,
+	}
+	for _, cmd := range mustL1 {
+		res := eng.Evaluate(cmd)
+		if res.Level != RiskLevelL1 {
+			t.Errorf("Evaluate(%q) = %s (%s), want L1", cmd, res.Level, res.Reason)
+		}
+	}
+
+	mustL2 := []string{
+		// M-08: iostat non-numeric device after numeric interval triggers infinite streaming upstream
+		`iostat 1 sda`,
+		`iostat -xz 1 /dev/sda`,
+		`iostat -- 1 sda`,
+		`iostat 1 2 sda`,
+		`iostat sda 1`,
+		`iostat 1`,
+		`iostat 1 0`,
+		`iostat 1 25`,
+		// L-10: jq module-loading directives could load local modules referencing $ENV
+		`jq -n 'include "rt111_leak"; rtleak'`,
+		`jq -n 'import "mod" as m; m::leak'`,
+		`jq -n '"mod" | modulemeta'`,
+		// L-11: ping -W / -w must be bounded to 1..30 seconds
+		`ping -c 1 -W 2147483 192.0.2.1`,
+		`ping -c 1 -W 31 192.0.2.1`,
+		`ping -c 1 -W 0 192.0.2.1`,
+		`ping -c 1 -w 60 192.0.2.1`,
+		`ping -c 1 -w abc 192.0.2.1`,
+	}
+	for _, cmd := range mustL2 {
+		res := eng.Evaluate(cmd)
+		if res.Level != RiskLevelL2 {
+			t.Errorf("Evaluate(%q) = %s (%s), want L2", cmd, res.Level, res.Reason)
+		}
+	}
+}

@@ -61,13 +61,6 @@ import {
 
 const EVENTS_PAGE_SIZE = 20;
 
-const RANGE_MS_MAP: Record<Exclude<TokenUsageRangePreset, "custom">, number> = {
-  "24h": 24 * 60 * 60 * 1000,
-  "7d": 7 * 24 * 60 * 60 * 1000,
-  "30d": 30 * 24 * 60 * 60 * 1000,
-  "90d": 90 * 24 * 60 * 60 * 1000,
-};
-
 export interface TokenUsageTabProps {
   refreshToken: number;
   initialSessionId?: string | null;
@@ -130,13 +123,40 @@ export function TokenUsageTab({
     return () => controller.abort();
   }, []);
 
-  // Summary state
-  const [summary, setSummary] = useState<TokenUsageSummaryResponse | null>(
-    null
+  const [localRefreshTick, setLocalRefreshTick] = useState(0);
+
+  // Summary state (bound to activeSummaryKey so stale values never leak across filters, M-06)
+  const activeSummaryKey = useMemo(
+    () =>
+      JSON.stringify([
+        rangePreset,
+        purpose,
+        providerId,
+        sessionId,
+        cronJobId,
+        refreshToken,
+        localRefreshTick,
+      ]),
+    [
+      rangePreset,
+      purpose,
+      providerId,
+      sessionId,
+      cronJobId,
+      refreshToken,
+      localRefreshTick,
+    ]
   );
+  const [summaryEntry, setSummaryEntry] = useState<{
+    key: string;
+    data: TokenUsageSummaryResponse;
+  } | null>(null);
+  const summary =
+    summaryEntry && summaryEntry.key === activeSummaryKey
+      ? summaryEntry.data
+      : null;
   const [summaryLoading, setSummaryLoading] = useState(true);
   const [summaryError, setSummaryError] = useState<string | null>(null);
-  const [localRefreshTick, setLocalRefreshTick] = useState(0);
 
   // Active inspected bucket in stacked chart
   const [activeBucketKey, setActiveBucketKey] = useState<string | null>(null);
@@ -152,6 +172,9 @@ export function TokenUsageTab({
   // Fetch usage summary
   useEffect(() => {
     const controller = new AbortController();
+    setSummaryEntry(null);
+    setEvents([]);
+    setEventsTotal(0);
     setSummaryLoading(true);
     setSummaryError(null);
 
@@ -168,7 +191,7 @@ export function TokenUsageTab({
       )
       .then((res) => {
         if (!controller.signal.aborted) {
-          setSummary(res);
+          setSummaryEntry({ key: activeSummaryKey, data: res });
           setActiveBucketKey(null);
         }
       })
@@ -177,6 +200,7 @@ export function TokenUsageTab({
           return;
         }
         if (!controller.signal.aborted) {
+          setSummaryEntry(null);
           setSummaryError(
             err instanceof APIError
               ? err.message
@@ -192,6 +216,7 @@ export function TokenUsageTab({
 
     return () => controller.abort();
   }, [
+    activeSummaryKey,
     rangePreset,
     purpose,
     providerId,
@@ -201,21 +226,30 @@ export function TokenUsageTab({
     localRefreshTick,
   ]);
 
-  // Fetch paginated events ledger (only while expanded)
+  // L-06: Reuse frozen server summary window (range.from / range.to) for paginated
+  // events ledger so browser clock skew or pagination never drifts from KPI totals.
+  const summaryFromIso = summary?.range?.from ?? "";
+  const summaryToIso = summary?.range?.to ?? "";
+
   useEffect(() => {
     if (!eventsExpanded) return undefined;
+    if (!summaryFromIso || !summaryToIso) {
+      setEvents([]);
+      setEventsTotal(0);
+      setEventsError(null);
+      setEventsLoading(summaryLoading);
+      return undefined;
+    }
+
     const controller = new AbortController();
     setEventsLoading(true);
     setEventsError(null);
 
-    const fromIso = new Date(
-      Date.now() - RANGE_MS_MAP[rangePreset]
-    ).toISOString();
-
     api
       .listTokenUsageEvents(
         {
-          from: fromIso,
+          from: summaryFromIso,
+          to: summaryToIso,
           purpose: purpose || undefined,
           provider_id: providerId || undefined,
           session_id: sessionId || undefined,
@@ -238,6 +272,8 @@ export function TokenUsageTab({
           return;
         }
         if (!controller.signal.aborted) {
+          setEvents([]);
+          setEventsTotal(0);
           setEventsError(
             err instanceof APIError
               ? err.message
@@ -254,7 +290,9 @@ export function TokenUsageTab({
     return () => controller.abort();
   }, [
     eventsExpanded,
-    rangePreset,
+    summaryFromIso,
+    summaryToIso,
+    summaryLoading,
     purpose,
     providerId,
     sessionId,
@@ -262,8 +300,6 @@ export function TokenUsageTab({
     usageStatusFilter,
     outcomeFilter,
     eventsPage,
-    refreshToken,
-    localRefreshTick,
   ]);
 
   // Merge active LLM providers + historical providers from summary so deleted providers remain filterable
@@ -335,10 +371,12 @@ export function TokenUsageTab({
   const byPurpose = summary?.by_purpose ?? [];
   const byProviderModel = summary?.by_provider_model ?? [];
   const topSessions = summary?.top_sessions ?? [];
+  const topSessionsPartial = Boolean(summary?.top_sessions_partial);
   const recorderHealth = summary?.recorder_health;
   const hasRecorderDegradation =
     (recorderHealth?.dropped_events ?? 0) > 0 ||
-    (recorderHealth?.write_errors ?? 0) > 0;
+    (recorderHealth?.write_errors ?? 0) > 0 ||
+    (recorderHealth?.write_failed_events ?? 0) > 0;
 
   const maxSeriesTokens = useMemo(() => {
     let maxVal = 0;
@@ -512,18 +550,18 @@ export function TokenUsageTab({
                       )
                     }
                     title="打开工作台会话"
-                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded hover:bg-blue-500/20"
+                    className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded hover:bg-blue-500/20 md:h-6 md:w-6 md:min-h-0 md:min-w-0"
                   >
-                    <ExternalLink className="h-3 w-3" />
+                    <ExternalLink className="h-3.5 w-3.5 md:h-3 md:w-3" />
                   </button>
                   <button
                     type="button"
                     onClick={handleClearSession}
                     aria-label="清除会话过滤"
                     data-testid="token-usage-clear-session-filter"
-                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded hover:bg-blue-500/20"
+                    className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded hover:bg-blue-500/20 md:h-6 md:w-6 md:min-h-0 md:min-w-0"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <X className="h-4 w-4 md:h-3.5 md:w-3.5" />
                   </button>
                 </div>
               )}
@@ -543,9 +581,9 @@ export function TokenUsageTab({
                     type="button"
                     onClick={handleClearCronJob}
                     aria-label="清除定时任务过滤"
-                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded hover:bg-amber-500/20"
+                    className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded hover:bg-amber-500/20 md:h-6 md:w-6 md:min-h-0 md:min-w-0"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <X className="h-4 w-4 md:h-3.5 md:w-3.5" />
                   </button>
                 </div>
               )}
@@ -569,6 +607,8 @@ export function TokenUsageTab({
             <p className="font-mono tabular-nums text-[11px] opacity-90">
               队列丢弃: {recorderHealth.dropped_events} · 写盘错误:{" "}
               {recorderHealth.write_errors}
+              {(recorderHealth.write_failed_events ?? 0) > 0 &&
+                ` · 丢失事件: ${recorderHealth.write_failed_events}`}
             </p>
           </div>
         </div>
@@ -618,9 +658,7 @@ export function TokenUsageTab({
                 : undefined
             }
           >
-            {summaryLoading && !totals
-              ? "--"
-              : formatCompactTokens(totals?.total_tokens ?? 0)}
+            {!totals ? "--" : formatCompactTokens(totals.total_tokens)}
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
             <span
@@ -630,7 +668,7 @@ export function TokenUsageTab({
                   : undefined
               }
             >
-              In {formatCompactTokens(totals?.total_input_tokens ?? 0)}
+              In {totals ? formatCompactTokens(totals.total_input_tokens) : "--"}
             </span>
             <span>·</span>
             <span
@@ -640,7 +678,7 @@ export function TokenUsageTab({
                   : undefined
               }
             >
-              Out {formatCompactTokens(totals?.output_tokens ?? 0)}
+              Out {totals ? formatCompactTokens(totals.output_tokens) : "--"}
             </span>
           </div>
         </div>
@@ -655,9 +693,7 @@ export function TokenUsageTab({
             <Layers className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
           </div>
           <div className="mt-2 font-mono text-2xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-            {summaryLoading && !totals
-              ? "--"
-              : formatUsageRatePct(totals?.cache_hit_rate)}
+            {!totals ? "--" : formatUsageRatePct(totals.cache_hit_rate)}
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
             <span
@@ -667,7 +703,7 @@ export function TokenUsageTab({
                   : undefined
               }
             >
-              Read {formatCompactTokens(totals?.cache_read_tokens ?? 0)}
+              Read {totals ? formatCompactTokens(totals.cache_read_tokens) : "--"}
             </span>
             <span>·</span>
             <span
@@ -677,7 +713,7 @@ export function TokenUsageTab({
                   : undefined
               }
             >
-              Write {formatCompactTokens(totals?.cache_write_tokens ?? 0)}
+              Write {totals ? formatCompactTokens(totals.cache_write_tokens) : "--"}
             </span>
           </div>
         </div>
@@ -693,11 +729,9 @@ export function TokenUsageTab({
           </div>
           <div className="mt-2 flex flex-wrap items-baseline gap-2">
             <span className="font-mono text-2xl font-bold tabular-nums text-foreground">
-              {summaryLoading && !totals
-                ? "--"
-                : (totals?.requests ?? 0).toLocaleString("en-US")}
+              {!totals ? "--" : totals.requests.toLocaleString("en-US")}
             </span>
-            {totals && (
+            {totals && totals.requests > 0 && (
               <span
                 className={cn(
                   "inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums",
@@ -713,10 +747,19 @@ export function TokenUsageTab({
             )}
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-            {totals &&
-            (totals.partial_usage_requests > 0 ||
+            {!totals ? (
+              summaryError ? (
+                <span className="text-rose-700 dark:text-rose-400">
+                  统计加载失败
+                </span>
+              ) : (
+                <span>加载中...</span>
+              )
+            ) : totals.requests === 0 ? (
+              <span>暂无请求记录</span>
+            ) : totals.partial_usage_requests > 0 ||
               totals.unavailable_requests > 0 ||
-              totals.error_requests > 0) ? (
+              totals.error_requests > 0 ? (
               <>
                 {totals.partial_usage_requests > 0 && (
                   <span className="text-amber-700 dark:text-amber-400">
@@ -755,14 +798,16 @@ export function TokenUsageTab({
                 : undefined
             }
           >
-            {summaryLoading && !totals
-              ? "--"
-              : formatCompactTokens(totals?.reasoning_tokens ?? 0)}
+            {!totals ? "--" : formatCompactTokens(totals.reasoning_tokens)}
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-            <span>占输出 {formatUsageRatePct(reasoningShare)}</span>
+            <span>
+              占输出 {totals ? formatUsageRatePct(reasoningShare) : "--"}
+            </span>
             <span>·</span>
-            <span>均耗 {formatDurationMs(totals?.avg_latency_ms ?? 0)}</span>
+            <span>
+              均耗 {totals ? formatDurationMs(totals.avg_latency_ms) : "--"}
+            </span>
           </div>
         </div>
       </section>
@@ -1119,7 +1164,7 @@ export function TokenUsageTab({
           data-testid="token-usage-top-sessions"
           className="rounded-xl border border-border bg-card p-4 shadow-sm"
         >
-          <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-foreground">
               高消耗会话排行（Top {topSessions.length}）
             </h2>
@@ -1127,6 +1172,18 @@ export function TokenUsageTab({
               已删除会话仍保留完整账本统计，不受删除影响
             </span>
           </div>
+
+          {topSessionsPartial && (
+            <div
+              data-testid="token-usage-top-sessions-partial-notice"
+              className="mb-3 flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                明细仅保留近 {recorderHealth?.retention_days ?? 90} 天，排行榜仅统计热表窗口内会话
+              </span>
+            </div>
+          )}
 
           <div className="overflow-x-auto rounded-lg border border-border/80">
             <table className="w-full min-w-[600px] border-collapse text-left text-xs">
@@ -1203,7 +1260,7 @@ export function TokenUsageTab({
                       <button
                         type="button"
                         onClick={() => handleFilterBySession(sess.session_id)}
-                        className="inline-flex min-h-[36px] items-center rounded-md border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent md:min-h-[28px]"
+                        className="inline-flex min-h-[44px] items-center rounded-md border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent md:min-h-[28px] md:px-2.5 md:text-[11px]"
                       >
                         按会话筛选
                       </button>
@@ -1440,7 +1497,7 @@ export function TokenUsageTab({
                                   }
                                   title={`打开会话 ${ev.session_id}`}
                                   data-testid={`token-usage-event-session-${ev.id}`}
-                                  className="inline-flex items-center gap-0.5 font-mono text-[11px] font-medium text-primary underline-offset-2 hover:underline dark:text-blue-400"
+                                  className="inline-flex min-h-[44px] items-center gap-0.5 px-2 font-mono text-xs font-medium text-primary underline-offset-2 hover:underline dark:text-blue-400 md:min-h-0 md:px-0 md:text-[11px]"
                                 >
                                   <span>会话</span>
                                   <ExternalLink className="h-3 w-3 shrink-0" />
@@ -1454,7 +1511,7 @@ export function TokenUsageTab({
                                   }
                                   title={`查看自主排障轨迹 ${ev.triage_run_id}`}
                                   data-testid={`token-usage-event-triage-${ev.id}`}
-                                  className="inline-flex items-center gap-0.5 font-mono text-[11px] font-medium text-emerald-700 underline-offset-2 hover:underline dark:text-emerald-400"
+                                  className="inline-flex min-h-[44px] items-center gap-0.5 px-2 font-mono text-xs font-medium text-emerald-700 underline-offset-2 hover:underline dark:text-emerald-400 md:min-h-0 md:px-0 md:text-[11px]"
                                 >
                                   <span>排障轨迹</span>
                                   <ExternalLink className="h-3 w-3 shrink-0" />

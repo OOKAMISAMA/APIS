@@ -1746,9 +1746,11 @@ type ForkSessionParams struct {
 	// session's current session_nodes bindings inside the transaction and also
 	// reports any previously bound nodes deleted from nodes (via session_node_history)
 	// in DroppedNodeIDs.
-	SourceNodes []*SessionNode
-	Messages    []*Message
-	Attachments []*SessionAttachment
+	SourceNodes              []*SessionNode
+	Messages                 []*Message
+	Attachments              []*SessionAttachment
+	MaxAttachmentsPerSession int
+	MaxAttachmentTotalBytes  int64
 }
 
 // ForkSessionResult summarizes the committed result of SessionRepository.ForkSession.
@@ -2006,14 +2008,15 @@ type LLMUsageEvent struct {
 // TokenUsageSummaryFilter specifies the time window and dimension filters for
 // TokenUsageRepository.QuerySummary.
 type TokenUsageSummaryFilter struct {
-	From        time.Time
-	To          time.Time
-	ProviderID  string
-	ModelID     string
-	Purpose     UsagePurpose
-	SessionID   string
-	TriageRunID string
-	CronJobID   string
+	From          time.Time
+	To            time.Time
+	ProviderID    string
+	ModelID       string
+	Purpose       UsagePurpose
+	SessionID     string
+	TriageRunID   string
+	CronJobID     string
+	RetentionDays int
 }
 
 // TokenUsageTotals holds aggregated KPI metrics and coverage counters.
@@ -2112,15 +2115,16 @@ type TokenUsageTopSession struct {
 
 // TokenUsageSummary is the composite result returned by TokenUsageRepository.QuerySummary.
 type TokenUsageSummary struct {
-	From            time.Time
-	To              time.Time
-	Granularity     string // "hour" | "day"
-	Source          string // "events" | "daily_rollup"
-	Totals          TokenUsageTotals
-	Series          []TokenUsageSeriesPoint
-	ByPurpose       []TokenUsagePurposeBreakdown
-	ByProviderModel []TokenUsageProviderModelBreakdown
-	TopSessions     []TokenUsageTopSession
+	From               time.Time
+	To                 time.Time
+	Granularity        string // "hour" | "day"
+	Source             string // "events" | "daily_rollup"
+	TopSessionsPartial bool
+	Totals             TokenUsageTotals
+	Series             []TokenUsageSeriesPoint
+	ByPurpose          []TokenUsagePurposeBreakdown
+	ByProviderModel    []TokenUsageProviderModelBreakdown
+	TopSessions        []TokenUsageTopSession
 }
 
 // TokenUsageEventFilter specifies filtering and pagination for TokenUsageRepository.ListEvents.

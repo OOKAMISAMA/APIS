@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -58,6 +59,27 @@ func computeTokenAvgLatencyMS(totalLatencyMS, requests int64) int64 {
 	return totalLatencyMS / requests
 }
 
+func saturatingAddInt64(a, b int64) int64 {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// ValidateTokenUsageEvent validates a single LLMUsageEvent before persistence so
+// async batch writers can isolate malformed poison events without losing healthy
+// peers in the same batch (L-04).
+func ValidateTokenUsageEvent(ev *LLMUsageEvent) error {
+	_, err := normalizeTokenUsageEvent(ev, 0)
+	return err
+}
+
 func normalizeTokenUsageEvent(ev *LLMUsageEvent, idx int) (LLMUsageEvent, error) {
 	if ev == nil {
 		return LLMUsageEvent{}, fmt.Errorf("record token usage batch: event[%d] is nil: %w", idx, ErrInvalidInput)
@@ -104,7 +126,10 @@ func normalizeTokenUsageEvent(ev *LLMUsageEvent, idx int) (LLMUsageEvent, error)
 		}
 	}
 
-	totalTokens := ev.UncachedInputTokens + ev.CacheReadTokens + ev.CacheWriteTokens + ev.OutputTokens
+	totalTokens := saturatingAddInt64(
+		saturatingAddInt64(ev.UncachedInputTokens, ev.CacheReadTokens),
+		saturatingAddInt64(ev.CacheWriteTokens, ev.OutputTokens),
+	)
 	affinityHit := ev.CacheReadTokens > 0
 
 	return LLMUsageEvent{
@@ -402,17 +427,39 @@ func (r *sqliteTokenUsageRepo) QuerySummary(ctx context.Context, filter TokenUsa
 	source := "daily_rollup"
 	if useEvents {
 		source = "events"
+	} else {
+		// M-01 Option A: When routing to daily_rollup, explicitly align the effective
+		// window to full UTC day boundaries [00:00:00Z .. 23:59:59.999Z] (capped at now
+		// when to <= now) so summary.From/To, daily totals, and queryTopSessionsFromEvents
+		// share one consistent window without boundary-day overcounting.
+		nowUTC := time.Now().UTC()
+		effectiveFrom := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC)
+		effectiveTo := time.Date(to.Year(), to.Month(), to.Day(), 23, 59, 59, 999_000_000, time.UTC)
+		if !to.After(nowUTC) && effectiveTo.After(nowUTC) {
+			effectiveTo = nowUTC
+		}
+		from = effectiveFrom
+		to = effectiveTo
+	}
+
+	topSessionsPartial := false
+	if filter.RetentionDays > 0 {
+		retentionCutoff := time.Now().UTC().AddDate(0, 0, -filter.RetentionDays)
+		if from.Before(retentionCutoff) {
+			topSessionsPartial = true
+		}
 	}
 
 	summary := &TokenUsageSummary{
-		From:            from,
-		To:              to,
-		Granularity:     granularity,
-		Source:          source,
-		Series:          []TokenUsageSeriesPoint{},
-		ByPurpose:       []TokenUsagePurposeBreakdown{},
-		ByProviderModel: []TokenUsageProviderModelBreakdown{},
-		TopSessions:     []TokenUsageTopSession{},
+		From:               from,
+		To:                 to,
+		Granularity:        granularity,
+		Source:             source,
+		TopSessionsPartial: topSessionsPartial,
+		Series:             []TokenUsageSeriesPoint{},
+		ByPurpose:          []TokenUsagePurposeBreakdown{},
+		ByProviderModel:    []TokenUsageProviderModelBreakdown{},
+		TopSessions:        []TokenUsageTopSession{},
 	}
 
 	fromMS := from.UnixMilli()

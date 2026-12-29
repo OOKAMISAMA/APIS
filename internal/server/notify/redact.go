@@ -19,11 +19,9 @@ const (
 )
 
 var (
-	reTelegramBotPath  = regexp.MustCompile(`/bot[0-9]+:[A-Za-z0-9_-]+`)
-	reTelegramRawToken = regexp.MustCompile(`\b[0-9]{6,}:[A-Za-z0-9_-]{16,}\b`)
-	reFeishuHookPath   = regexp.MustCompile(`/open-apis/bot/v2/hook/[^/\s"'?]+`)
-	reQuerySecret      = regexp.MustCompile(`(?i)\b(access_token|token|secret|signature|sign|sig|api_key|apikey|key|password|auth)=[^&\s"'<>]+`)
-	reEmbeddedURL      = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	reTelegramBotPath = regexp.MustCompile(`/bot[0-9]+:[A-Za-z0-9_-]+`)
+	reFeishuHookPath  = regexp.MustCompile(`/open-apis/bot/v2/hook/[^/\s"'?]+`)
+	reEmbeddedURL     = regexp.MustCompile(`https?://[^\s"'<>]+`)
 )
 
 // MaskTarget produces a display-safe, credential-free preview of a channel target
@@ -157,13 +155,8 @@ func RedactText(input string, secrets ...string) string {
 		return MaskURL(trimmed) + suffix
 	})
 
-	// 3. Apply regex scrubbers for non-URL secret formats.
-	out = reTelegramBotPath.ReplaceAllString(out, "/bot"+redactedToken)
-	out = reFeishuHookPath.ReplaceAllString(out, "/open-apis/bot/v2/hook/"+redactedToken)
-	out = reTelegramRawToken.ReplaceAllString(out, redactedToken)
-	out = reQuerySecret.ReplaceAllString(out, "${1}="+redactedToken)
-
-	// 4. Delegate Bearer/Basic/JWT/API-key/PEM/URI/KV/v1:-ciphertext scrubbing to shared redact kernel.
+	// 3. Delegate all remaining credential / webhook / query / PEM / URI / KV / XML / YAML
+	//    scrubbing directly to the shared redact kernel (zero rule drift).
 	out = redact.RedactSecrets(out)
 
 	return out

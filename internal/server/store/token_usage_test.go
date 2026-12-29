@@ -880,3 +880,91 @@ func TestTokenUsage_PurgeEventsBeforePreservesDailyRollup(t *testing.T) {
 		t.Fatalf("llm_usage_daily was affected by purge: %+v", dailySummary.Totals)
 	}
 }
+
+// TestM01_M12_DailyRollupUTCDayBoundaryAlignmentAndTopSessionsPartial verifies:
+//   - M-01: When QuerySummary routes to daily_rollup (>48h), effective From/To are aligned
+//     to UTC day boundaries [00:00:00Z .. 23:59:59.999Z] and queryTopSessionsFromEvents
+//     uses the exact same effective window, eliminating totals vs top_sessions divergence.
+//   - M-12: TopSessionsPartial is true when effective From precedes now - RetentionDays
+//     (with RetentionDays > 0), and false when within retention or retention disabled.
+func TestM01_M12_DailyRollupUTCDayBoundaryAlignmentAndTopSessionsPartial(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+
+	sessID := "sess_m01_boundary"
+	if err := st.Sessions().Create(ctx, &Session{
+		ID:        sessID,
+		Title:     "Boundary Session",
+		CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		UpdatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	// Event on boundary start date BEFORE 09:00Z (at 02:00Z), event inside [09:00Z..], and event on end date AFTER 09:00Z (at 18:00Z).
+	events := []*LLMUsageEvent{
+		{
+			ID: "usg_m01_early", CreatedAt: time.Date(2026, 12, 20, 2, 0, 0, 0, time.UTC),
+			Purpose: UsagePurposeChat, SessionID: sessID, ActorType: UsageActorUser,
+			ProviderID: "p1", ProviderName: "P1", ProviderType: "openai", WireAPI: "chat", ModelID: "gpt-4o",
+			UncachedInputTokens: 700, OutputTokens: 300, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+		},
+		{
+			ID: "usg_m01_mid", CreatedAt: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC),
+			Purpose: UsagePurposeChat, SessionID: sessID, ActorType: UsageActorUser,
+			ProviderID: "p1", ProviderName: "P1", ProviderType: "openai", WireAPI: "chat", ModelID: "gpt-4o",
+			UncachedInputTokens: 70, OutputTokens: 30, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+		},
+		{
+			ID: "usg_m01_late", CreatedAt: time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC),
+			Purpose: UsagePurposeChat, SessionID: sessID, ActorType: UsageActorUser,
+			ProviderID: "p1", ProviderName: "P1", ProviderType: "openai", WireAPI: "chat", ModelID: "gpt-4o",
+			UncachedInputTokens: 7, OutputTokens: 3, UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+		},
+	}
+	if err := st.TokenUsage().RecordBatch(ctx, events); err != nil {
+		t.Fatalf("RecordBatch: %v", err)
+	}
+
+	summary, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From:          time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC),
+		To:            time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC),
+		RetentionDays: 3,
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary: %v", err)
+	}
+	if summary.Source != "daily_rollup" {
+		t.Fatalf("Source = %q, want daily_rollup", summary.Source)
+	}
+	wantFrom := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	wantTo := time.Date(2026, 12, 27, 23, 59, 59, 999_000_000, time.UTC)
+	if !summary.From.Equal(wantFrom) || !summary.To.Equal(wantTo) {
+		t.Fatalf("M-01 aligned range = [%s, %s], want [%s, %s]",
+			summary.From.Format(time.RFC3339Nano), summary.To.Format(time.RFC3339Nano),
+			wantFrom.Format(time.RFC3339Nano), wantTo.Format(time.RFC3339Nano))
+	}
+	if summary.Totals.Requests != 3 || summary.Totals.TotalTokens != 1110 {
+		t.Fatalf("M-01 totals = %+v, want requests=3 total_tokens=1110", summary.Totals)
+	}
+	if len(summary.TopSessions) != 1 || summary.TopSessions[0].Requests != 3 || summary.TopSessions[0].TotalTokens != 1110 {
+		t.Fatalf("M-01 top_sessions diverged from totals: %+v", summary.TopSessions)
+	}
+	// M-12: RetentionDays=3 -> From (2026-12-20) is before now-3d -> TopSessionsPartial must be true.
+	if !summary.TopSessionsPartial {
+		t.Fatalf("M-12: expected TopSessionsPartial=true when From precedes now - RetentionDays")
+	}
+
+	// M-12: When RetentionDays=0 (disabled), TopSessionsPartial must be false.
+	noRetentionSummary, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From:          time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC),
+		To:            time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC),
+		RetentionDays: 0,
+	})
+	if err != nil {
+		t.Fatalf("QuerySummary(RetentionDays=0): %v", err)
+	}
+	if noRetentionSummary.TopSessionsPartial {
+		t.Fatalf("M-12: expected TopSessionsPartial=false when RetentionDays=0")
+	}
+}

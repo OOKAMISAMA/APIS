@@ -129,21 +129,23 @@ type TokenUsageTopSessionDTO struct {
 // TokenUsageRecorderHealthDTO reports asynchronous usage recorder drop/error
 // counters and event retention policy.
 type TokenUsageRecorderHealthDTO struct {
-	DroppedEvents int64 `json:"dropped_events"`
-	WriteErrors   int64 `json:"write_errors"`
-	RetentionDays int   `json:"retention_days"`
+	DroppedEvents     int64 `json:"dropped_events"`
+	WriteErrors       int64 `json:"write_errors"`
+	WriteFailedEvents int64 `json:"write_failed_events"`
+	RetentionDays     int   `json:"retention_days"`
 }
 
 // TokenUsageSummaryResponse is returned by GET /api/v1/usage/summary.
 type TokenUsageSummaryResponse struct {
-	Range           TokenUsageRangeDTO                    `json:"range"`
-	Totals          TokenUsageTotalsDTO                   `json:"totals"`
-	Series          []TokenUsageSeriesPointDTO            `json:"series"`
-	ByPurpose       []TokenUsagePurposeBreakdownDTO       `json:"by_purpose"`
-	ByProviderModel []TokenUsageProviderModelBreakdownDTO `json:"by_provider_model"`
-	TopSessions     []TokenUsageTopSessionDTO             `json:"top_sessions"`
-	RecorderHealth  TokenUsageRecorderHealthDTO           `json:"recorder_health"`
-	ServerTime      time.Time                             `json:"server_time"`
+	Range              TokenUsageRangeDTO                    `json:"range"`
+	Totals             TokenUsageTotalsDTO                   `json:"totals"`
+	Series             []TokenUsageSeriesPointDTO            `json:"series"`
+	ByPurpose          []TokenUsagePurposeBreakdownDTO       `json:"by_purpose"`
+	ByProviderModel    []TokenUsageProviderModelBreakdownDTO `json:"by_provider_model"`
+	TopSessions        []TokenUsageTopSessionDTO             `json:"top_sessions"`
+	TopSessionsPartial bool                                  `json:"top_sessions_partial"`
+	RecorderHealth     TokenUsageRecorderHealthDTO           `json:"recorder_health"`
+	ServerTime         time.Time                             `json:"server_time"`
 }
 
 // TokenUsageEventDTO represents one metadata-only append-only LLM usage event
@@ -210,16 +212,18 @@ func parseUsageTime(raw string, endOfDay bool) (time.Time, error) {
 func (s *Server) usageRecorderHealth() TokenUsageRecorderHealthDTO {
 	if s.usageHealth == nil {
 		return TokenUsageRecorderHealthDTO{
-			DroppedEvents: 0,
-			WriteErrors:   0,
-			RetentionDays: usage.DefaultRetentionDays,
+			DroppedEvents:     0,
+			WriteErrors:       0,
+			WriteFailedEvents: 0,
+			RetentionDays:     usage.DefaultRetentionDays,
 		}
 	}
 	snap := s.usageHealth.Health()
 	return TokenUsageRecorderHealthDTO{
-		DroppedEvents: snap.DroppedEvents,
-		WriteErrors:   snap.WriteErrors,
-		RetentionDays: snap.RetentionDays,
+		DroppedEvents:     snap.DroppedEvents,
+		WriteErrors:       snap.WriteErrors,
+		WriteFailedEvents: snap.WriteFailedEvents,
+		RetentionDays:     snap.RetentionDays,
 	}
 }
 
@@ -432,15 +436,17 @@ func (s *Server) handleGetTokenUsageSummary(w http.ResponseWriter, r *http.Reque
 		purpose = cand
 	}
 
+	health := s.usageRecorderHealth()
 	summary, err := s.store.TokenUsage().QuerySummary(r.Context(), store.TokenUsageSummaryFilter{
-		From:        fromTime,
-		To:          toTime,
-		ProviderID:  strings.TrimSpace(q.Get("provider_id")),
-		ModelID:     strings.TrimSpace(q.Get("model_id")),
-		Purpose:     purpose,
-		SessionID:   strings.TrimSpace(q.Get("session_id")),
-		TriageRunID: strings.TrimSpace(q.Get("triage_run_id")),
-		CronJobID:   strings.TrimSpace(q.Get("cron_job_id")),
+		From:          fromTime,
+		To:            toTime,
+		ProviderID:    strings.TrimSpace(q.Get("provider_id")),
+		ModelID:       strings.TrimSpace(q.Get("model_id")),
+		Purpose:       purpose,
+		SessionID:     strings.TrimSpace(q.Get("session_id")),
+		TriageRunID:   strings.TrimSpace(q.Get("triage_run_id")),
+		CronJobID:     strings.TrimSpace(q.Get("cron_job_id")),
+		RetentionDays: health.RetentionDays,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidInput) {
@@ -449,6 +455,13 @@ func (s *Server) handleGetTokenUsageSummary(w http.ResponseWriter, r *http.Reque
 		}
 		writeAPIError(w, http.StatusInternalServerError, "failed to query token usage summary")
 		return
+	}
+
+	topSessionsPartial := summary.TopSessionsPartial
+	if !topSessionsPartial && health.RetentionDays > 0 {
+		if summary.From.Before(now.UTC().AddDate(0, 0, -health.RetentionDays)) {
+			topSessionsPartial = true
+		}
 	}
 
 	t := summary.Totals
@@ -478,12 +491,13 @@ func (s *Server) handleGetTokenUsageSummary(w http.ResponseWriter, r *http.Reque
 			CacheHitRate:         computeRateClamped(t.CacheReadTokens, totalInput),
 			AvgLatencyMS:         t.AvgLatencyMS,
 		},
-		Series:          toTokenUsageSeriesDTOs(summary.Series),
-		ByPurpose:       toTokenUsagePurposeBreakdownDTOs(summary.ByPurpose),
-		ByProviderModel: toTokenUsageProviderModelBreakdownDTOs(summary.ByProviderModel),
-		TopSessions:     toTokenUsageTopSessionDTOs(summary.TopSessions),
-		RecorderHealth:  s.usageRecorderHealth(),
-		ServerTime:      now,
+		Series:             toTokenUsageSeriesDTOs(summary.Series),
+		ByPurpose:          toTokenUsagePurposeBreakdownDTOs(summary.ByPurpose),
+		ByProviderModel:    toTokenUsageProviderModelBreakdownDTOs(summary.ByProviderModel),
+		TopSessions:        toTokenUsageTopSessionDTOs(summary.TopSessions),
+		TopSessionsPartial: topSessionsPartial,
+		RecorderHealth:     health,
+		ServerTime:         now,
 	})
 }
 

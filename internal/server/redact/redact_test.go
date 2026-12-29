@@ -145,3 +145,262 @@ func TestRedactSecrets_EmptyAndProperties(t *testing.T) {
 		t.Fatalf("not idempotent: (%q, %d)", again, count2)
 	}
 }
+
+// TestRedactText_H01_ConfigKeysJSONEscapesYAMLBlocksAndXML verifies H-01:
+//   - camelCase/PascalCase (clientSecret, dbPassword), unseparated env prefixes (PGPASSWORD),
+//     and infix sensitive roots (AWS_SECRET_ACCESS_KEY) are redacted.
+//   - JSON values with escaped quotes/backslashes (\" / \\) are redacted completely without tail leaks.
+//   - YAML block scalars (|, |-, |+, >, >-, >+) redact every indented body line.
+//   - XML elements (<password>...</password>) and attributes (<property name="password" value="..."/>,
+//     any order/case) are redacted completely.
+func TestRedactText_H01_ConfigKeysJSONEscapesYAMLBlocksAndXML(t *testing.T) {
+	secrets := []string{
+		"OAuthSecretValue_987654321",
+		"DbPassw0rd!2026",
+		"PgSecretPass!77",
+		"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+		"cdSecretTail",
+		"BackslashTailSecret99",
+		"YAMLBlockSecret123",
+		"YAMLBlockLineTwo456",
+		"YAMLClippedSecret789",
+		"YAMLFoldedSecret000",
+		"XmlTagSecret111",
+		"PropSecretRT120",
+		"PropReversedSecret222",
+		"XmlAttrSecret333",
+		"XmlEntryBodySecret444",
+	}
+
+	input := strings.Join([]string{
+		`{"clientSecret": "OAuthSecretValue_987654321", "status": "ok"}`,
+		`dbPassword=DbPassw0rd!2026`,
+		`PGPASSWORD=PgSecretPass!77`,
+		`AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`,
+		`{"password":"ab\"cdSecretTail","apiKey":"xy\\BackslashTailSecret99"}`,
+		"db:",
+		"  password: |",
+		"    YAMLBlockSecret123",
+		"    YAMLBlockLineTwo456",
+		"  clientSecret: |-",
+		"    YAMLClippedSecret789",
+		"  access_token: >-",
+		"    YAMLFoldedSecret000",
+		"  host: 10.0.0.5",
+		`<config><password>XmlTagSecret111</password></config>`,
+		`<property name="password" value="PropSecretRT120"/>`,
+		`<property VALUE="PropReversedSecret222" NAME="dbPassword"/>`,
+		`<datasource dbPassword="XmlAttrSecret333"/>`,
+		`<entry key="clientSecret">XmlEntryBodySecret444</entry>`,
+	}, "\n")
+
+	out, count := RedactText(input)
+	if count < 14 {
+		t.Fatalf("expected >= 14 redactions, got %d\noutput:\n%s", count, out)
+	}
+	for _, sec := range secrets {
+		if strings.Contains(out, sec) {
+			t.Errorf("H-01 leaked secret %q in output:\n%s", sec, out)
+		}
+	}
+
+	mustPreserve := []string{
+		`{"clientSecret": "[REDACTED]", "status": "ok"}`,
+		`dbPassword=[REDACTED]`,
+		`PGPASSWORD=[REDACTED]`,
+		`AWS_SECRET_ACCESS_KEY=[REDACTED]`,
+		`{"password":"[REDACTED]","apiKey":"[REDACTED]"}`,
+		"  host: 10.0.0.5",
+		`<config><password>[REDACTED]</password></config>`,
+		`<property name="password" value="[REDACTED]"/>`,
+		`<property VALUE="[REDACTED]" NAME="dbPassword"/>`,
+		`<datasource dbPassword="[REDACTED]"/>`,
+		`<entry key="clientSecret">[REDACTED]</entry>`,
+	}
+	for _, want := range mustPreserve {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected output to contain %q, got:\n%s", want, out)
+		}
+	}
+
+	// Strictly idempotent on second call.
+	second, count2 := RedactText(out)
+	if second != out || count2 != 0 {
+		t.Fatalf("H-01 not idempotent: count2=%d\nfirst:\n%s\nsecond:\n%s", count2, out, second)
+	}
+}
+
+// TestRedactText_H02_PEMStateMachineAllVariants verifies H-02:
+// Flattened single-line, literal-\n escaped, unclosed, blank-line-after-header,
+// short-wrapped, and truncated PEM private key blocks are fully replaced with
+// [REDACTED_PRIVATE_KEY] without leaking any key material.
+func TestRedactText_H02_PEMStateMachineAllVariants(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		mustNot   []string
+		mustKeep  []string
+	}{
+		{
+			name:     "same_line_flattened_unclosed",
+			input:    "key=-----BEGIN RSA PRIVATE KEY-----MIIEowIBAAKCAQEART120KEYMATERIAL99887766",
+			mustNot:  []string{"MIIEowIBAAKCAQEART120KEYMATERIAL99887766", "BEGIN RSA PRIVATE KEY"},
+			mustKeep: []string{"key=[REDACTED_PRIVATE_KEY]"},
+		},
+		{
+			name:     "same_line_flattened_closed",
+			input:    "-----BEGIN EC PRIVATE KEY-----MHcCAQEEISECRETKEYBODY-----END EC PRIVATE KEY----- tail_ok",
+			mustNot:  []string{"MHcCAQEEISECRETKEYBODY"},
+			mustKeep: []string{"[REDACTED_PRIVATE_KEY] tail_ok"},
+		},
+		{
+			name:     "literal_backslash_n_unclosed",
+			input:    `{"pem":"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEART120LINE1\nMIIEowIBAAKCAQEART120LINE2"}`,
+			mustNot:  []string{"MIIEowIBAAKCAQEART120LINE1", "MIIEowIBAAKCAQEART120LINE2"},
+			mustKeep: []string{`{"pem":"[REDACTED_PRIVATE_KEY]"}`},
+		},
+		{
+			name:     "literal_backslash_n_closed",
+			input:    `{"pem":"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhki\n-----END PRIVATE KEY-----","ok":true}`,
+			mustNot:  []string{"MIIEvQIBADANBgkqhki"},
+			mustKeep: []string{`{"pem":"[REDACTED_PRIVATE_KEY]","ok":true}`},
+		},
+		{
+			name:     "blank_line_after_header_unclosed",
+			input:    "-----BEGIN RSA PRIVATE KEY-----\n\nMIIEowIBAAKCAQEART120BLANKLINE\nNextLineKeyMaterial1234\n2026-12-28 INFO kept",
+			mustNot:  []string{"MIIEowIBAAKCAQEART120BLANKLINE", "NextLineKeyMaterial1234"},
+			mustKeep: []string{"[REDACTED_PRIVATE_KEY]", "2026-12-28 INFO kept"},
+		},
+		{
+			name:     "short_wrapped_lines_unclosed",
+			input:    "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIB\nAAKCAQEA\nRT120KEY\nQ==\n2026-12-28 INFO after",
+			mustNot:  []string{"MIIEowIB", "AAKCAQEA", "RT120KEY"},
+			mustKeep: []string{"[REDACTED_PRIVATE_KEY]", "2026-12-28 INFO after"},
+		},
+		{
+			name:     "truncated_at_32k_line_marker",
+			input:    "-----BEGIN RSA PRIVATE KEY-----MIIEowIBAAKCAQEA1234567890[...line truncated]",
+			mustNot:  []string{"MIIEowIBAAKCAQEA1234567890"},
+			mustKeep: []string{"[REDACTED_PRIVATE_KEY][...line truncated]"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, count := RedactText(tc.input)
+			if count < 1 {
+				t.Fatalf("expected redaction count >= 1, got 0 (out=%q)", out)
+			}
+			for _, leak := range tc.mustNot {
+				if strings.Contains(out, leak) {
+					t.Errorf("H-02 leaked %q in %q", leak, out)
+				}
+			}
+			for _, keep := range tc.mustKeep {
+				if !strings.Contains(out, keep) {
+					t.Errorf("expected %q in %q", keep, out)
+				}
+			}
+			second, count2 := RedactText(out)
+			if second != out || count2 != 0 {
+				t.Fatalf("not idempotent: second=(%q, %d)", second, count2)
+			}
+		})
+	}
+}
+
+// TestRedactText_H03_URIAndJDBCSpecialCharacterPasswords verifies H-03:
+// Unencoded '/', '@', and '\'' inside URI and Oracle JDBC passwords are redacted in full
+// using the last '@' as authority/host delimiter without truncation or tail leakage.
+func TestRedactText_H03_URIAndJDBCSpecialCharacterPasswords(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+		leaks []string
+	}{
+		{
+			input: "postgres://appuser:Pa/ssw0rd@10.0.0.5:5432/prod",
+			want:  "postgres://appuser:[REDACTED]@10.0.0.5:5432/prod",
+			leaks: []string{"Pa/ssw0rd", "ssw0rd"},
+		},
+		{
+			input: "postgres://appuser:p@ssw0rd@10.0.0.5:5432/prod",
+			want:  "postgres://appuser:[REDACTED]@10.0.0.5:5432/prod",
+			leaks: []string{"p@ssw0rd", "ssw0rd"},
+		},
+		{
+			input: "postgres://appuser:pa'ssw0rd@10.0.0.5:5432/prod",
+			want:  "postgres://appuser:[REDACTED]@10.0.0.5:5432/prod",
+			leaks: []string{"pa'ssw0rd", "ssw0rd"},
+		},
+		{
+			input: "jdbc:postgresql://appuser:Pa/ssw0rd@10.0.0.5:5432/prod",
+			want:  "jdbc:postgresql://appuser:[REDACTED]@10.0.0.5:5432/prod",
+			leaks: []string{"Pa/ssw0rd", "ssw0rd"},
+		},
+		{
+			input: "jdbc:oracle:thin:scott/Tiger@2026@10.0.0.6:1521/orcl",
+			want:  "jdbc:oracle:thin:scott/[REDACTED]@10.0.0.6:1521/orcl",
+			leaks: []string{"Tiger@2026", "2026@10"},
+		},
+		{
+			input: "redis://:Redis/Pass@10.0.0.7:6379/0",
+			want:  "redis://:[REDACTED]@10.0.0.7:6379/0",
+			leaks: []string{"Redis/Pass", "Pass@"},
+		},
+	}
+
+	for _, tc := range cases {
+		out, count := RedactText(tc.input)
+		if out != tc.want || count != 1 {
+			t.Errorf("RedactText(%q) = (%q, %d), want (%q, 1)", tc.input, out, count, tc.want)
+		}
+		for _, leak := range tc.leaks {
+			if strings.Contains(out, leak) {
+				t.Errorf("H-03 leaked %q in %q", leak, out)
+			}
+		}
+		second, count2 := RedactText(out)
+		if second != out || count2 != 0 {
+			t.Errorf("H-03 not idempotent for %q: (%q, %d)", tc.input, second, count2)
+		}
+	}
+
+	// Non-credential HTTP URL with email in path/query must not be falsely redacted.
+	safeURL := "https://example.com:8080/users/ops@example.com?contact=ops@example.com"
+	if out, count := RedactText(safeURL); out != safeURL || count != 0 {
+		t.Errorf("false positive on safe URL: got (%q, %d)", out, count)
+	}
+}
+
+// TestRedactText_M02_UnifiedTelegramFeishuAndQuerySecrets verifies M-02:
+// Telegram bot paths/raw tokens, Feishu hook tokens, and query signature/key/sig/token
+// parameters are scrubbed directly in the shared redact kernel.
+func TestRedactText_M02_UnifiedTelegramFeishuAndQuerySecrets(t *testing.T) {
+	input := strings.Join([]string{
+		"tg_url=https://api.telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendMessage",
+		"tg_raw=987654321:BBHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+		"feishu=https://open.feishu.cn/open-apis/bot/v2/hook/feishuHookToken999?signature=QuerySigSecret123&key=QueryKeySecret456&sig=ShortSig7",
+	}, "\n")
+
+	out, count := RedactText(input)
+	if count < 5 {
+		t.Fatalf("expected >= 5 redactions, got %d:\n%s", count, out)
+	}
+	for _, leak := range []string{
+		"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+		"987654321:BBHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+		"feishuHookToken999",
+		"QuerySigSecret123",
+		"QueryKeySecret456",
+		"ShortSig7",
+	} {
+		if strings.Contains(out, leak) {
+			t.Errorf("M-02 leaked %q in:\n%s", leak, out)
+		}
+	}
+	second, count2 := RedactText(out)
+	if second != out || count2 != 0 {
+		t.Fatalf("M-02 not idempotent: count2=%d\n%s", count2, second)
+	}
+}
