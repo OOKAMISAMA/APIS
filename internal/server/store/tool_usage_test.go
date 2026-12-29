@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -458,7 +459,8 @@ func TestToolUsage_MultiDimQueriesNodeFallbackAndLimitClamping(t *testing.T) {
 		{FromDay: "2026-13-40"},
 		{ToDay: "not-a-date"},
 		{FromDay: "2026-12-29", ToDay: "2026-12-20"},
-		{FromDay: "2025-01-01", ToDay: "2026-12-31"}, // > 366d
+		{FromDay: "2025-12-27", ToDay: "2026-12-28"}, // 366d > 365d
+		{FromDay: "2025-01-01", ToDay: "2026-12-31"}, // > 365d
 		{Origin: "invalid_origin"},
 		{ToolCategory: "invalid_category"},
 	}
@@ -647,5 +649,188 @@ func TestToolUsage_ConcurrentWritesAndReads(t *testing.T) {
 	}
 	if sum.TotalCalls != wantTotal {
 		t.Fatalf("final TotalCalls = %d, want %d", sum.TotalCalls, wantTotal)
+	}
+}
+
+func TestToolUsage_H01AndM01_IdentifierAndCommandKeySanitization(t *testing.T) {
+	ctx := context.Background()
+	st := openToolUsageTestStore(t)
+	repo := st.ToolUsage()
+
+	ts := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC).UnixMilli()
+	oversized := strings.Repeat("A", 100_000)
+
+	adversarialBatch := []ToolUsageEvent{
+		{
+			OccurredAt:   ts,
+			DayUTC:       "2026-12-29",
+			SessionID:    oversized,
+			NodeID:       oversized,
+			Origin:       ToolUsageOriginMCP,
+			ToolCategory: ToolCategoryExec,
+			ToolName:     "run_command",
+			CommandKey:   "sk-live-secret-998877",
+			Decision:     ToolDecisionAutoAllow,
+			Status:       ToolStatusOK,
+			DurationMS:   10,
+		},
+		{
+			OccurredAt:   ts + 1,
+			DayUTC:       "2026-12-29",
+			SessionID:    "sess with spaces",
+			NodeID:       "node/with/slash",
+			Origin:       ToolUsageOriginMCP,
+			ToolCategory: ToolCategoryExec,
+			ToolName:     "run_command",
+			CommandKey:   "10.244.12.88",
+			Decision:     ToolDecisionAutoAllow,
+			Status:       ToolStatusOK,
+			DurationMS:   15,
+		},
+		{
+			OccurredAt:   ts + 2,
+			DayUTC:       "2026-12-29",
+			SessionID:    "sess_valid_1",
+			NodeID:       "node_valid:01",
+			Origin:       ToolUsageOriginWeb,
+			ToolCategory: ToolCategoryExec,
+			ToolName:     "run_command",
+			CommandKey:   "kubectl secret-ns",
+			Decision:     ToolDecisionAutoAllow,
+			Status:       ToolStatusOK,
+			DurationMS:   20,
+		},
+		{
+			OccurredAt:   ts + 3,
+			DayUTC:       "2026-12-29",
+			SessionID:    "sess_valid_1",
+			NodeID:       "node_valid:01",
+			Origin:       ToolUsageOriginWeb,
+			ToolCategory: ToolCategoryExec,
+			ToolName:     "run_command",
+			CommandKey:   "service billing-api",
+			Decision:     ToolDecisionAutoAllow,
+			Status:       ToolStatusOK,
+			DurationMS:   25,
+		},
+	}
+
+	if err := repo.RecordToolUsageBatch(ctx, adversarialBatch); err != nil {
+		t.Fatalf("RecordToolUsageBatch adversarial failed: %v", err)
+	}
+
+	// H-01: Oversized / illegal NodeID and SessionID must be normalized to "".
+	var badIDCount int
+	if err := st.db.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM tool_usage_events
+		WHERE length(node_id) > 128 OR length(session_id) > 128
+		   OR node_id LIKE '%/%' OR session_id LIKE '% %'`,
+	).Scan(&badIDCount); err != nil {
+		t.Fatalf("check bad ids in events: %v", err)
+	}
+	if badIDCount != 0 {
+		t.Fatalf("H-01 VIOLATION: found %d unsanitized node_id/session_id rows", badIDCount)
+	}
+
+	topNodes, err := repo.GetToolTopNodes(ctx, ToolUsageFilter{FromDay: "2026-12-29", ToDay: "2026-12-29"}, 20)
+	if err != nil {
+		t.Fatalf("GetToolTopNodes: %v", err)
+	}
+	if len(topNodes) != 1 || topNodes[0].NodeID != "node_valid:01" || topNodes[0].CallCount != 2 {
+		t.Fatalf("expected only node_valid:01 (count=2), got %+v", topNodes)
+	}
+
+	// M-01 / L-01: All 4 adversarial command keys must downgrade to "other".
+	topCmds, err := repo.GetToolTopCommands(ctx, ToolUsageFilter{FromDay: "2026-12-29", ToDay: "2026-12-29"}, 20)
+	if err != nil {
+		t.Fatalf("GetToolTopCommands: %v", err)
+	}
+	if len(topCmds) != 1 || topCmds[0].CommandKey != "other" || topCmds[0].CallCount != 4 {
+		t.Fatalf("M-01/L-01 VIOLATION: expected all 4 adversarial command keys downgraded to 'other', got %+v", topCmds)
+	}
+}
+
+func TestToolUsage_M02_P95ThresholdAndTimeoutGracefulDegradation(t *testing.T) {
+	ctx := context.Background()
+	st := openToolUsageTestStore(t)
+	repo := st.ToolUsage()
+
+	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	events := make([]ToolUsageEvent, 0, 20)
+	for i := 1; i <= 20; i++ {
+		events = append(events, ToolUsageEvent{
+			OccurredAt:   base.Add(time.Duration(i) * time.Second).UnixMilli(),
+			DayUTC:       "2026-12-29",
+			NodeID:       "node_p95_m02",
+			Origin:       ToolUsageOriginWeb,
+			ToolCategory: ToolCategoryExec,
+			ToolName:     "run_command",
+			CommandKey:   "df",
+			GuardTier:    ToolGuardTierL1,
+			Decision:     ToolDecisionAutoAllow,
+			Status:       ToolStatusOK,
+			DurationMS:   int64(i * 10),
+		})
+	}
+	if err := repo.RecordToolUsageBatch(ctx, events); err != nil {
+		t.Fatalf("RecordToolUsageBatch: %v", err)
+	}
+
+	filter := ToolUsageFilter{FromDay: "2026-12-29", ToDay: "2026-12-29"}
+
+	// Verify single-day P95 query uses the covering index idx_tool_usage_events_day_duration.
+	rows, err := st.db.QueryContext(ctx, `
+		EXPLAIN QUERY PLAN
+		SELECT duration_ms FROM tool_usage_events
+		WHERE day_utc = '2026-12-29'
+		ORDER BY duration_ms ASC
+		LIMIT 1 OFFSET 18`)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	var planLines []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if scanErr := rows.Scan(&id, &parent, &notused, &detail); scanErr != nil {
+			_ = rows.Close()
+			t.Fatalf("scan query plan: %v", scanErr)
+		}
+		planLines = append(planLines, detail)
+	}
+	_ = rows.Close()
+	planText := strings.Join(planLines, "\n")
+	if !strings.Contains(planText, "idx_tool_usage_events_day_duration") {
+		t.Fatalf("expected P95 query plan to use idx_tool_usage_events_day_duration, got:\n%s", planText)
+	}
+
+	// Baseline: under default limits, P95 is computed accurately (190ms).
+	sumOK, err := repo.GetToolUsageSummary(ctx, filter)
+	if err != nil {
+		t.Fatalf("GetToolUsageSummary baseline: %v", err)
+	}
+	if sumOK.TotalCalls != 20 || sumOK.P95DurationMS == nil || *sumOK.P95DurationMS != 190 {
+		t.Fatalf("baseline summary mismatch: total=%d p95=%v", sumOK.TotalCalls, sumOK.P95DurationMS)
+	}
+
+	// 1. Sample count exceeds threshold -> gracefully degrades P95 to nil without error.
+	st.toolUsageP95MaxEvents = 10
+	sumOverCap, err := repo.GetToolUsageSummary(ctx, filter)
+	if err != nil {
+		t.Fatalf("GetToolUsageSummary over cap failed: %v", err)
+	}
+	if sumOverCap.TotalCalls != 20 || sumOverCap.P95DurationMS != nil {
+		t.Fatalf("over-threshold summary expected total=20 p95=nil, got total=%d p95=%v", sumOverCap.TotalCalls, sumOverCap.P95DurationMS)
+	}
+
+	// 2. P95 sub-query timeout -> gracefully degrades P95 to nil without error.
+	st.toolUsageP95MaxEvents = defaultToolUsageP95MaxEvents
+	st.toolUsageP95Timeout = -1 * time.Millisecond
+	sumTimeout, err := repo.GetToolUsageSummary(ctx, filter)
+	if err != nil {
+		t.Fatalf("GetToolUsageSummary on P95 timeout failed: %v", err)
+	}
+	if sumTimeout.TotalCalls != 20 || sumTimeout.P95DurationMS != nil {
+		t.Fatalf("timeout summary expected total=20 p95=nil, got total=%d p95=%v", sumTimeout.TotalCalls, sumTimeout.P95DurationMS)
 	}
 }

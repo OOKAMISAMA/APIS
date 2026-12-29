@@ -3,11 +3,14 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
 	"strings"
 	"time"
+
+	l3guard "github.com/OOKAMISAMA/APIS/internal/guard/l3"
 )
 
 const (
@@ -16,13 +19,27 @@ const (
 	defaultToolUsagePruneBatch    = 1000
 	maxToolUsagePruneBatch        = 5000
 	maxToolUsageToolNameLen       = 64
-	maxToolUsageQuerySpan         = 366 * 24 * time.Hour
+	maxToolUsageIdentifierLen     = 128
+	maxToolUsageQuerySpan         = 365 * 24 * time.Hour
+	defaultToolUsageP95MaxEvents  = 50000
+	defaultToolUsageP95Timeout    = 2 * time.Second
 	toolUsageDayLayout            = "2006-01-02"
 	toolUsageCommandKeyFallback   = "other"
 	toolUsageDefaultToolName      = "unknown"
 )
 
-var toolUsageCommandKeyRegex = regexp.MustCompile(`^[a-z0-9._-]{1,32}( [a-z0-9._-]{1,32})?$`)
+var toolUsageIdentifierRegex = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,128}$`)
+
+func sanitizeToolUsageIdentifier(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > maxToolUsageIdentifierLen {
+		return ""
+	}
+	if !toolUsageIdentifierRegex.MatchString(trimmed) {
+		return ""
+	}
+	return trimmed
+}
 
 var validToolErrorCodes = map[string]bool{
 	ToolErrorCodeExitNonZero:      true,
@@ -123,14 +140,7 @@ func normalizeToolUsageEvent(ev ToolUsageEvent) ToolUsageEvent {
 
 	commandKey := ""
 	if category == ToolCategoryExec {
-		ck := strings.ToLower(strings.TrimSpace(ev.CommandKey))
-		if ck != "" {
-			if toolUsageCommandKeyRegex.MatchString(ck) {
-				commandKey = ck
-			} else {
-				commandKey = toolUsageCommandKeyFallback
-			}
-		}
+		commandKey = l3guard.SanitizeCommandKey(ev.CommandKey)
 	}
 
 	guardTier := strings.ToLower(strings.TrimSpace(ev.GuardTier))
@@ -196,8 +206,8 @@ func normalizeToolUsageEvent(ev ToolUsageEvent) ToolUsageEvent {
 	return ToolUsageEvent{
 		OccurredAt:     occurredAt,
 		DayUTC:         dayUTC,
-		SessionID:      strings.TrimSpace(ev.SessionID),
-		NodeID:         strings.TrimSpace(ev.NodeID),
+		SessionID:      sanitizeToolUsageIdentifier(ev.SessionID),
+		NodeID:         sanitizeToolUsageIdentifier(ev.NodeID),
 		Origin:         origin,
 		ToolCategory:   category,
 		ToolName:       toolName,
@@ -244,7 +254,7 @@ func buildToolUsageWhere(prefix string, filter ToolUsageFilter) (string, []any, 
 			return "", nil, fmt.Errorf("tool usage filter: from_day (%s) is after to_day (%s): %w", filter.FromDay, filter.ToDay, ErrInvalidInput)
 		}
 		if toTime.Sub(fromTime) > maxToolUsageQuerySpan {
-			return "", nil, fmt.Errorf("tool usage filter: day span exceeds maximum 366 days: %w", ErrInvalidInput)
+			return "", nil, fmt.Errorf("tool usage filter: day span exceeds maximum 365 days: %w", ErrInvalidInput)
 		}
 	}
 
@@ -262,13 +272,18 @@ func buildToolUsageWhere(prefix string, filter ToolUsageFilter) (string, []any, 
 		clauses []string
 		args    []any
 	)
-	if hasFrom {
-		clauses = append(clauses, col("day_utc")+" >= ?")
+	if hasFrom && hasTo && fromTime.Equal(toTime) {
+		clauses = append(clauses, col("day_utc")+" = ?")
 		args = append(args, fromTime.Format(toolUsageDayLayout))
-	}
-	if hasTo {
-		clauses = append(clauses, col("day_utc")+" <= ?")
-		args = append(args, toTime.Format(toolUsageDayLayout))
+	} else {
+		if hasFrom {
+			clauses = append(clauses, col("day_utc")+" >= ?")
+			args = append(args, fromTime.Format(toolUsageDayLayout))
+		}
+		if hasTo {
+			clauses = append(clauses, col("day_utc")+" <= ?")
+			args = append(args, toTime.Format(toolUsageDayLayout))
+		}
 	}
 	if origin != "" {
 		clauses = append(clauses, col("origin")+" = ?")
@@ -501,9 +516,15 @@ func (r *sqliteToolUsageRepo) GetToolUsageSummary(ctx context.Context, filter To
 			return fmt.Errorf("get tool usage summary: count detail events: %w", err)
 		}
 
-		// Gracefully degrade P95DurationMS to nil when no detail rows exist or
-		// when the requested window extends beyond retained detail events.
-		if eventsCount == 0 || (out.TotalCalls > 0 && eventsCount < out.TotalCalls) {
+		maxP95Events := r.store.toolUsageP95MaxEvents
+		if maxP95Events <= 0 {
+			maxP95Events = defaultToolUsageP95MaxEvents
+		}
+
+		// Gracefully degrade P95DurationMS to nil when no detail rows exist,
+		// when the requested window extends beyond retained detail events, or
+		// when the sample size exceeds the anti-blocking threshold (50,000).
+		if eventsCount == 0 || (out.TotalCalls > 0 && eventsCount < out.TotalCalls) || eventsCount > maxP95Events {
 			out.P95DurationMS = nil
 			return nil
 		}
@@ -516,17 +537,25 @@ func (r *sqliteToolUsageRepo) GetToolUsageSummary(ctx context.Context, filter To
 			offset = eventsCount - 1
 		}
 
+		p95Timeout := r.store.toolUsageP95Timeout
+		if p95Timeout == 0 {
+			p95Timeout = defaultToolUsageP95Timeout
+		}
+		p95Ctx, p95Cancel := context.WithTimeout(txCtx, p95Timeout)
+		defer p95Cancel()
+
 		p95Args := append(append([]any(nil), args...), offset)
 		var p95 int64
 		if err := q.QueryRowContext(
-			txCtx,
+			p95Ctx,
 			`SELECT duration_ms
 			FROM tool_usage_events`+whereSQL+`
 			ORDER BY duration_ms ASC
 			LIMIT 1 OFFSET ?`,
 			p95Args...,
 		).Scan((*saturatingInt64)(&p95)); err != nil {
-			if err == sql.ErrNoRows {
+			if errors.Is(err, sql.ErrNoRows) ||
+				(ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(p95Ctx.Err(), context.DeadlineExceeded))) {
 				out.P95DurationMS = nil
 				return nil
 			}

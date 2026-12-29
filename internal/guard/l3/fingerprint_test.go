@@ -34,7 +34,17 @@ func TestExtractCommandKey_BasicAndSubcommandWhitelist(t *testing.T) {
 		{name: "helm_list", cmd: "helm -n payments list", want: "helm list"},
 		{name: "crictl_ps", cmd: "crictl -r unix:///run/containerd/containerd.sock ps", want: "crictl ps"},
 		{name: "podman_logs", cmd: "podman logs -f worker", want: "podman logs"},
-		{name: "service_status", cmd: "service nginx status", want: "service nginx"},
+		{name: "service_never_leaks_service_name", cmd: "service nginx status", want: "service"},
+		{name: "service_billing_api_never_leaks", cmd: "service billing-api status", want: "service"},
+		{name: "service_verb_only", cmd: "service status", want: "service status"},
+		{name: "kubectl_verbose_flag", cmd: "kubectl --v 6 get pods", want: "kubectl get"},
+		{name: "kubectl_profile_flag", cmd: "kubectl --profile prod-secret get pods", want: "kubectl get"},
+		{name: "kubectl_output_short_flag", cmd: "kubectl -o json get pods", want: "kubectl get"},
+		{name: "kubectl_field_selector_flag", cmd: "kubectl --field-selector status.phase=Running get pods", want: "kubectl get"},
+		{name: "kubectl_unknown_flag_fail_closed", cmd: "kubectl --unknown-flag secret-val get pods", want: "kubectl"},
+		{name: "kubectl_unknown_short_flag_fail_closed", cmd: "kubectl -Z secret-val get pods", want: "kubectl"},
+		{name: "git_super_prefix_flag", cmd: "git --super-prefix secrets status", want: "git status"},
+		{name: "git_unknown_flag_fail_closed", cmd: "git --mystery-opt secrets status", want: "git"},
 		{name: "ufw_status", cmd: "ufw status verbose", want: "ufw status"},
 		{name: "firewall_cmd_flags_only", cmd: "firewall-cmd --list-all", want: "firewall-cmd"},
 		{name: "nginx_test_flag", cmd: "nginx -t", want: "nginx"},
@@ -114,6 +124,10 @@ func TestExtractCommandKey_SecurityNoLeakageAndFallbacks(t *testing.T) {
 		"my-secret-unit",
 		"secret_container",
 		"postgres://admin:pwd@db:5432",
+		"prod-secret",
+		"billing-api",
+		"secrets",
+		"secret-val",
 	}
 
 	cases := []struct {
@@ -236,6 +250,41 @@ func TestExtractCommandKey_SecurityNoLeakageAndFallbacks(t *testing.T) {
 			cmd:  "sudo sudo sudo sudo sudo sudo sudo sudo sudo docker ps",
 			want: CommandKeyUnknown,
 		},
+		{
+			name: "kubectl_v_flag_no_leak",
+			cmd:  "kubectl --v 6 get pods",
+			want: "kubectl get",
+		},
+		{
+			name: "kubectl_profile_no_leak",
+			cmd:  "kubectl --profile prod-secret get pods",
+			want: "kubectl get",
+		},
+		{
+			name: "kubectl_output_json_no_leak",
+			cmd:  "kubectl -o json get pods",
+			want: "kubectl get",
+		},
+		{
+			name: "service_billing_api_no_leak",
+			cmd:  "service billing-api status",
+			want: "service",
+		},
+		{
+			name: "git_super_prefix_no_leak",
+			cmd:  "git --super-prefix secrets status",
+			want: "git status",
+		},
+		{
+			name: "kubectl_non_verb_subcmd_rejected",
+			cmd:  "kubectl secret-ns",
+			want: "kubectl",
+		},
+		{
+			name: "unknown_flag_stops_subcmd_extraction",
+			cmd:  "docker --unknown-opt secret-val ps",
+			want: "docker",
+		},
 	}
 
 	for _, tc := range cases {
@@ -252,6 +301,44 @@ func TestExtractCommandKey_SecurityNoLeakageAndFallbacks(t *testing.T) {
 				if strings.Contains(lower, strings.ToLower(secret)) {
 					t.Fatalf("ExtractCommandKey(%q) = %q leaked sensitive token %q", tc.cmd, got, secret)
 				}
+			}
+		})
+	}
+}
+
+func TestExtractCommandKey_SanitizeCommandKeyDirect(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "empty", in: "", want: ""},
+		{name: "valid_single", in: "curl", want: "curl"},
+		{name: "valid_two_token", in: "DOCKER LOGS", want: "docker logs"},
+		{name: "valid_kubectl_get", in: "kubectl get", want: "kubectl get"},
+		{name: "valid_unknown", in: CommandKeyUnknown, want: CommandKeyUnknown},
+		{name: "valid_other", in: CommandKeyOther, want: CommandKeyOther},
+		{name: "reject_sk_secret", in: "sk-live-secret-998877", want: CommandKeyOther},
+		{name: "reject_pk_secret", in: "pk-live-token-123", want: CommandKeyOther},
+		{name: "reject_ghp_secret", in: "ghp_1234567890abcdef", want: CommandKeyOther},
+		{name: "reject_xoxb_secret", in: "xoxb-12345-secret", want: CommandKeyOther},
+		{name: "reject_apis_st_secret", in: "apis_st_1234567890abcdef", want: CommandKeyOther},
+		{name: "reject_ipv4", in: "10.244.12.88", want: CommandKeyOther},
+		{name: "reject_ipv6", in: "2001:db8::1", want: CommandKeyOther},
+		{name: "reject_high_entropy_token", in: "a9k2m7p4x8q1z5w3b6", want: CommandKeyOther},
+		{name: "reject_hex_hash", in: "deadbeef0123456789abcdef", want: CommandKeyOther},
+		{name: "reject_pure_digits", in: "123456", want: CommandKeyOther},
+		{name: "reject_kubectl_non_verb", in: "kubectl secret-ns", want: CommandKeyOther},
+		{name: "reject_service_name", in: "service billing-api", want: CommandKeyOther},
+		{name: "reject_unlisted_cli_two_token", in: "curl secret-host", want: CommandKeyOther},
+		{name: "reject_three_tokens", in: "kubectl get pods", want: CommandKeyOther},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeCommandKey(tc.in)
+			if got != tc.want {
+				t.Fatalf("SanitizeCommandKey(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}

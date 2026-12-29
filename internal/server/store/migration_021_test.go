@@ -62,6 +62,7 @@ var expectedMigration021Indexes = []string{
 	"idx_tool_usage_events_occurred_at",
 	"idx_tool_usage_events_session",
 	"idx_tool_usage_events_cmd_status",
+	"idx_tool_usage_events_day_duration",
 	"idx_tool_usage_daily_day_cat",
 	"idx_tool_usage_daily_node",
 }
@@ -302,5 +303,75 @@ func TestMigration021_V20ToV21UpgradeAndCheckConstraints(t *testing.T) {
 		if _, err := st.db.ExecContext(ctx, tc.sql); err == nil {
 			t.Errorf("CHECK constraint %s: expected SQLite error, got nil", tc.name)
 		}
+	}
+}
+
+func TestMigration021_V21ToV22UpgradeAddsP95CoveringIndex(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade_v21_to_v22.db")
+
+	rawDB, err := sql.Open("sqlite", buildSQLiteDSN(dbPath))
+	if err != nil {
+		t.Fatalf("open raw v21 sqlite: %v", err)
+	}
+	rawDB.SetMaxOpenConns(1)
+	rawDB.SetMaxIdleConns(1)
+	if _, err := rawDB.ExecContext(ctx, `PRAGMA foreign_keys = ON;`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("enable foreign_keys: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			name       TEXT NOT NULL,
+			applied_at INTEGER NOT NULL
+		);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+
+	tmpStore := &SQLiteStore{db: rawDB}
+	for _, m := range schemaMigrations {
+		if m.version >= 22 {
+			continue
+		}
+		if m.disableForeignKeys {
+			if err := tmpStore.applyMigrationWithoutForeignKeys(ctx, m); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("apply v%d (%s): %v", m.version, m.name, err)
+			}
+			continue
+		}
+		if err := tmpStore.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			return execMigrationTx(ctx, tx, m)
+		}); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("apply v%d (%s): %v", m.version, m.name, err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close v21 db: %v", err)
+	}
+
+	// Upgrade v21 -> v22 via OpenSQLite.
+	st, err := OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite upgrading v21 -> v22 failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var migName string
+	if err := st.db.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version = 22`).Scan(&migName); err != nil {
+		t.Fatalf("query migration 22: %v", err)
+	}
+	if migName != "022_tool_usage_p95_index" {
+		t.Fatalf("migration 22 name = %q, want 022_tool_usage_p95_index", migName)
+	}
+	var idxName string
+	if err := st.db.QueryRowContext(
+		ctx,
+		`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_tool_usage_events_day_duration'`,
+	).Scan(&idxName); err != nil {
+		t.Fatalf("expected idx_tool_usage_events_day_duration after v21->v22 upgrade: %v", err)
 	}
 }

@@ -16,9 +16,10 @@ import (
 const (
 	DefaultToolQueueCapacity  = 2048
 	DefaultToolMaxBatchSize   = 64
-	DefaultToolFlushInterval  = 500 * time.Millisecond
-	DefaultToolWriteTimeout   = 5 * time.Second
-	DefaultToolRetentionDays  = 30
+	DefaultToolFlushInterval   = 500 * time.Millisecond
+	DefaultToolWriteTimeout    = 5 * time.Second
+	DefaultToolShutdownTimeout = 15 * time.Second
+	DefaultToolRetentionDays   = 30
 	DefaultToolGCInitialDelay = 10 * time.Minute
 	DefaultToolGCInterval     = 24 * time.Hour
 	DefaultToolGCBatchLimit   = 1000

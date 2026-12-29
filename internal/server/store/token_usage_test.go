@@ -538,10 +538,16 @@ func TestTokenUsage_HotVsColdRoutingAndFilters(t *testing.T) {
 		t.Fatalf("from > to expected ErrInvalidInput, got %v", err)
 	}
 	if _, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
-		From: now.Add(-367 * 24 * time.Hour),
+		From: now.Add(-366 * 24 * time.Hour),
 		To:   now,
 	}); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("span > 366d expected ErrInvalidInput, got %v", err)
+		t.Fatalf("span > 365d (366d) expected ErrInvalidInput, got %v", err)
+	}
+	if _, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
+		From: now.Add(-365 * 24 * time.Hour),
+		To:   now,
+	}); err != nil {
+		t.Fatalf("exact 365d span expected nil error, got %v", err)
 	}
 	if _, err := st.TokenUsage().QuerySummary(ctx, TokenUsageSummaryFilter{
 		From:    now.Add(-time.Hour),

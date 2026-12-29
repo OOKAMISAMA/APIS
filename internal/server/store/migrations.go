@@ -995,6 +995,14 @@ var schemaMigrations = []migration{
 				WHERE node_id != '';`,
 		},
 	},
+	{
+		version: 22,
+		name:    "022_tool_usage_p95_index",
+		stmts: []string{
+			`CREATE INDEX IF NOT EXISTS idx_tool_usage_events_day_duration
+				ON tool_usage_events(day_utc, duration_ms);`,
+		},
+	},
 }
 
 func ensureSessionForkLineageSchemaTx(ctx context.Context, tx *sql.Tx) error {

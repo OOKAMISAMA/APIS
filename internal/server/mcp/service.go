@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -805,7 +806,8 @@ func (s *Service) SearchHistory(
 	in SearchHistoryInput,
 ) (result *SearchHistoryResult, retErr error) {
 	start := s.now()
-	defer func() { s.recordMCPToolUsage(ctx, ToolNameSearchHistory, strings.TrimSpace(in.NodeID), start, retErr) }()
+	telemetryNodeID := ""
+	defer func() { s.recordMCPToolUsage(ctx, ToolNameSearchHistory, telemetryNodeID, start, retErr) }()
 
 	if err := requireTokenCapability(tok, store.ServiceTokenCapHistorySearch); err != nil {
 		return nil, err
@@ -866,6 +868,7 @@ func (s *Service) SearchHistory(
 			Hint:       "Only search history for nodes within this service token's node_scope_ids.",
 		}
 	}
+	telemetryNodeID = sanitizeMCPTelemetryNodeID(requestedNodeID)
 
 	scopeIDs := tok.NodeScopeIDs()
 	if len(scopeIDs) == 0 {
@@ -1161,12 +1164,9 @@ func (s *Service) DelegateTriage(
 	in DelegateTriageInput,
 ) (result *TriageRunResultDTO, retErr error) {
 	start := s.now()
+	telemetryNodeID := ""
 	defer func() {
-		nodeID := ""
-		if len(in.NodeIDs) == 1 {
-			nodeID = strings.TrimSpace(in.NodeIDs[0])
-		}
-		s.recordMCPToolUsage(ctx, ToolNameDelegateTriage, nodeID, start, retErr)
+		s.recordMCPToolUsage(ctx, ToolNameDelegateTriage, telemetryNodeID, start, retErr)
 	}()
 
 	if err := requireTokenCapability(tok, store.ServiceTokenCapTriageDelegate); err != nil {
@@ -1247,7 +1247,11 @@ func (s *Service) DelegateTriage(
 	if err != nil {
 		return nil, s.mapTriageError(err)
 	}
-	return s.toTriageRunResultDTO(ctx, run), nil
+	dto := s.toTriageRunResultDTO(ctx, run)
+	if dto != nil && len(dto.NodeIDs) == 1 {
+		telemetryNodeID = sanitizeMCPTelemetryNodeID(dto.NodeIDs[0])
+	}
+	return dto, nil
 }
 
 // GetTriageStatus implements apis_get_triage_status and GET /api/v1/external/triages/{id}.
@@ -1951,6 +1955,42 @@ func (s *Service) now() time.Time {
 	return s.nowFn().UTC()
 }
 
+const maxMCPTelemetryNodeIDLen = 128
+
+var mcpTelemetryNodeIDRegex = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,128}$`)
+
+func sanitizeMCPTelemetryNodeID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > maxMCPTelemetryNodeIDLen {
+		return ""
+	}
+	if !mcpTelemetryNodeIDRegex.MatchString(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+func isMCPTelemetryNodeIDDeniedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *ServiceError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Code {
+	case CodeCapabilityForbidden,
+		CodeScopeForbidden,
+		CodeRiskCeilingExceeded,
+		CodeServiceTokenRevoked,
+		CodeServiceTokenExpired,
+		CodeInvalidRequest:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Service) recordMCPToolUsage(ctx context.Context, toolName, nodeID string, start time.Time, err error) {
 	if s == nil || s.toolUsage == nil {
 		return
@@ -1960,11 +2000,15 @@ func (s *Service) recordMCPToolUsage(ctx context.Context, toolName, nodeID strin
 	if durationMS < 0 {
 		durationMS = 0
 	}
+	safeNodeID := ""
+	if !isMCPTelemetryNodeIDDeniedError(err) {
+		safeNodeID = sanitizeMCPTelemetryNodeID(nodeID)
+	}
 	status, errCode := classifyMCPToolOutcome(ctx, err)
 	s.toolUsage.Record(store.ToolUsageEvent{
 		OccurredAt:   end.UnixMilli(),
 		DayUTC:       end.Format("2006-01-02"),
-		NodeID:       strings.TrimSpace(nodeID),
+		NodeID:       safeNodeID,
 		Origin:       store.ToolUsageOriginMCP,
 		ToolCategory: store.ToolCategoryMCP,
 		ToolName:     toolName,

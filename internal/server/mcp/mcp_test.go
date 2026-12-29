@@ -3,16 +3,20 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
@@ -928,5 +932,193 @@ func TestMCPService_ToolUsageAndNoDoubleCountForExec(t *testing.T) {
 	}
 	if evs[2].Origin != store.ToolUsageOriginMCP || evs[2].ToolCategory != store.ToolCategoryExec || evs[2].ToolName != ToolNameExecReadonly || evs[2].CommandKey != "journalctl" || evs[2].Status != store.ToolStatusOK {
 		t.Fatalf("unexpected ExecReadonly execbus event: %+v", evs[2])
+	}
+}
+
+func TestMCPService_ToolUsage_H01_RejectsUnauthorizedAndOversizedNodeID(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "mcp_h01_poison.db")
+	st, err := store.OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC)
+	rec := usage.NewToolUsageRecorder(st.ToolUsage(), usage.ToolRecorderConfig{
+		QueueCapacity: 64,
+		MaxBatchSize:  8,
+		FlushInterval: 10 * time.Millisecond,
+		WriteTimeout:  5 * time.Second,
+		RetentionDays: 0,
+		Now:           func() time.Time { return now },
+	})
+
+	svc, err := NewService(ServiceConfig{
+		Store:         st,
+		ToolUsageSink: rec,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Read-only token lacking both history:search and triage:delegate capabilities.
+	roTok := &store.ServiceToken{
+		ID:               "st_h01_ro",
+		Name:             "ro-token",
+		ActorLabel:       "ro-agent",
+		NodeScopeJSON:    `["node_legit_1"]`,
+		MaxRiskLevel:     store.RiskLevelL1,
+		CapabilitiesJSON: `["nodes:read"]`,
+		ExpiresAt:        now.Add(time.Hour),
+	}
+
+	h, err := NewHandler(svc, func(context.Context) (*store.ServiceToken, bool) {
+		return roTok, true
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	oversizedNodeID := strings.Repeat("X", 100_000)
+
+	// 1. Direct / REST service calls with 100,000-byte node_id must return 403 CAPABILITY_FORBIDDEN.
+	_, err = svc.SearchHistory(ctx, roTok, SearchHistoryInput{
+		Query:  "nginx",
+		NodeID: oversizedNodeID,
+	})
+	var se *ServiceError
+	if !errors.As(err, &se) || se.HTTPStatus != http.StatusForbidden || se.Code != CodeCapabilityForbidden {
+		t.Fatalf("SearchHistory unauthorized expected 403/%s, got %v", CodeCapabilityForbidden, err)
+	}
+
+	_, err = svc.DelegateTriage(ctx, roTok, store.TriageOriginExternalREST, DelegateTriageInput{
+		NodeIDs:   []string{oversizedNodeID},
+		Objective: "check disk",
+	})
+	se = nil
+	if !errors.As(err, &se) || se.HTTPStatus != http.StatusForbidden || se.Code != CodeCapabilityForbidden {
+		t.Fatalf("DelegateTriage REST unauthorized expected 403/%s, got %v", CodeCapabilityForbidden, err)
+	}
+
+	_, err = svc.DelegateTriage(ctx, roTok, store.TriageOriginExternalMCP, DelegateTriageInput{
+		NodeIDs:   []string{oversizedNodeID},
+		Objective: "check cpu",
+	})
+	se = nil
+	if !errors.As(err, &se) || se.HTTPStatus != http.StatusForbidden || se.Code != CodeCapabilityForbidden {
+		t.Fatalf("DelegateTriage MCP unauthorized expected 403/%s, got %v", CodeCapabilityForbidden, err)
+	}
+
+	// 2. MCP JSON-RPC tools/call path with 100,000-byte node_id must also return CAPABILITY_FORBIDDEN.
+	callMCP := func(toolName string, args map[string]any) {
+		t.Helper()
+		payload, mErr := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      toolName,
+				"arguments": args,
+			},
+		})
+		if mErr != nil {
+			t.Fatalf("marshal mcp request: %v", mErr)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("MCP %s HTTP status = %d, want 200 (body=%s)", toolName, w.Code, w.Body.String())
+		}
+		var resp JSONRPCResponse
+		if uErr := json.Unmarshal(w.Body.Bytes(), &resp); uErr != nil {
+			t.Fatalf("unmarshal jsonrpc: %v", uErr)
+		}
+		if resp.Error != nil {
+			t.Fatalf("MCP %s unexpected rpc error: %+v", toolName, resp.Error)
+		}
+		rawRes, _ := json.Marshal(resp.Result)
+		var cr CallToolResult
+		if uErr := json.Unmarshal(rawRes, &cr); uErr != nil || !cr.IsError {
+			t.Fatalf("MCP %s expected IsError=true, got %+v", toolName, cr)
+		}
+		rawErr, _ := json.Marshal(cr.StructuredContent)
+		var errPayload ToolErrorPayload
+		_ = json.Unmarshal(rawErr, &errPayload)
+		if errPayload.ErrorCode != CodeCapabilityForbidden {
+			t.Fatalf("MCP %s error_code = %q, want %q", toolName, errPayload.ErrorCode, CodeCapabilityForbidden)
+		}
+	}
+
+	callMCP(ToolNameSearchHistory, map[string]any{
+		"query":   "error",
+		"node_id": oversizedNodeID,
+	})
+	callMCP(ToolNameDelegateTriage, map[string]any{
+		"node_ids":  []string{oversizedNodeID},
+		"objective": "check memory",
+	})
+
+	// 3. Even with history:search capability, an out-of-scope or oversized node_id must NOT be written.
+	searchTok := &store.ServiceToken{
+		ID:               "st_h01_search",
+		Name:             "search-token",
+		ActorLabel:       "search-agent",
+		NodeScopeJSON:    `["node_legit_1"]`,
+		MaxRiskLevel:     store.RiskLevelL1,
+		CapabilitiesJSON: `["history:search"]`,
+		ExpiresAt:        now.Add(time.Hour),
+	}
+	_, err = svc.SearchHistory(ctx, searchTok, SearchHistoryInput{
+		Query:  "nginx",
+		NodeID: oversizedNodeID,
+	})
+	se = nil
+	if !errors.As(err, &se) || se.HTTPStatus != http.StatusForbidden || se.Code != CodeScopeForbidden {
+		t.Fatalf("SearchHistory out-of-scope expected 403/%s, got %v", CodeScopeForbidden, err)
+	}
+
+	shutCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := rec.Shutdown(shutCtx); err != nil {
+		t.Fatalf("recorder Shutdown: %v", err)
+	}
+
+	// 4. Verify persisted tool_usage_events and tool_usage_daily have ZERO oversized/dirty node_id rows.
+	topNodes, err := st.ToolUsage().GetToolTopNodes(ctx, store.ToolUsageFilter{
+		FromDay: "2026-12-29",
+		ToDay:   "2026-12-29",
+	}, 20)
+	if err != nil {
+		t.Fatalf("GetToolTopNodes: %v", err)
+	}
+	if len(topNodes) != 0 {
+		t.Fatalf("H-01 VIOLATION: GetToolTopNodes returned dirty nodes: %+v", topNodes)
+	}
+
+	rawDB, err := sql.Open("sqlite", filepath.ToSlash(dbPath))
+	if err != nil {
+		t.Fatalf("open raw sqlite db: %v", err)
+	}
+	defer func() { _ = rawDB.Close() }()
+
+	var dirtyEvents, dirtyDaily, totalEvents int
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM tool_usage_events`).Scan(&totalEvents); err != nil {
+		t.Fatalf("count tool_usage_events: %v", err)
+	}
+	if totalEvents == 0 {
+		t.Fatal("expected rejected MCP telemetry events to be recorded with empty node_id")
+	}
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM tool_usage_events WHERE node_id != '' OR length(node_id) > 128`).Scan(&dirtyEvents); err != nil {
+		t.Fatalf("query dirty tool_usage_events: %v", err)
+	}
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM tool_usage_daily WHERE node_id != '' OR length(node_id) > 128`).Scan(&dirtyDaily); err != nil {
+		t.Fatalf("query dirty tool_usage_daily: %v", err)
+	}
+	if dirtyEvents != 0 || dirtyDaily != 0 {
+		t.Fatalf("H-01 VIOLATION: found dirty node_id rows (events=%d, daily=%d)", dirtyEvents, dirtyDaily)
 	}
 }

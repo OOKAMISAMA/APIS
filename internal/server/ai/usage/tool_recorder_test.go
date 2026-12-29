@@ -193,7 +193,7 @@ func TestToolUsageRecorder_HighConcurrencyBatchFlushAndZeroLossShutdown(t *testi
 	}
 	wg.Wait()
 
-	shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	shutCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if err := rec.Shutdown(shutCtx); err != nil {
 		t.Fatalf("Shutdown failed: %v", err)

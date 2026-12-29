@@ -21,7 +21,7 @@ const (
 	maxUsageTopLimit          = 50
 	maxUsageNodeIDLen         = 128
 	maxUsageAnalyticsSpanDays = 365
-	maxUsageSpan              = 366 * 24 * time.Hour
+	maxUsageSpan              = 365 * 24 * time.Hour
 	usageDayLayout            = "2006-01-02"
 
 	usageRange24h    = "24h"
@@ -392,6 +392,21 @@ type TokenUsageEventsResponse struct {
 	Limit      int                  `json:"limit"`
 	Offset     int                  `json:"offset"`
 	ServerTime time.Time            `json:"server_time"`
+}
+
+func isFullUTCDayUsageRange(from, to time.Time) bool {
+	f, t := from.UTC(), to.UTC()
+	return f.Hour() == 0 && f.Minute() == 0 && f.Second() == 0 && f.Nanosecond() == 0 &&
+		t.Hour() == 23 && t.Minute() == 59 && t.Second() == 59 && t.Nanosecond() == 999_000_000
+}
+
+func exceedsMaxUsageSpan(from, to time.Time) bool {
+	if isFullUTCDayUsageRange(from, to) {
+		fromDay := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC)
+		toDay := time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, time.UTC)
+		return toDay.Sub(fromDay) > maxUsageSpan
+	}
+	return to.Sub(from) > maxUsageSpan
 }
 
 // parseUsageTime parses RFC3339/RFC3339Nano, Unix seconds/milliseconds (via
@@ -784,8 +799,8 @@ func (s *Server) handleGetTokenUsageSummary(w http.ResponseWriter, r *http.Reque
 			writeAPIErrorCode(w, http.StatusBadRequest, errCodeInvalidRequest, "from timestamp must not be after to timestamp")
 			return
 		}
-		if toTime.Sub(fromTime) > maxUsageSpan {
-			writeAPIErrorCode(w, http.StatusBadRequest, errCodeInvalidRequest, "time range exceeds maximum supported window of 366 days")
+		if exceedsMaxUsageSpan(fromTime, toTime) {
+			writeAPIErrorCode(w, http.StatusBadRequest, errCodeInvalidRequest, "time range exceeds maximum supported window of 365 days")
 			return
 		}
 	default:
@@ -1481,8 +1496,8 @@ func (s *Server) handleListTokenUsageEvents(w http.ResponseWriter, r *http.Reque
 			writeAPIErrorCode(w, http.StatusBadRequest, errCodeInvalidRequest, "from timestamp must not be after to timestamp")
 			return
 		}
-		if toTime.Sub(*fromTime) > maxUsageSpan {
-			writeAPIErrorCode(w, http.StatusBadRequest, errCodeInvalidRequest, "time range exceeds maximum supported window of 366 days")
+		if exceedsMaxUsageSpan(*fromTime, *toTime) {
+			writeAPIErrorCode(w, http.StatusBadRequest, errCodeInvalidRequest, "time range exceeds maximum supported window of 365 days")
 			return
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -30,6 +31,9 @@ type SQLiteStore struct {
 	notifications      *sqliteNotificationRepo
 	cronJobs           *sqliteCronJobRepo
 	tokenUsage         *sqliteTokenUsageRepo
+
+	toolUsageP95MaxEvents int64
+	toolUsageP95Timeout   time.Duration
 }
 
 var _ Store = (*SQLiteStore)(nil)

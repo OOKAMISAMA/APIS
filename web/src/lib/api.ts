@@ -3331,15 +3331,6 @@ export const api = {
       }),
   },
 
-  getTokenUsageSummary: (
-    query?: TokenUsageSummaryQuery,
-    signal?: AbortSignal
-  ): Promise<TokenUsageSummaryResponse> =>
-    request<TokenUsageSummaryResponse>("/api/v1/usage/summary", {
-      query: query as Record<string, string | number | undefined>,
-      signal,
-    }),
-
   listTokenUsageEvents: (
     query?: TokenUsageEventsQuery,
     signal?: AbortSignal

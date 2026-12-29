@@ -31,7 +31,7 @@ func TestH03_UsageShutdown_IncompleteSkipsStoreClose(t *testing.T) {
 			storeClosed.Store(true)
 			return nil
 		},
-	}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: time.Second, Notify: time.Second})
+	}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: time.Second, ToolUsage: time.Second, Notify: time.Second})
 
 	if !errors.Is(err, usage.ErrShutdownIncomplete) {
 		t.Fatalf("expected usage.ErrShutdownIncomplete, got %v", err)
@@ -111,7 +111,7 @@ func TestH03_UsageShutdown_RealRecorderCleanDrainAndGatedGuard(t *testing.T) {
 				storeClosed.Store(true)
 				return st.Close()
 			},
-		}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: 3 * time.Second, Notify: time.Second})
+		}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: 3 * time.Second, ToolUsage: 15 * time.Second, Notify: time.Second})
 		if err != nil {
 			t.Fatalf("executeOrderedShutdown unexpected err: %v", err)
 		}
@@ -170,7 +170,7 @@ func TestH03_UsageShutdown_RealRecorderCleanDrainAndGatedGuard(t *testing.T) {
 				storeClosed.Store(true)
 				return st.Close()
 			},
-		}, shutdownBudgets{HTTP: 100 * time.Millisecond, Cron: 100 * time.Millisecond, Usage: 80 * time.Millisecond, Notify: 100 * time.Millisecond})
+		}, shutdownBudgets{HTTP: 100 * time.Millisecond, Cron: 100 * time.Millisecond, Usage: 80 * time.Millisecond, ToolUsage: 80 * time.Millisecond, Notify: 100 * time.Millisecond})
 
 		if !errors.Is(shutErr, usage.ErrShutdownIncomplete) {
 			t.Fatalf("expected usage.ErrShutdownIncomplete, got %v", shutErr)
@@ -270,7 +270,7 @@ func TestUsageShutdown_ToolRecorderIncompleteSkipsStoreClose(t *testing.T) {
 			storeClosed.Store(true)
 			return nil
 		},
-	}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: time.Second, Notify: time.Second})
+	}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: time.Second, ToolUsage: time.Second, Notify: time.Second})
 
 	if !errors.Is(err, usage.ErrShutdownIncomplete) {
 		t.Fatalf("expected usage.ErrShutdownIncomplete, got %v", err)
@@ -334,7 +334,7 @@ func TestUsageShutdown_ToolRecorderCleanDrainAndGatedGuard(t *testing.T) {
 				storeClosed.Store(true)
 				return st.Close()
 			},
-		}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: 3 * time.Second, Notify: time.Second})
+		}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: 3 * time.Second, ToolUsage: 15 * time.Second, Notify: time.Second})
 		if err != nil {
 			t.Fatalf("executeOrderedShutdown unexpected err: %v", err)
 		}
@@ -390,7 +390,7 @@ func TestUsageShutdown_ToolRecorderCleanDrainAndGatedGuard(t *testing.T) {
 				storeClosed.Store(true)
 				return st.Close()
 			},
-		}, shutdownBudgets{HTTP: 100 * time.Millisecond, Cron: 100 * time.Millisecond, Usage: 80 * time.Millisecond, Notify: 100 * time.Millisecond})
+		}, shutdownBudgets{HTTP: 100 * time.Millisecond, Cron: 100 * time.Millisecond, Usage: 80 * time.Millisecond, ToolUsage: 80 * time.Millisecond, Notify: 100 * time.Millisecond})
 
 		if !errors.Is(shutErr, usage.ErrShutdownIncomplete) {
 			t.Fatalf("expected usage.ErrShutdownIncomplete, got %v", shutErr)

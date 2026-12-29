@@ -137,18 +137,20 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 	defer stop()
 
 	const (
-		httpShutdownBudget   = 8 * time.Second
-		cronShutdownBudget   = 8 * time.Second
-		usageShutdownBudget  = 5 * time.Second
-		notifyShutdownBudget = 8 * time.Second
+		httpShutdownBudget      = 8 * time.Second
+		cronShutdownBudget      = 8 * time.Second
+		usageShutdownBudget     = 5 * time.Second
+		toolUsageShutdownBudget = usage.DefaultToolShutdownTimeout
+		notifyShutdownBudget    = 8 * time.Second
 	)
 
 	var hooks shutdownHooks
 	budgets := shutdownBudgets{
-		HTTP:   httpShutdownBudget,
-		Cron:   cronShutdownBudget,
-		Usage:  usageShutdownBudget,
-		Notify: notifyShutdownBudget,
+		HTTP:      httpShutdownBudget,
+		Cron:      cronShutdownBudget,
+		Usage:     usageShutdownBudget,
+		ToolUsage: toolUsageShutdownBudget,
+		Notify:    notifyShutdownBudget,
 	}
 	defer func() {
 		if shutErr := executeOrderedShutdown(logger, hooks, budgets); shutErr != nil {
@@ -631,10 +633,11 @@ type shutdownHooks struct {
 }
 
 type shutdownBudgets struct {
-	HTTP   time.Duration
-	Cron   time.Duration
-	Usage  time.Duration
-	Notify time.Duration
+	HTTP      time.Duration
+	Cron      time.Duration
+	Usage     time.Duration
+	ToolUsage time.Duration
+	Notify    time.Duration
 }
 
 // executeOrderedShutdown tears down server subsystems in strict dependency order:
@@ -656,6 +659,9 @@ func executeOrderedShutdown(logger *slog.Logger, hooks shutdownHooks, budgets sh
 	}
 	if budgets.Usage <= 0 {
 		budgets.Usage = 5 * time.Second
+	}
+	if budgets.ToolUsage <= 0 {
+		budgets.ToolUsage = usage.DefaultToolShutdownTimeout
 	}
 	if budgets.Notify <= 0 {
 		budgets.Notify = 8 * time.Second
@@ -717,7 +723,7 @@ func executeOrderedShutdown(logger *slog.Logger, hooks shutdownHooks, budgets sh
 
 	if hooks.ToolUsageShutdown != nil {
 		toolUsageStart := time.Now()
-		toolUsageCtx, toolUsageCancel := context.WithTimeout(context.Background(), budgets.Usage)
+		toolUsageCtx, toolUsageCancel := context.WithTimeout(context.Background(), budgets.ToolUsage)
 		if terr := hooks.ToolUsageShutdown(toolUsageCtx); terr != nil {
 			if errors.Is(terr, usage.ErrShutdownIncomplete) {
 				logger.Error("tool usage recorder shutdown incomplete; background writer still active",

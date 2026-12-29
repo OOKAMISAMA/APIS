@@ -25,7 +25,7 @@ const (
 
 	maxSafeFloat64ToInt64 = float64(1 << 63)
 
-	maxTokenUsageSummarySpan         = 366 * 24 * time.Hour
+	maxTokenUsageSummarySpan         = 365 * 24 * time.Hour
 	hotTableSummaryMaxSpan           = 48 * time.Hour
 	defaultTokenUsageSummarySpan     = 7 * 24 * time.Hour
 	defaultTokenUsageEventLimit      = 20
@@ -427,6 +427,21 @@ func (r *sqliteTokenUsageRepo) RecordBatch(ctx context.Context, events []*LLMUsa
 	return nil
 }
 
+func isFullUTCDayRange(from, to time.Time) bool {
+	f, t := from.UTC(), to.UTC()
+	return f.Hour() == 0 && f.Minute() == 0 && f.Second() == 0 && f.Nanosecond() == 0 &&
+		t.Hour() == 23 && t.Minute() == 59 && t.Second() == 59 && t.Nanosecond() == 999_000_000
+}
+
+func exceedsTokenUsageSummarySpan(from, to time.Time) bool {
+	if isFullUTCDayRange(from, to) {
+		fromDay := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC)
+		toDay := time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, time.UTC)
+		return toDay.Sub(fromDay) > maxTokenUsageSummarySpan
+	}
+	return to.Sub(from) > maxTokenUsageSummarySpan
+}
+
 func resolveSummaryWindow(filter TokenUsageSummaryFilter) (time.Time, time.Time, error) {
 	var from, to time.Time
 	switch {
@@ -446,8 +461,8 @@ func resolveSummaryWindow(filter TokenUsageSummaryFilter) (time.Time, time.Time,
 	if from.After(to) {
 		return time.Time{}, time.Time{}, fmt.Errorf("query token usage summary: from (%s) is after to (%s): %w", from.Format(time.RFC3339), to.Format(time.RFC3339), ErrInvalidInput)
 	}
-	if to.Sub(from) > maxTokenUsageSummarySpan {
-		return time.Time{}, time.Time{}, fmt.Errorf("query token usage summary: window exceeds maximum 366 days: %w", ErrInvalidInput)
+	if exceedsTokenUsageSummarySpan(from, to) {
+		return time.Time{}, time.Time{}, fmt.Errorf("query token usage summary: window exceeds maximum 365 days: %w", ErrInvalidInput)
 	}
 	if filter.Purpose != "" && !filter.Purpose.IsValid() {
 		return time.Time{}, time.Time{}, fmt.Errorf("query token usage summary: invalid purpose %q: %w", filter.Purpose, ErrInvalidInput)

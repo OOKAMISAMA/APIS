@@ -11,11 +11,18 @@ import (
 	"time"
 
 	l3guard "github.com/OOKAMISAMA/APIS/internal/guard/l3"
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
+	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
+	"github.com/OOKAMISAMA/APIS/internal/server/guard"
+	"github.com/OOKAMISAMA/APIS/internal/server/hub"
+	"github.com/OOKAMISAMA/APIS/internal/server/mcp"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
 var usageAnalyticsEndpoints = []string{
 	"/api/v1/usage/summary",
+	"/api/v1/usage/events",
 	"/api/v1/usage/daily",
 	"/api/v1/usage/breakdown",
 	"/api/v1/usage/top-sessions",
@@ -123,21 +130,37 @@ func TestSecUA02_ParameterGuardrailsAndAntiDoS(t *testing.T) {
 		}
 	}
 
-	// Summary also rejects 366-day YYYY-MM-DD span and invalid origin.
+	// Summary also rejects 366-day YYYY-MM-DD and RFC3339 spans and invalid origin,
+	// while accepting exact 365-day spans (L-02).
 	for _, q := range []string{
 		"/api/v1/usage/summary?from=2025-12-27&to=2026-12-28",
+		"/api/v1/usage/summary?from=2025-12-27T00:00:00Z&to=2026-12-28T00:00:00Z",
 		"/api/v1/usage/summary?from=2026-12-29&to=2026-12-28",
 		"/api/v1/usage/summary?range=7d&origin=invalid",
 		"/api/v1/usage/summary?range=7d&origin=WEB",
+		"/api/v1/usage/events?from=2025-12-27T00:00:00Z&to=2026-12-28T00:00:00Z",
 	} {
 		rec := h.doAdmin(http.MethodGet, q, nil)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("SEC-UA-02 GET %s = %d, want 400 (body=%s)", q, rec.Code, rec.Body.String())
 		}
 	}
+	for _, q := range []string{
+		"/api/v1/usage/summary?from=2025-12-28&to=2026-12-28",
+		"/api/v1/usage/summary?from=2025-12-28T00:00:00Z&to=2026-12-28T00:00:00Z",
+		"/api/v1/usage/events?from=2025-12-28T00:00:00Z&to=2026-12-28T00:00:00Z",
+	} {
+		rec := h.doAdmin(http.MethodGet, q, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("SEC-UA-02 365-day boundary GET %s = %d, want 200 (body=%s)", q, rec.Code, rec.Body.String())
+		}
+	}
 
-	// 2. Origin whitelist enforcement across all analytics endpoints.
+	// 2. Origin whitelist enforcement across all analytics endpoints supporting origin.
 	for _, ep := range usageAnalyticsEndpoints {
+		if ep == "/api/v1/usage/events" {
+			continue
+		}
 		for _, badOrigin := range []string{"invalid", "WEB", "api", "web' OR '1'='1"} {
 			rec := h.doAdmin(http.MethodGet, ep+"?origin="+url.QueryEscape(badOrigin), nil)
 			if rec.Code != http.StatusBadRequest {
@@ -500,5 +523,156 @@ func TestSecUA04_ZeroSensitiveLeakage(t *testing.T) {
 				t.Fatalf("SEC-UA-04 internal SQL detail %q leaked in 500 response for %s: %s", sqlLeak, ep, rec.Body.String())
 			}
 		}
+	}
+}
+
+type noopSecUAExecDispatcher struct{}
+
+func (noopSecUAExecDispatcher) DispatchCommand(context.Context, string, protocol.ExecReqPayload, hub.TaskHandler) (execbus.DispatchedTask, error) {
+	return nil, nil
+}
+
+func (noopSecUAExecDispatcher) CancelCommand(context.Context, string, string) error {
+	return nil
+}
+
+// TestSecUA05_H01_ExternalRESTAndMCPOversizedNodeIDBlocked verifies end-to-end
+// across both Headless REST and MCP JSON-RPC routes that a read-only Service Token
+// lacking history:search / triage:delegate cannot poison tool_usage_events or
+// tool_usage_daily with a 100,000-byte node_id.
+func TestSecUA05_H01_ExternalRESTAndMCPOversizedNodeIDBlocked(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	toolRec := usage.NewToolUsageRecorder(st.ToolUsage(), usage.ToolRecorderConfig{
+		QueueCapacity: 64,
+		MaxBatchSize:  8,
+		FlushInterval: 10 * time.Millisecond,
+		WriteTimeout:  5 * time.Second,
+		RetentionDays: 0,
+		Now:           func() time.Time { return now },
+	})
+
+	bus, err := execbus.New(execbus.Config{
+		Store:         st,
+		Dispatcher:    noopSecUAExecDispatcher{},
+		Guard:         guard.NewDefault(),
+		ToolUsageSink: toolRec,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("execbus.New: %v", err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	srv, err := NewServer(ServerConfig{
+		Store:     st,
+		ExecBus:   bus,
+		JWTSecret: []byte("usage-h01-api-test-jwt-secret-32b!!"),
+		Now:       func() time.Time { return now },
+		Attachments: AttachmentConfig{
+			DisableBackgroundGC: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	adminTok, _, err := srv.auth.issueToken()
+	if err != nil {
+		t.Fatalf("issue admin token: %v", err)
+	}
+	h := &usageAPITestHarness{
+		t:          t,
+		store:      st,
+		server:     srv,
+		handler:    srv.Handler(),
+		adminToken: adminTok,
+		now:        now,
+	}
+
+	// Read-only Service Token with ONLY nodes:read (no history:search, no triage:delegate).
+	svcToken := h.createServiceToken(t)
+	oversizedNodeID := strings.Repeat("Z", 100_000)
+
+	// 1. REST GET /api/v1/external/search with 100KB node_id -> 403 CAPABILITY_FORBIDDEN.
+	restSearch := h.do(
+		http.MethodGet,
+		"/api/v1/external/search?q=nginx&node_id="+oversizedNodeID,
+		nil,
+		"Bearer "+svcToken,
+	)
+	if restSearch.Code != http.StatusForbidden || !strings.Contains(restSearch.Body.String(), mcp.CodeCapabilityForbidden) {
+		t.Fatalf("REST external search = %d %s, want 403/%s", restSearch.Code, restSearch.Body.String(), mcp.CodeCapabilityForbidden)
+	}
+
+	// 2. REST POST /api/v1/external/triages with 100KB node_id -> 403 CAPABILITY_FORBIDDEN.
+	restTriage := h.do(
+		http.MethodPost,
+		"/api/v1/external/triages",
+		map[string]any{
+			"node_ids":  []string{oversizedNodeID},
+			"objective": "check disk",
+		},
+		"Bearer "+svcToken,
+	)
+	if restTriage.Code != http.StatusForbidden || !strings.Contains(restTriage.Body.String(), mcp.CodeCapabilityForbidden) {
+		t.Fatalf("REST external triage = %d %s, want 403/%s", restTriage.Code, restTriage.Body.String(), mcp.CodeCapabilityForbidden)
+	}
+
+	// 3. MCP tools/call apis_search_history & apis_delegate_triage with 100KB node_id -> CAPABILITY_FORBIDDEN.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: mcp.ToolNameSearchHistory, args: map[string]any{"query": "nginx", "node_id": oversizedNodeID}},
+		{name: mcp.ToolNameDelegateTriage, args: map[string]any{"node_ids": []string{oversizedNodeID}, "objective": "check cpu"}},
+	} {
+		mcpRec := h.do(http.MethodPost, "/api/v1/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      tc.name,
+				"arguments": tc.args,
+			},
+		}, "Bearer "+svcToken)
+		if mcpRec.Code != http.StatusOK || !strings.Contains(mcpRec.Body.String(), mcp.CodeCapabilityForbidden) {
+			t.Fatalf("MCP %s = %d %s, want 200 with %s", tc.name, mcpRec.Code, mcpRec.Body.String(), mcp.CodeCapabilityForbidden)
+		}
+	}
+
+	// Flush telemetry recorder cleanly.
+	shutCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := toolRec.Shutdown(shutCtx); err != nil {
+		t.Fatalf("toolRec.Shutdown: %v", err)
+	}
+
+	// Verify GetToolTopNodes & /api/v1/usage/tools/top-nodes return zero dirty nodes.
+	nodes, err := st.ToolUsage().GetToolTopNodes(ctx, store.ToolUsageFilter{FromDay: "2026-12-28", ToDay: "2026-12-28"}, 20)
+	if err != nil {
+		t.Fatalf("GetToolTopNodes: %v", err)
+	}
+	if len(nodes) != 0 {
+		t.Fatalf("H-01 VIOLATION: GetToolTopNodes returned dirty nodes: %+v", nodes)
+	}
+
+	topNodesRec := h.doAdmin(http.MethodGet, "/api/v1/usage/tools/top-nodes?from=2026-12-28&to=2026-12-28", nil)
+	if topNodesRec.Code != http.StatusOK {
+		t.Fatalf("GET top-nodes = %d %s", topNodesRec.Code, topNodesRec.Body.String())
+	}
+	var topResp ToolTopNodesResponse
+	if err := json.Unmarshal(topNodesRec.Body.Bytes(), &topResp); err != nil {
+		t.Fatalf("decode top-nodes: %v", err)
+	}
+	if len(topResp.Items) != 0 {
+		t.Fatalf("H-01 VIOLATION: /api/v1/usage/tools/top-nodes returned dirty items: %+v", topResp.Items)
 	}
 }
