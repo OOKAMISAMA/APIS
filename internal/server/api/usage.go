@@ -227,10 +227,17 @@ func (s *Server) usageRecorderHealth() TokenUsageRecorderHealthDTO {
 	}
 }
 
+func resolveTotalInputTokens(precomputed, uncached, cacheRead, cacheWrite int64) int64 {
+	if precomputed > 0 {
+		return precomputed
+	}
+	return store.SaturatingAdd3Int64(uncached, cacheRead, cacheWrite)
+}
+
 func toTokenUsageSeriesDTOs(items []store.TokenUsageSeriesPoint) []TokenUsageSeriesPointDTO {
 	out := make([]TokenUsageSeriesPointDTO, 0, len(items))
 	for _, pt := range items {
-		totalInput := pt.UncachedInputTokens + pt.CacheReadTokens + pt.CacheWriteTokens
+		totalInput := resolveTotalInputTokens(pt.TotalInputTokens, pt.UncachedInputTokens, pt.CacheReadTokens, pt.CacheWriteTokens)
 		out = append(out, TokenUsageSeriesPointDTO{
 			Bucket:              pt.Bucket,
 			Requests:            pt.Requests,
@@ -250,7 +257,7 @@ func toTokenUsageSeriesDTOs(items []store.TokenUsageSeriesPoint) []TokenUsageSer
 func toTokenUsagePurposeBreakdownDTOs(items []store.TokenUsagePurposeBreakdown) []TokenUsagePurposeBreakdownDTO {
 	out := make([]TokenUsagePurposeBreakdownDTO, 0, len(items))
 	for _, item := range items {
-		totalInput := item.UncachedInputTokens + item.CacheReadTokens + item.CacheWriteTokens
+		totalInput := resolveTotalInputTokens(item.TotalInputTokens, item.UncachedInputTokens, item.CacheReadTokens, item.CacheWriteTokens)
 		out = append(out, TokenUsagePurposeBreakdownDTO{
 			Purpose:              item.Purpose,
 			Requests:             item.Requests,
@@ -276,7 +283,7 @@ func toTokenUsagePurposeBreakdownDTOs(items []store.TokenUsagePurposeBreakdown) 
 func toTokenUsageProviderModelBreakdownDTOs(items []store.TokenUsageProviderModelBreakdown) []TokenUsageProviderModelBreakdownDTO {
 	out := make([]TokenUsageProviderModelBreakdownDTO, 0, len(items))
 	for _, item := range items {
-		totalInput := item.UncachedInputTokens + item.CacheReadTokens + item.CacheWriteTokens
+		totalInput := resolveTotalInputTokens(item.TotalInputTokens, item.UncachedInputTokens, item.CacheReadTokens, item.CacheWriteTokens)
 		out = append(out, TokenUsageProviderModelBreakdownDTO{
 			ProviderID:           item.ProviderID,
 			ProviderName:         item.ProviderName,
@@ -305,7 +312,7 @@ func toTokenUsageProviderModelBreakdownDTOs(items []store.TokenUsageProviderMode
 func toTokenUsageTopSessionDTOs(items []store.TokenUsageTopSession) []TokenUsageTopSessionDTO {
 	out := make([]TokenUsageTopSessionDTO, 0, len(items))
 	for _, item := range items {
-		totalInput := item.UncachedInputTokens + item.CacheReadTokens + item.CacheWriteTokens
+		totalInput := resolveTotalInputTokens(item.TotalInputTokens, item.UncachedInputTokens, item.CacheReadTokens, item.CacheWriteTokens)
 		var lastActivityAt *time.Time
 		if !item.LastActivityAt.IsZero() {
 			t := item.LastActivityAt.UTC()
@@ -331,7 +338,7 @@ func toTokenUsageTopSessionDTOs(items []store.TokenUsageTopSession) []TokenUsage
 }
 
 func toTokenUsageEventDTO(ev *store.LLMUsageEvent) TokenUsageEventDTO {
-	totalInput := ev.UncachedInputTokens + ev.CacheReadTokens + ev.CacheWriteTokens
+	totalInput := store.SaturatingAdd3Int64(ev.UncachedInputTokens, ev.CacheReadTokens, ev.CacheWriteTokens)
 	return TokenUsageEventDTO{
 		ID:                  ev.ID,
 		CreatedAt:           ev.CreatedAt.UTC(),
@@ -465,7 +472,7 @@ func (s *Server) handleGetTokenUsageSummary(w http.ResponseWriter, r *http.Reque
 	}
 
 	t := summary.Totals
-	totalInput := t.UncachedInputTokens + t.CacheReadTokens + t.CacheWriteTokens
+	totalInput := resolveTotalInputTokens(t.TotalInputTokens, t.UncachedInputTokens, t.CacheReadTokens, t.CacheWriteTokens)
 
 	writeAPIJSON(w, http.StatusOK, TokenUsageSummaryResponse{
 		Range: TokenUsageRangeDTO{

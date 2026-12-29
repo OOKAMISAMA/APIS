@@ -465,38 +465,38 @@ func TestRedactText_R2H02_R2M02_PEMShortLowercaseAndLinear100kHeaders(t *testing
 	}
 }
 
-// TestRedactText_R2H01_XMLNestedWrapperAndCDATARecursive verifies R2-H-01:
-// Sensitive XML elements containing nested wrapper tags, CDATA leaves, or unclosed
-// structures are recursively / fail-closed redacted with strict idempotency.
+// TestRedactText_R2H01_XMLNestedWrapperAndCDATARecursive verifies R2-H-01 / R3-H-01:
+// Sensitive XML elements containing nested wrapper tags, CDATA leaves, same-name nesting,
+// or unclosed/malformed structures are opaquely replaced with [REDACTED] with strict idempotency.
 func TestRedactText_R2H01_XMLNestedWrapperAndCDATARecursive(t *testing.T) {
 	cases := []struct {
-		name     string
-		input    string
-		want     string
-		mustNot  []string
+		name    string
+		input   string
+		want    string
+		mustNot []string
 	}{
 		{
 			name:    "nested_wrapper_cdata",
 			input:   `<config><password><wrap><![CDATA[NestedWrapperR2Secret123]]></wrap></password></config>`,
-			want:    `<config><password><wrap><![CDATA[[REDACTED]]]></wrap></password></config>`,
+			want:    `<config><password>[REDACTED]</password></config>`,
 			mustNot: []string{"NestedWrapperR2Secret123"},
 		},
 		{
 			name:    "nested_inner_tag",
 			input:   `<password><inner>NestedTagR2Secret123</inner></password>`,
-			want:    `<password><inner>[REDACTED]</inner></password>`,
+			want:    `<password>[REDACTED]</password>`,
 			mustNot: []string{"NestedTagR2Secret123"},
 		},
 		{
 			name:    "property_name_password_nested_value_tag",
 			input:   `<property name="password"><value>PropValSecret123</value></property>`,
-			want:    `<property name="password"><value>[REDACTED]</value></property>`,
+			want:    `<property name="password">[REDACTED]</property>`,
 			mustNot: []string{"PropValSecret123"},
 		},
 		{
 			name:    "same_name_nested_sensitive_tags",
 			input:   `<secret><secret>DeepSameNameSecret999</secret></secret>`,
-			want:    `<secret><secret>[REDACTED]</secret></secret>`,
+			want:    `<secret>[REDACTED]</secret>`,
 			mustNot: []string{"DeepSameNameSecret999"},
 		},
 		{
@@ -532,6 +532,123 @@ func TestRedactText_R2H01_XMLNestedWrapperAndCDATARecursive(t *testing.T) {
 				t.Fatalf("R2-H-01 not idempotent: (%q, %d)", second, count2)
 			}
 		})
+	}
+}
+
+// TestRedactText_R3H01_R3M02_XMLMultilineUnclosedCommentsAttrsAndLinear10k verifies:
+//   - R3-H-01: Multi-line unclosed sensitive XML elements fail-closed at outer ancestor
+//     closing tag or EOF; comments and arbitrary nested attributes inside sensitive elements
+//     are opaquely replaced with [REDACTED] with zero secret residue and strict idempotency.
+//   - R3-M-02: 10,000 unclosed `<password>StraySecretNNNNNN\n` tags followed by a single
+//     trailing `</password>` (~280 KB) complete in strictly linear O(n) time (< 200ms).
+func TestRedactText_R3H01_R3M02_XMLMultilineUnclosedCommentsAttrsAndLinear10k(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		want     string
+		mustNot  []string
+		mustKeep []string
+	}{
+		{
+			name:     "multiline_unclosed_bounded_by_ancestor",
+			input:    "<config>\n<password>\nMultiLineUnclosedSecretR3\n</config>\n",
+			want:     "<config>\n<password>[REDACTED]</config>\n",
+			mustNot:  []string{"MultiLineUnclosedSecretR3"},
+			mustKeep: []string{"<config>", "</config>"},
+		},
+		{
+			name:    "multiline_unclosed_to_eof",
+			input:   "2026-12-29 INFO start\n<password>\nMultiLineUnclosedSecretR3\n2026-12-29 INFO end\n",
+			want:    "2026-12-29 INFO start\n<password>[REDACTED]",
+			mustNot: []string{"MultiLineUnclosedSecretR3"},
+		},
+		{
+			name:    "comment_inside_sensitive_element",
+			input:   `<config><password><!--CommentOldPassR3--></password></config>`,
+			want:    `<config><password>[REDACTED]</password></config>`,
+			mustNot: []string{"CommentOldPassR3"},
+		},
+		{
+			name:    "comment_with_fake_close_tag_inside_sensitive_element",
+			input:   `<config><password><!-- </password> -->RealSecretAfterCommentR3</password></config>`,
+			want:    `<config><password>[REDACTED]</password></config>`,
+			mustNot: []string{"RealSecretAfterCommentR3"},
+		},
+		{
+			name:    "nested_non_sensitive_attr_note",
+			input:   `<password><wrap note="NestedAttrSecretR3"/></password>`,
+			want:    `<password>[REDACTED]</password>`,
+			mustNot: []string{"NestedAttrSecretR3"},
+		},
+		{
+			name:    "nested_non_sensitive_attr_encoding",
+			input:   `<password><wrap encoding="NestedAttrEncodingR3">leaf</wrap></password>`,
+			want:    `<password>[REDACTED]</password>`,
+			mustNot: []string{"NestedAttrEncodingR3", "leaf"},
+		},
+		{
+			name:     "forged_unrelated_close_tag_ignored_until_ancestor",
+			input:    "<config>\n<password>\nBeforeFakeR3</fake>\nAfterFakeR3\n</config>",
+			want:     "<config>\n<password>[REDACTED]</config>",
+			mustNot:  []string{"BeforeFakeR3", "AfterFakeR3"},
+			mustKeep: []string{"</config>"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, count := RedactText(tc.input)
+			if count < 1 {
+				t.Fatalf("expected count >= 1, got 0 (out=%q)", out)
+			}
+			if out != tc.want {
+				t.Fatalf("got %q, want %q", out, tc.want)
+			}
+			for _, leak := range tc.mustNot {
+				if strings.Contains(out, leak) {
+					t.Errorf("R3-H-01 leaked %q in %q", leak, out)
+				}
+			}
+			for _, keep := range tc.mustKeep {
+				if !strings.Contains(out, keep) {
+					t.Errorf("R3-H-01 missing preserved %q in %q", keep, out)
+				}
+			}
+			second, count2 := RedactText(out)
+			if second != out || count2 != 0 {
+				t.Fatalf("R3-H-01 not idempotent: (%q, %d)", second, count2)
+			}
+		})
+	}
+
+	// R3-M-02: 10,000 unclosed <password>StraySecretNNNNNN\n + single trailing </password> (~280 KB).
+	var b strings.Builder
+	b.Grow(10_000*28 + 16)
+	for i := 0; i < 10_000; i++ {
+		fmt.Fprintf(&b, "<password>StraySecret%06d\n", i)
+	}
+	b.WriteString("</password>")
+	payload := b.String()
+
+	start := time.Now()
+	out, count := RedactText(payload)
+	elapsed := time.Since(start)
+	t.Logf("R3-M-02 10k unclosed XML + trailing </password> (%d bytes): count=%d elapsed=%v", len(payload), count, elapsed)
+
+	if count != 1 {
+		t.Fatalf("R3-M-02 count = %d, want 1", count)
+	}
+	if out != "<password>[REDACTED]" {
+		t.Fatalf("R3-M-02 output mismatch: len=%d prefix=%q", len(out), out[:min(len(out), 80)])
+	}
+	if strings.Contains(out, "StraySecret") {
+		t.Fatalf("R3-M-02 leaked StraySecret in output")
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("R3-M-02 non-linear latency regression: 10k unclosed XML took %v (limit 200ms)", elapsed)
+	}
+	if again, count2 := RedactText(out); again != out || count2 != 0 {
+		t.Fatalf("R3-M-02 not idempotent: (%q, %d)", again, count2)
 	}
 }
 

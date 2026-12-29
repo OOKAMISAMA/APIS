@@ -183,7 +183,7 @@ func toSessionDiagnosticsTokenUsageDTO(b *store.SessionTokenUsageBreakdown) Sess
 			ByModel:   []TokenUsageProviderModelBreakdownDTO{},
 		}
 	}
-	totalInput := b.UncachedInputTokens + b.CacheReadTokens + b.CacheWriteTokens
+	totalInput := resolveTotalInputTokens(b.TotalInputTokens, b.UncachedInputTokens, b.CacheReadTokens, b.CacheWriteTokens)
 	return SessionDiagnosticsTokenUsageDTO{
 		TotalRequests:        b.TotalRequests,
 		ExactUsageRequests:   b.ExactUsageRequests,

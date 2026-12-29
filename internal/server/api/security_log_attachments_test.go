@@ -1272,3 +1272,148 @@ func TestSecurityRegression_LogAttachments_M04_L01_ForkQuotaAndToolResultRemap(t
 		t.Fatalf("M-04 cleanup violation: leaked cloned attachment dir on failed fork (before=%d after=%d)", len(dirsBefore), len(dirsAfter))
 	}
 }
+
+// TestSecurityRegression_LogAttachments_R3H01_MultilineUnclosedXMLFivePaths verifies
+// R3-H-01 end-to-end across all five log paths (disk, download, /preview, inline_hydration,
+// and inspect_log_attachment): multi-line unclosed sensitive XML elements, comments inside
+// sensitive elements, and non-sensitive nested attributes must produce redaction_count >= 1
+// and zero secret leakage across every path.
+func TestSecurityRegression_LogAttachments_R3H01_MultilineUnclosedXMLFivePaths(t *testing.T) {
+	ctx := context.Background()
+	var step int32
+	var attID string
+	var inlineSnapshot, toolSnapshot string
+
+	llm := &logTestMockLLM{
+		vision: false,
+		handler: func(_ context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			cur := atomic.AddInt32(&step, 1)
+			if cur == 1 {
+				inlineSnapshot = collectWireMessageText(req.Messages, wire.RoleUser)
+				argsJSON, _ := json.Marshal(map[string]any{
+					"attachment_id": attID,
+					"action":        "slice",
+					"start_line":    1,
+					"limit":         100,
+				})
+				return &wire.ChatResponse{
+					Model:      "deepseek-chat",
+					StopReason: wire.StopReasonToolUse,
+					Blocks: []wire.ContentBlock{
+						{
+							Type:       wire.BlockTypeToolCall,
+							ToolCallID: "tc_r3h01_slice",
+							ToolName:   ai.InspectLogAttachmentToolName,
+							Arguments:  string(argsJSON),
+						},
+					},
+				}, nil
+			}
+			toolSnapshot = collectWireMessageText(req.Messages, wire.RoleToolResult)
+			return &wire.ChatResponse{
+				Model:      "deepseek-chat",
+				StopReason: wire.StopReasonStop,
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "ok"}},
+			}, nil
+		},
+	}
+
+	env := newLogAPIEnv(t, logAPIEnvOpts{llm: llm})
+	providerID := "llm_text_only"
+	sessID := "sess_r3h01_xml_five_paths"
+	env.createSession(t, sessID, &providerID)
+
+	secrets := []string{
+		"MultiLineUnclosedXMLSecretR3API",
+		"CommentOldPassR3API",
+		"NestedAttrSecretR3API",
+		"NestedAttrEncodingR3API",
+	}
+
+	rawLog := strings.Join([]string{
+		"2026-12-29 12:00:00 INFO node=db-01 status=starting",
+		"<config>",
+		"<password>",
+		"MultiLineUnclosedXMLSecretR3API",
+		"</config>",
+		"<config><password><!--CommentOldPassR3API--></password></config>",
+		`<password><wrap note="NestedAttrSecretR3API" encoding="NestedAttrEncodingR3API">leaf</wrap></password>`,
+		"2026-12-29 12:00:01 INFO node=db-01 status=healthy",
+	}, "\n") + "\n"
+
+	uploaded := env.uploadLogMustSucceed(t, sessID, "r3h01_multiline_xml.log", []byte(rawLog))
+	attID = uploaded.ID
+	if uploaded.RedactionCount < 3 {
+		t.Fatalf("R3-H-01 expected redaction_count >= 3, got %d", uploaded.RedactionCount)
+	}
+
+	// Path 1: Disk
+	attRec, err := env.store.Attachments().GetByID(ctx, attID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	rc, err := env.attStore.Open(ctx, attRec.StorageKey)
+	if err != nil {
+		t.Fatalf("attStore.Open: %v", err)
+	}
+	diskBytes, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("read disk blob: %v", err)
+	}
+
+	// Path 2: Download
+	dlRec := env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessID+"/attachments/"+attID, nil)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("download got %d %s", dlRec.Code, dlRec.Body.String())
+	}
+
+	// Path 3: Preview
+	pvRec := env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessID+"/attachments/"+attID+"/preview?start_line=1&limit=100", nil)
+	if pvRec.Code != http.StatusOK {
+		t.Fatalf("preview got %d %s", pvRec.Code, pvRec.Body.String())
+	}
+	var pvResp LogAttachmentPreviewResponse
+	if err := json.Unmarshal(pvRec.Body.Bytes(), &pvResp); err != nil {
+		t.Fatalf("unmarshal preview: %v", err)
+	}
+	var pvBuf strings.Builder
+	for _, ln := range pvResp.Lines {
+		pvBuf.WriteString(ln.Text)
+		pvBuf.WriteByte('\n')
+	}
+
+	// Paths 4 & 5: Inline hydration + inspect_log_attachment tool
+	msgRec := env.doJSON(http.MethodPost, "/api/v1/sessions/"+sessID+"/messages", map[string]any{
+		"content":        "核查多行未闭合 XML 日志",
+		"attachment_ids": []string{attID},
+	})
+	if msgRec.Code != http.StatusAccepted {
+		t.Fatalf("post message got %d %s", msgRec.Code, msgRec.Body.String())
+	}
+	waitLogSessionIdle(t, env.orch, sessID)
+
+	paths := map[string]string{
+		"disk":             string(diskBytes),
+		"download":         dlRec.Body.String(),
+		"preview":          pvBuf.String(),
+		"inline_hydration": inlineSnapshot,
+		"inspect_tool":     toolSnapshot,
+	}
+	for name, content := range paths {
+		if strings.TrimSpace(content) == "" {
+			t.Fatalf("path %s returned empty content", name)
+		}
+		if !strings.Contains(content, "[REDACTED]") {
+			t.Errorf("path %s missing [REDACTED] placeholder:\n%s", name, content)
+		}
+		if !strings.Contains(content, "</config>") || !strings.Contains(content, "node=db-01 status=healthy") {
+			t.Errorf("path %s failed to preserve outer </config> or trailing diagnostic line:\n%s", name, content)
+		}
+		for _, sec := range secrets {
+			if strings.Contains(content, sec) {
+				t.Errorf("R3-H-01 VIOLATION: secret %q leaked in path %s:\n%s", sec, name, content)
+			}
+		}
+	}
+}

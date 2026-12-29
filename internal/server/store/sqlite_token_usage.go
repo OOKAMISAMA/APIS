@@ -71,8 +71,13 @@ func computeTokenAvgLatencyMS(totalLatencyMS, requests int64) int64 {
 	return totalLatencyMS / requests
 }
 
-func saturatingAddInt64(a, b int64) int64 {
+// SaturatingAddInt64 adds two non-negative int64 counters, saturating at
+// math.MaxInt64 instead of overflowing/wrapping around to negative values.
+func SaturatingAddInt64(a, b int64) int64 {
 	if a <= 0 {
+		if b < 0 {
+			return 0
+		}
 		return b
 	}
 	if b <= 0 {
@@ -82,6 +87,11 @@ func saturatingAddInt64(a, b int64) int64 {
 		return math.MaxInt64
 	}
 	return a + b
+}
+
+// SaturatingAdd3Int64 adds three non-negative int64 counters with saturation at math.MaxInt64.
+func SaturatingAdd3Int64(a, b, c int64) int64 {
+	return SaturatingAddInt64(SaturatingAddInt64(a, b), c)
 }
 
 // saturatingInt64 implements sql.Scanner for SQLite aggregate columns (SUM / TOTAL)
@@ -210,9 +220,9 @@ func normalizeTokenUsageEvent(ev *LLMUsageEvent, idx int) (LLMUsageEvent, error)
 		}
 	}
 
-	totalTokens := saturatingAddInt64(
-		saturatingAddInt64(ev.UncachedInputTokens, ev.CacheReadTokens),
-		saturatingAddInt64(ev.CacheWriteTokens, ev.OutputTokens),
+	totalTokens := SaturatingAddInt64(
+		SaturatingAddInt64(ev.UncachedInputTokens, ev.CacheReadTokens),
+		SaturatingAddInt64(ev.CacheWriteTokens, ev.OutputTokens),
 	)
 	if totalTokens > MaxSingleEventTotalTokens {
 		return LLMUsageEvent{}, fmt.Errorf("record token usage batch: event[%d] total_tokens (%d) exceeds single-event cap (%d): %w", idx, totalTokens, MaxSingleEventTotalTokens, ErrInvalidInput)
@@ -626,7 +636,7 @@ func querySummaryFromEvents(
 	); err != nil {
 		return fmt.Errorf("query token usage summary (events totals): %w", err)
 	}
-	t.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(t.UncachedInputTokens, t.CacheReadTokens), t.CacheWriteTokens)
+	t.TotalInputTokens = SaturatingAdd3Int64(t.UncachedInputTokens, t.CacheReadTokens, t.CacheWriteTokens)
 	t.CacheHitRate = computeTokenCacheHitRate(t.CacheReadTokens, t.TotalInputTokens)
 	t.AvgLatencyMS = computeTokenAvgLatencyMS(t.TotalLatencyMS, t.Requests)
 	out.Totals = t
@@ -673,7 +683,7 @@ func querySummaryFromEvents(
 			_ = seriesRows.Close()
 			return fmt.Errorf("scan token usage series (events): %w", scanErr)
 		}
-		pt.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(pt.UncachedInputTokens, pt.CacheReadTokens), pt.CacheWriteTokens)
+		pt.TotalInputTokens = SaturatingAdd3Int64(pt.UncachedInputTokens, pt.CacheReadTokens, pt.CacheWriteTokens)
 		pt.CacheHitRate = computeTokenCacheHitRate(pt.CacheReadTokens, pt.TotalInputTokens)
 		out.Series = append(out.Series, pt)
 	}
@@ -758,7 +768,7 @@ func queryPurposeBreakdownFromEvents(
 			return nil, fmt.Errorf("scan token usage by purpose (events): %w", scanErr)
 		}
 		item.Purpose = UsagePurpose(purpose)
-		item.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(item.UncachedInputTokens, item.CacheReadTokens), item.CacheWriteTokens)
+		item.TotalInputTokens = SaturatingAdd3Int64(item.UncachedInputTokens, item.CacheReadTokens, item.CacheWriteTokens)
 		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
 		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.Requests)
 		result = append(result, item)
@@ -832,7 +842,7 @@ func queryProviderModelBreakdownFromEvents(
 		); scanErr != nil {
 			return nil, fmt.Errorf("scan token usage by provider/model (events): %w", scanErr)
 		}
-		item.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(item.UncachedInputTokens, item.CacheReadTokens), item.CacheWriteTokens)
+		item.TotalInputTokens = SaturatingAdd3Int64(item.UncachedInputTokens, item.CacheReadTokens, item.CacheWriteTokens)
 		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
 		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.Requests)
 		result = append(result, item)
@@ -886,7 +896,7 @@ func querySummaryFromDaily(
 	); err != nil {
 		return fmt.Errorf("query token usage summary (daily totals): %w", err)
 	}
-	t.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(t.UncachedInputTokens, t.CacheReadTokens), t.CacheWriteTokens)
+	t.TotalInputTokens = SaturatingAdd3Int64(t.UncachedInputTokens, t.CacheReadTokens, t.CacheWriteTokens)
 	t.CacheHitRate = computeTokenCacheHitRate(t.CacheReadTokens, t.TotalInputTokens)
 	t.AvgLatencyMS = computeTokenAvgLatencyMS(t.TotalLatencyMS, t.Requests)
 	out.Totals = t
@@ -929,7 +939,7 @@ func querySummaryFromDaily(
 			_ = seriesRows.Close()
 			return fmt.Errorf("scan token usage series (daily): %w", scanErr)
 		}
-		pt.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(pt.UncachedInputTokens, pt.CacheReadTokens), pt.CacheWriteTokens)
+		pt.TotalInputTokens = SaturatingAdd3Int64(pt.UncachedInputTokens, pt.CacheReadTokens, pt.CacheWriteTokens)
 		pt.CacheHitRate = computeTokenCacheHitRate(pt.CacheReadTokens, pt.TotalInputTokens)
 		out.Series = append(out.Series, pt)
 	}
@@ -992,7 +1002,7 @@ func querySummaryFromDaily(
 			return fmt.Errorf("scan token usage by purpose (daily): %w", scanErr)
 		}
 		item.Purpose = UsagePurpose(purpose)
-		item.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(item.UncachedInputTokens, item.CacheReadTokens), item.CacheWriteTokens)
+		item.TotalInputTokens = SaturatingAdd3Int64(item.UncachedInputTokens, item.CacheReadTokens, item.CacheWriteTokens)
 		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
 		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.Requests)
 		out.ByPurpose = append(out.ByPurpose, item)
@@ -1061,7 +1071,7 @@ func querySummaryFromDaily(
 		); scanErr != nil {
 			return fmt.Errorf("scan token usage by provider/model (daily): %w", scanErr)
 		}
-		item.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(item.UncachedInputTokens, item.CacheReadTokens), item.CacheWriteTokens)
+		item.TotalInputTokens = SaturatingAdd3Int64(item.UncachedInputTokens, item.CacheReadTokens, item.CacheWriteTokens)
 		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
 		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.Requests)
 		out.ByProviderModel = append(out.ByProviderModel, item)
@@ -1138,7 +1148,7 @@ func queryTopSessionsFromEvents(
 			item.SessionDeleted = false
 			item.Title = liveTitle
 		}
-		item.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(item.UncachedInputTokens, item.CacheReadTokens), item.CacheWriteTokens)
+		item.TotalInputTokens = SaturatingAdd3Int64(item.UncachedInputTokens, item.CacheReadTokens, item.CacheWriteTokens)
 		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
 		if lastActivityMS > 0 {
 			item.LastActivityAt = time.UnixMilli(lastActivityMS).UTC()
@@ -1400,7 +1410,7 @@ func (r *sqliteTokenUsageRepo) GetSessionBreakdown(ctx context.Context, sessionI
 		}
 
 		out.LedgerBacked = true
-		out.TotalInputTokens = saturatingAddInt64(saturatingAddInt64(out.UncachedInputTokens, out.CacheReadTokens), out.CacheWriteTokens)
+		out.TotalInputTokens = SaturatingAdd3Int64(out.UncachedInputTokens, out.CacheReadTokens, out.CacheWriteTokens)
 		out.CacheHitRate = computeTokenCacheHitRate(out.CacheReadTokens, out.TotalInputTokens)
 
 		whereSQL := " WHERE session_id = ?"

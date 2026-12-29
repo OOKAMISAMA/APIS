@@ -1550,3 +1550,177 @@ func TestSecurityRegression_TokenUsage_R2M03_MaxInt64PoisonEventIsolatedHotAndCo
 		t.Fatalf("R2-M-03 30d cold summary mismatch: source=%s totals=%+v", coldResp.Range.Source, coldResp.Totals)
 	}
 }
+
+// TestSecurityRegression_TokenUsage_R3M03_DirtyNearMaxInt64APIDTONoWraparound
+// verifies R3-M-03: when legacy dirty rows in llm_usage_events and llm_usage_daily
+// contain multiple columns near math.MaxInt64, all API endpoints (24h/30d summary,
+// events list, and session diagnostics) return HTTP 200 with all total_input_tokens
+// strictly saturated to math.MaxInt64 (never wrapping to -1 / -101) and zero NaN/Inf.
+func TestSecurityRegression_TokenUsage_R3M03_DirtyNearMaxInt64APIDTONoWraparound(t *testing.T) {
+	ctx := context.Background()
+	env := newTUSecEnv(t, tuSecEnvOpts{})
+
+	sessID := "sess_r3m03_dirty_maxint64"
+	env.createSession(sessID, "R3-M-03 Dirty Near-MaxInt64 Session")
+
+	rawDB, err := sql.Open("sqlite", env.dbPath)
+	if err != nil {
+		t.Fatalf("raw sql.Open: %v", err)
+	}
+	defer func() { _ = rawDB.Close() }()
+
+	const nearMax int64 = math.MaxInt64 - 50
+	now := time.Now().UTC()
+	nowMS := now.UnixMilli()
+	today := now.Format("2006-01-02")
+
+	// Insert dirty near-MaxInt64 row directly into llm_usage_events.
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO llm_usage_events (
+			id, created_at, usage_date,
+			purpose, session_id, triage_run_id, cron_job_id, actor_type, actor_id,
+			provider_id, provider_name, provider_type, wire_api, model_id,
+			uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+			output_tokens, reasoning_tokens, total_tokens,
+			usage_status, outcome, stop_reason, affinity_hit, latency_ms
+		) VALUES (?, ?, ?, ?, ?, '', '', ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?)`,
+		"usg_r3m03_dirty_1",
+		nowMS,
+		today,
+		string(store.UsagePurposeChat),
+		sessID,
+		string(store.UsageActorUser),
+		env.provider.ID,
+		env.provider.Name,
+		string(env.provider.ProviderType),
+		string(env.provider.WireAPI),
+		env.provider.ModelID,
+		nearMax,
+		nearMax,
+		int64(1),
+		nearMax,
+		int64(10),
+		nearMax,
+		string(store.UsageStatusExact),
+		string(store.UsageOutcomeCompleted),
+		nearMax,
+	); err != nil {
+		t.Fatalf("insert dirty llm_usage_events row: %v", err)
+	}
+
+	// Insert dirty near-MaxInt64 row directly into llm_usage_daily.
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO llm_usage_daily (
+			usage_date, provider_id, provider_name, provider_type, model_id, purpose,
+			request_count, exact_usage_count, partial_usage_count, unavailable_count,
+			cache_hit_requests, error_count,
+			uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+			output_tokens, reasoning_tokens, total_tokens, total_latency_ms,
+			updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		today,
+		env.provider.ID,
+		env.provider.Name,
+		string(env.provider.ProviderType),
+		env.provider.ModelID,
+		string(store.UsagePurposeChat),
+		nearMax,
+		nearMax,
+		nearMax,
+		nearMax,
+		nearMax,
+		int64(1),
+		nearMax,
+		int64(10),
+		nearMax,
+		nearMax,
+		nowMS,
+	); err != nil {
+		t.Fatalf("insert dirty llm_usage_daily row: %v", err)
+	}
+
+	assertNoNaNOrInf := func(label, rawBody string) {
+		t.Helper()
+		lower := strings.ToLower(rawBody)
+		for _, bad := range []string{"nan", "infinity", "+inf", "-inf"} {
+			if strings.Contains(lower, bad) {
+				t.Fatalf("%s response contains forbidden float token %q: %s", label, bad, rawBody)
+			}
+		}
+	}
+
+	const wantSat int64 = math.MaxInt64 // 9223372036854775807
+
+	// 1 & 2. GET /api/v1/usage/summary?range=24h (hot) and ?range=30d (cold).
+	for _, tc := range []struct {
+		name       string
+		path       string
+		wantSource string
+	}{
+		{name: "hot_24h", path: "/api/v1/usage/summary?range=24h", wantSource: "events"},
+		{name: "cold_30d", path: "/api/v1/usage/summary?range=30d", wantSource: "daily_rollup"},
+	} {
+		rec := env.doAdmin(http.MethodGet, tc.path, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s GET %s = %d %s, want 200", tc.name, tc.path, rec.Code, rec.Body.String())
+		}
+		assertNoNaNOrInf(tc.name, rec.Body.String())
+
+		var resp TokenUsageSummaryResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s decode summary: %v", tc.name, err)
+		}
+		if resp.Range.Source != tc.wantSource {
+			t.Fatalf("%s source = %q, want %q", tc.name, resp.Range.Source, tc.wantSource)
+		}
+		if resp.Totals.TotalInputTokens != wantSat {
+			t.Fatalf("%s totals.total_input_tokens = %d, want %d", tc.name, resp.Totals.TotalInputTokens, wantSat)
+		}
+		if len(resp.Series) == 0 || resp.Series[0].TotalInputTokens != wantSat {
+			t.Fatalf("%s series[0].total_input_tokens mismatch: %+v", tc.name, resp.Series)
+		}
+		if len(resp.ByPurpose) == 0 || resp.ByPurpose[0].TotalInputTokens != wantSat {
+			t.Fatalf("%s by_purpose[0].total_input_tokens mismatch: %+v", tc.name, resp.ByPurpose)
+		}
+		if len(resp.ByProviderModel) == 0 || resp.ByProviderModel[0].TotalInputTokens != wantSat {
+			t.Fatalf("%s by_provider_model[0].total_input_tokens mismatch: %+v", tc.name, resp.ByProviderModel)
+		}
+		if len(resp.TopSessions) == 0 || resp.TopSessions[0].TotalInputTokens != wantSat {
+			t.Fatalf("%s top_sessions[0].total_input_tokens mismatch: %+v", tc.name, resp.TopSessions)
+		}
+	}
+
+	// 3. GET /api/v1/usage/events?limit=20
+	evRec := env.doAdmin(http.MethodGet, "/api/v1/usage/events?limit=20", nil)
+	if evRec.Code != http.StatusOK {
+		t.Fatalf("events GET = %d %s, want 200", evRec.Code, evRec.Body.String())
+	}
+	assertNoNaNOrInf("events", evRec.Body.String())
+	var evResp TokenUsageEventsResponse
+	if err := json.Unmarshal(evRec.Body.Bytes(), &evResp); err != nil {
+		t.Fatalf("decode events: %v", err)
+	}
+	if len(evResp.Items) != 1 || evResp.Items[0].TotalInputTokens != wantSat {
+		t.Fatalf("events items[0].total_input_tokens mismatch: %+v", evResp.Items)
+	}
+
+	// 4. GET /api/v1/sessions/{id}/diagnostics
+	diagRec := env.doAdmin(http.MethodGet, "/api/v1/sessions/"+sessID+"/diagnostics", nil)
+	if diagRec.Code != http.StatusOK {
+		t.Fatalf("diagnostics GET = %d %s, want 200", diagRec.Code, diagRec.Body.String())
+	}
+	assertNoNaNOrInf("diagnostics", diagRec.Body.String())
+	var diagResp SessionDiagnosticsResponse
+	if err := json.Unmarshal(diagRec.Body.Bytes(), &diagResp); err != nil {
+		t.Fatalf("decode diagnostics: %v", err)
+	}
+	if diagResp.TokenUsage.TotalInputTokens != wantSat {
+		t.Fatalf("diagnostics token_usage.total_input_tokens = %d, want %d", diagResp.TokenUsage.TotalInputTokens, wantSat)
+	}
+	if len(diagResp.TokenUsage.ByPurpose) == 0 || diagResp.TokenUsage.ByPurpose[0].TotalInputTokens != wantSat {
+		t.Fatalf("diagnostics token_usage.by_purpose[0].total_input_tokens mismatch: %+v", diagResp.TokenUsage.ByPurpose)
+	}
+	if len(diagResp.TokenUsage.ByModel) == 0 || diagResp.TokenUsage.ByModel[0].TotalInputTokens != wantSat {
+		t.Fatalf("diagnostics token_usage.by_model[0].total_input_tokens mismatch: %+v", diagResp.TokenUsage.ByModel)
+	}
+}

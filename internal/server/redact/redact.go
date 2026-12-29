@@ -1136,7 +1136,7 @@ func hasNonSecretSuffix(norm string) bool {
 }
 
 // ============================================================================
-// 8b. XML Elements & Attributes Scanner (H-01)
+// 8b. XML Elements & Attributes Scanner (H-01, R3-H-01, R3-M-02)
 // ============================================================================
 
 type spanEdit struct {
@@ -1150,12 +1150,75 @@ type xmlAttr struct {
 	valEnd   int
 }
 
+type xmlScanCache struct {
+	noDoubleQuote  bool
+	noSingleQuote  bool
+	noCommentClose bool
+	noCDATAClose   bool
+	noPIClose      bool
+	deadAttrPos    map[int]struct{}
+}
+
+// replaceXMLSecrets performs a single forward O(n) stack-based scan over XML tags.
+// Normal mode tracks open outer ancestor tags and redacts sensitive attributes.
+// Once a non-self-closing sensitive element opens, sensitive consumption mode treats
+// its entire body (including nested tags, CDATA, comments, and all nested attributes)
+// as opaque and replaces it with [REDACTED] at its depth-matched closing tag, at an
+// enclosing outer ancestor's closing tag, or fail-closed through EOF (R3-H-01, R3-M-02).
 func replaceXMLSecrets(s string) (string, int) {
+	lastGT := strings.LastIndexByte(s, '>')
+	if lastGT < 0 {
+		return s, 0
+	}
+
 	var edits []spanEdit
-	noCloseTag := make(map[string]bool)
+	var cache xmlScanCache
+	var ancestorStack []string
+	ancestorCount := make(map[string]int)
+
+	pushAncestor := func(lowerName string) {
+		ancestorStack = append(ancestorStack, lowerName)
+		ancestorCount[lowerName]++
+	}
+	popToAncestor := func(lowerName string) bool {
+		if ancestorCount[lowerName] == 0 {
+			return false
+		}
+		for len(ancestorStack) > 0 {
+			top := ancestorStack[len(ancestorStack)-1]
+			ancestorStack = ancestorStack[:len(ancestorStack)-1]
+			if ancestorCount[top] <= 1 {
+				delete(ancestorCount, top)
+			} else {
+				ancestorCount[top]--
+			}
+			if top == lowerName {
+				break
+			}
+		}
+		return true
+	}
+
+	inSensitive := false
+	sensitiveTag := ""
+	sensitiveDepth := 0
+	sensitiveBodyStart := 0
+
+	emitSensitiveBody := func(bodyEnd int) {
+		if bodyEnd <= sensitiveBodyStart {
+			return
+		}
+		raw := s[sensitiveBodyStart:bodyEnd]
+		if !isAlreadyRedacted(raw) && !isNonSecretLiteral(raw) {
+			edits = append(edits, spanEdit{start: sensitiveBodyStart, end: bodyEnd})
+		}
+	}
 
 	i := 0
 	for i < len(s) {
+		if !inSensitive && i > lastGT {
+			break
+		}
 		lt := strings.IndexByte(s[i:], '<')
 		if lt < 0 {
 			break
@@ -1164,20 +1227,134 @@ func replaceXMLSecrets(s string) (string, int) {
 		if tagStart+1 >= len(s) {
 			break
 		}
+
+		// CDATA section: <![CDATA[...]]>
+		if strings.HasPrefix(s[tagStart:], "<![CDATA[") {
+			if !cache.noCDATAClose {
+				endRel := strings.Index(s[tagStart+len("<![CDATA["):], "]]>")
+				if endRel >= 0 {
+					i = tagStart + len("<![CDATA[") + endRel + len("]]>")
+					continue
+				}
+				cache.noCDATAClose = true
+			}
+			if inSensitive {
+				// Unclosed CDATA inside sensitive element: fail-closed through EOF.
+				i = len(s)
+				break
+			}
+			i = tagStart + len("<![CDATA[")
+			continue
+		}
+
+		// XML comment: <!--...-->
+		if strings.HasPrefix(s[tagStart:], "<!--") {
+			if !cache.noCommentClose {
+				endRel := strings.Index(s[tagStart+len("<!--"):], "-->")
+				if endRel >= 0 {
+					i = tagStart + len("<!--") + endRel + len("-->")
+					continue
+				}
+				cache.noCommentClose = true
+			}
+			if inSensitive {
+				// Unclosed comment inside sensitive element: fail-closed through EOF.
+				i = len(s)
+				break
+			}
+			i = tagStart + len("<!--")
+			continue
+		}
+
+		// Processing instruction: <?...?>
+		if s[tagStart+1] == '?' {
+			if !cache.noPIClose {
+				endRel := strings.Index(s[tagStart+2:], "?>")
+				if endRel >= 0 {
+					i = tagStart + 2 + endRel + 2
+					continue
+				}
+				cache.noPIClose = true
+			}
+			if inSensitive {
+				// Unclosed PI inside sensitive element: fail-closed through EOF.
+				i = len(s)
+				break
+			}
+			i = tagStart + 2
+			continue
+		}
+
 		next := s[tagStart+1]
-		// Skip closing tags, comments, processing instructions, CDATA, and non-tag '<'.
-		if next == '/' || next == '?' || next == '!' || !isXMLNameStart(next) {
+
+		// Closing tag: </name>
+		if next == '/' {
+			closeName, closeEnd, valid := parseXMLCloseTag(s, tagStart, len(s))
+			if !valid {
+				i = tagStart + 1
+				continue
+			}
+			lowerClose := strings.ToLower(closeName)
+			if inSensitive {
+				if lowerClose == sensitiveTag {
+					sensitiveDepth--
+					if sensitiveDepth == 0 {
+						emitSensitiveBody(tagStart)
+						inSensitive = false
+					}
+					i = closeEnd
+					continue
+				}
+				// Implicit fail-closed boundary when an open outer ancestor closes
+				// before this sensitive element (e.g. <config>\n<password>\nSecret\n</config>).
+				if popToAncestor(lowerClose) {
+					emitSensitiveBody(tagStart)
+					inSensitive = false
+					i = closeEnd
+					continue
+				}
+				// Unrelated or forged closing tag inside sensitive element: ignore and keep consuming.
+				i = closeEnd
+				continue
+			}
+
+			// Normal mode: pop matching ancestor if present.
+			popToAncestor(lowerClose)
+			i = closeEnd
+			continue
+		}
+
+		// Non-tag '<' (e.g. comparison operator or <!DOCTYPE ...>).
+		if !isXMLNameStart(next) {
 			i = tagStart + 1
 			continue
 		}
 
-		tagName, attrs, selfClosing, tagEnd, foundClose := parseXMLOpenTag(s, tagStart, len(s))
+		// Opening or self-closing tag: <name ...>
+		if tagStart > lastGT {
+			if inSensitive {
+				i = len(s)
+			}
+			break
+		}
+		tagName, attrs, selfClosing, tagEnd, foundClose := parseXMLOpenTag(s, tagStart, len(s), &cache, !inSensitive)
 		if !foundClose {
 			i = tagStart + 1
 			continue
 		}
 
-		// Evaluate attributes (supports any attribute order and case-insensitivity).
+		if inSensitive {
+			// Inside sensitive consumption mode: ignore nested tags/attributes completely
+			// (the whole body will be replaced opaquely with [REDACTED]), only tracking
+			// same-name nesting depth.
+			if !selfClosing && strings.EqualFold(tagName, sensitiveTag) {
+				sensitiveDepth++
+			}
+			i = tagEnd
+			continue
+		}
+
+		// Normal mode: evaluate attributes (supports any attribute order and case-insensitivity).
 		var propKeySensitive bool
 		var valueAttr *xmlAttr
 		for idx := range attrs {
@@ -1205,47 +1382,23 @@ func replaceXMLSecrets(s string) (string, int) {
 			}
 		}
 
-		// R2-H-01: Evaluate element body if not self-closing and either tag name or name/key attribute is sensitive.
-		// Uses depth-counted matching for nested tags and recursively redacts all leaf text & CDATA nodes
-		// (or fails closed to line end / EOF if unclosed or unparseable).
-		if !selfClosing && (isSensitiveKey(tagName) || (propKeySensitive && valueAttr == nil)) {
-			lowerTag := strings.ToLower(tagName)
-			var (
-				bodyEnd     int
-				afterClose  int
-				ok          bool
-				sawAnyClose bool
-			)
-			if !noCloseTag[lowerTag] {
-				bodyEnd, afterClose, ok, sawAnyClose = findMatchingXMLCloseTag(s, tagEnd, tagName)
-				if !ok && !sawAnyClose {
-					noCloseTag[lowerTag] = true
-				}
-			}
-			if ok {
-				redactSensitiveXMLBody(s, tagEnd, bodyEnd, &edits)
-				i = afterClose
-				continue
-			}
-			// Fail-closed for unclosed sensitive XML element: redact remainder of current line / EOF.
-			lineEnd := tagEnd
-			for lineEnd < len(s) && s[lineEnd] != '\r' && s[lineEnd] != '\n' {
-				lineEnd++
-			}
-			if lineEnd > tagEnd {
-				spanStart, spanEnd := trimSpaceBounds(s, tagEnd, lineEnd)
-				if spanEnd > spanStart {
-					raw := s[spanStart:spanEnd]
-					if !isAlreadyRedacted(raw) && !isNonSecretLiteral(raw) {
-						edits = append(edits, spanEdit{start: spanStart, end: spanEnd})
-					}
-				}
-				i = lineEnd
-				continue
+		if !selfClosing {
+			if isSensitiveKey(tagName) || (propKeySensitive && valueAttr == nil) {
+				inSensitive = true
+				sensitiveTag = strings.ToLower(tagName)
+				sensitiveDepth = 1
+				sensitiveBodyStart = tagEnd
+			} else {
+				pushAncestor(strings.ToLower(tagName))
 			}
 		}
 
 		i = tagEnd
+	}
+
+	// EOF while still inside an unclosed sensitive element: fail-closed through EOF.
+	if inSensitive {
+		emitSensitiveBody(len(s))
 	}
 
 	if len(edits) == 0 {
@@ -1273,7 +1426,7 @@ func replaceXMLSecrets(s string) (string, int) {
 	return b.String(), count
 }
 
-func parseXMLOpenTag(s string, tagStart, limit int) (string, []xmlAttr, bool, int, bool) {
+func parseXMLOpenTag(s string, tagStart, limit int, cache *xmlScanCache, collectAttrs bool) (string, []xmlAttr, bool, int, bool) {
 	nameStart := tagStart + 1
 	nameEnd := nameStart
 	for nameEnd < limit && isXMLNameByte(s[nameEnd]) {
@@ -1286,6 +1439,7 @@ func parseXMLOpenTag(s string, tagStart, limit int) (string, []xmlAttr, bool, in
 
 	p := nameEnd
 	var attrs []xmlAttr
+	var visitedAttrStarts []int
 	selfClosing := false
 	foundClose := false
 
@@ -1310,7 +1464,15 @@ func parseXMLOpenTag(s string, tagStart, limit int) (string, []xmlAttr, bool, in
 		if !isXMLNameStart(s[p]) {
 			break
 		}
+		if cache != nil && cache.deadAttrPos != nil {
+			if _, dead := cache.deadAttrPos[p]; dead {
+				break
+			}
+		}
 		aNameStart := p
+		if p-tagStart > 64 {
+			visitedAttrStarts = append(visitedAttrStarts, aNameStart)
+		}
 		for p < limit && isXMLNameByte(s[p]) {
 			p++
 		}
@@ -1329,18 +1491,40 @@ func parseXMLOpenTag(s string, tagStart, limit int) (string, []xmlAttr, bool, in
 			break
 		}
 		quote := s[p]
+		if cache != nil {
+			if (quote == '"' && cache.noDoubleQuote) || (quote == '\'' && cache.noSingleQuote) {
+				break
+			}
+		}
 		p++
 		valStart := p
-		for p < limit && s[p] != quote {
-			p++
-		}
-		if p >= limit {
+		rel := strings.IndexByte(s[p:limit], quote)
+		if rel < 0 {
+			if cache != nil {
+				if quote == '"' {
+					cache.noDoubleQuote = true
+				} else {
+					cache.noSingleQuote = true
+				}
+			}
 			break
 		}
-		valEnd := p
-		p++ // skip closing quote
-		attrs = append(attrs, xmlAttr{name: aName, valStart: valStart, valEnd: valEnd})
+		valEnd := p + rel
+		p = valEnd + 1 // skip closing quote
+		if collectAttrs {
+			attrs = append(attrs, xmlAttr{name: aName, valStart: valStart, valEnd: valEnd})
+		}
 	}
+
+	if !foundClose && cache != nil && len(visitedAttrStarts) > 0 {
+		if cache.deadAttrPos == nil {
+			cache.deadAttrPos = make(map[int]struct{}, len(visitedAttrStarts))
+		}
+		for _, pos := range visitedAttrStarts {
+			cache.deadAttrPos[pos] = struct{}{}
+		}
+	}
+
 	return tagName, attrs, selfClosing, p, foundClose
 }
 
@@ -1364,193 +1548,6 @@ func parseXMLCloseTag(s string, tagStart, limit int) (string, int, bool) {
 		return "", 0, false
 	}
 	return s[nameStart:nameEnd], p + 1, true
-}
-
-// findMatchingXMLCloseTag locates the depth-matched closing `</tagName>` starting
-// from `from`, safely skipping CDATA sections, XML comments, processing instructions,
-// and nested same-name elements.
-func findMatchingXMLCloseTag(s string, from int, tagName string) (bodyEnd int, afterClose int, ok bool, sawAnyClose bool) {
-	depth := 1
-	p := from
-	for p < len(s) {
-		rel := strings.IndexByte(s[p:], '<')
-		if rel < 0 {
-			return 0, 0, false, sawAnyClose
-		}
-		lt := p + rel
-		if lt+1 >= len(s) {
-			return 0, 0, false, sawAnyClose
-		}
-		if strings.HasPrefix(s[lt:], "<![CDATA[") {
-			endRel := strings.Index(s[lt+len("<![CDATA["):], "]]>")
-			if endRel < 0 {
-				return 0, 0, false, sawAnyClose
-			}
-			p = lt + len("<![CDATA[") + endRel + len("]]>")
-			continue
-		}
-		if strings.HasPrefix(s[lt:], "<!--") {
-			endRel := strings.Index(s[lt+len("<!--"):], "-->")
-			if endRel < 0 {
-				return 0, 0, false, sawAnyClose
-			}
-			p = lt + len("<!--") + endRel + len("-->")
-			continue
-		}
-		if strings.HasPrefix(s[lt:], "<?") {
-			endRel := strings.Index(s[lt+len("<?"):], "?>")
-			if endRel < 0 {
-				return 0, 0, false, sawAnyClose
-			}
-			p = lt + len("<?") + endRel + len("?>")
-			continue
-		}
-		if s[lt+1] == '/' {
-			closeName, closeEnd, valid := parseXMLCloseTag(s, lt, len(s))
-			if valid {
-				if strings.EqualFold(closeName, tagName) {
-					sawAnyClose = true
-					depth--
-					if depth == 0 {
-						return lt, closeEnd, true, true
-					}
-				}
-				p = closeEnd
-				continue
-			}
-			p = lt + 1
-			continue
-		}
-		if isXMLNameStart(s[lt+1]) {
-			openName, _, selfClosing, openEnd, valid := parseXMLOpenTag(s, lt, len(s))
-			if valid {
-				if !selfClosing && strings.EqualFold(openName, tagName) {
-					depth++
-				}
-				p = openEnd
-				continue
-			}
-		}
-		p = lt + 1
-	}
-	return 0, 0, false, sawAnyClose
-}
-
-// redactSensitiveXMLBody walks the body of a sensitive XML element, redacting all
-// leaf text nodes, CDATA contents, and sensitive/value attributes on nested wrapper
-// tags while preserving the inner tag skeleton. If unparseable or malformed markup
-// is encountered inside the body, it fails closed by replacing the entire body.
-func redactSensitiveXMLBody(s string, bodyStart, bodyEnd int, edits *[]spanEdit) {
-	if bodyEnd <= bodyStart {
-		return
-	}
-	baseLen := len(*edits)
-	failClosed := func() {
-		*edits = (*edits)[:baseLen]
-		spanStart, spanEnd := trimSpaceBounds(s, bodyStart, bodyEnd)
-		if spanEnd > spanStart {
-			raw := s[spanStart:spanEnd]
-			if !isAlreadyRedacted(raw) && !isNonSecretLiteral(raw) {
-				*edits = append(*edits, spanEdit{start: spanStart, end: spanEnd})
-			}
-		}
-	}
-
-	p := bodyStart
-	for p < bodyEnd {
-		rel := strings.IndexByte(s[p:bodyEnd], '<')
-		textEnd := bodyEnd
-		if rel >= 0 {
-			textEnd = p + rel
-		}
-		if textEnd > p {
-			spanStart, spanEnd := trimSpaceBounds(s, p, textEnd)
-			if spanEnd > spanStart {
-				txt := s[spanStart:spanEnd]
-				if !isAlreadyRedacted(txt) && !isNonSecretLiteral(txt) {
-					*edits = append(*edits, spanEdit{start: spanStart, end: spanEnd})
-				}
-			}
-		}
-		if rel < 0 {
-			break
-		}
-
-		lt := textEnd
-		// CDATA section `<![CDATA[...]]>`: redact inner content while preserving wrapper.
-		if strings.HasPrefix(s[lt:bodyEnd], "<![CDATA[") {
-			cdataContentStart := lt + len("<![CDATA[")
-			endRel := strings.Index(s[cdataContentStart:bodyEnd], "]]>")
-			if endRel < 0 {
-				failClosed()
-				return
-			}
-			cdataContentEnd := cdataContentStart + endRel
-			if cdataContentEnd > cdataContentStart {
-				inner := s[cdataContentStart:cdataContentEnd]
-				if !isAlreadyRedacted(inner) && !isNonSecretLiteral(inner) {
-					*edits = append(*edits, spanEdit{start: cdataContentStart, end: cdataContentEnd})
-				}
-			}
-			p = cdataContentEnd + len("]]>")
-			continue
-		}
-		// XML comment `<!-- ... -->`: skip over comment cleanly.
-		if strings.HasPrefix(s[lt:bodyEnd], "<!--") {
-			commentStart := lt + len("<!--")
-			endRel := strings.Index(s[commentStart:bodyEnd], "-->")
-			if endRel < 0 {
-				failClosed()
-				return
-			}
-			p = commentStart + endRel + len("-->")
-			continue
-		}
-		// Closing inner tag `</inner>`.
-		if lt+1 < bodyEnd && s[lt+1] == '/' {
-			_, closeEnd, valid := parseXMLCloseTag(s, lt, bodyEnd)
-			if !valid {
-				failClosed()
-				return
-			}
-			p = closeEnd
-			continue
-		}
-		// Opening or self-closing inner wrapper tag `<wrap ...>`.
-		if lt+1 < bodyEnd && isXMLNameStart(s[lt+1]) {
-			_, attrs, _, openEnd, valid := parseXMLOpenTag(s, lt, bodyEnd)
-			if !valid {
-				failClosed()
-				return
-			}
-			for idx := range attrs {
-				a := &attrs[idx]
-				lowerName := strings.ToLower(a.name)
-				if lowerName == "value" || lowerName == "val" || isSensitiveKey(a.name) {
-					val := s[a.valStart:a.valEnd]
-					if !isAlreadyRedacted(val) && !isNonSecretLiteral(val) {
-						*edits = append(*edits, spanEdit{start: a.valStart, end: a.valEnd})
-					}
-				}
-			}
-			p = openEnd
-			continue
-		}
-
-		// Unrecognized '<' inside sensitive element body (e.g. raw '<' inside password): fail-closed.
-		failClosed()
-		return
-	}
-}
-
-func trimSpaceBounds(s string, start, end int) (int, int) {
-	for start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
-		start++
-	}
-	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\r' || s[end-1] == '\n') {
-		end--
-	}
-	return start, end
 }
 
 func isXMLNameStart(c byte) bool {
