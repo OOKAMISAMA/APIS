@@ -23,6 +23,8 @@ type Store interface {
 	Notifications() NotificationRepository
 	CronJobs() CronJobRepository
 	TokenUsage() TokenUsageRepository
+	TokenUsageAnalytics() TokenUsageAnalyticsRepository
+	ToolUsage() ToolUsageRepository
 	WithReadTx(ctx context.Context, fn func(ctx context.Context) error) error
 	Close() error
 }
@@ -268,4 +270,26 @@ type TokenUsageRepository interface {
 	ListEvents(ctx context.Context, filter TokenUsageEventFilter) (*TokenUsageEventPage, error)
 	GetSessionBreakdown(ctx context.Context, sessionID string) (*SessionTokenUsageBreakdown, error)
 	PurgeEventsBefore(ctx context.Context, cutoff time.Time, batchLimit int) (int64, error)
+}
+
+// TokenUsageAnalyticsRepository extends TokenUsageRepository with v1.14.0
+// analytics aggregation queries (TopSessions and Breakdown) without breaking
+// existing TokenUsageRepository mocks or implementations.
+type TokenUsageAnalyticsRepository interface {
+	TokenUsageRepository
+	GetTokenUsageTopSessions(ctx context.Context, filter TokenUsageSummaryFilter, limit int) ([]TokenUsageTopSession, error)
+	GetTokenUsageBreakdown(ctx context.Context, filter TokenUsageSummaryFilter, groupBy string) ([]TokenUsageBreakdownItem, error)
+}
+
+// ToolUsageRepository manages the append-only tool & command usage ledger
+// (`tool_usage_events`) and its daily materialized rollup (`tool_usage_daily`).
+type ToolUsageRepository interface {
+	RecordToolUsageBatch(ctx context.Context, events []ToolUsageEvent) error
+	PruneToolUsageEvents(ctx context.Context, cutoffUnixMs int64, batchLimit int) (int64, error)
+	GetToolUsageSummary(ctx context.Context, filter ToolUsageFilter) (*ToolUsageSummary, error)
+	GetToolUsageDaily(ctx context.Context, filter ToolUsageFilter) ([]ToolUsageDailyPoint, error)
+	GetToolGuardFunnel(ctx context.Context, filter ToolUsageFilter) (*ToolGuardFunnel, error)
+	GetToolTopCommands(ctx context.Context, filter ToolUsageFilter, limit int) ([]ToolTopCommand, error)
+	GetToolTopErrors(ctx context.Context, filter ToolUsageFilter, limit int) ([]ToolTopError, error)
+	GetToolTopNodes(ctx context.Context, filter ToolUsageFilter, limit int) ([]ToolTopNode, error)
 }

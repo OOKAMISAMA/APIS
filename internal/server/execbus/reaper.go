@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
 // ReapOnce expires all pending_approval records whose approval_expires_at <= now,
@@ -17,7 +19,25 @@ func (b *Bus) ReapOnce(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 
+	b.reapMu.Lock()
+	defer b.reapMu.Unlock()
+
 	now := b.now()
+
+	var expiringCandidates []*store.ExternalExecution
+	if b.toolUsage != nil {
+		if pending, _, listErr := b.store.ExternalExecutions().List(ctx, store.ExternalExecutionFilter{
+			Status: store.ExternalExecStatusPendingApproval,
+			Limit:  500,
+		}); listErr == nil {
+			for _, rec := range pending {
+				if rec != nil && rec.ApprovalExpiresAt != nil && !rec.ApprovalExpiresAt.After(now) {
+					expiringCandidates = append(expiringCandidates, rec)
+				}
+			}
+		}
+	}
+
 	expired, err := b.store.ExternalExecutions().ExpirePendingBefore(ctx, now)
 	if err != nil {
 		return 0, fmt.Errorf("reap external approvals: %w", err)
@@ -26,6 +46,28 @@ func (b *Bus) ReapOnce(ctx context.Context) (int64, error) {
 	b.pruneInMemoryCaches(now)
 
 	if expired > 0 {
+		if b.toolUsage != nil && len(expiringCandidates) > 0 {
+			for _, cand := range expiringCandidates {
+				cur, getErr := b.store.ExternalExecutions().GetByID(ctx, cand.ID)
+				if getErr != nil || cur == nil || cur.Status != store.ExternalExecStatusExpired {
+					continue
+				}
+				finishedAt := now
+				if cur.FinishedAt != nil && !cur.FinishedAt.IsZero() {
+					finishedAt = cur.FinishedAt.UTC()
+				}
+				b.recordToolUsage(buildToolUsageEvent(
+					cur,
+					finishedAt,
+					store.ToolDecisionExpired,
+					store.ToolStatusBlocked,
+					store.ToolErrorCodeApprovalExpired,
+					nil,
+					0,
+					clampNonNegativeMS(finishedAt.Sub(cur.CreatedAt).Milliseconds()),
+				))
+			}
+		}
 		b.logger.Info("expired pending external approvals",
 			"audit_event", "external_approvals_expired",
 			"count", expired,

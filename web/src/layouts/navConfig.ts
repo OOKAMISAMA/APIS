@@ -1,12 +1,13 @@
 import type { LucideIcon } from "lucide-react";
 import {
+  BarChart3,
   FileText,
   Server,
   Settings,
   TerminalSquare,
 } from "lucide-react";
 
-export type ModuleKey = "workbench" | "nodes" | "audit" | "settings";
+export type ModuleKey = "workbench" | "nodes" | "audit" | "usage" | "settings";
 
 export interface NavModuleItem {
   key: ModuleKey;
@@ -18,7 +19,7 @@ export interface NavModuleItem {
 }
 
 /**
- * Four primary modules strictly defined in docs/specs/APIS-UI-UX-v1.0.md Section 2.
+ * Primary navigation modules for APIS Console.
  */
 export const NAV_MODULES: readonly NavModuleItem[] = [
   {
@@ -44,6 +45,14 @@ export const NAV_MODULES: readonly NavModuleItem[] = [
     shortLabel: "审计",
     description: "全量命令执行流水检索、输出快照回溯与审批来源追踪",
     icon: FileText,
+  },
+  {
+    key: "usage",
+    path: "/usage",
+    label: "用量分析",
+    shortLabel: "用量",
+    description: "Token 消耗与缓存效能趋势、全量工具与命令调用分析及 Guard 决策漏斗",
+    icon: BarChart3,
   },
   {
     key: "settings",

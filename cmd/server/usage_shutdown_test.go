@@ -233,3 +233,185 @@ func TestResolveTokenUsageRetentionDays(t *testing.T) {
 		})
 	}
 }
+
+type mainGatedToolUsageRepo struct {
+	store.ToolUsageRepository
+	entered     chan struct{}
+	enteredOnce sync.Once
+	release     <-chan struct{}
+	mu          sync.Mutex
+	errs        []error
+}
+
+func (r *mainGatedToolUsageRepo) RecordToolUsageBatch(ctx context.Context, events []store.ToolUsageEvent) error {
+	r.enteredOnce.Do(func() { close(r.entered) })
+	<-r.release
+	err := r.ToolUsageRepository.RecordToolUsageBatch(context.Background(), events)
+	if err != nil {
+		r.mu.Lock()
+		r.errs = append(r.errs, err)
+		r.mu.Unlock()
+	}
+	return err
+}
+
+func TestUsageShutdown_ToolRecorderIncompleteSkipsStoreClose(t *testing.T) {
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	var storeClosed atomic.Bool
+	err := executeOrderedShutdown(discardLogger, shutdownHooks{
+		ExecBusClose:      func() error { return nil },
+		OrchestratorClose: func() error { return nil },
+		UsageShutdown:     func(ctx context.Context) error { return nil },
+		ToolUsageShutdown: func(ctx context.Context) error {
+			return fmt.Errorf("slow tool usage writer: %w", usage.ErrShutdownIncomplete)
+		},
+		StoreClose: func() error {
+			storeClosed.Store(true)
+			return nil
+		},
+	}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: time.Second, Notify: time.Second})
+
+	if !errors.Is(err, usage.ErrShutdownIncomplete) {
+		t.Fatalf("expected usage.ErrShutdownIncomplete, got %v", err)
+	}
+	if storeClosed.Load() {
+		t.Fatal("H-03 VIOLATION: StoreClose MUST be skipped when ToolUsageShutdown returns ErrShutdownIncomplete")
+	}
+}
+
+func TestUsageShutdown_ToolRecorderCleanDrainAndGatedGuard(t *testing.T) {
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("clean_drain_flushes_all_tool_events_before_sqlite_close", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.OpenSQLite(ctx, ":memory:")
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		fixedNow := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
+		rec := usage.NewToolUsageRecorder(st.ToolUsage(), usage.ToolRecorderConfig{
+			QueueCapacity: 256,
+			MaxBatchSize:  32,
+			FlushInterval: 5 * time.Second, // long interval ensures Shutdown drives final flush
+			WriteTimeout:  5 * time.Second,
+			RetentionDays: 0,
+			Now:           func() time.Time { return fixedNow },
+		})
+
+		exitZero := 0
+		for i := 0; i < 60; i++ {
+			rec.Record(store.ToolUsageEvent{
+				SessionID:    "sess_tool_drain",
+				NodeID:       "node_1",
+				Origin:       store.ToolUsageOriginWeb,
+				ToolCategory: store.ToolCategoryExec,
+				ToolName:     "execute_command",
+				CommandKey:   "docker ps",
+				GuardTier:    store.ToolGuardTierL1,
+				Decision:     store.ToolDecisionAutoAllow,
+				Status:       store.ToolStatusOK,
+				ExitCode:     &exitZero,
+				DurationMS:   25,
+			})
+		}
+
+		var persistedCalls int64
+		var storeClosed atomic.Bool
+		err = executeOrderedShutdown(discardLogger, shutdownHooks{
+			ToolUsageShutdown: rec.Shutdown,
+			StoreClose: func() error {
+				summary, serr := st.ToolUsage().GetToolUsageSummary(context.Background(), store.ToolUsageFilter{
+					FromDay: "2026-12-29",
+					ToDay:   "2026-12-29",
+				})
+				if serr != nil {
+					return serr
+				}
+				persistedCalls = summary.TotalCalls
+				storeClosed.Store(true)
+				return st.Close()
+			},
+		}, shutdownBudgets{HTTP: time.Second, Cron: time.Second, Usage: 3 * time.Second, Notify: time.Second})
+		if err != nil {
+			t.Fatalf("executeOrderedShutdown unexpected err: %v", err)
+		}
+		if !storeClosed.Load() {
+			t.Fatal("expected StoreClose to run after clean ToolUsageShutdown")
+		}
+		if persistedCalls != 60 {
+			t.Fatalf("persisted tool calls before StoreClose = %d, want 60", persistedCalls)
+		}
+	})
+
+	t.Run("gated_tool_recorder_skips_store_close_preventing_database_is_closed", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.OpenSQLite(ctx, ":memory:")
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		release := make(chan struct{})
+		gatedRepo := &mainGatedToolUsageRepo{
+			ToolUsageRepository: st.ToolUsage(),
+			entered:             make(chan struct{}),
+			release:             release,
+		}
+
+		rec := usage.NewToolUsageRecorder(gatedRepo, usage.ToolRecorderConfig{
+			QueueCapacity: 16,
+			MaxBatchSize:  1,
+			FlushInterval: 10 * time.Millisecond,
+			WriteTimeout:  5 * time.Second,
+			RetentionDays: 0,
+		})
+
+		rec.Record(store.ToolUsageEvent{
+			Origin:       store.ToolUsageOriginMCP,
+			ToolCategory: store.ToolCategoryMCP,
+			ToolName:     "apis_list_nodes",
+			Status:       store.ToolStatusOK,
+			DurationMS:   5,
+		})
+
+		select {
+		case <-gatedRepo.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for tool usage writer to enter gated RecordToolUsageBatch")
+		}
+
+		var storeClosed atomic.Bool
+		shutErr := executeOrderedShutdown(discardLogger, shutdownHooks{
+			ToolUsageShutdown: rec.Shutdown,
+			StoreClose: func() error {
+				storeClosed.Store(true)
+				return st.Close()
+			},
+		}, shutdownBudgets{HTTP: 100 * time.Millisecond, Cron: 100 * time.Millisecond, Usage: 80 * time.Millisecond, Notify: 100 * time.Millisecond})
+
+		if !errors.Is(shutErr, usage.ErrShutdownIncomplete) {
+			t.Fatalf("expected usage.ErrShutdownIncomplete, got %v", shutErr)
+		}
+		if storeClosed.Load() {
+			t.Fatal("H-03 VIOLATION: StoreClose called while tool usage writer still blocked")
+		}
+
+		close(release)
+		finalCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := rec.Shutdown(finalCtx); err != nil {
+			t.Fatalf("final drain after releasing gate: %v", err)
+		}
+
+		gatedRepo.mu.Lock()
+		defer gatedRepo.mu.Unlock()
+		for _, we := range gatedRepo.errs {
+			if strings.Contains(strings.ToLower(we.Error()), "database is closed") {
+				t.Fatalf("H-03 VIOLATION: observed database is closed error: %v", we)
+			}
+		}
+	})
+}

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
 	"github.com/OOKAMISAMA/APIS/internal/server/skills"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -341,6 +342,7 @@ type ServiceConfig struct {
 	Store           store.Store
 	ExecBus         *execbus.Bus
 	TriageEngine    *triage.Engine
+	ToolUsageSink   usage.ToolUsageSink
 	ListNodesByIDs  func(ctx context.Context, ids []string) ([]ExternalNodeDTO, error)
 	ApprovalBaseURL func(ctx context.Context) string
 	SanitizeOutput  func(string) string
@@ -353,6 +355,7 @@ type Service struct {
 	store           store.Store
 	execBus         *execbus.Bus
 	triageEngine    *triage.Engine
+	toolUsage       usage.ToolUsageSink
 	listNodesByIDs  func(ctx context.Context, ids []string) ([]ExternalNodeDTO, error)
 	approvalBaseURL func(ctx context.Context) string
 	sanitizeOutput  func(string) string
@@ -368,10 +371,15 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	toolUsage := cfg.ToolUsageSink
+	if toolUsage == nil && cfg.ExecBus != nil {
+		toolUsage = cfg.ExecBus.ToolUsageSink()
+	}
 	return &Service{
 		store:           cfg.Store,
 		execBus:         cfg.ExecBus,
 		triageEngine:    cfg.TriageEngine,
+		toolUsage:       toolUsage,
 		listNodesByIDs:  cfg.ListNodesByIDs,
 		approvalBaseURL: cfg.ApprovalBaseURL,
 		sanitizeOutput:  cfg.SanitizeOutput,
@@ -408,7 +416,10 @@ func (s *Service) BuildTriageURL(ctx context.Context, triageID string) string {
 }
 
 // ListNodes implements apis_list_nodes and GET /api/v1/external/nodes.
-func (s *Service) ListNodes(ctx context.Context, tok *store.ServiceToken, statusFilter string) (*ListNodesResult, error) {
+func (s *Service) ListNodes(ctx context.Context, tok *store.ServiceToken, statusFilter string) (result *ListNodesResult, retErr error) {
+	start := s.now()
+	defer func() { s.recordMCPToolUsage(ctx, ToolNameListNodes, "", start, retErr) }()
+
 	if err := requireTokenCapability(tok, store.ServiceTokenCapNodesRead); err != nil {
 		return nil, err
 	}
@@ -525,6 +536,9 @@ func (s *Service) ExecReadonly(
 		}
 	}
 
+	if origin == "" {
+		origin = store.ExternalOriginMCP
+	}
 	rec, err := s.execBus.ProposeExternal(ctx, execbus.ProposeExternalRequest{
 		Token:      tok,
 		Origin:     origin,
@@ -573,6 +587,9 @@ func (s *Service) ExecMutate(
 		}
 	}
 
+	if origin == "" {
+		origin = store.ExternalOriginMCP
+	}
 	rec, err := s.execBus.ProposeExternal(ctx, execbus.ProposeExternalRequest{
 		Token:          tok,
 		Origin:         origin,
@@ -596,7 +613,16 @@ func (s *Service) GetExecStatus(
 	tok *store.ServiceToken,
 	execID string,
 	outputOffset int,
-) (*ExecStatusResult, error) {
+) (result *ExecStatusResult, retErr error) {
+	start := s.now()
+	defer func() {
+		nodeID := ""
+		if result != nil {
+			nodeID = result.NodeID
+		}
+		s.recordMCPToolUsage(ctx, ToolNameGetExecStatus, nodeID, start, retErr)
+	}()
+
 	if tok == nil || (!tok.HasCapability(store.ServiceTokenCapExecPropose) && !tok.HasCapability(store.ServiceTokenCapAuditRead)) {
 		return nil, &ServiceError{
 			HTTPStatus: http.StatusForbidden,
@@ -695,7 +721,16 @@ func (s *Service) CancelExec(
 	tok *store.ServiceToken,
 	execID string,
 	reason string,
-) (*CancelExecResult, error) {
+) (result *CancelExecResult, retErr error) {
+	start := s.now()
+	defer func() {
+		nodeID := ""
+		if result != nil {
+			nodeID = result.NodeID
+		}
+		s.recordMCPToolUsage(ctx, ToolNameCancelExec, nodeID, start, retErr)
+	}()
+
 	if err := requireTokenCapability(tok, store.ServiceTokenCapExecPropose); err != nil {
 		return nil, err
 	}
@@ -768,7 +803,10 @@ func (s *Service) SearchHistory(
 	ctx context.Context,
 	tok *store.ServiceToken,
 	in SearchHistoryInput,
-) (*SearchHistoryResult, error) {
+) (result *SearchHistoryResult, retErr error) {
+	start := s.now()
+	defer func() { s.recordMCPToolUsage(ctx, ToolNameSearchHistory, strings.TrimSpace(in.NodeID), start, retErr) }()
+
 	if err := requireTokenCapability(tok, store.ServiceTokenCapHistorySearch); err != nil {
 		return nil, err
 	}
@@ -977,7 +1015,10 @@ func (s *Service) ListSkills(
 	ctx context.Context,
 	tok *store.ServiceToken,
 	in ListSkillsInput,
-) (*ListSkillsResult, error) {
+) (result *ListSkillsResult, retErr error) {
+	start := s.now()
+	defer func() { s.recordMCPToolUsage(ctx, ToolNameListSkills, "", start, retErr) }()
+
 	if err := requireTokenCapability(tok, store.ServiceTokenCapSkillsRead); err != nil {
 		return nil, err
 	}
@@ -1045,7 +1086,10 @@ func (s *Service) GetSkill(
 	ctx context.Context,
 	tok *store.ServiceToken,
 	slug string,
-) (*ExternalSkillDetailDTO, error) {
+) (result *ExternalSkillDetailDTO, retErr error) {
+	start := s.now()
+	defer func() { s.recordMCPToolUsage(ctx, ToolNameGetSkill, "", start, retErr) }()
+
 	if err := requireTokenCapability(tok, store.ServiceTokenCapSkillsRead); err != nil {
 		return nil, err
 	}
@@ -1115,7 +1159,16 @@ func (s *Service) DelegateTriage(
 	tok *store.ServiceToken,
 	origin store.TriageOriginKind,
 	in DelegateTriageInput,
-) (*TriageRunResultDTO, error) {
+) (result *TriageRunResultDTO, retErr error) {
+	start := s.now()
+	defer func() {
+		nodeID := ""
+		if len(in.NodeIDs) == 1 {
+			nodeID = strings.TrimSpace(in.NodeIDs[0])
+		}
+		s.recordMCPToolUsage(ctx, ToolNameDelegateTriage, nodeID, start, retErr)
+	}()
+
 	if err := requireTokenCapability(tok, store.ServiceTokenCapTriageDelegate); err != nil {
 		return nil, err
 	}
@@ -1204,7 +1257,10 @@ func (s *Service) GetTriageStatus(
 	ctx context.Context,
 	tok *store.ServiceToken,
 	triageID string,
-) (*TriageRunResultDTO, error) {
+) (result *TriageRunResultDTO, retErr error) {
+	start := s.now()
+	defer func() { s.recordMCPToolUsage(ctx, ToolNameGetTriageStatus, "", start, retErr) }()
+
 	if tok == nil || (!tok.HasCapability(store.ServiceTokenCapTriageDelegate) && !tok.HasCapability(store.ServiceTokenCapAuditRead)) {
 		return nil, &ServiceError{
 			HTTPStatus: http.StatusForbidden,
@@ -1241,7 +1297,10 @@ func (s *Service) CancelTriage(
 	ctx context.Context,
 	tok *store.ServiceToken,
 	triageID string,
-) (*TriageRunResultDTO, error) {
+) (result *TriageRunResultDTO, retErr error) {
+	start := s.now()
+	defer func() { s.recordMCPToolUsage(ctx, ToolNameCancelTriage, "", start, retErr) }()
+
 	if err := requireTokenCapability(tok, store.ServiceTokenCapTriageDelegate); err != nil {
 		return nil, err
 	}
@@ -1291,7 +1350,10 @@ func (s *Service) ListCronJobs(
 	ctx context.Context,
 	tok *store.ServiceToken,
 	in ListCronJobsInput,
-) (*ListCronJobsResult, error) {
+) (result *ListCronJobsResult, retErr error) {
+	start := s.now()
+	defer func() { s.recordMCPToolUsage(ctx, ToolNameListCronJobs, "", start, retErr) }()
+
 	if err := requireCronReadCapability(tok); err != nil {
 		return nil, err
 	}
@@ -1360,7 +1422,10 @@ func (s *Service) ListCronRuns(
 	ctx context.Context,
 	tok *store.ServiceToken,
 	in ListCronRunsInput,
-) (*ListCronRunsResult, error) {
+) (result *ListCronRunsResult, retErr error) {
+	start := s.now()
+	defer func() { s.recordMCPToolUsage(ctx, ToolNameListCronRuns, "", start, retErr) }()
+
 	if err := requireCronReadCapability(tok); err != nil {
 		return nil, err
 	}
@@ -1877,4 +1942,64 @@ func sliceOutputUTF8Safe(output string, offset int) (sliced string, effectiveOff
 		start++
 	}
 	return output[start:], start, totalBytes
+}
+
+func (s *Service) now() time.Time {
+	if s == nil || s.nowFn == nil {
+		return time.Now().UTC()
+	}
+	return s.nowFn().UTC()
+}
+
+func (s *Service) recordMCPToolUsage(ctx context.Context, toolName, nodeID string, start time.Time, err error) {
+	if s == nil || s.toolUsage == nil {
+		return
+	}
+	end := s.now()
+	durationMS := end.Sub(start).Milliseconds()
+	if durationMS < 0 {
+		durationMS = 0
+	}
+	status, errCode := classifyMCPToolOutcome(ctx, err)
+	s.toolUsage.Record(store.ToolUsageEvent{
+		OccurredAt:   end.UnixMilli(),
+		DayUTC:       end.Format("2006-01-02"),
+		NodeID:       strings.TrimSpace(nodeID),
+		Origin:       store.ToolUsageOriginMCP,
+		ToolCategory: store.ToolCategoryMCP,
+		ToolName:     toolName,
+		GuardTier:    store.ToolGuardTierNone,
+		Decision:     store.ToolDecisionDirect,
+		Status:       status,
+		ErrorCode:    errCode,
+		DurationMS:   durationMS,
+	})
+}
+
+func classifyMCPToolOutcome(ctx context.Context, err error) (status, errorCode string) {
+	if err == nil {
+		return store.ToolStatusOK, ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return store.ToolStatusTimeout, store.ToolErrorCodeTimeout
+	}
+	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return store.ToolStatusCanceled, store.ToolErrorCodeCanceled
+	}
+	var se *ServiceError
+	if errors.As(err, &se) {
+		switch se.Code {
+		case CodeCapabilityForbidden, CodeScopeForbidden, CodeRiskCeilingExceeded, CodeServiceTokenRevoked, CodeServiceTokenExpired:
+			return store.ToolStatusError, store.ToolErrorCodePermissionDenied
+		case CodeInvalidRequest, CodeIdempotencyConflict, CodeConflict:
+			return store.ToolStatusError, store.ToolErrorCodeInvalidInput
+		case CodeNotFound, CodeSkillNotFound, CodeTriageNotFound:
+			return store.ToolStatusError, store.ToolErrorCodeNotFound
+		case CodeServiceUnavailable, CodeNoDefaultLLMProvider, CodeConcurrencyLimitExceeded:
+			return store.ToolStatusError, store.ToolErrorCodeToolInternal
+		default:
+			return store.ToolStatusError, store.ToolErrorCodeUnknown
+		}
+	}
+	return store.ToolStatusError, store.ToolErrorCodeToolInternal
 }

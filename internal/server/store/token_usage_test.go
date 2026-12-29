@@ -1107,3 +1107,280 @@ func TestR2M03_SingleEventCapDailySaturationAndOverflowSafeSummary(t *testing.T)
 		t.Fatalf("GetSessionBreakdown saturation mismatch: %+v", bd)
 	}
 }
+
+func TestTokenUsage_GetTopSessionsForkIsolationOriginAndLimitClamping(t *testing.T) {
+	ctx := context.Background()
+	st := openTokenUsageTestStore(t)
+	repo := st.TokenUsageAnalytics()
+
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	// Create parent session, fork child session, plus a triage-only session.
+	for _, s := range []*Session{
+		{ID: "sess_parent_top", Title: "Parent Incident", CreatedAt: base, UpdatedAt: base},
+		{ID: "sess_triage_only", Title: "Subagent Only", CreatedAt: base, UpdatedAt: base},
+		{ID: "sess_deleted_top", Title: "Will Be Deleted", CreatedAt: base, UpdatedAt: base},
+	} {
+		if err := st.Sessions().Create(ctx, s); err != nil {
+			t.Fatalf("create session %s: %v", s.ID, err)
+		}
+	}
+	if err := st.Messages().Create(ctx, &Message{
+		ID:        "msg_top_p1",
+		SessionID: "sess_parent_top",
+		Role:      RoleUser,
+		Content:   "Check memory pressure",
+		CreatedAt: base,
+	}); err != nil {
+		t.Fatalf("create parent message: %v", err)
+	}
+
+	if _, err := st.Sessions().ForkSession(ctx, ForkSessionParams{
+		SourceSessionID:          "sess_parent_top",
+		UpToMessageID:            "msg_top_p1",
+		ExpectedMessageCount:     1,
+		ExpectedSourceMessageIDs: []string{"msg_top_p1"},
+		NewSession: &Session{
+			ID:        "sess_fork_child",
+			Title:     "Child Fork",
+			CreatedAt: base.Add(time.Minute),
+			UpdatedAt: base.Add(time.Minute),
+		},
+		Messages: []*Message{
+			{ID: "msg_top_c1", Role: RoleUser, Content: "Check memory pressure"},
+		},
+	}); err != nil {
+		t.Fatalf("ForkSession failed: %v", err)
+	}
+
+	if err := repo.RecordBatch(ctx, []*LLMUsageEvent{
+		{
+			ID: "usg_ts_parent", CreatedAt: base.Add(2 * time.Minute), Purpose: UsagePurposeChat,
+			SessionID: "sess_parent_top", ActorType: UsageActorUser,
+			ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 1000, CacheReadTokens: 3000, OutputTokens: 1000,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+		},
+		{
+			ID: "usg_ts_child", CreatedAt: base.Add(3 * time.Minute), Purpose: UsagePurposeChat,
+			SessionID: "sess_fork_child", ActorType: UsageActorUser,
+			ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 100, CacheReadTokens: 100, OutputTokens: 50,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+		},
+		{
+			ID: "usg_ts_triage", CreatedAt: base.Add(4 * time.Minute), Purpose: UsagePurposeTriageSubagent,
+			SessionID: "sess_triage_only", TriageRunID: "trg_1", ActorType: UsageActorSystem,
+			ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 400, CacheReadTokens: 600, OutputTokens: 200,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+		},
+		{
+			ID: "usg_ts_deleted", CreatedAt: base.Add(5 * time.Minute), Purpose: UsagePurposeTriageExternal,
+			SessionID: "sess_deleted_top", ActorType: UsageActorServiceToken,
+			ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 500, CacheReadTokens: 1500, OutputTokens: 500,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+		},
+		{
+			// Empty session_id (e.g. standalone cron) MUST be excluded from TopSessions.
+			ID: "usg_ts_empty_sess", CreatedAt: base.Add(6 * time.Minute), Purpose: UsagePurposeCron,
+			SessionID: "", CronJobID: "crn_bg", ActorType: UsageActorCron,
+			ProviderID: "p1", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 99999, OutputTokens: 1000,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted,
+		},
+	}); err != nil {
+		t.Fatalf("RecordBatch failed: %v", err)
+	}
+
+	if err := st.Sessions().Delete(ctx, "sess_deleted_top"); err != nil {
+		t.Fatalf("delete sess_deleted_top: %v", err)
+	}
+
+	filter := TokenUsageSummaryFilter{From: base.Add(-time.Hour), To: base.Add(time.Hour)}
+	top, err := repo.GetTokenUsageTopSessions(ctx, filter, 10)
+	if err != nil {
+		t.Fatalf("GetTokenUsageTopSessions failed: %v", err)
+	}
+	if len(top) != 4 {
+		t.Fatalf("top sessions len = %d, want 4: %+v", len(top), top)
+	}
+
+	// Ranked by actual per-session TotalTokens DESC (child fork is 250, NOT 5000+250).
+	if top[0].SessionID != "sess_parent_top" || top[0].TotalTokens != 5000 || top[0].Origin != ToolUsageOriginWeb || top[0].Title != "Parent Incident" {
+		t.Fatalf("top[0] mismatch: %+v", top[0])
+	}
+	if top[1].SessionID != "sess_deleted_top" || top[1].TotalTokens != 2500 || top[1].Origin != ToolUsageOriginMCP || !top[1].SessionDeleted {
+		t.Fatalf("top[1] mismatch: %+v", top[1])
+	}
+	if top[2].SessionID != "sess_triage_only" || top[2].TotalTokens != 1200 || top[2].Origin != ToolUsageOriginTriage {
+		t.Fatalf("top[2] mismatch: %+v", top[2])
+	}
+	if top[3].SessionID != "sess_fork_child" || top[3].TotalTokens != 250 || top[3].Origin != ToolUsageOriginWeb {
+		t.Fatalf("top[3] (fork child) mismatch: %+v", top[3])
+	}
+
+	// Origin filter: triage returns sess_triage_only and sess_deleted_top (triage_subagent + triage_external).
+	triageTop, err := repo.GetTokenUsageTopSessions(ctx, TokenUsageSummaryFilter{
+		From:   base.Add(-time.Hour),
+		To:     base.Add(time.Hour),
+		Origin: ToolUsageOriginTriage,
+	}, 10)
+	if err != nil {
+		t.Fatalf("GetTokenUsageTopSessions(origin=triage) failed: %v", err)
+	}
+	if len(triageTop) != 2 {
+		t.Fatalf("triage top sessions len = %d, want 2: %+v", len(triageTop), triageTop)
+	}
+
+	// Limit clamping: seed 60 distinct sessions, verify limit=0 -> 20 and limit=200 -> 50.
+	many := make([]*LLMUsageEvent, 0, 60)
+	for i := 0; i < 60; i++ {
+		many = append(many, &LLMUsageEvent{
+			ID:                  fmt.Sprintf("usg_ts_many_%02d", i),
+			CreatedAt:           base.Add(10 * time.Minute),
+			Purpose:             UsagePurposeChat,
+			SessionID:           fmt.Sprintf("sess_many_%02d", i),
+			ActorType:           UsageActorUser,
+			ProviderID:          "p1",
+			ModelID:             "gpt-5",
+			UncachedInputTokens: int64(10 + i),
+			OutputTokens:        10,
+			UsageStatus:         UsageStatusExact,
+			Outcome:             UsageOutcomeCompleted,
+		})
+	}
+	if err := repo.RecordBatch(ctx, many); err != nil {
+		t.Fatalf("RecordBatch 60 sessions failed: %v", err)
+	}
+	if got, err := repo.GetTokenUsageTopSessions(ctx, filter, 0); err != nil || len(got) != 20 {
+		t.Fatalf("limit=0 expected default 20, got len=%d err=%v", len(got), err)
+	}
+	if got, err := repo.GetTokenUsageTopSessions(ctx, filter, 200); err != nil || len(got) != 50 {
+		t.Fatalf("limit=200 expected clamped 50, got len=%d err=%v", len(got), err)
+	}
+	if got, err := repo.GetTokenUsageTopSessions(ctx, filter, 3); err != nil || len(got) != 3 {
+		t.Fatalf("limit=3 expected 3, got len=%d err=%v", len(got), err)
+	}
+}
+
+func TestTokenUsage_GetBreakdownProviderModelAndAttribution(t *testing.T) {
+	ctx := context.Background()
+	st := openTokenUsageTestStore(t)
+	repo := st.TokenUsageAnalytics()
+
+	now := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+	events := []*LLMUsageEvent{
+		{
+			ID: "usg_bd_1", CreatedAt: now.Add(-2 * time.Hour), Purpose: UsagePurposeChat,
+			SessionID: "sess_1", ActorType: UsageActorUser,
+			ProviderID: "p_openai", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 300, CacheReadTokens: 700, CacheWriteTokens: 0, OutputTokens: 200,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 600,
+		},
+		{
+			ID: "usg_bd_2", CreatedAt: now.Add(-90 * time.Minute), Purpose: UsagePurposeTriageSubagent,
+			SessionID: "sess_1", TriageRunID: "trg_1", ActorType: UsageActorSystem,
+			ProviderID: "p_claude", ProviderName: "Claude", ProviderType: "claude", ModelID: "claude-sonnet-4-5",
+			UncachedInputTokens: 200, CacheReadTokens: 600, CacheWriteTokens: 200, OutputTokens: 300,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 900,
+		},
+		{
+			ID: "usg_bd_3", CreatedAt: now.Add(-60 * time.Minute), Purpose: UsagePurposeTriageExternal,
+			TriageRunID: "trg_2", ActorType: UsageActorServiceToken,
+			ProviderID: "p_claude", ProviderName: "Claude", ProviderType: "claude", ModelID: "claude-sonnet-4-5",
+			UncachedInputTokens: 100, CacheReadTokens: 400, CacheWriteTokens: 0, OutputTokens: 100,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeError, LatencyMS: 300,
+		},
+		{
+			ID: "usg_bd_4", CreatedAt: now.Add(-30 * time.Minute), Purpose: UsagePurposeWarmer,
+			SessionID: "sess_1", ActorType: UsageActorSystem,
+			ProviderID: "p_openai", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 50, CacheReadTokens: 150, CacheWriteTokens: 0, OutputTokens: 10,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 200,
+		},
+		{
+			ID: "usg_bd_5", CreatedAt: now.Add(-15 * time.Minute), Purpose: UsagePurposeCron,
+			CronJobID: "crn_1", ActorType: UsageActorCron,
+			ProviderID: "p_openai", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-5",
+			UncachedInputTokens: 100, CacheReadTokens: 0, CacheWriteTokens: 0, OutputTokens: 50,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 400,
+		},
+	}
+	if err := repo.RecordBatch(ctx, events); err != nil {
+		t.Fatalf("RecordBatch failed: %v", err)
+	}
+
+	hotFilter := TokenUsageSummaryFilter{From: now.Add(-24 * time.Hour), To: now}
+	coldFilter := TokenUsageSummaryFilter{From: now.Add(-30 * 24 * time.Hour), To: now}
+
+	// 1. groupBy = "provider_model" (hot vs cold must match strictly).
+	pmHot, err := repo.GetTokenUsageBreakdown(ctx, hotFilter, TokenUsageBreakdownGroupProviderModel)
+	if err != nil {
+		t.Fatalf("GetTokenUsageBreakdown(provider_model, hot) failed: %v", err)
+	}
+	pmCold, err := repo.GetTokenUsageBreakdown(ctx, coldFilter, TokenUsageBreakdownGroupProviderModel)
+	if err != nil {
+		t.Fatalf("GetTokenUsageBreakdown(provider_model, cold) failed: %v", err)
+	}
+	if len(pmHot) != 2 || len(pmCold) != 2 {
+		t.Fatalf("provider_model len mismatch: hot=%d cold=%d", len(pmHot), len(pmCold))
+	}
+	for i := range pmHot {
+		if pmHot[i] != pmCold[i] {
+			t.Fatalf("provider_model[%d] hot vs cold drift:\nhot = %+v\ncold = %+v", i, pmHot[i], pmCold[i])
+		}
+	}
+	// Claude has total=1300+600=1900, input=1500, cache_read=1000, cache_creation=200, calls=2, errors=1.
+	if pmHot[0].ProviderID != "p_claude" || pmHot[0].ModelID != "claude-sonnet-4-5" ||
+		pmHot[0].InputTokens != 1500 || pmHot[0].OutputTokens != 400 ||
+		pmHot[0].CacheReadTokens != 1000 || pmHot[0].CacheCreationTokens != 200 ||
+		pmHot[0].CallCount != 2 || pmHot[0].ErrorCount != 1 {
+		t.Fatalf("provider_model[0] mismatch: %+v", pmHot[0])
+	}
+	assertFloatAlmostEqual(t, "claude cache_hit_ratio", pmHot[0].CacheHitRatio, 1000.0/1500.0)
+
+	// 2. groupBy = "attribution" (triage merges triage_subagent + triage_external; warmer maps to other).
+	attrHot, err := repo.GetTokenUsageBreakdown(ctx, hotFilter, TokenUsageBreakdownGroupAttribution)
+	if err != nil {
+		t.Fatalf("GetTokenUsageBreakdown(attribution, hot) failed: %v", err)
+	}
+	attrCold, err := repo.GetTokenUsageBreakdown(ctx, coldFilter, TokenUsageBreakdownGroupAttribution)
+	if err != nil {
+		t.Fatalf("GetTokenUsageBreakdown(attribution, cold) failed: %v", err)
+	}
+	if len(attrHot) != 4 || len(attrCold) != 4 {
+		t.Fatalf("attribution len mismatch: hot=%+v cold=%+v", attrHot, attrCold)
+	}
+	for i := range attrHot {
+		if attrHot[i] != attrCold[i] {
+			t.Fatalf("attribution[%d] hot vs cold drift:\nhot = %+v\ncold = %+v", i, attrHot[i], attrCold[i])
+		}
+	}
+	// Ranked DESC by total tokens: triage(1900), chat(1200), other(210), cron(150).
+	if attrHot[0].Attribution != "triage" || attrHot[0].CallCount != 2 || attrHot[0].ErrorCount != 1 || attrHot[0].CacheCreationTokens != 200 {
+		t.Fatalf("attribution[0] (triage) mismatch: %+v", attrHot[0])
+	}
+	if attrHot[1].Attribution != "chat" || attrHot[1].CallCount != 1 {
+		t.Fatalf("attribution[1] (chat) mismatch: %+v", attrHot[1])
+	}
+	if attrHot[2].Attribution != "other" || attrHot[2].CallCount != 1 {
+		t.Fatalf("attribution[2] (other) mismatch: %+v", attrHot[2])
+	}
+	if attrHot[3].Attribution != "cron" || attrHot[3].CallCount != 1 {
+		t.Fatalf("attribution[3] (cron) mismatch: %+v", attrHot[3])
+	}
+
+	// 3. Invalid groupBy or invalid Origin strictly rejected with ErrInvalidInput.
+	if _, err := repo.GetTokenUsageBreakdown(ctx, hotFilter, "purpose; DROP TABLE llm_usage_daily"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid groupBy expected ErrInvalidInput, got %v", err)
+	}
+	if _, err := repo.GetTokenUsageBreakdown(ctx, TokenUsageSummaryFilter{
+		From:   now.Add(-24 * time.Hour),
+		To:     now,
+		Origin: "bogus",
+	}, TokenUsageBreakdownGroupAttribution); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid origin expected ErrInvalidInput, got %v", err)
+	}
+}

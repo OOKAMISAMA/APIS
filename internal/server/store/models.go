@@ -2006,10 +2006,11 @@ type LLMUsageEvent struct {
 }
 
 // TokenUsageSummaryFilter specifies the time window and dimension filters for
-// TokenUsageRepository.QuerySummary.
+// TokenUsageRepository.QuerySummary, GetTokenUsageTopSessions, and GetTokenUsageBreakdown.
 type TokenUsageSummaryFilter struct {
 	From          time.Time
 	To            time.Time
+	Origin        string // optional: web | mcp | cron | triage
 	ProviderID    string
 	ModelID       string
 	Purpose       UsagePurpose
@@ -2100,6 +2101,7 @@ type TokenUsageProviderModelBreakdown struct {
 type TokenUsageTopSession struct {
 	SessionID           string
 	Title               string
+	Origin              string
 	SessionDeleted      bool
 	Requests            int64
 	UncachedInputTokens int64
@@ -2173,4 +2175,219 @@ type SessionTokenUsageBreakdown struct {
 	ByPurpose            []TokenUsagePurposeBreakdown
 	ByModel              []TokenUsageProviderModelBreakdown
 	LedgerBacked         bool
+}
+
+// Supported groupBy dimensions for TokenUsageRepository.GetTokenUsageBreakdown.
+const (
+	TokenUsageBreakdownGroupProviderModel = "provider_model"
+	TokenUsageBreakdownGroupAttribution   = "attribution"
+)
+
+// TokenUsageBreakdownItem holds aggregated token usage metrics for a single
+// breakdown bucket ("provider_model" or "attribution").
+type TokenUsageBreakdownItem struct {
+	GroupKey            string
+	ProviderID          string
+	ProviderName        string
+	ProviderType        string
+	ModelID             string
+	Attribution         string
+	UncachedInputTokens int64
+	InputTokens         int64
+	OutputTokens        int64
+	CacheReadTokens     int64
+	CacheCreationTokens int64
+	ReasoningTokens     int64
+	TotalTokens         int64
+	CallCount           int64
+	ErrorCount          int64
+	CacheHitRatio       float64
+	AvgLatencyMS        int64
+}
+
+// Canonical enum values for tool_usage_events and tool_usage_daily.
+const (
+	ToolUsageOriginWeb    = "web"
+	ToolUsageOriginMCP    = "mcp"
+	ToolUsageOriginCron   = "cron"
+	ToolUsageOriginTriage = "triage"
+
+	ToolCategoryExec       = "exec"
+	ToolCategoryLogInspect = "log_inspect"
+	ToolCategorySkill      = "skill"
+	ToolCategorySubagent   = "subagent"
+	ToolCategoryMCP        = "mcp"
+	ToolCategoryOther      = "other"
+
+	ToolGuardTierNone = "none"
+	ToolGuardTierL1   = "l1"
+	ToolGuardTierL2   = "l2"
+	ToolGuardTierL3   = "l3"
+
+	ToolDecisionDirect    = "direct"
+	ToolDecisionAutoAllow = "auto_allow"
+	ToolDecisionApproved  = "approved"
+	ToolDecisionRejected  = "rejected"
+	ToolDecisionExpired   = "expired"
+	ToolDecisionBlocked   = "blocked"
+
+	ToolStatusOK       = "ok"
+	ToolStatusError    = "error"
+	ToolStatusTimeout  = "timeout"
+	ToolStatusCanceled = "canceled"
+	ToolStatusBlocked  = "blocked"
+
+	ToolErrorCodeExitNonZero      = "exit_nonzero"
+	ToolErrorCodeExecTimeout      = "exec_timeout"
+	ToolErrorCodeTimeout          = "timeout"
+	ToolErrorCodeAgentOffline     = "agent_offline"
+	ToolErrorCodeBlockedL1        = "blocked_l1"
+	ToolErrorCodeBlockedL2        = "blocked_l2"
+	ToolErrorCodeBlockedL3        = "blocked_l3"
+	ToolErrorCodeApprovalRejected = "approval_rejected"
+	ToolErrorCodeApprovalExpired  = "approval_expired"
+	ToolErrorCodeCanceled         = "canceled"
+	ToolErrorCodeToolInternal     = "tool_internal_error"
+	ToolErrorCodeInvalidInput     = "invalid_input"
+	ToolErrorCodePermissionDenied = "permission_denied"
+	ToolErrorCodeNotFound         = "not_found"
+	ToolErrorCodeUnknown          = "unknown_error"
+)
+
+// IsValidToolUsageOrigin reports whether v is a valid tool/token analytics origin.
+func IsValidToolUsageOrigin(v string) bool {
+	switch v {
+	case ToolUsageOriginWeb, ToolUsageOriginMCP, ToolUsageOriginCron, ToolUsageOriginTriage:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidToolCategory reports whether v is a valid tool_category value.
+func IsValidToolCategory(v string) bool {
+	switch v {
+	case ToolCategoryExec,
+		ToolCategoryLogInspect,
+		ToolCategorySkill,
+		ToolCategorySubagent,
+		ToolCategoryMCP,
+		ToolCategoryOther:
+		return true
+	default:
+		return false
+	}
+}
+
+// ToolUsageEvent maps to one append-only metadata entry in `tool_usage_events`.
+// Strictly free of raw command arguments, environment variables, or stdout/stderr.
+type ToolUsageEvent struct {
+	ID             int64
+	OccurredAt     int64  // Unix timestamp in milliseconds (UTC); <=0 defaults to now
+	DayUTC         string // 'YYYY-MM-DD' (UTC); derived from OccurredAt if empty
+	SessionID      string
+	NodeID         string
+	Origin         string // web | mcp | cron | triage
+	ToolCategory   string // exec | log_inspect | skill | subagent | mcp | other
+	ToolName       string
+	CommandKey     string // normalized L3 AST fingerprint (exec only)
+	GuardTier      string // none | l1 | l2 | l3
+	Decision       string // direct | auto_allow | approved | rejected | expired | blocked
+	Status         string // ok | error | timeout | canceled | blocked
+	ErrorCode      string // fixed enum whitelist
+	ExitCode       *int   // nullable, exec only
+	DurationMS     int64  // saturated >= 0
+	ApprovalWaitMS int64  // saturated >= 0
+}
+
+// ToolUsageDailyRow maps to one pre-aggregated row in `tool_usage_daily`.
+type ToolUsageDailyRow struct {
+	DayUTC              string
+	Origin              string
+	ToolCategory        string
+	ToolName            string
+	CommandKey          string
+	NodeID              string
+	Decision            string
+	Status              string
+	CallCount           int64
+	ErrorCount          int64
+	TotalDurationMS     int64
+	MaxDurationMS       int64
+	TotalApprovalWaitMS int64
+	ApprovalWaitCount   int64
+}
+
+// ToolUsageFilter specifies optional day range and dimension filters for tool usage queries.
+type ToolUsageFilter struct {
+	FromDay      string // 'YYYY-MM-DD' UTC (inclusive); optional
+	ToDay        string // 'YYYY-MM-DD' UTC (inclusive); optional
+	Origin       string // optional: web | mcp | cron | triage
+	NodeID       string // optional
+	ToolCategory string // optional: exec | log_inspect | skill | subagent | mcp | other
+}
+
+// ToolUsageSummary holds high-level KPI metrics returned by GetToolUsageSummary.
+type ToolUsageSummary struct {
+	TotalCalls             int64
+	OKCalls                int64
+	ErrorCalls             int64
+	SuccessRate            float64
+	ExecCalls              int64
+	AutoAllowCount         int64
+	AutoAllowRate          float64
+	GuardInterventionCount int64
+	GuardInterventionRate  float64
+	AvgDurationMS          int64
+	P95DurationMS          *int64 // nil when detail window is empty or partially pruned
+	AvgApprovalWaitMS      int64
+}
+
+// ToolUsageDailyPoint holds daily call and error counts for one (day_utc, tool_category) bucket.
+type ToolUsageDailyPoint struct {
+	DayUTC       string
+	ToolCategory string
+	CallCount    int64
+	ErrorCount   int64
+}
+
+// ToolGuardFunnel holds Shell Guard decision counts for tool_category='exec'.
+type ToolGuardFunnel struct {
+	AutoAllow int64
+	Approved  int64
+	Rejected  int64
+	Expired   int64
+	Blocked   int64
+}
+
+// ToolTopCommand holds aggregated metrics for one normalized command_key.
+type ToolTopCommand struct {
+	CommandKey    string
+	CallCount     int64
+	OKCount       int64
+	ErrorCount    int64
+	SuccessRate   float64
+	ApprovalCount int64
+	ApprovalRate  float64
+	AvgDurationMS int64
+}
+
+// ToolTopError holds aggregated failure/timeout counts for one (tool_name, command_key, error_code) tuple.
+type ToolTopError struct {
+	ToolCategory string
+	ToolName     string
+	CommandKey   string
+	ErrorCode    string
+	Count        int64
+}
+
+// ToolTopNode holds aggregated tool/command usage metrics per node with node name enrichment.
+type ToolTopNode struct {
+	NodeID        string
+	NodeName      string
+	NodeDeleted   bool
+	CallCount     int64
+	ErrorCount    int64
+	ErrorRate     float64
+	AvgDurationMS int64
 }

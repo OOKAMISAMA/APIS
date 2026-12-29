@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -130,6 +131,7 @@ type Config struct {
 	Store              store.Store
 	Dispatcher         CommandDispatcher
 	Guard              guard.Evaluator
+	ToolUsageSink      usage.ToolUsageSink
 	DefaultApprovalTTL time.Duration
 	ReaperInterval     time.Duration
 	OnApprovalChanged  func(ctx context.Context, execID string)

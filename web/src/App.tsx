@@ -12,6 +12,7 @@ import { AuditPage } from "@/pages/audit/AuditPage";
 import { LoginPage } from "@/pages/login/LoginPage";
 import { NodesPage } from "@/pages/nodes/NodesPage";
 import { SettingsPage } from "@/pages/settings/SettingsPage";
+import { UsagePage } from "@/pages/usage/UsagePage";
 import { WorkbenchPage } from "@/pages/workbench/WorkbenchPage";
 import { useAuthStore, useSSEStore, useUIStore } from "@/stores";
 
@@ -103,6 +104,7 @@ export function App() {
           <Route path="/workbench" element={<WorkbenchPage />} />
           <Route path="/nodes" element={<NodesPage />} />
           <Route path="/audit" element={<AuditPage />} />
+          <Route path="/usage" element={<UsagePage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>
 

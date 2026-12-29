@@ -10,7 +10,7 @@ import {
 } from "./externalApprovalHelpers.ts";
 
 describe("externalApprovalHelpers URL deep-link parsing", () => {
-  it("parses external-approvals, triage (?tab=triage&run=<id>&cron_job_id=<id>), cron, upgrades, token_usage, and commands deep links", () => {
+  it("parses external-approvals, triage (?tab=triage&run=<id>&cron_job_id=<id>), cron, upgrades, commands drill-down, and legacy token-usage redirect", () => {
     assert.deepEqual(
       parseAuditSearchParams("?tab=external-approvals&approval=ext_01abc"),
       {
@@ -19,6 +19,11 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
         triageRunId: null,
         cronJobId: null,
         sessionId: null,
+        legacyRedirectTo: null,
+        query: null,
+        nodeId: null,
+        origin: null,
+        range: null,
       }
     );
 
@@ -29,6 +34,11 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       triageRunId: null,
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     });
 
     // Triage deep link: ?tab=triage&run=<triage_id>, ?tab=triage&cron_job_id=<cron_id>, and standalone params
@@ -38,6 +48,11 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       triageRunId: "trg_01xyz",
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     });
     assert.deepEqual(
       parseAuditSearchParams("?tab=triage&cron_job_id=crn_01abc"),
@@ -47,6 +62,11 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
         triageRunId: null,
         cronJobId: "crn_01abc",
         sessionId: null,
+        legacyRedirectTo: null,
+        query: null,
+        nodeId: null,
+        origin: null,
+        range: null,
       }
     );
     assert.deepEqual(parseAuditSearchParams("?run=trg_02uvw"), {
@@ -55,6 +75,11 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       triageRunId: "trg_02uvw",
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     });
     assert.deepEqual(parseAuditSearchParams("?tab=triage"), {
       tab: "triage",
@@ -62,6 +87,11 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       triageRunId: null,
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     });
 
     // Cron jobs tab deep link
@@ -71,36 +101,62 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       triageRunId: null,
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     });
 
-    // Token usage tab deep links (?tab=token_usage, alias ?tab=token-usage, optional session_id & cron_job_id)
-    assert.deepEqual(parseAuditSearchParams("?tab=token_usage"), {
-      tab: "token_usage",
-      approvalId: null,
-      triageRunId: null,
-      cronJobId: null,
-      sessionId: null,
-    });
+    // Legacy token usage deep links (?tab=token_usage / ?tab=token-usage) resolve to silent /usage?tab=tokens redirect
+    assert.equal(
+      parseAuditSearchParams("?tab=token_usage").legacyRedirectTo,
+      "/usage?tab=tokens"
+    );
+    assert.equal(
+      parseAuditSearchParams("?tab=token-usage&range=30d&origin=mcp")
+        .legacyRedirectTo,
+      "/usage?tab=tokens&window=30d&origin=mcp"
+    );
+    assert.equal(
+      parseAuditSearchParams("?tab=token_usage&session_id=sess_123")
+        .legacyRedirectTo,
+      "/usage?tab=tokens&session_id=sess_123"
+    );
+
+    // Usage Analytics Tab 2 drill-down params (?q=...&node_id=...&origin=...&range=...)
     assert.deepEqual(
-      parseAuditSearchParams("?tab=token_usage&session_id=sess_123"),
+      parseAuditSearchParams(
+        "?q=docker+logs&node_id=node_prod_1&origin=external&range=7d"
+      ),
       {
-        tab: "token_usage",
+        tab: "commands",
         approvalId: null,
         triageRunId: null,
         cronJobId: null,
-        sessionId: "sess_123",
+        sessionId: null,
+        legacyRedirectTo: null,
+        query: "docker logs",
+        nodeId: "node_prod_1",
+        origin: "external",
+        range: "7d",
       }
     );
     assert.deepEqual(
       parseAuditSearchParams(
-        "?tab=token-usage&session_id=sess_123&cron_job_id=crn_456"
+        "?q=docker+logs&node_id=node_deleted_9&origin=web&range=90d"
       ),
       {
-        tab: "token_usage",
+        tab: "commands",
         approvalId: null,
         triageRunId: null,
-        cronJobId: "crn_456",
-        sessionId: "sess_123",
+        cronJobId: null,
+        sessionId: null,
+        legacyRedirectTo: null,
+        query: "docker logs",
+        nodeId: "node_deleted_9",
+        origin: "web",
+        range: "90d",
       }
     );
 
@@ -115,6 +171,11 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
         triageRunId: null,
         cronJobId: null,
         sessionId: null,
+        legacyRedirectTo: null,
+        query: null,
+        nodeId: null,
+        origin: null,
+        range: null,
       }
     );
     assert.deepEqual(parseAuditSearchParams("?tab=upgrades"), {
@@ -123,6 +184,11 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       triageRunId: null,
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     });
     assert.deepEqual(parseAuditSearchParams(""), {
       tab: "commands",
@@ -130,6 +196,11 @@ describe("externalApprovalHelpers URL deep-link parsing", () => {
       triageRunId: null,
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     });
   });
 

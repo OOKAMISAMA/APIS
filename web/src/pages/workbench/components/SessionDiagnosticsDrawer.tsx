@@ -927,20 +927,20 @@ export const SessionDiagnosticsDrawer: React.FC<
                   </>
                 )}
 
-                {/* Quick Jump to Audit Token Usage Ledger */}
+                {/* Quick Jump to Usage Analytics */}
                 <div className="flex justify-end pt-0.5">
                   <button
                     type="button"
                     onClick={() => {
                       onClose();
                       navigate(
-                        `/audit?tab=token_usage&session_id=${encodeURIComponent(activeDiag.session_id)}`
+                        `/usage?tab=tokens&session_id=${encodeURIComponent(activeDiag.session_id)}`
                       );
                     }}
                     data-testid="diagnostics-view-usage-audit-btn"
                     className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium text-primary transition-colors hover:border-primary/50 hover:bg-accent dark:text-blue-400 md:min-h-[34px] md:w-auto"
                   >
-                    <span>在审计中查看完整流水</span>
+                    <span>前往用量分析查看</span>
                     <ArrowRight className="h-3.5 w-3.5 shrink-0" />
                   </button>
                 </div>

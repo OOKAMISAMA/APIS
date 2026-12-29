@@ -6,10 +6,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/execbus"
+	"github.com/OOKAMISAMA/APIS/internal/server/guard"
+	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
@@ -760,4 +766,167 @@ func TestMCPCronToolsCapabilityPrecheckAndScopeFiltering(t *testing.T) {
 
 func stNowPlusHour() time.Time {
 	return time.Now().UTC().Add(time.Hour)
+}
+
+type captureMCPToolSink struct {
+	mu     sync.Mutex
+	events []store.ToolUsageEvent
+}
+
+func (c *captureMCPToolSink) Record(ev store.ToolUsageEvent) {
+	c.mu.Lock()
+	c.events = append(c.events, ev)
+	c.mu.Unlock()
+}
+
+func (c *captureMCPToolSink) Snapshot() []store.ToolUsageEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]store.ToolUsageEvent, len(c.events))
+	copy(out, c.events)
+	return out
+}
+
+type stubMCPTask struct {
+	ch chan hub.TaskResult
+}
+
+func (s *stubMCPTask) Done() <-chan hub.TaskResult { return s.ch }
+func (s *stubMCPTask) Wait(ctx context.Context) (hub.TaskResult, error) {
+	select {
+	case res := <-s.ch:
+		return res, nil
+	case <-ctx.Done():
+		return hub.TaskResult{}, ctx.Err()
+	}
+}
+
+type stubMCPDispatcher struct{}
+
+func (d *stubMCPDispatcher) DispatchCommand(
+	ctx context.Context,
+	nodeID string,
+	req protocol.ExecReqPayload,
+	handler hub.TaskHandler,
+) (execbus.DispatchedTask, error) {
+	ch := make(chan hub.TaskResult, 1)
+	ch <- hub.TaskResult{
+		TaskID:     req.TaskID,
+		NodeID:     nodeID,
+		ExitCode:   0,
+		Status:     string(protocol.ExecStatusCompleted),
+		DurationMS: 18,
+	}
+	close(ch)
+	return &stubMCPTask{ch: ch}, nil
+}
+
+func (d *stubMCPDispatcher) CancelCommand(ctx context.Context, nodeID, taskID string) error {
+	return nil
+}
+
+func TestMCPService_ToolUsageAndNoDoubleCountForExec(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, filepath.Join(t.TempDir(), "mcp_usage.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	if err := st.Nodes().Create(ctx, &store.Node{
+		ID:         "node_mcp_1",
+		Name:       "mcp-node-1",
+		SecretHash: "hash_mcp_1",
+		Status:     store.NodeStatusOnline,
+		CreatedAt:  now,
+	}); err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+
+	tok := &store.ServiceToken{
+		ID:               "st_mcp_usage",
+		Name:             "mcp-usage-token",
+		ActorLabel:       "agent-mcp",
+		TokenHash:        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		TokenPrefix:      "apis_st_mcpuse",
+		NodeScopeJSON:    `["node_mcp_1"]`,
+		MaxRiskLevel:     store.RiskLevelL2,
+		L2ApprovalPolicy: store.L2ApprovalPolicyClientDelegated,
+		CapabilitiesJSON: `["nodes:read","exec:propose","audit:read","skills:read"]`,
+		ExpiresAt:        now.Add(24 * time.Hour),
+		CreatedBy:        "admin",
+		CreatedAt:        now,
+	}
+	if err := st.ServiceTokens().Create(ctx, tok); err != nil {
+		t.Fatalf("create service token: %v", err)
+	}
+
+	sink := &captureMCPToolSink{}
+	bus, err := execbus.New(execbus.Config{
+		Store:         st,
+		Dispatcher:    &stubMCPDispatcher{},
+		Guard:         guard.NewDefault(),
+		ToolUsageSink: sink,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("execbus.New: %v", err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	// Intentionally omit ToolUsageSink in ServiceConfig to also verify automatic
+	// inheritance from ExecBus.ToolUsageSink().
+	svc, err := NewService(ServiceConfig{
+		Store:   st,
+		ExecBus: bus,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// 1. Read-only MCP tool -> emits 1 ToolCategoryMCP event with origin=mcp.
+	if _, err := svc.ListNodes(ctx, tok, "all"); err != nil {
+		t.Fatalf("ListNodes: %v", err)
+	}
+	// 2. Failing MCP tool (missing skill) -> emits 1 ToolCategoryMCP error event with whitelisted error_code=not_found.
+	if _, err := svc.GetSkill(ctx, tok, "nonexistent-skill"); err == nil {
+		t.Fatal("expected error for missing skill")
+	}
+
+	// 3. ExecReadonly via MCP -> delegates to execbus; MUST emit EXACTLY 1 ToolCategoryExec event
+	//    with origin=mcp and ZERO ToolCategoryMCP events (anti-double-counting redline).
+	waitMS := 5000
+	execRes, err := svc.ExecReadonly(ctx, tok, store.ExternalOriginMCP, ExecReadonlyInput{
+		NodeID:  "node_mcp_1",
+		Command: "journalctl -u nginx -n 50",
+		Reason:  "check nginx logs",
+		WaitMS:  &waitMS,
+	})
+	if err != nil || execRes.Status != store.ExternalExecStatusCompleted {
+		t.Fatalf("ExecReadonly err=%v res=%+v", err, execRes)
+	}
+
+	// Wait briefly for execbus async result collector if needed.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(sink.Snapshot()) < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	evs := sink.Snapshot()
+	if len(evs) != 3 {
+		t.Fatalf("expected exactly 3 events total (ListNodes + GetSkill + 1 execbus event), got %d: %+v", len(evs), evs)
+	}
+
+	if evs[0].Origin != store.ToolUsageOriginMCP || evs[0].ToolCategory != store.ToolCategoryMCP || evs[0].ToolName != ToolNameListNodes || evs[0].Status != store.ToolStatusOK {
+		t.Fatalf("unexpected ListNodes event: %+v", evs[0])
+	}
+	if evs[1].Origin != store.ToolUsageOriginMCP || evs[1].ToolCategory != store.ToolCategoryMCP || evs[1].ToolName != ToolNameGetSkill || evs[1].Status != store.ToolStatusError || evs[1].ErrorCode != store.ToolErrorCodeNotFound {
+		t.Fatalf("unexpected GetSkill error event: %+v", evs[1])
+	}
+	if evs[2].Origin != store.ToolUsageOriginMCP || evs[2].ToolCategory != store.ToolCategoryExec || evs[2].ToolName != ToolNameExecReadonly || evs[2].CommandKey != "journalctl" || evs[2].Status != store.ToolStatusOK {
+		t.Fatalf("unexpected ExecReadonly execbus event: %+v", evs[2])
+	}
 }

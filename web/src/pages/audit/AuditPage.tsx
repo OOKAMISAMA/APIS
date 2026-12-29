@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Navigate, useSearchParams } from "react-router-dom";
 import {
-  BarChart3,
   Bot,
   Cable,
   CalendarClock,
@@ -45,7 +44,6 @@ import { useSSEStore } from "@/stores/sseStore";
 import { CronJobsTab } from "./CronJobsTab";
 import { ExecutionSnapshotDrawer } from "./ExecutionSnapshotDrawer";
 import { ExternalApprovalsTab } from "./ExternalApprovalsTab";
-import { TokenUsageTab } from "./TokenUsageTab";
 import { TriageRunDrawer } from "./TriageRunDrawer";
 import { TriageRunsTab } from "./TriageRunsTab";
 import { UpgradeAuditTab } from "./UpgradeAuditTab";
@@ -82,7 +80,11 @@ export function AuditPage() {
     approvalId: targetApprovalId,
     triageRunId: targetTriageRunId,
     cronJobId: targetCronJobId,
-    sessionId: targetSessionId,
+    legacyRedirectTo,
+    query: urlQuery,
+    nodeId: urlNodeId,
+    origin: urlOrigin,
+    range: urlRange,
   } = useMemo(() => parseAuditSearchParams(searchParams), [searchParams]);
 
   const externalPendingApprovalsCount = useSSEStore(
@@ -116,10 +118,6 @@ export function AuditPage() {
         next.delete("run");
         next.delete("cron_job_id");
         next.delete("session_id");
-      } else if (tab === "token_usage") {
-        next.set("tab", "token_usage");
-        next.delete("approval");
-        next.delete("run");
       } else {
         next.delete("tab");
         next.delete("approval");
@@ -131,13 +129,6 @@ export function AuditPage() {
     },
     [searchParams, setSearchParams]
   );
-
-  const handleClearSessionIdParam = useCallback(() => {
-    if (!searchParams.has("session_id")) return;
-    const next = new URLSearchParams(searchParams);
-    next.delete("session_id");
-    setSearchParams(next, { replace: true });
-  }, [searchParams, setSearchParams]);
 
   const handleViewCronJobHistory = useCallback(
     (cronJobId: string) => {
@@ -190,18 +181,44 @@ export function AuditPage() {
     setSearchParams(next, { replace: true });
   }, [searchParams, setSearchParams]);
 
-  // Filter state
-  const [timePreset, setTimePreset] = useState<TimeRangePreset>("all");
+  // Filter state (initialized from URL drill-down params when present)
+  const [timePreset, setTimePreset] = useState<TimeRangePreset>(
+    () => urlRange ?? "all"
+  );
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
-  const [origin, setOrigin] = useState<AuditOriginFilter>("all");
-  const [nodeId, setNodeId] = useState("");
+  const [origin, setOrigin] = useState<AuditOriginFilter>(
+    () => urlOrigin ?? "all"
+  );
+  const [nodeId, setNodeId] = useState(() => urlNodeId ?? "");
   const [triggerType, setTriggerType] = useState<TriggerType | "">("");
   const [exitStatus, setExitStatus] = useState<ExitStatusFilter>("");
   const [riskLevel, setRiskLevel] = useState<RiskLevel | "">("");
-  const [searchInput, setSearchInput] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [searchInput, setSearchInput] = useState(() => urlQuery ?? "");
+  const [debouncedQuery, setDebouncedQuery] = useState(() => urlQuery ?? "");
   const [page, setPage] = useState(0);
+
+  // Sync URL drill-down filters when navigating from Usage Analytics
+  useEffect(() => {
+    if (legacyRedirectTo || activeTab !== "commands") return;
+    if (urlQuery !== null) {
+      setSearchInput(urlQuery);
+      setDebouncedQuery(urlQuery);
+      setPage(0);
+    }
+    if (urlNodeId !== null) {
+      setNodeId(urlNodeId);
+      setPage(0);
+    }
+    if (urlOrigin !== null) {
+      setOrigin(urlOrigin);
+      setPage(0);
+    }
+    if (urlRange !== null) {
+      setTimePreset(urlRange);
+      setPage(0);
+    }
+  }, [legacyRedirectTo, activeTab, urlQuery, urlNodeId, urlOrigin, urlRange]);
 
   // Data state
   const [nodes, setNodes] = useState<NodeDTO[]>([]);
@@ -244,6 +261,7 @@ export function AuditPage() {
 
   // Load nodes for target node selector & capsule resolution
   useEffect(() => {
+    if (legacyRedirectTo) return undefined;
     const controller = new AbortController();
     api.nodes
       .list(undefined, controller.signal)
@@ -254,7 +272,7 @@ export function AuditPage() {
         // Non-blocking: audit log table can still render raw node_id if nodes API fails.
       });
     return () => controller.abort();
-  }, []);
+  }, [legacyRedirectTo]);
 
   const nodesMap = useMemo(() => {
     const map: Record<string, NodeDTO> = {};
@@ -279,7 +297,7 @@ export function AuditPage() {
 
   // Fetch command audit list whenever filters / pagination change (only when commands tab is active)
   useEffect(() => {
-    if (activeTab !== "commands") return undefined;
+    if (legacyRedirectTo || activeTab !== "commands") return undefined;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
@@ -360,6 +378,7 @@ export function AuditPage() {
     needsClientExitFilter,
     refreshTick,
     activeTab,
+    legacyRedirectTo,
   ]);
 
   const handleResetFilters = useCallback(() => {
@@ -385,6 +404,11 @@ export function AuditPage() {
   const rangeStart = items.length === 0 ? 0 : page * PAGE_SIZE + 1;
   const rangeEnd = page * PAGE_SIZE + items.length;
 
+  // Silent replace redirect for retired `/audit?tab=token-usage` & `/audit?tab=token_usage`
+  if (legacyRedirectTo) {
+    return <Navigate to={legacyRedirectTo} replace />;
+  }
+
   return (
     <div
       data-testid="audit-page"
@@ -405,9 +429,7 @@ export function AuditPage() {
                   ? "按排障任务维度聚合查看工作台子代理、定时巡检与外部委托 L1 只读排障轨迹，支持一键转入工作台修复"
                   : activeTab === "cron"
                     ? "配置无人值守的定时 L1 只读巡检计划，自动检出异常推送通知并联动排障轨迹"
-                    : activeTab === "token_usage"
-                      ? "按时间窗口、模型与业务来源统计全平台 LLM Token 消耗、Prompt 缓存命中率与后台调用流水"
-                      : "全量追踪 Web、子代理自主排障、定时巡检与外部 Agent 命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果"}
+                    : "全量追踪 Web、子代理自主排障、定时巡检与外部 Agent 命令执行快照、审批轨迹、修改前后 Diff 与终端输出结果"}
           </p>
         </div>
 
@@ -556,23 +578,6 @@ export function AuditPage() {
           <Package className="h-3.5 w-3.5 shrink-0" />
           <span>Agent 升级审计</span>
         </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "token_usage"}
-          data-testid="audit-tab-token-usage"
-          onClick={() => handleSelectTab("token_usage")}
-          className={cn(
-            "inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium transition-colors sm:px-4 md:min-h-[36px]",
-            activeTab === "token_usage"
-              ? "bg-card text-foreground shadow-sm"
-              : "text-muted-foreground hover:text-foreground"
-          )}
-        >
-          <BarChart3 className="h-3.5 w-3.5 shrink-0" />
-          <span>Token 用量</span>
-        </button>
       </div>
 
       {activeTab === "upgrades" ? (
@@ -605,15 +610,6 @@ export function AuditPage() {
           nodesMap={nodesMap}
           refreshToken={refreshTick}
           onViewHistory={handleViewCronJobHistory}
-          onOpenTriageRun={(runId) => handleOpenTriageRun(runId)}
-        />
-      ) : activeTab === "token_usage" ? (
-        <TokenUsageTab
-          refreshToken={refreshTick}
-          initialSessionId={targetSessionId}
-          initialCronJobId={targetCronJobId}
-          onClearSessionId={handleClearSessionIdParam}
-          onClearCronJobId={handleClearCronJobIdParam}
           onOpenTriageRun={(runId) => handleOpenTriageRun(runId)}
         />
       ) : (
@@ -752,6 +748,11 @@ export function AuditPage() {
               className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
             >
               <option value="">全部节点</option>
+              {nodeId && !nodesMap[nodeId] && (
+                <option value={nodeId} data-testid="audit-filter-node-deleted-option">
+                  {nodeId} (已删除节点)
+                </option>
+              )}
               {nodes.map((n) => (
                 <option key={n.id} value={n.id}>
                   {n.name} ({n.id})

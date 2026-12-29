@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OOKAMISAMA/APIS/internal/guard/l3"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/netguard"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/oauth"
@@ -71,6 +72,7 @@ type OrchestratorConfig struct {
 	// session approvals do not auto-expire and PendingApproval.ExpiresAt is
 	// omitted rather than fabricating a fake countdown from command timeout_sec.
 	ApprovalWaitTimeout time.Duration
+	ToolUsageSink       usage.ToolUsageSink
 	EventSink           func(Event)
 	Logger              *slog.Logger
 }
@@ -347,6 +349,7 @@ type Orchestrator struct {
 	warmingMaxPayloadBytes   int64
 	autoTitleTimeout         time.Duration
 	approvalWaitTimeout      time.Duration
+	toolUsage                usage.ToolUsageSink
 	breaker                  *AffinityBreaker
 	globalSink               func(Event)
 	logger                   *slog.Logger
@@ -492,6 +495,7 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		warmingMaxPayloadBytes:   warmingMaxPayload,
 		autoTitleTimeout:         autoTitleTimeout,
 		approvalWaitTimeout:      cfg.ApprovalWaitTimeout,
+		toolUsage:                cfg.ToolUsageSink,
 		breaker:                  NewAffinityBreaker(nowFn),
 		globalSink:               cfg.EventSink,
 		logger:                   logger,
@@ -511,6 +515,10 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 
 	if cfg.Tools != nil {
 		orch.tools = cfg.Tools
+		if cfg.ToolUsageSink != nil {
+			orch.tools.SetToolUsageSink(cfg.ToolUsageSink)
+		}
+		orch.tools.SetNowFn(nowFn)
 	} else {
 		defaultTools := []Tool{
 			newExecuteCommandTool(orch),
@@ -527,6 +535,8 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 			baseCancel()
 			return nil, fmt.Errorf("new orchestrator: init default tool registry: %w", regErr)
 		}
+		reg.SetToolUsageSink(cfg.ToolUsageSink)
+		reg.SetNowFn(nowFn)
 		orch.tools = reg
 	}
 
@@ -2407,7 +2417,7 @@ func (o *Orchestrator) executeSingleToolCall(
 		}
 	}
 
-	outcome, err := tool.Execute(runCtx, ToolCallContext{
+	outcome, err := o.tools.ExecuteTool(runCtx, tool, ToolCallContext{
 		SessionID:      sessionID,
 		AssistantMsgID: assistantMsgID,
 		ToolCallID:     tc.ID,
@@ -2472,12 +2482,14 @@ func (o *Orchestrator) executeCommandToolCall(
 		}
 	}
 	if effectiveStatus == store.NodeStatusRelayLost {
+		o.recordWebCommandUsage(sessionID, args.NodeID, args.Command, guard.RiskLevel(""), store.ToolDecisionDirect, store.ToolStatusError, store.ToolErrorCodeAgentOffline, nil, 0, 0)
 		if viaRelay != "" {
 			return fmt.Sprintf("错误: 节点 %q 处于中继失联状态 (relay_lost，上游中继 %s 离线)，当前无法下发命令。", args.NodeID, viaRelay), true
 		}
 		return fmt.Sprintf("错误: 节点 %q 处于中继失联状态 (relay_lost)，当前无法下发命令。", args.NodeID), true
 	}
 	if effectiveStatus != store.NodeStatusOnline {
+		o.recordWebCommandUsage(sessionID, args.NodeID, args.Command, guard.RiskLevel(""), store.ToolDecisionDirect, store.ToolStatusError, store.ToolErrorCodeAgentOffline, nil, 0, 0)
 		return fmt.Sprintf("错误: 节点 %q 当前处于离线状态 (%s)，无法执行命令，请检查其他在线节点或调整排查策略。", args.NodeID, effectiveStatus), true
 	}
 
@@ -2490,6 +2502,7 @@ func (o *Orchestrator) executeCommandToolCall(
 	finalCmd := originalCmd
 	finalRisk := guardRes.Level
 	var trigger store.TriggerType
+	var approvalWaitMS int64
 
 	expectedScopeGen := int64(-1)
 	if !guardRes.RequiresApproval(autoActive) {
@@ -2527,7 +2540,9 @@ func (o *Orchestrator) executeCommandToolCall(
 		}
 
 		outcome, waitErr := o.waitForApproval(runCtx, run, pendingInfo, approvalExpiresAt, sink)
+		approvalWaitMS = clampNonNegativeMS(o.now().Sub(createdAt).Milliseconds())
 		if waitErr != nil {
+			o.recordWebCommandUsage(sessionID, args.NodeID, originalCmd, guardRes.Level, store.ToolDecisionDirect, store.ToolStatusCanceled, store.ToolErrorCodeCanceled, nil, 0, approvalWaitMS)
 			return "命令审批已取消（会话中止）。", true
 		}
 
@@ -2570,6 +2585,7 @@ func (o *Orchestrator) executeCommandToolCall(
 				Trigger:   store.TriggerRejected,
 				Status:    "rejected",
 			})
+			o.recordWebCommandUsage(sessionID, args.NodeID, originalCmd, guardRes.Level, store.ToolDecisionExpired, store.ToolStatusBlocked, store.ToolErrorCodeApprovalExpired, nil, 0, approvalWaitMS)
 			return "命令审批等待超时已自动取消，未执行。如需继续操作请向用户确认或重新发起。", true
 		}
 
@@ -2615,6 +2631,7 @@ func (o *Orchestrator) executeCommandToolCall(
 				Trigger:   store.TriggerRejected,
 				Status:    "rejected",
 			})
+			o.recordWebCommandUsage(sessionID, args.NodeID, originalCmd, guardRes.Level, store.ToolDecisionRejected, store.ToolStatusBlocked, store.ToolErrorCodePermissionDenied, nil, 0, approvalWaitMS)
 			return fmt.Sprintf("错误: 节点 %q 已从当前会话作用域移出，待审批命令已作废且未执行。", args.NodeID), true
 		}
 
@@ -2659,6 +2676,7 @@ func (o *Orchestrator) executeCommandToolCall(
 				Trigger:   store.TriggerRejected,
 				Status:    "rejected",
 			})
+			o.recordWebCommandUsage(sessionID, args.NodeID, originalCmd, guardRes.Level, store.ToolDecisionRejected, store.ToolStatusBlocked, store.ToolErrorCodeApprovalRejected, nil, 0, approvalWaitMS)
 			if rejectReason != "" {
 				return fmt.Sprintf("命令已被用户拒绝执行（原因：%s）。请根据用户的拒绝理由调整方案，不要原样重试被拒绝的命令。", rejectReason), true
 			}
@@ -2736,6 +2754,7 @@ func (o *Orchestrator) executeCommandToolCall(
 				Error:     revokeReason,
 			})
 		}
+		o.recordWebCommandUsage(sessionID, args.NodeID, finalCmd, finalRisk, store.ToolDecisionRejected, store.ToolStatusBlocked, store.ToolErrorCodePermissionDenied, nil, 0, approvalWaitMS)
 		return fmt.Sprintf("错误: 节点 %q 已从当前会话作用域移出，拒绝下发命令。", args.NodeID), true
 	}
 
@@ -2756,6 +2775,7 @@ func (o *Orchestrator) executeCommandToolCall(
 	}
 	if err := o.store.CommandExecutions().Create(runCtx, execRec); err != nil {
 		scopeMu.RUnlock()
+		o.recordWebCommandUsage(sessionID, args.NodeID, finalCmd, finalRisk, mapWebTriggerDecision(trigger), store.ToolStatusError, store.ToolErrorCodeToolInternal, nil, 0, approvalWaitMS)
 		return fmt.Sprintf("错误: 持久化命令审计记录失败: %v", err), true
 	}
 
@@ -2812,6 +2832,8 @@ func (o *Orchestrator) executeCommandToolCall(
 			DurationMS: durationMS,
 			Error:      errOut,
 		})
+		st, ec := classifyWebDispatchError(err)
+		o.recordWebCommandUsage(sessionID, args.NodeID, finalCmd, finalRisk, mapWebTriggerDecision(trigger), st, ec, nil, durationMS, approvalWaitMS)
 		return fmt.Sprintf("命令下发至节点 %s 失败: %v", args.NodeID, err), true
 	}
 
@@ -2847,6 +2869,7 @@ func (o *Orchestrator) executeCommandToolCall(
 			Truncated:  execRec.Truncated,
 			DurationMS: durationMS,
 		})
+		o.recordWebCommandUsage(sessionID, args.NodeID, finalCmd, finalRisk, mapWebTriggerDecision(trigger), store.ToolStatusCanceled, store.ToolErrorCodeCanceled, nil, durationMS, approvalWaitMS)
 		return "命令执行已被人工中止。", true
 	}
 
@@ -2887,9 +2910,103 @@ func (o *Orchestrator) executeCommandToolCall(
 		DurationMS: durationMS,
 		Error:      res.ErrorMsg,
 	})
+	st, ec := classifyWebTaskResult(res)
+	o.recordWebCommandUsage(sessionID, args.NodeID, finalCmd, finalRisk, mapWebTriggerDecision(trigger), st, ec, &exitCode, durationMS, approvalWaitMS)
 
 	isErr := res.Status == protocol.TaskStatusConnectionLost || res.Status == "error"
 	return formatToolOutputForLLM(args.NodeID, originalCmd, finalCmd, trigger, res, pair.LLMText), isErr
+}
+
+func (o *Orchestrator) recordWebCommandUsage(
+	sessionID string,
+	nodeID string,
+	rawCommand string,
+	risk guard.RiskLevel,
+	decision string,
+	status string,
+	errorCode string,
+	exitCode *int,
+	durationMS int64,
+	approvalWaitMS int64,
+) {
+	if o == nil || o.toolUsage == nil {
+		return
+	}
+	now := o.now().UTC()
+	o.toolUsage.Record(store.ToolUsageEvent{
+		OccurredAt:     now.UnixMilli(),
+		DayUTC:         now.Format("2006-01-02"),
+		SessionID:      strings.TrimSpace(sessionID),
+		NodeID:         strings.TrimSpace(nodeID),
+		Origin:         store.ToolUsageOriginWeb,
+		ToolCategory:   store.ToolCategoryExec,
+		ToolName:       ExecuteCommandToolName,
+		CommandKey:     l3.ExtractCommandKey(rawCommand),
+		GuardTier:      mapWebGuardTier(risk),
+		Decision:       decision,
+		Status:         status,
+		ErrorCode:      errorCode,
+		ExitCode:       exitCode,
+		DurationMS:     clampNonNegativeMS(durationMS),
+		ApprovalWaitMS: clampNonNegativeMS(approvalWaitMS),
+	})
+}
+
+func mapWebGuardTier(level guard.RiskLevel) string {
+	switch level {
+	case guard.RiskLevelL1:
+		return store.ToolGuardTierL1
+	case guard.RiskLevelL2:
+		return store.ToolGuardTierL2
+	case guard.RiskLevelL3:
+		return store.ToolGuardTierL3
+	default:
+		return store.ToolGuardTierNone
+	}
+}
+
+func mapWebTriggerDecision(trigger store.TriggerType) string {
+	switch trigger {
+	case store.TriggerL1Auto, store.TriggerAutoMode:
+		return store.ToolDecisionAutoAllow
+	case store.TriggerApproved, store.TriggerModified:
+		return store.ToolDecisionApproved
+	case store.TriggerRejected:
+		return store.ToolDecisionRejected
+	default:
+		return store.ToolDecisionDirect
+	}
+}
+
+func classifyWebDispatchError(err error) (status, errorCode string) {
+	switch {
+	case errors.Is(err, hub.ErrNodeOffline), errors.Is(err, hub.ErrNodeRevoked):
+		return store.ToolStatusError, store.ToolErrorCodeAgentOffline
+	case errors.Is(err, context.DeadlineExceeded):
+		return store.ToolStatusTimeout, store.ToolErrorCodeExecTimeout
+	case errors.Is(err, context.Canceled):
+		return store.ToolStatusCanceled, store.ToolErrorCodeCanceled
+	default:
+		return store.ToolStatusError, store.ToolErrorCodeToolInternal
+	}
+}
+
+func classifyWebTaskResult(res hub.TaskResult) (status, errorCode string) {
+	switch res.Status {
+	case string(protocol.ExecStatusCompleted):
+		if res.ExitCode == 0 {
+			return store.ToolStatusOK, ""
+		}
+		return store.ToolStatusError, store.ToolErrorCodeExitNonZero
+	case string(protocol.ExecStatusTimeout):
+		return store.ToolStatusTimeout, store.ToolErrorCodeExecTimeout
+	case string(protocol.ExecStatusCanceled):
+		return store.ToolStatusCanceled, store.ToolErrorCodeCanceled
+	case protocol.TaskStatusConnectionLost:
+		return store.ToolStatusError, store.ToolErrorCodeAgentOffline
+	default:
+		return store.ToolStatusError, store.ToolErrorCodeToolInternal
+	}
 }
 
 func formatToolOutputForLLM(

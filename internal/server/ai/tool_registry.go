@@ -2,11 +2,14 @@ package ai
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
@@ -112,15 +115,20 @@ type Tool interface {
 
 // ToolRegistry maintains registered LLM tools and guarantees deterministic
 // ASCII-sorted tool definitions so KV-cache prompt prefixes remain byte-stable.
+// It also serves as the unified telemetry collection point for non-Shell built-in
+// tools while explicitly skipping Shell execution tools to prevent double counting.
 type ToolRegistry struct {
-	mu    sync.RWMutex
-	tools map[string]Tool
+	mu            sync.RWMutex
+	tools         map[string]Tool
+	toolUsageSink usage.ToolUsageSink
+	nowFn         func() time.Time
 }
 
 // NewToolRegistry constructs an empty ToolRegistry and registers any provided tools.
 func NewToolRegistry(tools ...Tool) (*ToolRegistry, error) {
 	r := &ToolRegistry{
 		tools: make(map[string]Tool, len(tools)),
+		nowFn: func() time.Time { return time.Now().UTC() },
 	}
 	for _, t := range tools {
 		if err := r.Register(t); err != nil {
@@ -128,6 +136,172 @@ func NewToolRegistry(tools ...Tool) (*ToolRegistry, error) {
 		}
 	}
 	return r, nil
+}
+
+// SetToolUsageSink configures the optional asynchronous telemetry sink for
+// non-Shell built-in tool executions. Passing nil disables recording.
+func (r *ToolRegistry) SetToolUsageSink(sink usage.ToolUsageSink) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.toolUsageSink = sink
+	r.mu.Unlock()
+}
+
+// SetNowFn overrides the clock used for tool duration and event timestamps.
+func (r *ToolRegistry) SetNowFn(nowFn func() time.Time) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if nowFn == nil {
+		r.nowFn = func() time.Time { return time.Now().UTC() }
+	} else {
+		r.nowFn = nowFn
+	}
+	r.mu.Unlock()
+}
+
+func (r *ToolRegistry) getToolUsageSinkAndNow() (usage.ToolUsageSink, func() time.Time) {
+	if r == nil {
+		return nil, func() time.Time { return time.Now().UTC() }
+	}
+	r.mu.RLock()
+	sink := r.toolUsageSink
+	nowFn := r.nowFn
+	r.mu.RUnlock()
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return sink, nowFn
+}
+
+// Execute looks up tool name in the registry and executes it through the unified
+// telemetry-instrumented execution path. Shell execution tools are explicitly
+// skipped from ToolRegistry recording to prevent double-counting.
+func (r *ToolRegistry) Execute(ctx context.Context, name string, call ToolCallContext) (ToolExecutionOutcome, error) {
+	tool, ok := r.Lookup(name)
+	if !ok {
+		return ToolExecutionOutcome{IsError: true}, fmt.Errorf("execute tool %q: tool not registered: %w", name, ErrInvalidConfig)
+	}
+	if strings.TrimSpace(call.ToolName) == "" {
+		call.ToolName = tool.Name()
+	}
+	return r.ExecuteTool(ctx, tool, call)
+}
+
+// ExecuteTool runs a resolved Tool and emits a non-blocking ToolUsageEvent for
+// non-Shell built-in tools. Shell execution tools (execute_command, run_command,
+// exec_command) are explicitly skipped so shell commands are never double-counted.
+func (r *ToolRegistry) ExecuteTool(ctx context.Context, tool Tool, call ToolCallContext) (ToolExecutionOutcome, error) {
+	if tool == nil {
+		return ToolExecutionOutcome{IsError: true}, fmt.Errorf("execute tool: nil tool: %w", ErrInvalidConfig)
+	}
+	toolName := strings.TrimSpace(call.ToolName)
+	if toolName == "" {
+		toolName = strings.TrimSpace(tool.Name())
+	}
+
+	// Anti-double-counting redline: Shell execution tools are recorded exclusively
+	// at the shell execution convergence point (execbus / executeCommandToolCall).
+	if isShellExecToolName(toolName) {
+		return tool.Execute(ctx, call)
+	}
+
+	sink, nowFn := r.getToolUsageSinkAndNow()
+	start := nowFn().UTC()
+	outcome, err := tool.Execute(ctx, call)
+	if sink != nil {
+		end := nowFn().UTC()
+		durationMS := end.Sub(start).Milliseconds()
+		if durationMS < 0 {
+			durationMS = 0
+		}
+		status, errCode := classifyRegistryToolOutcome(ctx, outcome, err)
+		sink.Record(store.ToolUsageEvent{
+			OccurredAt:   end.UnixMilli(),
+			DayUTC:       end.Format("2006-01-02"),
+			SessionID:    strings.TrimSpace(call.SessionID),
+			Origin:       resolveRegistryToolOrigin(ctx),
+			ToolCategory: classifyRegistryToolCategory(toolName),
+			ToolName:     toolName,
+			GuardTier:    store.ToolGuardTierNone,
+			Decision:     store.ToolDecisionDirect,
+			Status:       status,
+			ErrorCode:    errCode,
+			DurationMS:   durationMS,
+		})
+	}
+	return outcome, err
+}
+
+func isShellExecToolName(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case ExecuteCommandToolName, "run_command", "exec_command":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyRegistryToolCategory(toolName string) string {
+	name := strings.ToLower(strings.TrimSpace(toolName))
+	switch {
+	case name == InspectLogAttachmentToolName || strings.HasPrefix(name, "inspect_log") || strings.HasPrefix(name, "log_inspect"):
+		return store.ToolCategoryLogInspect
+	case name == LoadSkillToolName || strings.HasPrefix(name, "skill_"):
+		return store.ToolCategorySkill
+	case name == SpawnReadonlySubagentToolName || name == "subagent_triage" || strings.HasPrefix(name, "subagent_"):
+		return store.ToolCategorySubagent
+	default:
+		return store.ToolCategoryOther
+	}
+}
+
+func resolveRegistryToolOrigin(ctx context.Context) string {
+	attr := usage.AttributionFromContext(ctx)
+	switch attr.Purpose {
+	case store.UsagePurposeCron:
+		return store.ToolUsageOriginCron
+	case store.UsagePurposeTriageSubagent, store.UsagePurposeTriageExternal:
+		return store.ToolUsageOriginTriage
+	default:
+		return store.ToolUsageOriginWeb
+	}
+}
+
+func classifyRegistryToolOutcome(ctx context.Context, outcome ToolExecutionOutcome, err error) (status, errorCode string) {
+	if err == nil && !outcome.IsError {
+		return store.ToolStatusOK, ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return store.ToolStatusTimeout, store.ToolErrorCodeTimeout
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrAborted) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return store.ToolStatusCanceled, store.ToolErrorCodeCanceled
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrInvalidConfig), errors.Is(err, ErrInvalidApproval):
+			return store.ToolStatusError, store.ToolErrorCodeInvalidInput
+		case errors.Is(err, ErrAttachmentNotFound), errors.Is(err, ErrSessionNotFound), errors.Is(err, store.ErrNotFound):
+			return store.ToolStatusError, store.ToolErrorCodeNotFound
+		case errors.Is(err, ErrSubagentScopeForbidden), errors.Is(err, ErrNodeRemovedFromScope), errors.Is(err, ErrSubagentDisabled), errors.Is(err, store.ErrScopeForbidden):
+			return store.ToolStatusError, store.ToolErrorCodePermissionDenied
+		default:
+			return store.ToolStatusError, store.ToolErrorCodeToolInternal
+		}
+	}
+	if outcome.subagentMeta != nil {
+		switch strings.ToLower(strings.TrimSpace(outcome.subagentMeta.Status)) {
+		case "canceled", "cancelled":
+			return store.ToolStatusCanceled, store.ToolErrorCodeCanceled
+		case "timeout":
+			return store.ToolStatusTimeout, store.ToolErrorCodeTimeout
+		}
+	}
+	return store.ToolStatusError, store.ToolErrorCodeToolInternal
 }
 
 // Register adds tool to the registry. Nil tools, empty names, or duplicate names

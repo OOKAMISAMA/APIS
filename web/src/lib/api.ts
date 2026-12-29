@@ -802,8 +802,23 @@ export interface TokenUsageRangeDTO {
   source: "events" | "daily_rollup" | string;
 }
 
+export type UsageOrigin = "web" | "mcp" | "cron" | "triage";
+
+export type UsageWindowPreset = "24h" | "7d" | "30d" | "90d";
+
+export type UsageBreakdownGroupBy = "provider_model" | "attribution";
+
+export type ToolUsageCategory =
+  | "exec"
+  | "log_inspect"
+  | "skill"
+  | "subagent"
+  | "mcp"
+  | "other";
+
 export interface TokenUsageTotalsDTO {
   requests: number;
+  total_calls?: number;
   exact_usage_requests: number;
   partial_usage_requests: number;
   unavailable_requests: number;
@@ -817,6 +832,7 @@ export interface TokenUsageTotalsDTO {
   reasoning_tokens: number;
   total_tokens: number;
   cache_hit_rate: number;
+  cache_hit_ratio?: number | null;
   avg_latency_ms: number;
 }
 
@@ -831,6 +847,7 @@ export interface TokenUsageSeriesPointDTO {
   reasoning_tokens: number;
   total_tokens: number;
   cache_hit_rate: number;
+  cache_hit_ratio?: number | null;
 }
 
 export interface TokenUsagePurposeBreakdownDTO {
@@ -877,8 +894,10 @@ export interface TokenUsageProviderModelBreakdownDTO {
 export interface TokenUsageTopSessionDTO {
   session_id: string;
   title: string;
+  origin?: string;
   session_deleted: boolean;
   requests: number;
+  call_count?: number;
   uncached_input_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
@@ -887,7 +906,182 @@ export interface TokenUsageTopSessionDTO {
   reasoning_tokens: number;
   total_tokens: number;
   cache_hit_rate: number;
+  cache_hit_ratio?: number | null;
   last_activity_at?: string | null;
+  last_active_at?: string | null;
+}
+
+export interface TokenUsageDailyPointDTO {
+  day_utc: string;
+  requests: number;
+  total_calls: number;
+  input_tokens: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_ratio: number | null;
+}
+
+export interface TokenUsageDailyResponse {
+  from: string;
+  to: string;
+  origin?: string;
+  items: TokenUsageDailyPointDTO[];
+  server_time: string;
+}
+
+export interface TokenUsageBreakdownItemDTO {
+  group_key: string;
+  provider_id?: string;
+  provider_name?: string;
+  provider_type?: string;
+  model_id?: string;
+  attribution?: string;
+  uncached_input_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  call_count: number;
+  error_count: number;
+  cache_hit_ratio: number | null;
+  avg_latency_ms: number;
+}
+
+export interface TokenUsageBreakdownResponse {
+  from: string;
+  to: string;
+  group_by: UsageBreakdownGroupBy | string;
+  origin?: string;
+  items: TokenUsageBreakdownItemDTO[];
+  server_time: string;
+}
+
+export interface TokenUsageTopSessionAnalyticsDTO {
+  session_id: string;
+  title: string;
+  origin: string;
+  session_deleted: boolean;
+  call_count: number;
+  uncached_input_tokens: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_ratio: number | null;
+  last_active_at?: string | null;
+}
+
+export interface TokenUsageTopSessionsResponse {
+  from: string;
+  to: string;
+  origin?: string;
+  limit: number;
+  items: TokenUsageTopSessionAnalyticsDTO[];
+  server_time: string;
+}
+
+export interface ToolUsageSummaryResponse {
+  from: string;
+  to: string;
+  total_calls: number;
+  ok_calls: number;
+  error_calls: number;
+  success_rate: number;
+  exec_calls: number;
+  auto_allow_count: number;
+  auto_allow_rate: number;
+  guard_intervention_count: number;
+  guard_intervention_rate: number;
+  avg_duration_ms: number;
+  p95_duration_ms: number | null;
+  avg_approval_wait_ms: number;
+  server_time: string;
+}
+
+export interface ToolUsageDailyPointDTO {
+  day_utc: string;
+  tool_category: ToolUsageCategory | string;
+  call_count: number;
+  error_count: number;
+}
+
+export interface ToolUsageDailyResponse {
+  from: string;
+  to: string;
+  items: ToolUsageDailyPointDTO[];
+  server_time: string;
+}
+
+export interface ToolGuardFunnelResponse {
+  from: string;
+  to: string;
+  auto_allow: number;
+  approved: number;
+  rejected: number;
+  expired: number;
+  blocked: number;
+  server_time: string;
+}
+
+export interface ToolTopCommandDTO {
+  command_key: string;
+  call_count: number;
+  ok_count: number;
+  error_count: number;
+  success_rate: number;
+  approval_count: number;
+  approval_rate: number;
+  avg_duration_ms: number;
+}
+
+export interface ToolTopCommandsResponse {
+  from: string;
+  to: string;
+  limit: number;
+  items: ToolTopCommandDTO[];
+  server_time: string;
+}
+
+export interface ToolTopErrorDTO {
+  tool_category: ToolUsageCategory | string;
+  tool_name: string;
+  command_key: string;
+  error_code: string;
+  count: number;
+}
+
+export interface ToolTopErrorsResponse {
+  from: string;
+  to: string;
+  limit: number;
+  items: ToolTopErrorDTO[];
+  server_time: string;
+}
+
+export interface ToolTopNodeDTO {
+  node_id: string;
+  node_name: string;
+  node_deleted: boolean;
+  call_count: number;
+  error_count: number;
+  error_rate: number;
+  avg_duration_ms: number;
+}
+
+export interface ToolTopNodesResponse {
+  from: string;
+  to: string;
+  limit: number;
+  items: ToolTopNodeDTO[];
+  server_time: string;
 }
 
 export interface TokenUsageRecorderHealthDTO {
@@ -950,12 +1144,54 @@ export interface TokenUsageSummaryQuery {
   range?: TokenUsageRangePreset;
   from?: string;
   to?: string;
+  origin?: UsageOrigin | "";
   provider_id?: string;
   model_id?: string;
   purpose?: TokenUsagePurpose | "";
   session_id?: string;
   triage_run_id?: string;
   cron_job_id?: string;
+}
+
+export interface TokenUsageDailyQuery {
+  from?: string;
+  to?: string;
+  origin?: UsageOrigin | "";
+  provider_id?: string;
+  model_id?: string;
+  purpose?: TokenUsagePurpose | "";
+}
+
+export interface TokenUsageBreakdownQuery {
+  from?: string;
+  to?: string;
+  group_by?: UsageBreakdownGroupBy;
+  origin?: UsageOrigin | "";
+  provider_id?: string;
+  model_id?: string;
+  purpose?: TokenUsagePurpose | "";
+}
+
+export interface TokenUsageTopSessionsQuery {
+  from?: string;
+  to?: string;
+  origin?: UsageOrigin | "";
+  provider_id?: string;
+  model_id?: string;
+  purpose?: TokenUsagePurpose | "";
+  limit?: number;
+}
+
+export interface ToolUsageQuery {
+  from?: string;
+  to?: string;
+  origin?: UsageOrigin | "";
+  node_id?: string;
+  tool_category?: ToolUsageCategory | "";
+}
+
+export interface ToolUsageTopQuery extends ToolUsageQuery {
+  limit?: number;
 }
 
 export interface TokenUsageEventsQuery {
@@ -3001,6 +3237,98 @@ export const api = {
           signal,
         }
       ),
+  },
+
+  usage: {
+    getSummary: (
+      query?: TokenUsageSummaryQuery,
+      signal?: AbortSignal
+    ): Promise<TokenUsageSummaryResponse> =>
+      request<TokenUsageSummaryResponse>("/api/v1/usage/summary", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    getDaily: (
+      query?: TokenUsageDailyQuery,
+      signal?: AbortSignal
+    ): Promise<TokenUsageDailyResponse> =>
+      request<TokenUsageDailyResponse>("/api/v1/usage/daily", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    getBreakdown: (
+      query?: TokenUsageBreakdownQuery,
+      signal?: AbortSignal
+    ): Promise<TokenUsageBreakdownResponse> =>
+      request<TokenUsageBreakdownResponse>("/api/v1/usage/breakdown", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    getTopSessions: (
+      query?: TokenUsageTopSessionsQuery,
+      signal?: AbortSignal
+    ): Promise<TokenUsageTopSessionsResponse> =>
+      request<TokenUsageTopSessionsResponse>("/api/v1/usage/top-sessions", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    getToolsSummary: (
+      query?: ToolUsageQuery,
+      signal?: AbortSignal
+    ): Promise<ToolUsageSummaryResponse> =>
+      request<ToolUsageSummaryResponse>("/api/v1/usage/tools/summary", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    getToolsDaily: (
+      query?: ToolUsageQuery,
+      signal?: AbortSignal
+    ): Promise<ToolUsageDailyResponse> =>
+      request<ToolUsageDailyResponse>("/api/v1/usage/tools/daily", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    getToolsGuardFunnel: (
+      query?: ToolUsageQuery,
+      signal?: AbortSignal
+    ): Promise<ToolGuardFunnelResponse> =>
+      request<ToolGuardFunnelResponse>("/api/v1/usage/tools/guard-funnel", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    getToolsTopCommands: (
+      query?: ToolUsageTopQuery,
+      signal?: AbortSignal
+    ): Promise<ToolTopCommandsResponse> =>
+      request<ToolTopCommandsResponse>("/api/v1/usage/tools/top-commands", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    getToolsTopErrors: (
+      query?: ToolUsageTopQuery,
+      signal?: AbortSignal
+    ): Promise<ToolTopErrorsResponse> =>
+      request<ToolTopErrorsResponse>("/api/v1/usage/tools/top-errors", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
+
+    getToolsTopNodes: (
+      query?: ToolUsageTopQuery,
+      signal?: AbortSignal
+    ): Promise<ToolTopNodesResponse> =>
+      request<ToolTopNodesResponse>("/api/v1/usage/tools/top-nodes", {
+        query: query as Record<string, string | number | undefined>,
+        signal,
+      }),
   },
 
   getTokenUsageSummary: (

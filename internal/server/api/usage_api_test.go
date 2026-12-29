@@ -942,3 +942,424 @@ func TestSessionDiagnosticsTokenUsageLegacyBreakdownAndForkIsolation(t *testing.
 			forkSum.Totals.Requests, forkSum.Totals.TotalTokens)
 	}
 }
+
+func TestUsageSummaryOriginFilterAndCacheHitRatio(t *testing.T) {
+	h := newUsageAPITestHarness(t, nil)
+
+	// 1. Empty store: totals.cache_hit_ratio must serialize as JSON null, total_calls == 0.
+	emptyRec := h.doAdmin(http.MethodGet, "/api/v1/usage/summary?range=7d", nil)
+	if emptyRec.Code != http.StatusOK {
+		t.Fatalf("GET empty summary = %d %s", emptyRec.Code, emptyRec.Body.String())
+	}
+	var rawEmpty map[string]any
+	if err := json.Unmarshal(emptyRec.Body.Bytes(), &rawEmpty); err != nil {
+		t.Fatalf("decode raw empty summary: %v", err)
+	}
+	totalsMap, ok := rawEmpty["totals"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected totals object, got %T", rawEmpty["totals"])
+	}
+	if _, exists := totalsMap["cache_hit_ratio"]; !exists {
+		t.Fatalf("expected totals.cache_hit_ratio key in response")
+	}
+	if totalsMap["cache_hit_ratio"] != nil {
+		t.Fatalf("expected totals.cache_hit_ratio == null when input_tokens == 0, got %v", totalsMap["cache_hit_ratio"])
+	}
+	if totalsMap["total_calls"] != float64(0) {
+		t.Fatalf("expected totals.total_calls == 0, got %v", totalsMap["total_calls"])
+	}
+
+	// 2. Seed events across web, mcp, cron, triage origins on 2026-12-28.
+	ts := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	h.recordEvents(t,
+		&store.LLMUsageEvent{
+			ID:                  "usg_orig_web",
+			CreatedAt:           ts,
+			Purpose:             store.UsagePurposeChat,
+			SessionID:           "sess_web",
+			ActorType:           store.UsageActorUser,
+			ProviderID:          "prov_1",
+			ProviderName:        "OpenAI",
+			ProviderType:        "openai",
+			WireAPI:             "openai_chat",
+			ModelID:             "gpt-4o",
+			UncachedInputTokens: 200,
+			CacheReadTokens:     800,
+			OutputTokens:        100,
+			UsageStatus:         store.UsageStatusExact,
+			Outcome:             store.UsageOutcomeCompleted,
+			LatencyMS:           400,
+		},
+		&store.LLMUsageEvent{
+			ID:                  "usg_orig_mcp",
+			CreatedAt:           ts.Add(1 * time.Minute),
+			Purpose:             store.UsagePurposeTriageExternal,
+			TriageRunID:         "trg_ext_1",
+			ActorType:           store.UsageActorServiceToken,
+			ProviderID:          "prov_1",
+			ProviderName:        "OpenAI",
+			ProviderType:        "openai",
+			WireAPI:             "openai_chat",
+			ModelID:             "gpt-4o",
+			UncachedInputTokens: 500,
+			CacheReadTokens:     0,
+			OutputTokens:        100,
+			UsageStatus:         store.UsageStatusExact,
+			Outcome:             store.UsageOutcomeCompleted,
+			LatencyMS:           500,
+		},
+		&store.LLMUsageEvent{
+			ID:                  "usg_orig_cron",
+			CreatedAt:           ts.Add(2 * time.Minute),
+			Purpose:             store.UsagePurposeCron,
+			CronJobID:           "cron_1",
+			ActorType:           store.UsageActorCron,
+			ProviderID:          "prov_2",
+			ProviderName:        "Claude",
+			ProviderType:        "claude",
+			WireAPI:             "anthropic_messages",
+			ModelID:             "claude-sonnet-4",
+			UncachedInputTokens: 300,
+			CacheReadTokens:     300,
+			OutputTokens:        50,
+			UsageStatus:         store.UsageStatusExact,
+			Outcome:             store.UsageOutcomeCompleted,
+			LatencyMS:           600,
+		},
+		&store.LLMUsageEvent{
+			ID:                  "usg_orig_triage_sub",
+			CreatedAt:           ts.Add(3 * time.Minute),
+			Purpose:             store.UsagePurposeTriageSubagent,
+			SessionID:           "sess_web",
+			TriageRunID:         "trg_sub_1",
+			ActorType:           store.UsageActorUser,
+			ProviderID:          "prov_2",
+			ProviderName:        "Claude",
+			ProviderType:        "claude",
+			WireAPI:             "anthropic_messages",
+			ModelID:             "claude-sonnet-4",
+			UncachedInputTokens: 100,
+			CacheReadTokens:     300,
+			OutputTokens:        100,
+			UsageStatus:         store.UsageStatusExact,
+			Outcome:             store.UsageOutcomeCompleted,
+			LatencyMS:           700,
+		},
+	)
+
+	cases := []struct {
+		origin    string
+		wantCalls int64
+		wantTotal int64
+		wantRatio float64
+	}{
+		{origin: "web", wantCalls: 1, wantTotal: 1100, wantRatio: 0.8},
+		{origin: "mcp", wantCalls: 1, wantTotal: 600, wantRatio: 0.0},
+		{origin: "cron", wantCalls: 1, wantTotal: 650, wantRatio: 0.5},
+		{origin: "triage", wantCalls: 2, wantTotal: 1100, wantRatio: 300.0 / 900.0},
+	}
+
+	for _, tc := range cases {
+		t.Run("origin_"+tc.origin, func(t *testing.T) {
+			rec := h.doAdmin(http.MethodGet, "/api/v1/usage/summary?range=7d&origin="+tc.origin, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET summary origin=%s got %d %s", tc.origin, rec.Code, rec.Body.String())
+			}
+			var resp TokenUsageSummaryResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode summary: %v", err)
+			}
+			if resp.Totals.Requests != tc.wantCalls ||
+				resp.Totals.TotalCalls != tc.wantCalls ||
+				resp.Totals.TotalTokens != tc.wantTotal {
+				t.Fatalf("origin=%s totals = (req=%d calls=%d total=%d), want (%d, %d, %d)",
+					tc.origin, resp.Totals.Requests, resp.Totals.TotalCalls, resp.Totals.TotalTokens,
+					tc.wantCalls, tc.wantCalls, tc.wantTotal)
+			}
+			if resp.Totals.CacheHitRatio == nil {
+				t.Fatalf("origin=%s expected non-nil cache_hit_ratio", tc.origin)
+			}
+			assertRateClose(t, *resp.Totals.CacheHitRatio, tc.wantRatio, "cache_hit_ratio")
+			assertRateClose(t, resp.Totals.CacheHitRate, tc.wantRatio, "cache_hit_rate")
+		})
+	}
+
+	// Invalid origin -> 400.
+	badRec := h.doAdmin(http.MethodGet, "/api/v1/usage/summary?range=7d&origin=invalid", nil)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid origin on summary got %d, want 400", badRec.Code)
+	}
+}
+
+func TestUsageDailyBreakdownAndTopSessions(t *testing.T) {
+	h := newUsageAPITestHarness(t, nil)
+
+	// Empty responses must serialize items as JSON [] (not null) with default 7-day UTC window (2026-12-22..2026-12-28).
+	for _, ep := range []string{
+		"/api/v1/usage/daily",
+		"/api/v1/usage/breakdown",
+		"/api/v1/usage/top-sessions",
+	} {
+		rec := h.doAdmin(http.MethodGet, ep, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s empty got %d %s", ep, rec.Code, rec.Body.String())
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decode %s: %v", ep, err)
+		}
+		if raw["from"] != "2026-12-22" || raw["to"] != "2026-12-28" {
+			t.Fatalf("%s default window = (%v, %v), want (2026-12-22, 2026-12-28)", ep, raw["from"], raw["to"])
+		}
+		items, ok := raw["items"].([]any)
+		if !ok || len(items) != 0 {
+			t.Fatalf("%s empty items = %T (%v), want []", ep, raw["items"], raw["items"])
+		}
+	}
+
+	// Seed sessions and multi-day events.
+	h.seedSession(t, "sess_top_1", "High Traffic Session", "{}")
+	h.seedSession(t, "sess_top_2", "Deleted Top Session", "{}")
+	h.seedSession(t, "sess_top_3", "Small Session", "{}")
+
+	h.recordEvents(t,
+		// Day 2026-12-26: chat (web)
+		&store.LLMUsageEvent{
+			ID:                  "usg_d1",
+			CreatedAt:           time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC),
+			Purpose:             store.UsagePurposeChat,
+			SessionID:           "sess_top_1",
+			ActorType:           store.UsageActorUser,
+			ProviderID:          "prov_openai",
+			ProviderName:        "OpenAI Main",
+			ProviderType:        "openai",
+			WireAPI:             "openai_chat",
+			ModelID:             "gpt-4o",
+			UncachedInputTokens: 400,
+			CacheReadTokens:     600,
+			CacheWriteTokens:    0,
+			OutputTokens:        200,
+			UsageStatus:         store.UsageStatusExact,
+			Outcome:             store.UsageOutcomeCompleted,
+			LatencyMS:           400,
+		},
+		// Day 2026-12-27: unavailable (0 input tokens) to verify cache_hit_ratio == null
+		&store.LLMUsageEvent{
+			ID:                  "usg_d2_zero_input",
+			CreatedAt:           time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC),
+			Purpose:             store.UsagePurposeCron,
+			CronJobID:           "cron_zero",
+			ActorType:           store.UsageActorCron,
+			ProviderID:          "prov_claude",
+			ProviderName:        "Anthropic",
+			ProviderType:        "claude",
+			WireAPI:             "anthropic_messages",
+			ModelID:             "claude-sonnet-4",
+			UncachedInputTokens: 0,
+			CacheReadTokens:     0,
+			CacheWriteTokens:    0,
+			OutputTokens:        0,
+			UsageStatus:         store.UsageStatusUnavailable,
+			Outcome:             store.UsageOutcomeError,
+			LatencyMS:           900,
+		},
+		// Day 2026-12-28 (two different hours on same day to test hourly->daily aggregation when querying 1 day)
+		&store.LLMUsageEvent{
+			ID:                  "usg_d3_h1",
+			CreatedAt:           time.Date(2026, 12, 28, 8, 0, 0, 0, time.UTC),
+			Purpose:             store.UsagePurposeChat,
+			SessionID:           "sess_top_2",
+			ActorType:           store.UsageActorUser,
+			ProviderID:          "prov_claude",
+			ProviderName:        "Anthropic",
+			ProviderType:        "claude",
+			WireAPI:             "anthropic_messages",
+			ModelID:             "claude-sonnet-4",
+			UncachedInputTokens: 500,
+			CacheReadTokens:     1500,
+			CacheWriteTokens:    500,
+			OutputTokens:        500,
+			UsageStatus:         store.UsageStatusExact,
+			Outcome:             store.UsageOutcomeCompleted,
+			LatencyMS:           800,
+		},
+		&store.LLMUsageEvent{
+			ID:                  "usg_d3_h2",
+			CreatedAt:           time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC),
+			Purpose:             store.UsagePurposeTitle,
+			SessionID:           "sess_top_3",
+			ActorType:           store.UsageActorSystem,
+			ProviderID:          "prov_openai",
+			ProviderName:        "OpenAI Main",
+			ProviderType:        "openai",
+			WireAPI:             "openai_chat",
+			ModelID:             "gpt-4o-mini",
+			UncachedInputTokens: 100,
+			CacheReadTokens:     0,
+			CacheWriteTokens:    0,
+			OutputTokens:        20,
+			UsageStatus:         store.UsageStatusExact,
+			Outcome:             store.UsageOutcomeCompleted,
+			LatencyMS:           150,
+		},
+	)
+
+	// Delete sess_top_2 to verify session_deleted=true in top-sessions.
+	if err := h.store.Sessions().Delete(context.Background(), "sess_top_2"); err != nil {
+		t.Fatalf("delete sess_top_2: %v", err)
+	}
+
+	// 1. GET /api/v1/usage/daily across default 7d window -> 3 daily buckets (26, 27, 28).
+	dailyRec := h.doAdmin(http.MethodGet, "/api/v1/usage/daily", nil)
+	if dailyRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage/daily = %d %s", dailyRec.Code, dailyRec.Body.String())
+	}
+	var dailyResp TokenUsageDailyResponse
+	if err := json.Unmarshal(dailyRec.Body.Bytes(), &dailyResp); err != nil {
+		t.Fatalf("decode daily: %v", err)
+	}
+	if len(dailyResp.Items) != 3 {
+		t.Fatalf("expected 3 daily items, got %d: %+v", len(dailyResp.Items), dailyResp.Items)
+	}
+	// Day 2026-12-26: uncached=400, cache_read=600, input=1000, ratio=0.6
+	if dailyResp.Items[0].DayUTC != "2026-12-26" ||
+		dailyResp.Items[0].UncachedInputTokens != 400 ||
+		dailyResp.Items[0].CacheReadTokens != 600 ||
+		dailyResp.Items[0].InputTokens != 1000 ||
+		dailyResp.Items[0].CacheHitRatio == nil {
+		t.Fatalf("unexpected day[0]: %+v", dailyResp.Items[0])
+	}
+	assertRateClose(t, *dailyResp.Items[0].CacheHitRatio, 0.6, "day0 cache_hit_ratio")
+	// Day 2026-12-27: input=0 -> cache_hit_ratio == nil
+	if dailyResp.Items[1].DayUTC != "2026-12-27" || dailyResp.Items[1].CacheHitRatio != nil {
+		t.Fatalf("expected day[1] cache_hit_ratio == nil, got %+v", dailyResp.Items[1])
+	}
+
+	// Single-day query (2026-12-28..2026-12-28) merges both hourly events into 1 daily point.
+	singleDayRec := h.doAdmin(http.MethodGet, "/api/v1/usage/daily?from=2026-12-28&to=2026-12-28", nil)
+	if singleDayRec.Code != http.StatusOK {
+		t.Fatalf("GET single day = %d %s", singleDayRec.Code, singleDayRec.Body.String())
+	}
+	var singleDayResp TokenUsageDailyResponse
+	if err := json.Unmarshal(singleDayRec.Body.Bytes(), &singleDayResp); err != nil {
+		t.Fatalf("decode single day: %v", err)
+	}
+	if len(singleDayResp.Items) != 1 {
+		t.Fatalf("expected 1 merged daily point for single day, got %d: %+v", len(singleDayResp.Items), singleDayResp.Items)
+	}
+	if singleDayResp.Items[0].DayUTC != "2026-12-28" ||
+		singleDayResp.Items[0].TotalCalls != 2 ||
+		singleDayResp.Items[0].UncachedInputTokens != 600 ||
+		singleDayResp.Items[0].CacheReadTokens != 1500 ||
+		singleDayResp.Items[0].CacheCreationTokens != 500 ||
+		singleDayResp.Items[0].OutputTokens != 520 ||
+		singleDayResp.Items[0].TotalTokens != 3120 {
+		t.Fatalf("unexpected merged single day point: %+v", singleDayResp.Items[0])
+	}
+	assertRateClose(t, *singleDayResp.Items[0].CacheHitRatio, 1500.0/2600.0, "single day cache_hit_ratio")
+
+	// Origin filter on daily: origin=cron returns only 2026-12-27.
+	cronDailyRec := h.doAdmin(http.MethodGet, "/api/v1/usage/daily?origin=cron", nil)
+	if cronDailyRec.Code != http.StatusOK {
+		t.Fatalf("GET daily origin=cron = %d %s", cronDailyRec.Code, cronDailyRec.Body.String())
+	}
+	var cronDailyResp TokenUsageDailyResponse
+	if err := json.Unmarshal(cronDailyRec.Body.Bytes(), &cronDailyResp); err != nil {
+		t.Fatalf("decode cron daily: %v", err)
+	}
+	if len(cronDailyResp.Items) != 1 || cronDailyResp.Items[0].DayUTC != "2026-12-27" {
+		t.Fatalf("expected only 2026-12-27 for origin=cron, got %+v", cronDailyResp.Items)
+	}
+
+	// 2. GET /api/v1/usage/breakdown (default group_by=provider_model).
+	pmRec := h.doAdmin(http.MethodGet, "/api/v1/usage/breakdown", nil)
+	if pmRec.Code != http.StatusOK {
+		t.Fatalf("GET breakdown default = %d %s", pmRec.Code, pmRec.Body.String())
+	}
+	var pmResp TokenUsageBreakdownResponse
+	if err := json.Unmarshal(pmRec.Body.Bytes(), &pmResp); err != nil {
+		t.Fatalf("decode breakdown provider_model: %v", err)
+	}
+	if pmResp.GroupBy != "provider_model" || len(pmResp.Items) != 3 {
+		t.Fatalf("expected group_by=provider_model with 3 items, got group_by=%q items=%+v", pmResp.GroupBy, pmResp.Items)
+	}
+	if pmResp.Items[0].ModelID != "claude-sonnet-4" ||
+		pmResp.Items[0].TotalTokens != 3000 ||
+		pmResp.Items[0].CallCount != 2 ||
+		pmResp.Items[0].ErrorCount != 1 {
+		t.Fatalf("unexpected top provider_model breakdown row: %+v", pmResp.Items[0])
+	}
+
+	// GET /api/v1/usage/breakdown?group_by=attribution
+	attrRec := h.doAdmin(http.MethodGet, "/api/v1/usage/breakdown?group_by=attribution", nil)
+	if attrRec.Code != http.StatusOK {
+		t.Fatalf("GET breakdown attribution = %d %s", attrRec.Code, attrRec.Body.String())
+	}
+	var attrResp TokenUsageBreakdownResponse
+	if err := json.Unmarshal(attrRec.Body.Bytes(), &attrResp); err != nil {
+		t.Fatalf("decode breakdown attribution: %v", err)
+	}
+	if attrResp.GroupBy != "attribution" || len(attrResp.Items) != 3 {
+		t.Fatalf("expected 3 attribution buckets (chat, title, cron), got %+v", attrResp.Items)
+	}
+	if attrResp.Items[0].Attribution != "chat" || attrResp.Items[0].TotalTokens != 4200 || attrResp.Items[0].CallCount != 2 {
+		t.Fatalf("unexpected top attribution bucket: %+v", attrResp.Items[0])
+	}
+	// cron bucket has 0 input tokens -> cache_hit_ratio must be nil.
+	foundCronNil := false
+	for _, it := range attrResp.Items {
+		if it.Attribution == "cron" {
+			foundCronNil = it.CacheHitRatio == nil && it.ErrorCount == 1
+		}
+	}
+	if !foundCronNil {
+		t.Fatalf("expected cron attribution bucket with nil cache_hit_ratio and error_count=1: %+v", attrResp.Items)
+	}
+
+	// 3. GET /api/v1/usage/top-sessions with limit=2.
+	topRec := h.doAdmin(http.MethodGet, "/api/v1/usage/top-sessions?limit=2", nil)
+	if topRec.Code != http.StatusOK {
+		t.Fatalf("GET top-sessions = %d %s", topRec.Code, topRec.Body.String())
+	}
+	var topResp TokenUsageTopSessionsResponse
+	if err := json.Unmarshal(topRec.Body.Bytes(), &topResp); err != nil {
+		t.Fatalf("decode top-sessions: %v", err)
+	}
+	if topResp.Limit != 2 || len(topResp.Items) != 2 {
+		t.Fatalf("expected limit=2 with 2 items, got limit=%d len=%d", topResp.Limit, len(topResp.Items))
+	}
+	// First: sess_top_2 (3000 tokens, deleted)
+	if topResp.Items[0].SessionID != "sess_top_2" ||
+		!topResp.Items[0].SessionDeleted ||
+		topResp.Items[0].Origin != "web" ||
+		topResp.Items[0].CallCount != 1 ||
+		topResp.Items[0].TotalTokens != 3000 ||
+		topResp.Items[0].CacheReadTokens != 1500 ||
+		topResp.Items[0].LastActiveAt == nil ||
+		topResp.Items[0].CacheHitRatio == nil {
+		t.Fatalf("unexpected top-sessions[0]: %+v", topResp.Items[0])
+	}
+	assertRateClose(t, *topResp.Items[0].CacheHitRatio, 1500.0/2500.0, "top-sessions[0] cache_hit_ratio")
+	// Second: sess_top_1 (1200 tokens, live)
+	if topResp.Items[1].SessionID != "sess_top_1" ||
+		topResp.Items[1].SessionDeleted ||
+		topResp.Items[1].Title != "High Traffic Session" ||
+		topResp.Items[1].TotalTokens != 1200 {
+		t.Fatalf("unexpected top-sessions[1]: %+v", topResp.Items[1])
+	}
+
+	// Bad parameters -> 400.
+	badQueries := []string{
+		"/api/v1/usage/breakdown?group_by=invalid",
+		"/api/v1/usage/top-sessions?limit=0",
+		"/api/v1/usage/top-sessions?limit=51",
+		"/api/v1/usage/daily?origin=bogus",
+		"/api/v1/usage/daily?from=2026-12-28",
+	}
+	for _, q := range badQueries {
+		rec := h.doAdmin(http.MethodGet, q, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d, want 400 (body=%s)", q, rec.Code, rec.Body.String())
+		}
+	}
+}

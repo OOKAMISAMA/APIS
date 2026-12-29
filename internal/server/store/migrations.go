@@ -940,6 +940,61 @@ var schemaMigrations = []migration{
 				ON llm_usage_daily(purpose, usage_date);`,
 		},
 	},
+	{
+		version: 21,
+		name:    "021_tool_usage_analytics",
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS tool_usage_events (
+				id                INTEGER PRIMARY KEY AUTOINCREMENT,
+				occurred_at       INTEGER NOT NULL,
+				day_utc           TEXT    NOT NULL,
+				session_id        TEXT    NOT NULL DEFAULT '',
+				node_id           TEXT    NOT NULL DEFAULT '',
+				origin            TEXT    NOT NULL DEFAULT 'web' CHECK (origin IN ('web', 'mcp', 'cron', 'triage')),
+				tool_category     TEXT    NOT NULL CHECK (tool_category IN ('exec', 'log_inspect', 'skill', 'subagent', 'mcp', 'other')),
+				tool_name         TEXT    NOT NULL,
+				command_key       TEXT    NOT NULL DEFAULT '',
+				guard_tier        TEXT    NOT NULL DEFAULT 'none' CHECK (guard_tier IN ('none', 'l1', 'l2', 'l3')),
+				decision          TEXT    NOT NULL DEFAULT 'direct' CHECK (decision IN ('direct', 'auto_allow', 'approved', 'rejected', 'expired', 'blocked')),
+				status            TEXT    NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'canceled', 'blocked')),
+				error_code        TEXT    NOT NULL DEFAULT '',
+				exit_code         INTEGER,
+				duration_ms       INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+				approval_wait_ms  INTEGER NOT NULL DEFAULT 0 CHECK (approval_wait_ms >= 0)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_tool_usage_events_day_origin
+				ON tool_usage_events(day_utc, origin);`,
+			`CREATE INDEX IF NOT EXISTS idx_tool_usage_events_occurred_at
+				ON tool_usage_events(occurred_at);`,
+			`CREATE INDEX IF NOT EXISTS idx_tool_usage_events_session
+				ON tool_usage_events(session_id, occurred_at)
+				WHERE session_id != '';`,
+			`CREATE INDEX IF NOT EXISTS idx_tool_usage_events_cmd_status
+				ON tool_usage_events(day_utc, tool_category, command_key, status);`,
+			`CREATE TABLE IF NOT EXISTS tool_usage_daily (
+				day_utc                TEXT    NOT NULL,
+				origin                 TEXT    NOT NULL CHECK (origin IN ('web', 'mcp', 'cron', 'triage')),
+				tool_category          TEXT    NOT NULL CHECK (tool_category IN ('exec', 'log_inspect', 'skill', 'subagent', 'mcp', 'other')),
+				tool_name              TEXT    NOT NULL,
+				command_key            TEXT    NOT NULL DEFAULT '',
+				node_id                TEXT    NOT NULL DEFAULT '',
+				decision               TEXT    NOT NULL DEFAULT 'direct' CHECK (decision IN ('direct', 'auto_allow', 'approved', 'rejected', 'expired', 'blocked')),
+				status                 TEXT    NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'canceled', 'blocked')),
+				call_count             INTEGER NOT NULL DEFAULT 0 CHECK (call_count >= 0),
+				error_count            INTEGER NOT NULL DEFAULT 0 CHECK (error_count >= 0),
+				total_duration_ms      INTEGER NOT NULL DEFAULT 0 CHECK (total_duration_ms >= 0),
+				max_duration_ms        INTEGER NOT NULL DEFAULT 0 CHECK (max_duration_ms >= 0),
+				total_approval_wait_ms INTEGER NOT NULL DEFAULT 0 CHECK (total_approval_wait_ms >= 0),
+				approval_wait_count    INTEGER NOT NULL DEFAULT 0 CHECK (approval_wait_count >= 0),
+				PRIMARY KEY (day_utc, origin, tool_category, tool_name, command_key, node_id, decision, status)
+			) WITHOUT ROWID;`,
+			`CREATE INDEX IF NOT EXISTS idx_tool_usage_daily_day_cat
+				ON tool_usage_daily(day_utc, tool_category);`,
+			`CREATE INDEX IF NOT EXISTS idx_tool_usage_daily_node
+				ON tool_usage_daily(day_utc, node_id)
+				WHERE node_id != '';`,
+		},
+	},
 }
 
 func ensureSessionForkLineageSchemaTx(ctx context.Context, tx *sql.Tx) error {

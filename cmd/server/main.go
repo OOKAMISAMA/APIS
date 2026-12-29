@@ -341,6 +341,12 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 	usageRecorder := usage.NewAsyncRecorder(st.TokenUsage(), usageCfg)
 	hooks.UsageShutdown = usageRecorder.Shutdown
 
+	toolUsageCfg := usage.DefaultToolRecorderConfig()
+	toolUsageCfg.RetentionDays = tokenUsageRetentionDays
+	toolUsageCfg.Logger = logger.With("component", "tool-usage")
+	toolUsageRecorder := usage.NewToolUsageRecorder(st.ToolUsage(), toolUsageCfg)
+	hooks.ToolUsageShutdown = toolUsageRecorder.Shutdown
+
 	llmClientFactory, err := providers.NewClientFactory(
 		llmNetCfg,
 		encryptor,
@@ -413,6 +419,7 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 		MasterKey:                masterKey,
 		MaxAttachmentsPerMessage: attCfg.MaxPerMessage,
 		ApprovalWaitTimeout:      approvalWaitTimeout,
+		ToolUsageSink:            toolUsageRecorder,
 		EventSink:                broker.PublishAIEvent,
 		Logger:                   logger.With("component", "ai"),
 	})
@@ -489,6 +496,7 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 		Store:             st,
 		Dispatcher:        execbus.NewHubDispatcher(h),
 		Guard:             guardEngine,
+		ToolUsageSink:     toolUsageRecorder,
 		OnApprovalChanged: api.NewExternalApprovalChangeHandler(st, broker),
 		OnApprovalPending: api.NewExternalApprovalPendingNotifyHandler(st, notifyDispatcher),
 		Logger:            logger.With("component", "execbus"),
@@ -614,6 +622,7 @@ type shutdownHooks struct {
 	CleanupTempAttDir  func() error
 	TransportPoolClose func() error
 	UsageShutdown      func(ctx context.Context) error
+	ToolUsageShutdown  func(ctx context.Context) error
 	StopNodeNotifyHook func()
 	NotifyShutdown     func(ctx context.Context) error
 	HubClose           func() error
@@ -704,6 +713,30 @@ func executeOrderedShutdown(logger *slog.Logger, hooks shutdownHooks, budgets sh
 			}
 		}
 		usageCancel()
+	}
+
+	if hooks.ToolUsageShutdown != nil {
+		toolUsageStart := time.Now()
+		toolUsageCtx, toolUsageCancel := context.WithTimeout(context.Background(), budgets.Usage)
+		if terr := hooks.ToolUsageShutdown(toolUsageCtx); terr != nil {
+			if errors.Is(terr, usage.ErrShutdownIncomplete) {
+				logger.Error("tool usage recorder shutdown incomplete; background writer still active",
+					"duration_ms", time.Since(toolUsageStart).Milliseconds(),
+					"err", terr,
+				)
+				incompleteErrs = append(incompleteErrs, terr)
+			} else {
+				logger.Warn("tool usage recorder graceful shutdown error",
+					"duration_ms", time.Since(toolUsageStart).Milliseconds(),
+					"err", terr,
+				)
+			}
+		} else {
+			logger.Info("tool usage recorder drained cleanly",
+				"duration_ms", time.Since(toolUsageStart).Milliseconds(),
+			)
+		}
+		toolUsageCancel()
 	}
 
 	if hooks.StopNodeNotifyHook != nil {

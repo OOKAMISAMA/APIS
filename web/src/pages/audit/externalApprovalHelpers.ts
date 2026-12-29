@@ -11,19 +11,21 @@ import {
   type SemanticTone,
   type SemanticToneStyle,
 } from "../../lib/semantics.ts";
+import { resolveLegacyAuditTokenRedirect } from "../usage/usageHelpers.ts";
 import type {
   AuditOriginFilter,
   CommandExecutionDTO,
   ExternalExecutionStatus,
 } from "@/lib/api";
 
+export { resolveLegacyAuditTokenRedirect };
+
 export type AuditTabKey =
   | "commands"
   | "external-approvals"
   | "triage"
   | "cron"
-  | "upgrades"
-  | "token_usage";
+  | "upgrades";
 
 export interface ParsedAuditSearchParams {
   tab: AuditTabKey;
@@ -31,10 +33,18 @@ export interface ParsedAuditSearchParams {
   triageRunId: string | null;
   cronJobId: string | null;
   sessionId: string | null;
+  /** Optional deep-link redirect target when accessing retired `/audit?tab=token-usage` */
+  legacyRedirectTo: string | null;
+  /** Optional command-tab filter pre-fills from Usage Analytics drill-down */
+  query: string | null;
+  nodeId: string | null;
+  origin: AuditOriginFilter | null;
+  range: "1h" | "24h" | "7d" | "30d" | "90d" | null;
 }
 
 /**
  * Parses URL search params for AuditPage:
+ * - `?tab=token-usage` / `?tab=token_usage` -> legacyRedirectTo `/usage?tab=tokens...`
  * - `?tab=external-approvals&approval=<exec_id>` -> external-approvals + approvalId
  * - `?approval=<exec_id>` (without explicit tab) -> external-approvals + approvalId
  * - `?tab=triage&run=<triage_id>&cron_job_id=<cron_id>` -> triage + triageRunId + cronJobId
@@ -42,7 +52,7 @@ export interface ParsedAuditSearchParams {
  * - `?cron_job_id=<cron_id>` (without explicit tab) -> triage + cronJobId
  * - `?tab=cron` -> cron
  * - `?tab=upgrades` -> upgrades
- * - `?tab=token_usage&session_id=<id>&cron_job_id=<id>` (or alias `token-usage`) -> token_usage + sessionId + cronJobId
+ * - `?q=<cmd>&node_id=<id>&origin=<origin>&range=<preset>` -> commands + pre-filled filters
  * - default / invalid -> commands
  */
 export function parseAuditSearchParams(
@@ -53,15 +63,46 @@ export function parseAuditSearchParams(
       ? new URLSearchParams(params.startsWith("?") ? params.slice(1) : params)
       : params;
 
+  const legacyRedirectTo = resolveLegacyAuditTokenRedirect(sp);
+  if (legacyRedirectTo) {
+    return {
+      tab: "commands",
+      approvalId: null,
+      triageRunId: null,
+      cronJobId: null,
+      sessionId: null,
+      legacyRedirectTo,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
+    };
+  }
+
   const rawTab = (sp.get("tab") ?? "").trim();
   const rawApproval = (sp.get("approval") ?? "").trim();
   const rawRun = (sp.get("run") ?? "").trim();
   const rawCronJobId = (sp.get("cron_job_id") ?? "").trim();
-  const rawSessionId = (sp.get("session_id") ?? "").trim();
   const approvalId = rawApproval || null;
   const triageRunId = rawRun || null;
   const cronJobId = rawCronJobId || null;
-  const sessionId = rawSessionId || null;
+
+  const rawQuery = (sp.get("q") ?? "").trim() || null;
+  const rawNodeId = (sp.get("node_id") ?? "").trim() || null;
+  const rawOrigin = (sp.get("origin") ?? "").trim().toLowerCase();
+  const parsedOrigin: AuditOriginFilter | null =
+    rawOrigin === "web" || rawOrigin === "external" || rawOrigin === "triage"
+      ? rawOrigin
+      : null;
+  const rawRange = (sp.get("range") ?? "").trim().toLowerCase();
+  const parsedRange: "1h" | "24h" | "7d" | "30d" | "90d" | null =
+    rawRange === "1h" ||
+    rawRange === "24h" ||
+    rawRange === "7d" ||
+    rawRange === "30d" ||
+    rawRange === "90d"
+      ? rawRange
+      : null;
 
   if (rawTab === "external-approvals") {
     return {
@@ -70,6 +111,11 @@ export function parseAuditSearchParams(
       triageRunId: null,
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     };
   }
   if (rawTab === "triage") {
@@ -79,6 +125,11 @@ export function parseAuditSearchParams(
       triageRunId,
       cronJobId,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     };
   }
   if (rawTab === "cron") {
@@ -88,6 +139,11 @@ export function parseAuditSearchParams(
       triageRunId: null,
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     };
   }
   if (rawTab === "upgrades") {
@@ -97,15 +153,11 @@ export function parseAuditSearchParams(
       triageRunId: null,
       cronJobId: null,
       sessionId: null,
-    };
-  }
-  if (rawTab === "token_usage" || rawTab === "token-usage") {
-    return {
-      tab: "token_usage",
-      approvalId: null,
-      triageRunId: null,
-      cronJobId,
-      sessionId,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     };
   }
   if (rawTab === "commands") {
@@ -115,6 +167,11 @@ export function parseAuditSearchParams(
       triageRunId: null,
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: rawQuery,
+      nodeId: rawNodeId,
+      origin: parsedOrigin,
+      range: parsedRange,
     };
   }
   if (!rawTab && (triageRunId || cronJobId)) {
@@ -124,6 +181,11 @@ export function parseAuditSearchParams(
       triageRunId,
       cronJobId,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     };
   }
   if (!rawTab && approvalId) {
@@ -133,6 +195,11 @@ export function parseAuditSearchParams(
       triageRunId: null,
       cronJobId: null,
       sessionId: null,
+      legacyRedirectTo: null,
+      query: null,
+      nodeId: null,
+      origin: null,
+      range: null,
     };
   }
   return {
@@ -141,6 +208,11 @@ export function parseAuditSearchParams(
     triageRunId: null,
     cronJobId: null,
     sessionId: null,
+    legacyRedirectTo: null,
+    query: rawQuery,
+    nodeId: rawNodeId,
+    origin: parsedOrigin,
+    range: parsedRange,
   };
 }
 

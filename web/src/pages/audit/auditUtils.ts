@@ -9,7 +9,14 @@ import type { CommandExecutionDTO, TriggerType } from "@/lib/api";
 // Time Range Presets & Formatting
 // ============================================================================
 
-export type TimeRangePreset = "all" | "1h" | "24h" | "7d" | "30d" | "custom";
+export type TimeRangePreset =
+  | "all"
+  | "1h"
+  | "24h"
+  | "7d"
+  | "30d"
+  | "90d"
+  | "custom";
 
 export interface TimeRangeOption {
   value: TimeRangePreset;
@@ -22,6 +29,7 @@ export const TIME_RANGE_OPTIONS: TimeRangeOption[] = [
   { value: "24h", label: "近 24 小时" },
   { value: "7d", label: "近 7 天" },
   { value: "30d", label: "近 30 天" },
+  { value: "90d", label: "近 90 天" },
   { value: "custom", label: "自定义" },
 ];
 
@@ -56,6 +64,7 @@ export function resolveTimeRangeBounds(
     "24h": 24 * 60 * 60 * 1000,
     "7d": 7 * 24 * 60 * 60 * 1000,
     "30d": 30 * 24 * 60 * 60 * 1000,
+    "90d": 90 * 24 * 60 * 60 * 1000,
   };
   return {
     from: new Date(now - msMap[preset]).toISOString(),

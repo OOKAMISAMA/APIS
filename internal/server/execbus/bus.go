@@ -15,7 +15,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/OOKAMISAMA/APIS/internal/guard/l3"
 	"github.com/OOKAMISAMA/APIS/internal/protocol"
+	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
 	"github.com/OOKAMISAMA/APIS/internal/server/hub"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -44,6 +46,7 @@ type Bus struct {
 	store              store.Store
 	dispatcher         CommandDispatcher
 	guard              guard.Evaluator
+	toolUsage          usage.ToolUsageSink
 	defaultApprovalTTL time.Duration
 	reaperInterval     time.Duration
 	onApprovalChanged  func(ctx context.Context, execID string)
@@ -54,6 +57,7 @@ type Bus struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
+	reapMu          sync.Mutex
 	mu              sync.Mutex
 	closed          bool
 	reaperStarted   bool
@@ -103,6 +107,7 @@ func New(cfg Config) (*Bus, error) {
 		store:              cfg.Store,
 		dispatcher:         cfg.Dispatcher,
 		guard:              cfg.Guard,
+		toolUsage:          cfg.ToolUsageSink,
 		defaultApprovalTTL: approvalTTL,
 		reaperInterval:     reaperInterval,
 		onApprovalChanged:  cfg.OnApprovalChanged,
@@ -114,6 +119,14 @@ func New(cfg Config) (*Bus, error) {
 		inflight:           make(map[string]*inflightExecution),
 		pendingTimeouts:    make(map[string]pendingTimeoutEntry),
 	}, nil
+}
+
+// ToolUsageSink returns the configured ToolUsageSink (may be nil).
+func (b *Bus) ToolUsageSink() usage.ToolUsageSink {
+	if b == nil {
+		return nil
+	}
+	return b.toolUsage
 }
 
 // Close stops new executions, signals background collectors and the reaper to
@@ -326,6 +339,16 @@ func (b *Bus) ProposeExternal(ctx context.Context, req ProposeExternalRequest) (
 	}
 
 	if blockedErr != nil {
+		b.recordToolUsage(buildToolUsageEvent(
+			execRec,
+			now,
+			store.ToolDecisionBlocked,
+			store.ToolStatusBlocked,
+			classifyBlockedErrorCode(execRec, blockedErr),
+			nil,
+			0,
+			0,
+		))
 		return execRec, fmt.Errorf("propose external %q blocked: %w", execRec.ID, blockedErr)
 	}
 
@@ -479,6 +502,20 @@ func (b *Bus) RejectExternal(ctx context.Context, execID, rejecterUserID, reason
 	}
 
 	b.deletePendingTimeout(execID)
+	finishedAt := b.now()
+	if rejected.FinishedAt != nil && !rejected.FinishedAt.IsZero() {
+		finishedAt = rejected.FinishedAt.UTC()
+	}
+	b.recordToolUsage(buildToolUsageEvent(
+		rejected,
+		finishedAt,
+		store.ToolDecisionRejected,
+		store.ToolStatusBlocked,
+		store.ToolErrorCodeApprovalRejected,
+		nil,
+		0,
+		clampNonNegativeMS(finishedAt.Sub(rejected.CreatedAt).Milliseconds()),
+	))
 	b.logger.Info("rejected external execution",
 		"audit_event", "external_exec_rejected",
 		"exec_id", rejected.ID,
@@ -524,12 +561,40 @@ func (b *Bus) CancelExternal(ctx context.Context, execID, callerTokenID, reason 
 
 	b.deletePendingTimeout(execID)
 
+	finishedAt := b.now()
+	if canceled.FinishedAt != nil && !canceled.FinishedAt.IsZero() {
+		finishedAt = canceled.FinishedAt.UTC()
+	}
 	if prevStatus == store.ExternalExecStatusPendingApproval {
+		b.recordToolUsage(buildToolUsageEvent(
+			canceled,
+			finishedAt,
+			store.ToolDecisionDirect,
+			store.ToolStatusCanceled,
+			store.ToolErrorCodeCanceled,
+			nil,
+			0,
+			clampNonNegativeMS(finishedAt.Sub(canceled.CreatedAt).Milliseconds()),
+		))
 		b.notifyApprovalChanged(ctx, canceled.ID)
 		return canceled, nil
 	}
 
 	if prevStatus == store.ExternalExecStatusRunning {
+		var runDurationMS int64
+		if canceled.StartedAt != nil && !canceled.StartedAt.IsZero() {
+			runDurationMS = clampNonNegativeMS(finishedAt.Sub(*canceled.StartedAt).Milliseconds())
+		}
+		b.recordToolUsage(buildToolUsageEvent(
+			canceled,
+			finishedAt,
+			mapExternalExecutionDecision(canceled),
+			store.ToolStatusCanceled,
+			store.ToolErrorCodeCanceled,
+			nil,
+			runDurationMS,
+			calcApprovalWaitMS(canceled),
+		))
 		// Two-phase cancel coordination under b.mu:
 		// 1. If dispatchRunning hasn't registered inflight yet, leave a canceled tombstone
 		//    so dispatchRunning aborts before touching hub.DispatchCommand (0 dispatches).
@@ -749,6 +814,19 @@ func (b *Bus) collectTaskResult(inf *inflightExecution, orig *store.ExternalExec
 			)
 			updated = b.reloadOrFallback(orig)
 		}
+	} else if updated != nil {
+		status, errCode := classifyTaskResultStatus(res)
+		exitCode := res.ExitCode
+		b.recordToolUsage(buildToolUsageEvent(
+			updated,
+			finishedAt,
+			mapExternalExecutionDecision(updated),
+			status,
+			errCode,
+			&exitCode,
+			durationMS,
+			calcApprovalWaitMS(updated),
+		))
 	}
 
 	b.removeInflight(inf)
@@ -812,6 +890,17 @@ func (b *Bus) markDispatchFailed(exec *store.ExternalExecution, startedAt time.T
 	updated, err := b.store.ExternalExecutions().MarkRunningResult(persistCtx, exec.ID, result)
 	cancel()
 	if err == nil && updated != nil {
+		status, errCode := classifyDispatchFailure(dispatchErr)
+		b.recordToolUsage(buildToolUsageEvent(
+			updated,
+			finishedAt,
+			mapExternalExecutionDecision(updated),
+			status,
+			errCode,
+			nil,
+			durationMS,
+			calcApprovalWaitMS(updated),
+		))
 		return updated
 	}
 	if errors.Is(err, store.ErrConflict) {
@@ -1258,4 +1347,156 @@ func truncateUTF8(s string, maxBytes int) (string, bool) {
 		cut--
 	}
 	return s[:cut], true
+}
+
+func (b *Bus) recordToolUsage(ev store.ToolUsageEvent) {
+	if b == nil || b.toolUsage == nil {
+		return
+	}
+	b.toolUsage.Record(ev)
+}
+
+func buildToolUsageEvent(
+	exec *store.ExternalExecution,
+	occurredAt time.Time,
+	decision string,
+	status string,
+	errorCode string,
+	exitCode *int,
+	durationMS int64,
+	approvalWaitMS int64,
+) store.ToolUsageEvent {
+	ts := occurredAt.UTC()
+	var (
+		nodeID    string
+		origin    = store.ToolUsageOriginWeb
+		toolName  = string(ToolExecCommand)
+		cmdKey    = l3.CommandKeyUnknown
+		guardTier = store.ToolGuardTierNone
+	)
+	if exec != nil {
+		nodeID = exec.NodeID
+		origin = mapExternalOriginToToolOrigin(exec.OriginKind)
+		if name := strings.TrimSpace(string(exec.ToolName)); name != "" {
+			toolName = name
+		}
+		cmdKey = l3.ExtractCommandKey(exec.Command)
+		guardTier = mapRiskLevelToGuardTier(exec.RiskLevel)
+	}
+	return store.ToolUsageEvent{
+		OccurredAt:     ts.UnixMilli(),
+		DayUTC:         ts.Format("2006-01-02"),
+		NodeID:         nodeID,
+		Origin:         origin,
+		ToolCategory:   store.ToolCategoryExec,
+		ToolName:       toolName,
+		CommandKey:     cmdKey,
+		GuardTier:      guardTier,
+		Decision:       decision,
+		Status:         status,
+		ErrorCode:      errorCode,
+		ExitCode:       exitCode,
+		DurationMS:     clampNonNegativeMS(durationMS),
+		ApprovalWaitMS: clampNonNegativeMS(approvalWaitMS),
+	}
+}
+
+func mapExternalOriginToToolOrigin(origin store.ExternalOriginKind) string {
+	switch origin {
+	case store.ExternalOriginMCP, store.ExternalOriginREST:
+		return store.ToolUsageOriginMCP
+	default:
+		return store.ToolUsageOriginWeb
+	}
+}
+
+func mapRiskLevelToGuardTier(level store.RiskLevel) string {
+	switch level {
+	case store.RiskLevelL1:
+		return store.ToolGuardTierL1
+	case store.RiskLevelL2:
+		return store.ToolGuardTierL2
+	case store.RiskLevelL3:
+		return store.ToolGuardTierL3
+	default:
+		return store.ToolGuardTierNone
+	}
+}
+
+func mapExternalExecutionDecision(exec *store.ExternalExecution) string {
+	if exec == nil {
+		return store.ToolDecisionDirect
+	}
+	switch exec.ApprovalMode {
+	case store.ExternalApprovalModeNoneL1, store.ExternalApprovalModeClientDelegated:
+		return store.ToolDecisionAutoAllow
+	case store.ExternalApprovalModeAPISOOB:
+		if exec.ApprovedAt != nil {
+			return store.ToolDecisionApproved
+		}
+		return store.ToolDecisionDirect
+	case store.ExternalApprovalModeBlocked:
+		return store.ToolDecisionBlocked
+	default:
+		return store.ToolDecisionDirect
+	}
+}
+
+func calcApprovalWaitMS(exec *store.ExternalExecution) int64 {
+	if exec == nil || exec.ApprovedAt == nil || exec.ApprovedAt.IsZero() {
+		return 0
+	}
+	return clampNonNegativeMS(exec.ApprovedAt.Sub(exec.CreatedAt).Milliseconds())
+}
+
+func classifyBlockedErrorCode(exec *store.ExternalExecution, err error) string {
+	switch {
+	case errors.Is(err, ErrRedlineBlocked):
+		return store.ToolErrorCodeBlockedL3
+	case errors.Is(err, ErrReadonlyMutationDenied):
+		return store.ToolErrorCodeBlockedL1
+	case errors.Is(err, ErrRiskCeilingExceeded):
+		return store.ToolErrorCodeBlockedL1
+	case errors.Is(err, ErrMalformedCommand):
+		if exec != nil && exec.RiskLevel == store.RiskLevelL3 {
+			return store.ToolErrorCodeBlockedL3
+		}
+		return store.ToolErrorCodeInvalidInput
+	default:
+		if exec != nil && exec.RiskLevel == store.RiskLevelL3 {
+			return store.ToolErrorCodeBlockedL3
+		}
+		return store.ToolErrorCodeBlockedL2
+	}
+}
+
+func classifyDispatchFailure(err error) (status, errorCode string) {
+	switch {
+	case errors.Is(err, hub.ErrNodeOffline), errors.Is(err, hub.ErrNodeRevoked):
+		return store.ToolStatusError, store.ToolErrorCodeAgentOffline
+	case errors.Is(err, context.DeadlineExceeded):
+		return store.ToolStatusTimeout, store.ToolErrorCodeExecTimeout
+	case errors.Is(err, context.Canceled):
+		return store.ToolStatusCanceled, store.ToolErrorCodeCanceled
+	default:
+		return store.ToolStatusError, store.ToolErrorCodeToolInternal
+	}
+}
+
+func classifyTaskResultStatus(res hub.TaskResult) (status, errorCode string) {
+	switch res.Status {
+	case string(protocol.ExecStatusCompleted):
+		if res.ExitCode == 0 {
+			return store.ToolStatusOK, ""
+		}
+		return store.ToolStatusError, store.ToolErrorCodeExitNonZero
+	case string(protocol.ExecStatusTimeout):
+		return store.ToolStatusTimeout, store.ToolErrorCodeExecTimeout
+	case string(protocol.ExecStatusCanceled):
+		return store.ToolStatusCanceled, store.ToolErrorCodeCanceled
+	case protocol.TaskStatusConnectionLost:
+		return store.ToolStatusError, store.ToolErrorCodeAgentOffline
+	default:
+		return store.ToolStatusError, store.ToolErrorCodeToolInternal
+	}
 }

@@ -251,10 +251,10 @@ describe("tokenUsageHelpers bucket label formatting", () => {
   });
 });
 
-describe("TokenUsageTab & workbench mobile/state regressions (M-06, L-06, M-12, L-07)", () => {
-  it("enforces queryKey-bound summary state, server-window events alignment, top_sessions_partial notice, and 44px mobile touch targets", () => {
-    const tokenUsageSrc = readFileSync(
-      new URL("./TokenUsageTab.tsx", import.meta.url),
+describe("Workbench mobile/state regressions & Audit decoupling (L-07)", () => {
+  it("keeps >=44px mobile touch targets on workbench controls and confirms AuditPage no longer mounts TokenUsageTab", () => {
+    const auditPageSrc = readFileSync(
+      new URL("./AuditPage.tsx", import.meta.url),
       "utf8"
     );
     const logInspectSrc = readFileSync(
@@ -266,24 +266,8 @@ describe("TokenUsageTab & workbench mobile/state regressions (M-06, L-06, M-12, 
       "utf8"
     );
 
-    // M-06: queryKey-bound summary cleared on fetch/error; never show complete badge on failure/zero
-    assert.ok(tokenUsageSrc.includes("activeSummaryKey"));
-    assert.ok(tokenUsageSrc.includes("setSummaryEntry(null)"));
-    assert.ok(tokenUsageSrc.includes("totals.requests === 0"));
-    assert.ok(tokenUsageSrc.includes("统计加载失败"));
-
-    // L-06: events query reuses frozen server summary.range.from & summary.range.to (no browser Date.now)
-    assert.equal(tokenUsageSrc.includes("Date.now()"), false);
-    assert.ok(tokenUsageSrc.includes("from: summaryFromIso"));
-    assert.ok(tokenUsageSrc.includes("to: summaryToIso"));
-
-    // M-12 & L-05: top_sessions_partial notice & write_failed_events visibility
-    assert.ok(tokenUsageSrc.includes("top_sessions_partial"));
-    assert.ok(tokenUsageSrc.includes("token-usage-top-sessions-partial-notice"));
-    assert.ok(tokenUsageSrc.includes("write_failed_events"));
-
-    // L-07: >=44px mobile touch targets on secondary controls
-    assert.ok(tokenUsageSrc.includes('data-testid="token-usage-clear-session-filter"'));
+    assert.equal(auditPageSrc.includes("TokenUsageTab"), false);
+    assert.equal(auditPageSrc.includes("/api/v1/usage"), false);
     assert.ok(logInspectSrc.includes("min-h-[44px]"));
     assert.ok(composerSrc.includes("min-h-[44px] min-w-[44px]"));
   });

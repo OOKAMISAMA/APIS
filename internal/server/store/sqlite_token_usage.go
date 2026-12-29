@@ -40,7 +40,21 @@ type sqliteTokenUsageRepo struct {
 	store *SQLiteStore
 }
 
-var _ TokenUsageRepository = (*sqliteTokenUsageRepo)(nil)
+var (
+	_ TokenUsageRepository          = (*sqliteTokenUsageRepo)(nil)
+	_ TokenUsageAnalyticsRepository = (*sqliteTokenUsageRepo)(nil)
+)
+
+// TokenUsageAnalytics returns the TokenUsageAnalyticsRepository.
+func (s *SQLiteStore) TokenUsageAnalytics() TokenUsageAnalyticsRepository {
+	if s == nil {
+		return nil
+	}
+	if s.tokenUsage != nil {
+		return s.tokenUsage
+	}
+	return &sqliteTokenUsageRepo{store: s}
+}
 
 func generateTokenUsageEventID(createdMS int64) (string, error) {
 	var buf [14]byte
@@ -438,7 +452,25 @@ func resolveSummaryWindow(filter TokenUsageSummaryFilter) (time.Time, time.Time,
 	if filter.Purpose != "" && !filter.Purpose.IsValid() {
 		return time.Time{}, time.Time{}, fmt.Errorf("query token usage summary: invalid purpose %q: %w", filter.Purpose, ErrInvalidInput)
 	}
+	if origin := strings.ToLower(strings.TrimSpace(filter.Origin)); origin != "" && !IsValidToolUsageOrigin(origin) {
+		return time.Time{}, time.Time{}, fmt.Errorf("query token usage summary: invalid origin %q: %w", filter.Origin, ErrInvalidInput)
+	}
 	return from, to, nil
+}
+
+func tokenUsageOriginClause(colExpr, origin string) string {
+	switch strings.ToLower(strings.TrimSpace(origin)) {
+	case ToolUsageOriginWeb:
+		return colExpr + " IN ('chat', 'rollup', 'title', 'warmer', 'connection_test')"
+	case ToolUsageOriginMCP:
+		return colExpr + " = 'triage_external'"
+	case ToolUsageOriginCron:
+		return colExpr + " = 'cron'"
+	case ToolUsageOriginTriage:
+		return colExpr + " IN ('triage_subagent', 'triage_external')"
+	default:
+		return ""
+	}
 }
 
 func buildUsageEventsSummaryWhere(prefix string, fromMS, toMS int64, filter TokenUsageSummaryFilter) (string, []any) {
@@ -465,6 +497,9 @@ func buildUsageEventsSummaryWhere(prefix string, fromMS, toMS int64, filter Toke
 	if filter.Purpose != "" {
 		clauses = append(clauses, col("purpose")+" = ?")
 		args = append(args, string(filter.Purpose))
+	}
+	if clause := tokenUsageOriginClause(col("purpose"), filter.Origin); clause != "" {
+		clauses = append(clauses, clause)
 	}
 	if v := strings.TrimSpace(filter.SessionID); v != "" {
 		clauses = append(clauses, col("session_id")+" = ?")
@@ -499,6 +534,9 @@ func buildUsageDailySummaryWhere(fromDate, toDate string, filter TokenUsageSumma
 	if filter.Purpose != "" {
 		clauses = append(clauses, "purpose = ?")
 		args = append(args, string(filter.Purpose))
+	}
+	if clause := tokenUsageOriginClause("purpose", filter.Origin); clause != "" {
+		clauses = append(clauses, clause)
 	}
 	return " WHERE " + strings.Join(clauses, " AND "), args
 }
@@ -579,7 +617,7 @@ func (r *sqliteTokenUsageRepo) QuerySummary(ctx context.Context, filter TokenUsa
 			}
 		}
 
-		topSessions, err := queryTopSessionsFromEvents(txCtx, q, fromMS, toMS, filter)
+		topSessions, err := queryTopSessionsFromEvents(txCtx, q, fromMS, toMS, filter, tokenUsageTopSessionsLimit)
 		if err != nil {
 			return err
 		}
@@ -1087,10 +1125,11 @@ func queryTopSessionsFromEvents(
 	q dbQueryer,
 	fromMS, toMS int64,
 	filter TokenUsageSummaryFilter,
+	limit int,
 ) ([]TokenUsageTopSession, error) {
 	whereSQL, args := buildUsageEventsSummaryWhere("e", fromMS, toMS, filter)
 	whereSQL += " AND e.session_id != ''"
-	args = append(args, tokenUsageTopSessionsLimit)
+	args = append(args, limit)
 
 	rows, err := q.QueryContext(
 		ctx,
@@ -1098,6 +1137,13 @@ func queryTopSessionsFromEvents(
 			e.session_id,
 			s.id,
 			COALESCE(s.title, ''),
+			CASE
+				WHEN SUM(CASE WHEN e.purpose = 'chat' THEN 1 ELSE 0 END) > 0 THEN 'web'
+				WHEN SUM(CASE WHEN e.actor_type = 'service_token' OR e.purpose = 'triage_external' THEN 1 ELSE 0 END) > 0 THEN 'mcp'
+				WHEN SUM(CASE WHEN e.purpose = 'cron' THEN 1 ELSE 0 END) > 0 THEN 'cron'
+				WHEN SUM(CASE WHEN e.purpose = 'triage_subagent' THEN 1 ELSE 0 END) > 0 THEN 'triage'
+				ELSE 'web'
+			END,
 			COUNT(1),
 			TOTAL(e.uncached_input_tokens),
 			TOTAL(e.cache_read_tokens),
@@ -1130,6 +1176,7 @@ func queryTopSessionsFromEvents(
 			&item.SessionID,
 			&liveSessionID,
 			&liveTitle,
+			&item.Origin,
 			(*saturatingInt64)(&item.Requests),
 			(*saturatingInt64)(&item.UncachedInputTokens),
 			(*saturatingInt64)(&item.CacheReadTokens),
@@ -1157,6 +1204,338 @@ func queryTopSessionsFromEvents(
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate token usage top sessions: %w", err)
+	}
+	return result, nil
+}
+
+// GetTokenUsageTopSessions returns the Top-N token-consuming sessions aggregated
+// directly from actual `llm_usage_events` (excluding empty session_id), ensuring
+// fork child sessions never double-count parent ancestor token history.
+// Limit is clamped to [1, 50] (default 20).
+func (r *sqliteTokenUsageRepo) GetTokenUsageTopSessions(ctx context.Context, filter TokenUsageSummaryFilter, limit int) ([]TokenUsageTopSession, error) {
+	from, to, err := resolveSummaryWindow(filter)
+	if err != nil {
+		return nil, err
+	}
+	clampedLimit := clampAnalyticsTopLimit(limit)
+
+	var result []TokenUsageTopSession
+	err = r.store.WithReadTx(ctx, func(txCtx context.Context) error {
+		q := r.store.queryer(txCtx)
+		items, qErr := queryTopSessionsFromEvents(txCtx, q, from.UnixMilli(), to.UnixMilli(), filter, clampedLimit)
+		if qErr != nil {
+			return qErr
+		}
+		result = items
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+const tokenUsageAttributionSQL = `CASE purpose
+	WHEN 'chat' THEN 'chat'
+	WHEN 'triage_subagent' THEN 'triage'
+	WHEN 'triage_external' THEN 'triage'
+	WHEN 'cron' THEN 'cron'
+	WHEN 'title' THEN 'title'
+	WHEN 'rollup' THEN 'rollup'
+	ELSE 'other'
+END`
+
+// GetTokenUsageBreakdown aggregates token consumption, call/error counts, and
+// cache_hit_ratio grouped by either "provider_model" or "attribution".
+func (r *sqliteTokenUsageRepo) GetTokenUsageBreakdown(ctx context.Context, filter TokenUsageSummaryFilter, groupBy string) ([]TokenUsageBreakdownItem, error) {
+	groupKey := strings.ToLower(strings.TrimSpace(groupBy))
+	switch groupKey {
+	case TokenUsageBreakdownGroupProviderModel, TokenUsageBreakdownGroupAttribution:
+	default:
+		return nil, fmt.Errorf("get token usage breakdown: unsupported group_by %q: %w", groupBy, ErrInvalidInput)
+	}
+
+	from, to, err := resolveSummaryWindow(filter)
+	if err != nil {
+		return nil, err
+	}
+
+	span := to.Sub(from)
+	hasFineFilter := strings.TrimSpace(filter.SessionID) != "" ||
+		strings.TrimSpace(filter.TriageRunID) != "" ||
+		strings.TrimSpace(filter.CronJobID) != ""
+	useEvents := hasFineFilter || span <= hotTableSummaryMaxSpan
+	if !useEvents {
+		nowUTC := time.Now().UTC()
+		effectiveFrom := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC)
+		effectiveTo := time.Date(to.Year(), to.Month(), to.Day(), 23, 59, 59, 999_000_000, time.UTC)
+		if !to.After(nowUTC) && effectiveTo.After(nowUTC) {
+			effectiveTo = nowUTC
+		}
+		from = effectiveFrom
+		to = effectiveTo
+	}
+
+	result := []TokenUsageBreakdownItem{}
+	err = r.store.WithReadTx(ctx, func(txCtx context.Context) error {
+		q := r.store.queryer(txCtx)
+		switch groupKey {
+		case TokenUsageBreakdownGroupProviderModel:
+			var (
+				rows []TokenUsageProviderModelBreakdown
+				qErr error
+			)
+			if useEvents {
+				whereSQL, args := buildUsageEventsSummaryWhere("", from.UnixMilli(), to.UnixMilli(), filter)
+				rows, qErr = queryProviderModelBreakdownFromEvents(txCtx, q, whereSQL, args)
+			} else {
+				whereSQL, args := buildUsageDailySummaryWhere(from.Format("2006-01-02"), to.Format("2006-01-02"), filter)
+				rows, qErr = queryProviderModelBreakdownFromDaily(txCtx, q, whereSQL, args)
+			}
+			if qErr != nil {
+				return qErr
+			}
+			for _, pm := range rows {
+				result = append(result, TokenUsageBreakdownItem{
+					GroupKey:            pm.ProviderID + ":" + pm.ModelID,
+					ProviderID:          pm.ProviderID,
+					ProviderName:        pm.ProviderName,
+					ProviderType:        pm.ProviderType,
+					ModelID:             pm.ModelID,
+					UncachedInputTokens: pm.UncachedInputTokens,
+					InputTokens:         pm.TotalInputTokens,
+					OutputTokens:        pm.OutputTokens,
+					CacheReadTokens:     pm.CacheReadTokens,
+					CacheCreationTokens: pm.CacheWriteTokens,
+					ReasoningTokens:     pm.ReasoningTokens,
+					TotalTokens:         pm.TotalTokens,
+					CallCount:           pm.Requests,
+					ErrorCount:          pm.ErrorRequests,
+					CacheHitRatio:       pm.CacheHitRate,
+					AvgLatencyMS:        pm.AvgLatencyMS,
+				})
+			}
+			return nil
+
+		case TokenUsageBreakdownGroupAttribution:
+			var (
+				items []TokenUsageBreakdownItem
+				qErr  error
+			)
+			if useEvents {
+				whereSQL, args := buildUsageEventsSummaryWhere("", from.UnixMilli(), to.UnixMilli(), filter)
+				items, qErr = queryAttributionBreakdownFromEvents(txCtx, q, whereSQL, args)
+			} else {
+				whereSQL, args := buildUsageDailySummaryWhere(from.Format("2006-01-02"), to.Format("2006-01-02"), filter)
+				items, qErr = queryAttributionBreakdownFromDaily(txCtx, q, whereSQL, args)
+			}
+			if qErr != nil {
+				return qErr
+			}
+			result = items
+			return nil
+		default:
+			return fmt.Errorf("get token usage breakdown: unsupported group_by %q: %w", groupBy, ErrInvalidInput)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func queryProviderModelBreakdownFromDaily(
+	ctx context.Context,
+	q dbQueryer,
+	whereSQL string,
+	args []any,
+) ([]TokenUsageProviderModelBreakdown, error) {
+	modelRows, err := q.QueryContext(
+		ctx,
+		`SELECT
+			provider_id,
+			COALESCE(substr(MAX(CASE WHEN provider_name != '' THEN usage_date || printf('%020d', updated_at) || provider_name END), 31), ''),
+			COALESCE(substr(MAX(CASE WHEN provider_type != '' THEN usage_date || printf('%020d', updated_at) || provider_type END), 31), ''),
+			model_id,
+			TOTAL(request_count),
+			TOTAL(exact_usage_count),
+			TOTAL(partial_usage_count),
+			TOTAL(unavailable_count),
+			TOTAL(cache_hit_requests),
+			TOTAL(error_count),
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens),
+			TOTAL(total_latency_ms)
+		FROM llm_usage_daily`+whereSQL+`
+		GROUP BY provider_id, model_id
+		ORDER BY TOTAL(total_tokens) DESC, TOTAL(request_count) DESC, provider_id ASC, model_id ASC`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query token usage by provider/model (daily): %w", err)
+	}
+	defer func() { _ = modelRows.Close() }()
+
+	result := []TokenUsageProviderModelBreakdown{}
+	for modelRows.Next() {
+		var (
+			item           TokenUsageProviderModelBreakdown
+			totalLatencyMS int64
+		)
+		if scanErr := modelRows.Scan(
+			&item.ProviderID,
+			&item.ProviderName,
+			&item.ProviderType,
+			&item.ModelID,
+			(*saturatingInt64)(&item.Requests),
+			(*saturatingInt64)(&item.ExactUsageRequests),
+			(*saturatingInt64)(&item.PartialUsageRequests),
+			(*saturatingInt64)(&item.UnavailableRequests),
+			(*saturatingInt64)(&item.CacheHitRequests),
+			(*saturatingInt64)(&item.ErrorRequests),
+			(*saturatingInt64)(&item.UncachedInputTokens),
+			(*saturatingInt64)(&item.CacheReadTokens),
+			(*saturatingInt64)(&item.CacheWriteTokens),
+			(*saturatingInt64)(&item.OutputTokens),
+			(*saturatingInt64)(&item.ReasoningTokens),
+			(*saturatingInt64)(&item.TotalTokens),
+			(*saturatingInt64)(&totalLatencyMS),
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan token usage by provider/model (daily): %w", scanErr)
+		}
+		item.TotalInputTokens = SaturatingAdd3Int64(item.UncachedInputTokens, item.CacheReadTokens, item.CacheWriteTokens)
+		item.CacheHitRate = computeTokenCacheHitRate(item.CacheReadTokens, item.TotalInputTokens)
+		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.Requests)
+		result = append(result, item)
+	}
+	if err := modelRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate token usage by provider/model (daily): %w", err)
+	}
+	return result, nil
+}
+
+func queryAttributionBreakdownFromEvents(
+	ctx context.Context,
+	q dbQueryer,
+	whereSQL string,
+	args []any,
+) ([]TokenUsageBreakdownItem, error) {
+	rows, err := q.QueryContext(
+		ctx,
+		`SELECT
+			`+tokenUsageAttributionSQL+` AS attribution,
+			COUNT(1),
+			COALESCE(SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END), 0),
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens),
+			TOTAL(latency_ms)
+		FROM llm_usage_events`+whereSQL+`
+		GROUP BY attribution
+		ORDER BY TOTAL(total_tokens) DESC, COUNT(1) DESC, attribution ASC`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query token usage by attribution (events): %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	result := []TokenUsageBreakdownItem{}
+	for rows.Next() {
+		var (
+			item           TokenUsageBreakdownItem
+			totalLatencyMS int64
+		)
+		if scanErr := rows.Scan(
+			&item.Attribution,
+			(*saturatingInt64)(&item.CallCount),
+			(*saturatingInt64)(&item.ErrorCount),
+			(*saturatingInt64)(&item.UncachedInputTokens),
+			(*saturatingInt64)(&item.CacheReadTokens),
+			(*saturatingInt64)(&item.CacheCreationTokens),
+			(*saturatingInt64)(&item.OutputTokens),
+			(*saturatingInt64)(&item.ReasoningTokens),
+			(*saturatingInt64)(&item.TotalTokens),
+			(*saturatingInt64)(&totalLatencyMS),
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan token usage by attribution (events): %w", scanErr)
+		}
+		item.GroupKey = item.Attribution
+		item.InputTokens = SaturatingAdd3Int64(item.UncachedInputTokens, item.CacheReadTokens, item.CacheCreationTokens)
+		item.CacheHitRatio = computeTokenCacheHitRate(item.CacheReadTokens, item.InputTokens)
+		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.CallCount)
+		result = append(result, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate token usage by attribution (events): %w", err)
+	}
+	return result, nil
+}
+
+func queryAttributionBreakdownFromDaily(
+	ctx context.Context,
+	q dbQueryer,
+	whereSQL string,
+	args []any,
+) ([]TokenUsageBreakdownItem, error) {
+	rows, err := q.QueryContext(
+		ctx,
+		`SELECT
+			`+tokenUsageAttributionSQL+` AS attribution,
+			TOTAL(request_count),
+			TOTAL(error_count),
+			TOTAL(uncached_input_tokens),
+			TOTAL(cache_read_tokens),
+			TOTAL(cache_write_tokens),
+			TOTAL(output_tokens),
+			TOTAL(reasoning_tokens),
+			TOTAL(total_tokens),
+			TOTAL(total_latency_ms)
+		FROM llm_usage_daily`+whereSQL+`
+		GROUP BY attribution
+		ORDER BY TOTAL(total_tokens) DESC, TOTAL(request_count) DESC, attribution ASC`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query token usage by attribution (daily): %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	result := []TokenUsageBreakdownItem{}
+	for rows.Next() {
+		var (
+			item           TokenUsageBreakdownItem
+			totalLatencyMS int64
+		)
+		if scanErr := rows.Scan(
+			&item.Attribution,
+			(*saturatingInt64)(&item.CallCount),
+			(*saturatingInt64)(&item.ErrorCount),
+			(*saturatingInt64)(&item.UncachedInputTokens),
+			(*saturatingInt64)(&item.CacheReadTokens),
+			(*saturatingInt64)(&item.CacheCreationTokens),
+			(*saturatingInt64)(&item.OutputTokens),
+			(*saturatingInt64)(&item.ReasoningTokens),
+			(*saturatingInt64)(&item.TotalTokens),
+			(*saturatingInt64)(&totalLatencyMS),
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan token usage by attribution (daily): %w", scanErr)
+		}
+		item.GroupKey = item.Attribution
+		item.InputTokens = SaturatingAdd3Int64(item.UncachedInputTokens, item.CacheReadTokens, item.CacheCreationTokens)
+		item.CacheHitRatio = computeTokenCacheHitRate(item.CacheReadTokens, item.InputTokens)
+		item.AvgLatencyMS = computeTokenAvgLatencyMS(totalLatencyMS, item.CallCount)
+		result = append(result, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate token usage by attribution (daily): %w", err)
 	}
 	return result, nil
 }
