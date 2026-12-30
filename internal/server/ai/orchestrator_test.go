@@ -440,6 +440,18 @@ func TestE2E_FullLifecycle_L1_L2_AutoModeL3_StepLimit(t *testing.T) {
 		t.Fatalf("create provider: %v", err)
 	}
 
+	// Disable Layer 2 LLM review in this scripted E2E lifecycle test so we can
+	// deterministically verify: (1) smart_readonly blocks mutating L2 without
+	// consuming scripted main-LLM turns, (2) smart_ops Layer 1B fast-path auto-approves
+	// `systemctl reload nginx`, and (3) L3 red-line commands remain strictly blocked.
+	if err := st.Settings().Set(context.Background(), &store.Setting{
+		Key:       store.SettingKeyAutoReview,
+		ValueJSON: `{"enabled":false}`,
+		UpdatedAt: clock.Now(),
+	}); err != nil {
+		t.Fatalf("disable auto_review for scripted e2e: %v", err)
+	}
+
 	// Build a 250-line ANSI log output for Step 1 to verify dual-path truncation end-to-end.
 	var ansi250 strings.Builder
 	for i := 1; i <= 250; i++ {
@@ -570,15 +582,33 @@ func TestE2E_FullLifecycle_L1_L2_AutoModeL3_StepLimit(t *testing.T) {
 		t.Fatalf("unexpected L2 pending approval: %+v", l2Pending)
 	}
 
-	// Enable temporary auto-mode BEFORE approving Step 2 so Step 3 (L2) runs in auto-mode.
+	// 1a) Enabling default smart_readonly while `systemctl restart nginx` is pending
+	//     MUST NOT auto-approve a mutating L2 command (auto_review disabled -> static guard block).
 	if _, err := orch.EnableAutoMode(ctx, sessionID, 15*time.Minute); err != nil {
-		t.Fatalf("EnableAutoMode failed: %v", err)
+		t.Fatalf("EnableAutoMode (smart_readonly) failed: %v", err)
 	}
+	var refreshedPending PendingApproval
+	select {
+	case refreshedPending = <-approvalCh:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for refreshed approval_required under smart_readonly")
+	}
+	if !refreshedPending.AutoApproveBlocked ||
+		refreshedPending.AutoApproveBlockCode != guard.BlockCodeNotInStaticAllowlist ||
+		refreshedPending.ReviewSource != ReviewSourceStaticGuard {
+		t.Fatalf("expected static_guard smart_readonly block metadata, got %+v", refreshedPending)
+	}
+
+	// Manually approve Step 2 (`systemctl restart nginx`), then switch to smart_ops
+	// so Step 3 (`systemctl reload nginx`) passes via Layer 1B TriggerAutoMode.
 	if err := orch.SubmitApproval(ctx, ApprovalDecision{
 		TaskID: l2Pending.TaskID,
 		Action: ApprovalActionApprove,
 	}); err != nil {
 		t.Fatalf("SubmitApproval L2 failed: %v", err)
+	}
+	if _, level, _, err := orch.EnableAutoModeWithLevel(ctx, sessionID, 15*time.Minute, store.AutoModeLevelSmartOps); err != nil || level != store.AutoModeLevelSmartOps {
+		t.Fatalf("EnableAutoModeWithLevel(smart_ops) failed: level=%q err=%v", level, err)
 	}
 
 	// 2) Step 3 L2 (`systemctl reload nginx`) MUST pass automatically without emitting approval_required.

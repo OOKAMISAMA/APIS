@@ -36,6 +36,7 @@ export const TOKEN_USAGE_PURPOSE_OPTIONS: readonly {
 }[] = [
   { value: "", label: "全部来源" },
   { value: "chat", label: "主对话" },
+  { value: "auto_review", label: "智能自动审查" },
   { value: "triage_subagent", label: "子代理分诊" },
   { value: "triage_external", label: "外部委托" },
   { value: "cron", label: "定时巡检" },
@@ -60,6 +61,13 @@ export function getUsagePurposeMeta(
       return {
         purpose: "chat",
         label: "主对话",
+        tone: "blue",
+        style: SEMANTIC_STYLES.blue,
+      };
+    case "auto_review":
+      return {
+        purpose: "auto_review",
+        label: "智能自动审查",
         tone: "blue",
         style: SEMANTIC_STYLES.blue,
       };

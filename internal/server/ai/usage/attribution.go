@@ -10,6 +10,9 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
+// PurposeAutoReview identifies Layer 2 Smart Auto Mode semantic review calls.
+const PurposeAutoReview store.UsagePurpose = store.UsagePurposeAutoReview
+
 type attributionContextKey struct{}
 
 // Attribution describes the business origin and actor identity of an upstream
@@ -57,6 +60,18 @@ func WithAttribution(ctx context.Context, attr Attribution) context.Context {
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, attributionContextKey{}, normalizeAttribution(attr))
+}
+
+// WithAutoReviewAttribution returns a derived context attributed to auto_review
+// (store.UsagePurposeAutoReview) for sessionID under ActorType = system so
+// RecordingClient accounts for every upstream semantic review call without
+// polluting primary chat statistics.
+func WithAutoReviewAttribution(ctx context.Context, sessionID string) context.Context {
+	return WithAttribution(ctx, Attribution{
+		Purpose:   PurposeAutoReview,
+		SessionID: sessionID,
+		ActorType: store.UsageActorSystem,
+	})
 }
 
 // AttributionFromContext extracts the normalized Attribution from ctx.

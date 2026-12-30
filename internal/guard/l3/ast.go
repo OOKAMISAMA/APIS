@@ -1601,3 +1601,57 @@ func resolveCDTarget(cwd, target string) string {
 	}
 	return norm
 }
+
+// HasASTComments parses src with Bash syntax and KeepComments enabled, returning
+// true iff the AST contains at least one shell comment node (`# ...`).
+// Quoted `#` characters inside strings do not produce *syntax.Comment nodes.
+func HasASTComments(src string) (found bool) {
+	if !strings.ContainsRune(src, '#') {
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			found = false
+		}
+	}()
+	p := syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.KeepComments(true))
+	f, _ := p.Parse(strings.NewReader(src), "")
+	if f == nil {
+		return false
+	}
+	if len(f.Last) > 0 {
+		return true
+	}
+	syntax.Walk(f, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		if _, ok := n.(*syntax.Comment); ok {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// UnwrapCommandArgs peels off known prefix command wrappers (sudo, env, timeout,
+// nice, nohup, command, exec, etc.) in a bounded loop, returning the inner
+// command arguments, effective working directory, and safety truncation flags.
+func UnwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWord, cwdOut string, truncated bool, envSInvalid bool) {
+	return unwrapCommandArgs(args, cwd)
+}
+
+// ExpandWordsBraces performs bounded Bash brace expansion over a CallExpr's
+// argument words for deterministic static inspection. When truncated is true,
+// callers MUST fail closed.
+func ExpandWordsBraces(words []*syntax.Word) (expanded []ResolvedWord, hasBrace bool, truncated bool) {
+	return expandWordsBraces(words)
+}
+
+// NormalizeMagicProcPath resolves Linux procfs/devfs magic symlink aliases
+// (/proc/<pid>/root, /proc/<pid>/cwd, /proc/<pid>/fd/<n>, /dev/fd/<n>) before
+// collapsing `..` segments across symlink boundaries.
+func NormalizeMagicProcPath(rawAbs string) (normalized string, unknownBase bool) {
+	return normalizeMagicProcPath(rawAbs)
+}

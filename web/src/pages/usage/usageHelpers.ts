@@ -17,6 +17,7 @@ import {
 } from "../../lib/semantics.ts";
 import type {
   TokenUsageDailyPointDTO,
+  TokenUsagePurpose,
   ToolGuardFunnelResponse,
   ToolUsageCategory,
   ToolUsageDailyPointDTO,
@@ -158,6 +159,13 @@ const ATTRIBUTION_META_MAP: Record<string, AttributionMeta> = {
     label: "主对话 (chat)",
     barClass: "bg-blue-500",
     badgeClass: SEMANTIC_STYLES.blue.badge,
+  },
+  auto_review: {
+    key: "auto_review",
+    label: "智能自动审查",
+    barClass: "bg-indigo-500",
+    badgeClass:
+      "border border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300",
   },
   triage: {
     key: "triage",
@@ -358,6 +366,23 @@ export function isValidToolCategory(
   );
 }
 
+export function isValidUsagePurpose(
+  value?: string | null
+): value is TokenUsagePurpose {
+  return (
+    value === "chat" ||
+    value === "auto_review" ||
+    value === "rollup" ||
+    value === "title" ||
+    value === "warmer" ||
+    value === "triage_subagent" ||
+    value === "triage_external" ||
+    value === "cron" ||
+    value === "connection_test" ||
+    value === "unknown"
+  );
+}
+
 export function isValidUTCDateString(value?: string | null): boolean {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const [y, m, d] = value.split("-").map(Number);
@@ -379,6 +404,7 @@ export interface ParsedUsageSearchParams {
   origin: UsageOrigin | "";
   providerId: string;
   modelId: string;
+  purpose: TokenUsagePurpose | "";
   nodeId: string;
   toolCategory: ToolUsageCategory | "";
 }
@@ -408,6 +434,10 @@ export function parseUsageSearchParams(
 
   const providerId = (sp.get("provider_id") ?? "").trim();
   const modelId = (sp.get("model_id") ?? "").trim();
+  const rawPurpose = (sp.get("purpose") ?? "").trim().toLowerCase();
+  const purpose: TokenUsagePurpose | "" = isValidUsagePurpose(rawPurpose)
+    ? rawPurpose
+    : "";
   const nodeId = (sp.get("node_id") ?? "").trim();
 
   const rawCategory = (sp.get("tool_category") ?? "").trim().toLowerCase();
@@ -421,6 +451,7 @@ export function parseUsageSearchParams(
     origin,
     providerId,
     modelId,
+    purpose,
     nodeId,
     toolCategory,
   };

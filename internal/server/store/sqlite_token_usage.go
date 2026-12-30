@@ -476,7 +476,7 @@ func resolveSummaryWindow(filter TokenUsageSummaryFilter) (time.Time, time.Time,
 func tokenUsageOriginClause(colExpr, origin string) string {
 	switch strings.ToLower(strings.TrimSpace(origin)) {
 	case ToolUsageOriginWeb:
-		return colExpr + " IN ('chat', 'rollup', 'title', 'warmer', 'connection_test')"
+		return colExpr + " IN ('chat', 'rollup', 'title', 'warmer', 'connection_test', 'auto_review')"
 	case ToolUsageOriginMCP:
 		return colExpr + " = 'triage_external'"
 	case ToolUsageOriginCron:
@@ -1153,7 +1153,7 @@ func queryTopSessionsFromEvents(
 			s.id,
 			COALESCE(s.title, ''),
 			CASE
-				WHEN SUM(CASE WHEN e.purpose = 'chat' THEN 1 ELSE 0 END) > 0 THEN 'web'
+				WHEN SUM(CASE WHEN e.purpose IN ('chat', 'auto_review') THEN 1 ELSE 0 END) > 0 THEN 'web'
 				WHEN SUM(CASE WHEN e.actor_type = 'service_token' OR e.purpose = 'triage_external' THEN 1 ELSE 0 END) > 0 THEN 'mcp'
 				WHEN SUM(CASE WHEN e.purpose = 'cron' THEN 1 ELSE 0 END) > 0 THEN 'cron'
 				WHEN SUM(CASE WHEN e.purpose = 'triage_subagent' THEN 1 ELSE 0 END) > 0 THEN 'triage'
@@ -1257,6 +1257,7 @@ const tokenUsageAttributionSQL = `CASE purpose
 	WHEN 'cron' THEN 'cron'
 	WHEN 'title' THEN 'title'
 	WHEN 'rollup' THEN 'rollup'
+	WHEN 'auto_review' THEN 'auto_review'
 	ELSE 'other'
 END`
 
@@ -1774,7 +1775,7 @@ func (r *sqliteTokenUsageRepo) GetSessionBreakdown(ctx context.Context, sessionI
 				TOTAL(output_tokens),
 				TOTAL(reasoning_tokens),
 				TOTAL(total_tokens),
-				TOTAL(CASE WHEN purpose IN ('chat', 'rollup', 'warmer', 'title') THEN total_tokens ELSE 0 END),
+				TOTAL(CASE WHEN purpose IN ('chat', 'rollup', 'warmer', 'title', 'auto_review') THEN total_tokens ELSE 0 END),
 				TOTAL(CASE WHEN purpose = 'triage_subagent' THEN total_tokens ELSE 0 END)
 			FROM llm_usage_events
 			WHERE session_id = ?`,

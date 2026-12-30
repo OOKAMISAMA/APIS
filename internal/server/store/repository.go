@@ -51,6 +51,7 @@ type SessionRepository interface {
 	Search(ctx context.Context, filter SessionSearchFilter) (*SessionSearchPage, error)
 	Update(ctx context.Context, session *Session) error
 	SetAutoModeUntil(ctx context.Context, id string, until *time.Time, updatedAt time.Time) error
+	SetAutoMode(ctx context.Context, id string, until *time.Time, level AutoModeLevel, updatedAt time.Time) error
 	ClearAutoModeIfExpired(ctx context.Context, id string, now time.Time) (bool, error)
 	TouchUpdatedAt(ctx context.Context, id string, updatedAt time.Time) error
 	UpdateAutoTitle(ctx context.Context, id, title string, updatedAt time.Time) (bool, error)

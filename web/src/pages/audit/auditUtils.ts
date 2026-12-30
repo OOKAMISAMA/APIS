@@ -142,6 +142,13 @@ export const TRIGGER_TYPE_META: Record<TriggerType, TriggerTypeMeta> = {
     tone: "amber",
     style: SEMANTIC_STYLES.amber,
   },
+  auto_mode_llm_review: {
+    type: "auto_mode_llm_review",
+    label: "AI 审查自动放行",
+    badgeLabel: "⚡ AI 审查自动放行",
+    tone: "blue",
+    style: SEMANTIC_STYLES.blue,
+  },
   rejected: {
     type: "rejected",
     label: "已拒绝",
@@ -158,6 +165,7 @@ export const TRIGGER_TYPE_OPTIONS: { value: TriggerType | ""; label: string }[] 
     { value: "approved", label: "人工批准" },
     { value: "modified", label: "修改后批准" },
     { value: "auto_mode", label: "全自动放行" },
+    { value: "auto_mode_llm_review", label: "AI 审查自动放行" },
     { value: "rejected", label: "已拒绝" },
   ];
 
@@ -167,17 +175,85 @@ export function getTriggerMeta(triggerType?: string): TriggerTypeMeta {
     triggerType === "approved" ||
     triggerType === "modified" ||
     triggerType === "auto_mode" ||
+    triggerType === "auto_mode_llm_review" ||
     triggerType === "rejected"
   ) {
     return TRIGGER_TYPE_META[triggerType];
   }
   return {
     type: "approved",
-    label: triggerType || "未知",
-    badgeLabel: triggerType || "未知",
+    label: "其他",
+    badgeLabel: "其他",
     tone: "slate",
     style: SEMANTIC_STYLES.slate,
   };
+}
+
+export function hasAuditReviewProvenance(
+  record?: Pick<CommandExecutionDTO, "review_source"> | null
+): boolean {
+  const src = (record?.review_source ?? "").trim().toLowerCase();
+  return Boolean(src && src !== "none");
+}
+
+export function getAuditReviewSourceLabel(source?: string | null): string {
+  switch ((source ?? "").trim().toLowerCase()) {
+    case "static_guard":
+      return "确定性 AST 护栏";
+    case "llm_reviewer":
+      return "LLM 语义审查";
+    case "none":
+    case "":
+      return "未触发审查";
+    default:
+      return "智能审查引擎";
+  }
+}
+
+export function getAuditReviewDecisionLabel(decision?: string | null): string {
+  switch ((decision ?? "").trim().toLowerCase()) {
+    case "allow":
+      return "自动放行";
+    case "require_approval":
+      return "转人工审批";
+    case "hard_block":
+    case "blocked":
+      return "规则硬拦截";
+    case "degraded":
+    case "fallback":
+      return "降级转人工";
+    case "":
+      return "—";
+    default:
+      return "转人工审批";
+  }
+}
+
+export function getAuditApprovalModeLabel(mode?: string | null): string | null {
+  switch ((mode ?? "").trim().toLowerCase()) {
+    case "web_auto_mode_llm_review":
+      return "AI 审查自动放行";
+    case "web_auto_mode":
+      return "自动模式静态放行";
+    case "web_l1_auto":
+      return "L1 只读自动放行";
+    case "web_manual_approve":
+      return "Web 人工批准";
+    case "web_manual_modify":
+      return "Web 修改后批准";
+    case "web_manual_reject":
+      return "Web 人工拒绝";
+    case "none_l1":
+      return "L1 只读放行";
+    case "apis_oob":
+      return "APIS 人工审批";
+    case "client_delegated":
+      return "客户端委托放行";
+    case "blocked":
+      return "策略阻断";
+    default:
+      return null;
+  }
 }
 
 export type ExitStatusFilter =

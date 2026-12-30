@@ -136,6 +136,20 @@ function summarizeEvent(envelope: APISSEEventEnvelope): {
         summary: `外部待审批队列更新 -> 待审批 ${pending} 条${execId}`,
       };
     }
+    case "approval_reviewing": {
+      const model =
+        typeof raw.review_model === "string" && raw.review_model.trim()
+          ? ` (${raw.review_model.trim()})`
+          : "";
+      return {
+        sessionId,
+        nodeId,
+        taskId:
+          taskId ||
+          (typeof raw.tool_call_id === "string" ? raw.tool_call_id : undefined),
+        summary: `AI 安全审查中${model}`,
+      };
+    }
     case "approval_required":
       return {
         sessionId,
@@ -149,6 +163,20 @@ function summarizeEvent(envelope: APISSEEventEnvelope): {
         nodeId,
         taskId,
         summary: `审批已处理: ${String(raw.action ?? "resolved")}`,
+      };
+    case "auto_mode_changed": {
+      const enabled = Boolean(raw.enabled ?? raw.auto_mode_until);
+      const levelLabel =
+        raw.auto_mode_level === "smart_ops" ? "智能运维自动" : "智能只读自动";
+      return {
+        sessionId,
+        summary: enabled ? `已开启${levelLabel}` : "已关闭智能自动模式",
+      };
+    }
+    case "auto_mode_expired":
+      return {
+        sessionId,
+        summary: "智能自动模式已到期自动关闭",
       };
     case "command_start":
       return {
@@ -893,11 +921,40 @@ export const useSSEStore = create<SSEState>((set, get) => ({
           const approval = aiPayload.approval;
           const taskId = approval?.task_id ?? aiPayload.task_id;
           if (taskId) {
-            const alreadyTracked = Boolean(pendingApprovalsById[taskId]);
+            const existing = pendingApprovalsById[taskId];
+            const alreadyTracked = Boolean(existing);
             if (approval) {
+              const mergedApproval: PendingApprovalDTO = {
+                ...existing,
+                ...approval,
+                auto_approve_blocked:
+                  approval.auto_approve_blocked ??
+                  aiPayload.auto_approve_blocked ??
+                  existing?.auto_approve_blocked,
+                auto_approve_block_code:
+                  approval.auto_approve_block_code ??
+                  aiPayload.auto_approve_block_code ??
+                  existing?.auto_approve_block_code,
+                auto_approve_block_reason:
+                  approval.auto_approve_block_reason ??
+                  aiPayload.auto_approve_block_reason ??
+                  existing?.auto_approve_block_reason,
+                review_source:
+                  approval.review_source ??
+                  (aiPayload.review_source as PendingApprovalDTO["review_source"]) ??
+                  existing?.review_source,
+                review_model:
+                  approval.review_model ??
+                  aiPayload.review_model ??
+                  existing?.review_model,
+                review_latency_ms:
+                  approval.review_latency_ms ??
+                  aiPayload.review_latency_ms ??
+                  existing?.review_latency_ms,
+              };
               pendingApprovalsById = {
                 ...pendingApprovalsById,
-                [taskId]: approval,
+                [taskId]: mergedApproval,
               };
             }
             if (!alreadyTracked) {

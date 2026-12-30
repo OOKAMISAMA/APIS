@@ -444,7 +444,7 @@ func buildTriageAuditFilter(
 			}
 			f.Status = store.TriageExecStatusBlocked
 		default:
-			// Triage is strictly L1-only auto or guard-blocked; never approved/modified/auto_mode.
+			// Triage is strictly L1-only auto or guard-blocked; never approved/modified/auto_mode/auto_mode_llm_review.
 			return f, false
 		}
 	}

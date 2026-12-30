@@ -631,12 +631,41 @@ export interface RotateAffinityResponse {
 
 export type SessionTitleSource = "default" | "auto" | "manual";
 
+export type AutoModeLevel = "smart_readonly" | "smart_ops";
+
+export type ReviewSource = "none" | "static_guard" | "llm_reviewer";
+
+export interface AutoReviewConfig {
+  enabled: boolean;
+  provider_id: string;
+  model_id: string;
+  timeout_sec: number;
+  min_confidence: number;
+  max_concurrency: number;
+}
+
+export interface SetAutoModeRequest {
+  enabled: boolean;
+  duration_minutes?: number;
+  level?: AutoModeLevel;
+}
+
+export interface SetAutoModeResponse {
+  session_id: string;
+  enabled: boolean;
+  auto_mode_until: string | null;
+  auto_mode_level: AutoModeLevel;
+  server_time: string;
+  reconciled_pending_count: number;
+}
+
 export interface SessionDTO {
   id: string;
   title: string;
   title_source?: SessionTitleSource;
   llm_provider_id?: string | null;
   auto_mode_until?: string | null;
+  auto_mode_level?: AutoModeLevel;
   affinity_epoch?: number;
   affinity_key?: string;
   supports_affinity_routing?: boolean;
@@ -781,6 +810,7 @@ export type TokenUsagePurpose =
   | "rollup"
   | "title"
   | "warmer"
+  | "auto_review"
   | "triage_subagent"
   | "triage_external"
   | "cron"
@@ -1435,6 +1465,7 @@ export type TriggerType =
   | "approved"
   | "modified"
   | "auto_mode"
+  | "auto_mode_llm_review"
   | "rejected";
 
 export type AuditOriginFilter = "all" | "web" | "external" | "triage";
@@ -2024,6 +2055,11 @@ export interface CommandExecutionDTO {
   tool_name?: ExternalToolName | string;
   approval_mode?: ExternalApprovalMode | string;
   triage_run_id?: string;
+  review_source?: ReviewSource | string;
+  review_decision?: string;
+  review_model?: string;
+  review_reason?: string;
+  review_latency_ms?: number;
 }
 
 export interface PendingApprovalDTO {
@@ -2040,6 +2076,12 @@ export interface PendingApprovalDTO {
   risk_reason: string;
   created_at: string;
   expires_at?: string;
+  auto_approve_blocked?: boolean;
+  auto_approve_block_code?: string;
+  auto_approve_block_reason?: string;
+  review_source?: ReviewSource;
+  review_model?: string;
+  review_latency_ms?: number;
 }
 
 export interface SessionDetailResponse {
@@ -2326,6 +2368,7 @@ export interface SettingsResponse {
   approval_cache_warming_enabled?: boolean;
   agent_server_url?: string;
   env_default_agent_server_url?: string;
+  auto_review?: AutoReviewConfig;
 }
 
 // ============================================================================
@@ -2653,9 +2696,9 @@ export const api = {
 
     setAutoMode: (
       id: string,
-      payload: { enabled: boolean; duration_minutes?: number }
+      payload: SetAutoModeRequest
     ) =>
-      request<{ auto_mode_until?: string | null }>(
+      request<SetAutoModeResponse>(
         `/api/v1/sessions/${encodeURIComponent(id)}/auto-mode`,
         {
           method: "POST",
@@ -2845,6 +2888,16 @@ export const api = {
       }>("/api/v1/settings", {
         method: "PUT",
         body: { agent_server_url },
+      }),
+
+    updateAutoReview: (auto_review: AutoReviewConfig) =>
+      request<{
+        ok?: boolean;
+        auto_review: AutoReviewConfig;
+        updated_at?: string;
+      }>("/api/v1/settings", {
+        method: "PUT",
+        body: { auto_review },
       }),
 
     updateGlobalContext: (global_context: string) =>

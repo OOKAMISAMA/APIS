@@ -15,9 +15,10 @@ import {
   XCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { api, APIError } from "@/lib/api";
+import { api, APIError, type AutoReviewConfig } from "@/lib/api";
 import { SEMANTIC_STYLES } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
+import { AutoReviewSection } from "./AutoReviewSection";
 import {
   validateCustomWhitelistCommand,
   type RuleMeta,
@@ -28,10 +29,12 @@ interface SecurityPolicySectionProps {
   builtinL3Rules: RuleMeta[];
   initialCustomWhitelist: string[];
   initialDisabledBuiltins: string[];
+  initialAutoReview?: AutoReviewConfig | null;
   onSaved: (next: {
     l1_custom_whitelist: string[];
     disabled_builtins: string[];
   }) => void;
+  onAutoReviewSaved?: (next: AutoReviewConfig) => void;
 }
 
 function sameStringSet(a: string[], b: string[]): boolean {
@@ -49,7 +52,9 @@ export function SecurityPolicySection({
   builtinL3Rules,
   initialCustomWhitelist,
   initialDisabledBuiltins,
+  initialAutoReview,
   onSaved,
+  onAutoReviewSaved,
 }: SecurityPolicySectionProps) {
   const [customCommands, setCustomCommands] = useState<string[]>(
     initialCustomWhitelist
@@ -241,6 +246,12 @@ export function SecurityPolicySection({
           <span>{saveSuccess}</span>
         </div>
       )}
+
+      {/* Part 0: Smart Auto Review Configuration Card */}
+      <AutoReviewSection
+        initialConfig={initialAutoReview}
+        onSaved={(next) => onAutoReviewSaved?.(next)}
+      />
 
       {/* Part 1: L1 Built-in Read-Only Whitelist */}
       <section className="space-y-4 rounded-xl border border-emerald-500/30 bg-background/60 p-4">

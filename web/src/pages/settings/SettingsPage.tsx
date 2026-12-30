@@ -286,6 +286,7 @@ export function SettingsPage() {
                 builtinL3Rules={builtinL3Rules}
                 initialCustomWhitelist={overview?.l1_custom_whitelist ?? []}
                 initialDisabledBuiltins={overview?.disabled_builtins ?? []}
+                initialAutoReview={overview?.auto_review ?? null}
                 onSaved={(patch) =>
                   setOverview((prev) =>
                     prev
@@ -295,6 +296,11 @@ export function SettingsPage() {
                           disabled_builtins: patch.disabled_builtins,
                         }
                       : prev
+                  )
+                }
+                onAutoReviewSaved={(nextAutoReview) =>
+                  setOverview((prev) =>
+                    prev ? { ...prev, auto_review: nextAutoReview } : prev
                   )
                 }
               />

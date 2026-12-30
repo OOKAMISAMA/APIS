@@ -345,6 +345,9 @@ export function isExternalExecutionRecord(
   if (record.origin_kind === "web_session") {
     return false;
   }
+  if ((record.approval_mode ?? "").trim().toLowerCase().startsWith("web_")) {
+    return false;
+  }
   return (
     !record.session_id &&
     Boolean(record.actor_label || record.tool_name || record.approval_mode)

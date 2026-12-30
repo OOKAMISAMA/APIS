@@ -12,11 +12,16 @@ import {
   formatNullablePercent,
   formatRateWhenCounted,
   formatToolErrorCodeLabel,
+  getAttributionMeta,
   NULL_DISPLAY_PLACEHOLDER,
   parseUsageSearchParams,
   resolveLegacyAuditTokenRedirect,
   resolveUsageDateWindow,
 } from "./usageHelpers.ts";
+import {
+  getUsagePurposeMeta,
+  TOKEN_USAGE_PURPOSE_OPTIONS,
+} from "../audit/tokenUsageHelpers.ts";
 
 describe("usageHelpers UTC date window conversion", () => {
   it("converts 24h, 7d, 30d, and 90d presets to exact UTC YYYY-MM-DD bounds", () => {
@@ -67,13 +72,14 @@ describe("usageHelpers URL parsing and legacy /audit redirect", () => {
       origin: "",
       providerId: "",
       modelId: "",
+      purpose: "",
       nodeId: "",
       toolCategory: "",
     });
 
     assert.deepEqual(
       parseUsageSearchParams(
-        "?tab=tools&window=30d&origin=mcp&node_id=node_01&tool_category=exec"
+        "?tab=tools&window=30d&origin=mcp&purpose=auto_review&node_id=node_01&tool_category=exec"
       ),
       {
         tab: "tools",
@@ -81,6 +87,7 @@ describe("usageHelpers URL parsing and legacy /audit redirect", () => {
         origin: "mcp",
         providerId: "",
         modelId: "",
+        purpose: "auto_review",
         nodeId: "node_01",
         toolCategory: "exec",
       }
@@ -89,7 +96,7 @@ describe("usageHelpers URL parsing and legacy /audit redirect", () => {
     // Accepts legacy `range` alias and rejects invalid enum values gracefully
     assert.deepEqual(
       parseUsageSearchParams(
-        "?tab=bogus&range=90d&origin=invalid&tool_category=invalid&provider_id=prov_1&model_id=gpt-5"
+        "?tab=bogus&range=90d&origin=invalid&purpose=bogus&tool_category=invalid&provider_id=prov_1&model_id=gpt-5"
       ),
       {
         tab: "tokens",
@@ -97,6 +104,7 @@ describe("usageHelpers URL parsing and legacy /audit redirect", () => {
         origin: "",
         providerId: "prov_1",
         modelId: "gpt-5",
+        purpose: "",
         nodeId: "",
         toolCategory: "",
       }
@@ -281,6 +289,23 @@ describe("usageHelpers chart data normalizers & drill-down URLs", () => {
     assert.equal(
       buildWorkbenchSessionUrl("sess/123"),
       "/workbench?session=sess%2F123"
+    );
+  });
+
+  it("maps auto_review attribution and purpose to localized Chinese labels without raw underscore enums", () => {
+    const attrMeta = getAttributionMeta("auto_review");
+    assert.equal(attrMeta.key, "auto_review");
+    assert.equal(attrMeta.label, "智能自动审查");
+    assert.equal(attrMeta.label.includes("auto_review"), false);
+    assert.equal(attrMeta.barClass, "bg-indigo-500");
+
+    const purposeMeta = getUsagePurposeMeta("auto_review");
+    assert.equal(purposeMeta.purpose, "auto_review");
+    assert.equal(purposeMeta.label, "智能自动审查");
+    assert.ok(
+      TOKEN_USAGE_PURPOSE_OPTIONS.some(
+        (opt) => opt.value === "auto_review" && opt.label === "智能自动审查"
+      )
     );
   });
 });

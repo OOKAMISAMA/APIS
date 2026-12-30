@@ -27,6 +27,9 @@ interface ModelComboboxProps {
   error?: string;
   placeholder?: string;
   disabled?: boolean;
+  inputId?: string;
+  labelText?: string;
+  inputTestId?: string;
 }
 
 export function ModelCombobox({
@@ -42,6 +45,9 @@ export function ModelCombobox({
   error,
   placeholder = "输入或选择 Model ID（如 gpt-4o、claude-sonnet-4-6）",
   disabled = false,
+  inputId = "llm-model-id",
+  labelText = "Model ID",
+  inputTestId = "llm-input-model-id",
 }: ModelComboboxProps) {
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const inputWrapperRef = useRef<HTMLDivElement | null>(null);
@@ -109,10 +115,10 @@ export function ModelCombobox({
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <label
-          htmlFor="llm-model-id"
+          htmlFor={inputId}
           className="block text-xs font-medium text-foreground"
         >
-          Model ID <span className="text-rose-400">*</span>
+          {labelText} <span className="text-rose-400">*</span>
         </label>
         {sourceBadge && (
           <span
@@ -130,7 +136,7 @@ export function ModelCombobox({
       <div className="flex flex-col gap-2 sm:flex-row sm:items-stretch">
         <div ref={inputWrapperRef} className="relative flex-1">
           <input
-            id="llm-model-id"
+            id={inputId}
             type="text"
             value={value}
             disabled={disabled}
@@ -145,7 +151,7 @@ export function ModelCombobox({
             }}
             placeholder={placeholder}
             autoComplete="off"
-            data-testid="llm-input-model-id"
+            data-testid={inputTestId}
             className={cn(
               "min-h-[44px] w-full rounded-lg border bg-background pl-3 pr-10 font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:min-h-[36px]",
               error ? "border-rose-500" : "border-input"

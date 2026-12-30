@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/ai"
@@ -24,9 +25,10 @@ import (
 )
 
 const (
-	defaultLLMTemperature = 0.1
-	defaultLLMMaxSteps    = 15
-	maxGlobalContextRunes = 16000
+	defaultLLMTemperature    = 0.1
+	defaultLLMMaxSteps       = 15
+	maxGlobalContextRunes    = 16000
+	maxAutoReviewModelIDRunes = 256
 
 	msgDecryptCredentialsFailed = "failed to decrypt provider credentials"
 	msgCodexOAuthNotConnected   = "Codex OAuth 尚未授权，请先前往设置页完成登录"
@@ -36,16 +38,17 @@ const (
 
 // SettingsOverviewResponse is returned by GET /api/v1/settings.
 type SettingsOverviewResponse struct {
-	GlobalContext               string           `json:"global_context"`
-	L1CustomWhitelist           []string         `json:"l1_custom_whitelist"`
-	DisabledBuiltins            []string         `json:"disabled_builtins"`
-	BuiltinL1Rules              []guard.RuleMeta `json:"builtin_l1_rules"`
-	BuiltinL3Rules              []guard.RuleMeta `json:"builtin_l3_rules"`
-	LLMProvidersCount           int              `json:"llm_providers_count"`
-	HasLLMProvider              bool             `json:"has_llm_provider"`
-	ApprovalCacheWarmingEnabled bool             `json:"approval_cache_warming_enabled"`
-	AgentServerURL              string           `json:"agent_server_url"`
-	EnvDefaultAgentServerURL    string           `json:"env_default_agent_server_url"`
+	GlobalContext               string              `json:"global_context"`
+	L1CustomWhitelist           []string            `json:"l1_custom_whitelist"`
+	DisabledBuiltins            []string            `json:"disabled_builtins"`
+	BuiltinL1Rules              []guard.RuleMeta    `json:"builtin_l1_rules"`
+	BuiltinL3Rules              []guard.RuleMeta    `json:"builtin_l3_rules"`
+	LLMProvidersCount           int                 `json:"llm_providers_count"`
+	HasLLMProvider              bool                `json:"has_llm_provider"`
+	ApprovalCacheWarmingEnabled bool                `json:"approval_cache_warming_enabled"`
+	AgentServerURL              string              `json:"agent_server_url"`
+	EnvDefaultAgentServerURL    string              `json:"env_default_agent_server_url"`
+	AutoReview                  ai.AutoReviewConfig `json:"auto_review"`
 }
 
 // LLMProviderResponse is the strictly redacted HTTP representation of an LLMProvider.
@@ -109,9 +112,19 @@ type putGlobalContextRequest struct {
 	GlobalContext string `json:"global_context"`
 }
 
+type putAutoReviewConfigRequest struct {
+	Enabled        *bool    `json:"enabled,omitempty"`
+	ProviderID     *string  `json:"provider_id,omitempty"`
+	ModelID        *string  `json:"model_id,omitempty"`
+	TimeoutSec     *int     `json:"timeout_sec,omitempty"`
+	MinConfidence  *float64 `json:"min_confidence,omitempty"`
+	MaxConcurrency *int     `json:"max_concurrency,omitempty"`
+}
+
 type putSettingsRequest struct {
-	ApprovalCacheWarmingEnabled *bool   `json:"approval_cache_warming_enabled,omitempty"`
-	AgentServerURL              *string `json:"agent_server_url,omitempty"`
+	ApprovalCacheWarmingEnabled *bool                       `json:"approval_cache_warming_enabled,omitempty"`
+	AgentServerURL              *string                     `json:"agent_server_url,omitempty"`
+	AutoReview                  *putAutoReviewConfigRequest `json:"auto_review,omitempty"`
 }
 
 type putSecurityPolicyRequest struct {
@@ -240,6 +253,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	warmingEnabled := ai.IsApprovalCacheWarmingEnabled(r.Context(), s.store)
+	autoReviewCfg := ai.LoadAutoReviewConfig(r.Context(), s.store)
 
 	agentServerURL, err := loadPersistedAgentServerURL(r.Context(), s.store)
 	if err != nil {
@@ -262,7 +276,79 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		ApprovalCacheWarmingEnabled: warmingEnabled,
 		AgentServerURL:              agentServerURL,
 		EnvDefaultAgentServerURL:    envDefaultAgentURL,
+		AutoReview:                  autoReviewCfg,
 	})
+}
+
+func containsControlOrInvalidUTF8(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if r == 0 || r == 0x7f || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) validateAndBuildAutoReviewConfig(ctx context.Context, req *putAutoReviewConfigRequest) (ai.AutoReviewConfig, int, string) {
+	cfg := ai.LoadAutoReviewConfig(ctx, s.store)
+	if req.Enabled != nil {
+		cfg.Enabled = *req.Enabled
+	}
+	if req.ProviderID != nil {
+		if containsControlOrInvalidUTF8(*req.ProviderID) {
+			return ai.AutoReviewConfig{}, http.StatusBadRequest, "auto_review.provider_id contains invalid control characters"
+		}
+		cfg.ProviderID = strings.TrimSpace(*req.ProviderID)
+	}
+	if req.ModelID != nil {
+		if containsControlOrInvalidUTF8(*req.ModelID) {
+			return ai.AutoReviewConfig{}, http.StatusBadRequest, "auto_review.model_id contains invalid control characters"
+		}
+		trimmedModel := strings.TrimSpace(*req.ModelID)
+		if utf8.RuneCountInString(trimmedModel) > maxAutoReviewModelIDRunes {
+			return ai.AutoReviewConfig{}, http.StatusBadRequest, fmt.Sprintf("auto_review.model_id exceeds maximum length of %d characters", maxAutoReviewModelIDRunes)
+		}
+		cfg.ModelID = trimmedModel
+	}
+	if req.TimeoutSec != nil {
+		cfg.TimeoutSec = *req.TimeoutSec
+	}
+	if req.MinConfidence != nil {
+		cfg.MinConfidence = *req.MinConfidence
+	}
+	if req.MaxConcurrency != nil {
+		cfg.MaxConcurrency = *req.MaxConcurrency
+	}
+
+	if err := ai.ValidateAutoReviewConfig(cfg); err != nil {
+		return ai.AutoReviewConfig{}, http.StatusBadRequest, err.Error()
+	}
+
+	if cfg.ProviderID != "" {
+		prov, err := s.store.LLMProviders().GetByID(ctx, cfg.ProviderID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return ai.AutoReviewConfig{}, http.StatusBadRequest, "auto_review.provider_id does not reference an existing llm provider"
+			}
+			return ai.AutoReviewConfig{}, http.StatusInternalServerError, "failed to validate auto_review provider"
+		}
+		cp := *prov
+		cp.ApplyDefaults()
+		if err := cp.Validate(); err != nil {
+			return ai.AutoReviewConfig{}, http.StatusBadRequest, "auto_review.provider_id references an invalid llm provider"
+		}
+		if err := validateProviderReadyForSession(&cp); err != nil {
+			return ai.AutoReviewConfig{}, http.StatusBadRequest, err.Error()
+		}
+		if cp.AuthType == store.AuthTypeAPIKey && strings.TrimSpace(cp.APIKeyEncrypted) == "" {
+			return ai.AutoReviewConfig{}, http.StatusBadRequest, "auto_review.provider_id does not have an API key configured"
+		}
+	}
+
+	return ai.NormalizeAutoReviewConfig(cfg), http.StatusOK, ""
 }
 
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +362,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid settings payload (only whitelisted fields are permitted)")
 		return
 	}
-	if req.ApprovalCacheWarmingEnabled == nil && req.AgentServerURL == nil {
+	if req.ApprovalCacheWarmingEnabled == nil && req.AgentServerURL == nil && req.AutoReview == nil {
 		writeAPIError(w, http.StatusBadRequest, "at least one whitelisted setting field is required")
 		return
 	}
@@ -287,6 +373,17 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		normalizedAgentURL, err = normalizeAgentServerURL(*req.AgentServerURL)
 		if err != nil {
 			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	var normalizedAutoReview ai.AutoReviewConfig
+	if req.AutoReview != nil {
+		var status int
+		var errMsg string
+		normalizedAutoReview, status, errMsg = s.validateAndBuildAutoReviewConfig(r.Context(), req.AutoReview)
+		if status != http.StatusOK {
+			writeAPIError(w, status, errMsg)
 			return
 		}
 	}
@@ -329,6 +426,23 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp["agent_server_url"] = normalizedAgentURL
+	}
+
+	if req.AutoReview != nil {
+		encoded, err := json.Marshal(normalizedAutoReview)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to encode auto_review")
+			return
+		}
+		if err := s.store.Settings().Set(r.Context(), &store.Setting{
+			Key:       store.SettingKeyAutoReview,
+			ValueJSON: string(encoded),
+			UpdatedAt: now,
+		}); err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to persist auto_review")
+			return
+		}
+		resp["auto_review"] = normalizedAutoReview
 	}
 
 	writeAPIJSON(w, http.StatusOK, resp)

@@ -323,11 +323,15 @@ export function UsagePage({
           origin={parsed.origin}
           providerId={parsed.providerId}
           modelId={parsed.modelId}
+          purpose={parsed.purpose}
           onChangeProviderId={(nextProviderId) =>
             updateParams({ provider_id: nextProviderId || null })
           }
           onChangeModelId={(nextModelId) =>
             updateParams({ model_id: nextModelId || null })
+          }
+          onChangePurpose={(nextPurpose) =>
+            updateParams({ purpose: nextPurpose || null })
           }
           knownProviders={knownProviders}
           refreshToken={refreshTick}

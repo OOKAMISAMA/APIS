@@ -1,4 +1,5 @@
 import type {
+  AutoModeLevel,
   CommandExecutionDTO,
   ContextBudgetDTO,
   LLMProviderDTO,
@@ -8,6 +9,7 @@ import type {
   NodeMetrics,
   NodeStatus,
   PendingApprovalDTO,
+  ReviewSource,
   SessionCacheStatsDTO,
   SessionDTO,
   SessionNodeBinding,
@@ -16,6 +18,7 @@ import type {
   TriageHandoffContextMeta,
   TriggerType,
 } from "@/lib/api";
+import type { ReviewingApprovalItem } from "@/pages/workbench/smartAutoModeHelpers";
 import type { NodeAvailability, NodeColorToken, RiskLevel } from "@/lib/semantics";
 import type { SkillLoadCardModel } from "@/pages/workbench/skillToolCard";
 import type { SubagentRunCardModel } from "@/pages/workbench/subagentToolCard";
@@ -30,7 +33,7 @@ import {
 } from "@/pages/workbench/timing";
 
 export { isTerminalToolCardStatus, mapExecutionStatus };
-export type { RunningAnchorOptions, ToolCardStatus };
+export type { ReviewingApprovalItem, RunningAnchorOptions, ToolCardStatus };
 
 /**
  * Normalized node representation bound to the active troubleshooting session.
@@ -100,6 +103,15 @@ export interface ToolCardItem {
   timeoutSec?: number;
   /** Whether this card originated from a pending approval waiting on the user. */
   isPendingApproval: boolean;
+  /** Smart Auto Mode review & block provenance fields */
+  autoApproveBlocked?: boolean;
+  autoApproveBlockCode?: string;
+  autoApproveBlockReason?: string;
+  reviewSource?: ReviewSource | string;
+  reviewDecision?: string;
+  reviewModel?: string;
+  reviewReason?: string;
+  reviewLatencyMs?: number;
 }
 
 export type DraftAttachmentStatus = "preparing" | "uploading" | "ready" | "error";
@@ -170,6 +182,7 @@ export interface WorkbenchSessionItem {
   titleSource?: SessionTitleSource;
   llmProviderId: string | null;
   autoModeUntil: string | null;
+  autoModeLevel: AutoModeLevel;
   affinityEpoch: number;
   affinityKey: string;
   supportsAffinityRouting: boolean;
@@ -241,6 +254,11 @@ export function executionToToolCard(
     startedAtMs: resolveRunningStartedAtMs(exec, options),
     createdAt: exec.created_at,
     isPendingApproval: status === "pending",
+    reviewSource: exec.review_source,
+    reviewDecision: exec.review_decision,
+    reviewModel: exec.review_model,
+    reviewReason: exec.review_reason,
+    reviewLatencyMs: exec.review_latency_ms,
   };
 }
 
@@ -270,6 +288,12 @@ export function approvalToToolCard(approval: PendingApprovalDTO): ToolCardItem {
     expiresAt: approval.expires_at,
     timeoutSec: approval.timeout_sec,
     isPendingApproval: true,
+    autoApproveBlocked: approval.auto_approve_blocked,
+    autoApproveBlockCode: approval.auto_approve_block_code,
+    autoApproveBlockReason: approval.auto_approve_block_reason,
+    reviewSource: approval.review_source,
+    reviewModel: approval.review_model,
+    reviewLatencyMs: approval.review_latency_ms,
   };
 }
 

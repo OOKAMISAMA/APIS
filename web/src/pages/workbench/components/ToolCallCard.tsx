@@ -10,7 +10,10 @@ import {
   Clock,
   Copy,
   Edit3,
+  Info,
+  Loader2,
   ShieldAlert,
+  Sparkles,
   Square,
   Terminal,
   WifiOff,
@@ -41,12 +44,18 @@ import { SubagentRunCard } from "@/pages/workbench/components/SubagentRunCard";
 import { isLogInspectCard } from "@/pages/workbench/logInspectToolCard";
 import { isSkillLoadCard } from "@/pages/workbench/skillToolCard";
 import { isSubagentRunCard } from "@/pages/workbench/subagentToolCard";
+import {
+  classifyAutoApproveNotice,
+  findReviewingApproval,
+  type ReviewingApprovalItem,
+} from "@/pages/workbench/smartAutoModeHelpers";
 import type { ToolCardItem, WorkbenchNode } from "@/pages/workbench/types";
 
 interface ToolCallCardProps {
   card: ToolCardItem;
   node?: WorkbenchNode;
   nodeById?: Record<string, WorkbenchNode>;
+  reviewingApprovalsByKey?: Readonly<Record<string, ReviewingApprovalItem>>;
   highlighted?: boolean;
   highlightTone?: "primary" | "amber";
   forceExpandOutputNonce?: number;
@@ -106,6 +115,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = (props) => {
 const CommandToolCallCard: React.FC<ToolCallCardProps> = ({
   card,
   node,
+  reviewingApprovalsByKey,
   highlighted = false,
   highlightTone = "amber",
   forceExpandOutputNonce,
@@ -126,6 +136,7 @@ const CommandToolCallCard: React.FC<ToolCallCardProps> = ({
 
   const [l3Confirmed, setL3Confirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [reviewDetailExpanded, setReviewDetailExpanded] = useState(false);
 
   const commandMetrics = useMemo(
     () => analyzeCommandText(card.finalCommand),
@@ -272,6 +283,57 @@ const CommandToolCallCard: React.FC<ToolCallCardProps> = ({
   const isCanceled = card.status === "canceled";
   const isDisconnected = card.status === "disconnected";
   const isAutoApproved = card.triggerType === "auto_mode";
+  const isLLMReviewApproved = card.triggerType === "auto_mode_llm_review";
+  const matchedReviewing = useMemo(
+    () =>
+      findReviewingApproval(reviewingApprovalsByKey, {
+        taskId: card.taskId,
+        toolCallId: card.toolCallId,
+      }),
+    [reviewingApprovalsByKey, card.taskId, card.toolCallId]
+  );
+  const autoApproveNotice = useMemo(
+    () =>
+      classifyAutoApproveNotice({
+        autoApproveBlocked: card.autoApproveBlocked,
+        autoApproveBlockCode: card.autoApproveBlockCode,
+        autoApproveBlockReason: card.autoApproveBlockReason,
+        reviewSource: card.reviewSource,
+        reviewModel: card.reviewModel,
+        reviewLatencyMs: card.reviewLatencyMs,
+        riskLevel: card.riskLevel,
+      }),
+    [
+      card.autoApproveBlocked,
+      card.autoApproveBlockCode,
+      card.autoApproveBlockReason,
+      card.reviewSource,
+      card.reviewModel,
+      card.reviewLatencyMs,
+      card.riskLevel,
+    ]
+  );
+  const hasLLMReviewDetail = Boolean(
+    isLLMReviewApproved &&
+      (card.reviewReason ||
+        card.reviewModel ||
+        (typeof card.reviewLatencyMs === "number" && card.reviewLatencyMs > 0))
+  );
+  const llmReviewTooltip = useMemo(() => {
+    if (!isLLMReviewApproved) return undefined;
+    const parts: string[] = [];
+    if (card.reviewReason) parts.push(`理由：${card.reviewReason}`);
+    if (card.reviewModel) parts.push(`模型：${card.reviewModel}`);
+    if (typeof card.reviewLatencyMs === "number" && card.reviewLatencyMs > 0) {
+      parts.push(`耗时：${card.reviewLatencyMs} ms`);
+    }
+    return parts.length > 0 ? parts.join(" · ") : "已通过 AI 语义审查自动放行";
+  }, [
+    isLLMReviewApproved,
+    card.reviewReason,
+    card.reviewModel,
+    card.reviewLatencyMs,
+  ]);
   const isModified =
     card.triggerType === "modified" ||
     (card.originalCommand &&
@@ -494,6 +556,19 @@ const CommandToolCallCard: React.FC<ToolCallCardProps> = ({
             </span>
           )}
 
+          {/* Reviewing Indicator Badge (Dual-Key Match on taskId / toolCallId) */}
+          {matchedReviewing && (
+            <span
+              data-testid={`reviewing-badge-${card.taskId}`}
+              className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/45 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-200"
+            >
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+              <span>
+                AI 审查中（{matchedReviewing.reviewModel || "审查模型"}）...
+              </span>
+            </span>
+          )}
+
           {/* Auto-Approved Tag */}
           {isAutoApproved && (
             <span
@@ -503,6 +578,33 @@ const CommandToolCallCard: React.FC<ToolCallCardProps> = ({
               <Zap className="h-3 w-3" />
               <span>全自动放行</span>
             </span>
+          )}
+
+          {/* AI Review Approved Tag (Hover + Click Expandable Provenance) */}
+          {isLLMReviewApproved && (
+            <button
+              type="button"
+              onClick={() =>
+                hasLLMReviewDetail && setReviewDetailExpanded((prev) => !prev)
+              }
+              title={llmReviewTooltip}
+              aria-expanded={hasLLMReviewDetail ? reviewDetailExpanded : undefined}
+              data-testid={`llm-review-approved-badge-${card.taskId}`}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-full border border-indigo-500/50 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-semibold text-indigo-800 transition-colors dark:border-indigo-400/50 dark:bg-indigo-500/20 dark:text-indigo-200",
+                hasLLMReviewDetail &&
+                  "cursor-pointer hover:bg-indigo-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              )}
+            >
+              <Zap className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-300" />
+              <span>⚡ AI 审查已放行</span>
+              {hasLLMReviewDetail &&
+                (reviewDetailExpanded ? (
+                  <ChevronUp className="h-3 w-3 shrink-0 opacity-75" />
+                ) : (
+                  <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
+                ))}
+            </button>
           )}
 
           {/* Modified Tag */}
@@ -539,6 +641,59 @@ const CommandToolCallCard: React.FC<ToolCallCardProps> = ({
 
       {/* Card Body */}
       <div className="min-w-0 space-y-2.5 p-3">
+        {/* Expandable AI Review Approved Provenance Strip */}
+        {isLLMReviewApproved && hasLLMReviewDetail && reviewDetailExpanded && (
+          <div
+            data-testid={`llm-review-detail-${card.taskId}`}
+            className="flex min-w-0 items-start gap-2 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-900 dark:text-indigo-200"
+          >
+            <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-300" />
+            <div className="min-w-0 space-y-1 break-words [overflow-wrap:anywhere]">
+              {card.reviewReason && (
+                <div>
+                  <span className="font-semibold">审查依据：</span>
+                  <span>{card.reviewReason}</span>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-indigo-800/85 dark:text-indigo-300/90">
+                {card.reviewModel && <span>模型：{card.reviewModel}</span>}
+                {typeof card.reviewLatencyMs === "number" &&
+                  card.reviewLatencyMs > 0 && (
+                    <span>耗时：{card.reviewLatencyMs} ms</span>
+                  )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Three-State Auto-Approve Blocked / Rejected / Degraded Notice */}
+        {isPending && autoApproveNotice && (
+          <div
+            data-testid={`auto-block-notice-${card.taskId}`}
+            data-notice-kind={autoApproveNotice.kind}
+            className={cn(
+              "flex min-w-0 items-start gap-2 rounded-lg border px-3 py-2 text-xs",
+              autoApproveNotice.kind === "hard_block"
+                ? "border-orange-500/55 bg-orange-500/12 text-orange-900 dark:border-rose-500/55 dark:bg-rose-500/15 dark:text-rose-200"
+                : autoApproveNotice.kind === "llm_rejected"
+                  ? "border-amber-500/55 bg-amber-500/12 text-amber-900 dark:bg-amber-500/15 dark:text-amber-200"
+                  : "border-slate-500/45 bg-slate-500/12 text-slate-800 dark:border-blue-400/40 dark:bg-slate-800/70 dark:text-slate-200"
+            )}
+          >
+            {autoApproveNotice.kind === "hard_block" ? (
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-orange-600 dark:text-rose-300" />
+            ) : autoApproveNotice.kind === "llm_rejected" ? (
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+            ) : (
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-slate-600 dark:text-blue-300" />
+            )}
+            <div className="min-w-0 break-words [overflow-wrap:anywhere]">
+              <span className="font-semibold">{autoApproveNotice.prefix}</span>
+              <span> · {autoApproveNotice.reason}</span>
+            </div>
+          </div>
+        )}
+
         {/* L3 Matched Red-Line Rule Callout */}
         {isPending && isL3 && (
           <div

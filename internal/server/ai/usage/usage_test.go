@@ -1073,3 +1073,46 @@ func TestR2M03_MaxInt64PoisonEventIsolatedAndSummaryUnaffected(t *testing.T) {
 		t.Fatalf("R2-M-03 cold summary mismatch: source=%s totals=%+v", coldSum.Source, coldSum.Totals)
 	}
 }
+
+func TestAutoReviewAttributionRoundTripAndRecording(t *testing.T) {
+	ctx := WithAutoReviewAttribution(context.Background(), "  sess_review_1  ")
+	attr := AttributionFromContext(ctx)
+	if attr.Purpose != PurposeAutoReview || PurposeAutoReview != store.UsagePurposeAutoReview {
+		t.Fatalf("Purpose = %q, want %q", attr.Purpose, store.UsagePurposeAutoReview)
+	}
+	if attr.SessionID != "sess_review_1" || attr.ActorType != store.UsageActorSystem {
+		t.Fatalf("unexpected auto_review attribution: %+v", attr)
+	}
+
+	sink := &captureSink{}
+	rc := NewRecordingClient(&stubLLMClient{
+		streamFn: func(ctx context.Context, req wire.ChatRequest, onEvent func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			return &wire.ChatResponse{
+				Model:      "gpt-4o-mini",
+				StopReason: wire.StopReasonStop,
+				Usage: &wire.TokenUsage{
+					InputTokens:  120,
+					OutputTokens: 45,
+					TotalTokens:  165,
+				},
+			}, nil
+		},
+	}, ProviderMeta{
+		ProviderID:     "prov_reviewer",
+		ProviderName:   "Reviewer",
+		ProviderType:   string(store.ProviderTypeOpenAI),
+		WireAPI:        string(store.WireAPIOpenAIChat),
+		DefaultModelID: "gpt-4o-mini",
+	}, sink)
+
+	if _, err := rc.StreamChat(ctx, wire.ChatRequest{Model: "gpt-4o-mini"}, nil); err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+	evs := sink.snapshot()
+	if len(evs) != 1 {
+		t.Fatalf("recorded events = %d, want 1", len(evs))
+	}
+	if evs[0].Purpose != store.UsagePurposeAutoReview || evs[0].SessionID != "sess_review_1" || evs[0].TotalTokens != 165 {
+		t.Fatalf("unexpected auto_review usage event: %+v", evs[0])
+	}
+}

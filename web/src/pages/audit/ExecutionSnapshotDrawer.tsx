@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Loader2,
   RefreshCw,
+  Sparkles,
   Terminal,
   Timer,
   WrapText,
@@ -38,8 +39,12 @@ import {
   copyToClipboard,
   formatAuditTimestamp,
   formatDurationMs,
+  getAuditApprovalModeLabel,
+  getAuditReviewDecisionLabel,
+  getAuditReviewSourceLabel,
   getExecutionOutcomeMeta,
   getTriggerMeta,
+  hasAuditReviewProvenance,
   isCommandModified,
   parseAnsiSegments,
 } from "./auditUtils";
@@ -488,6 +493,99 @@ export function ExecutionSnapshotDrawer({
                     <p className="mt-1 whitespace-pre-wrap break-words text-rose-800 [overflow-wrap:anywhere] dark:text-rose-200/90">
                       {record.reject_reason}
                     </p>
+                  </div>
+                )}
+
+                {hasAuditReviewProvenance(record) && (
+                  <div
+                    data-testid="audit-drawer-review-provenance"
+                    className="mt-3 min-w-0 space-y-2 rounded-lg border border-indigo-500/35 bg-indigo-500/[0.07] p-3 text-xs dark:bg-indigo-950/30"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-800 dark:text-indigo-200">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                        <span>智能自动审查溯源</span>
+                      </span>
+                      {getAuditApprovalModeLabel(record.approval_mode) && (
+                        <span
+                          data-testid="audit-drawer-approval-mode"
+                          className="rounded border border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800 dark:text-indigo-200"
+                        >
+                          {getAuditApprovalModeLabel(record.approval_mode)}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-1.5 text-xs sm:grid-cols-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0 text-muted-foreground">
+                          审查来源：
+                        </span>
+                        <span
+                          data-testid="audit-drawer-review-source"
+                          className="truncate font-medium text-foreground"
+                        >
+                          {getAuditReviewSourceLabel(record.review_source)}
+                        </span>
+                      </div>
+
+                      {record.review_decision && (
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="shrink-0 text-muted-foreground">
+                            审查结论：
+                          </span>
+                          <span
+                            data-testid="audit-drawer-review-decision"
+                            className="truncate font-medium text-foreground"
+                          >
+                            {getAuditReviewDecisionLabel(record.review_decision)}
+                          </span>
+                        </div>
+                      )}
+
+                      {record.review_model && (
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="shrink-0 text-muted-foreground">
+                            审查模型：
+                          </span>
+                          <span
+                            data-testid="audit-drawer-review-model"
+                            className="truncate font-mono text-foreground"
+                          >
+                            {record.review_model}
+                          </span>
+                        </div>
+                      )}
+
+                      {typeof record.review_latency_ms === "number" &&
+                        record.review_latency_ms > 0 && (
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="shrink-0 text-muted-foreground">
+                              审查耗时：
+                            </span>
+                            <span
+                              data-testid="audit-drawer-review-latency"
+                              className="truncate font-mono text-foreground"
+                            >
+                              {record.review_latency_ms} ms
+                            </span>
+                          </div>
+                        )}
+                    </div>
+
+                    {record.review_reason && (
+                      <div className="border-t border-indigo-500/20 pt-2">
+                        <div className="text-[11px] font-medium text-muted-foreground">
+                          审查理由
+                        </div>
+                        <p
+                          data-testid="audit-drawer-review-reason"
+                          className="mt-0.5 whitespace-pre-wrap break-words text-foreground [overflow-wrap:anywhere]"
+                        >
+                          {record.review_reason}
+                        </p>
+                      </div>
+                    )}
                   </div>
                 )}
               </section>

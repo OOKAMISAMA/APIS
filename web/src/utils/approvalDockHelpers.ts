@@ -113,6 +113,8 @@ export function sanitizeCommandForDisplay(cmd: string): string {
 export interface PendingApprovalItem {
   /** 审批/执行唯一标识（与后端审批 API 路径参数一致） */
   approvalId: string;
+  /** 对应模型 tool_call_id（供 reviewing 双键查找） */
+  toolCallId?: string;
   /** 所属会话 ID（用于强校验，防跨会话错批） */
   sessionId: string;
   /** 对话流内对应消息/工具组的 DOM 定位锚点 ID */
@@ -136,6 +138,13 @@ export interface PendingApprovalItem {
   expiresAtMs?: number;
   /** 是否允许用户在审批前修改命令（对齐后端既有能力） */
   editable: boolean;
+  /** Smart Auto Mode 未自动放行 / AI 审查降级与拦截溯源 */
+  autoApproveBlocked?: boolean;
+  autoApproveBlockCode?: string;
+  autoApproveBlockReason?: string;
+  reviewSource?: string;
+  reviewModel?: string;
+  reviewLatencyMs?: number;
 }
 
 export interface CommandPreviewMeta {
@@ -182,6 +191,8 @@ export interface RawApprovalSourceRecord {
   approvalId?: string;
   taskId?: string;
   task_id?: string;
+  toolCallId?: string;
+  tool_call_id?: string;
   id?: string;
   sessionId?: string;
   session_id?: string;
@@ -217,6 +228,18 @@ export interface RawApprovalSourceRecord {
   expiresAt?: string | null;
   expires_at?: string | null;
   editable?: boolean;
+  autoApproveBlocked?: boolean;
+  auto_approve_blocked?: boolean;
+  autoApproveBlockCode?: string;
+  auto_approve_block_code?: string;
+  autoApproveBlockReason?: string;
+  auto_approve_block_reason?: string;
+  reviewSource?: string;
+  review_source?: string;
+  reviewModel?: string;
+  review_model?: string;
+  reviewLatencyMs?: number;
+  review_latency_ms?: number;
 }
 
 export interface SelectPendingApprovalsOptions {
@@ -368,9 +391,32 @@ export function selectPendingSessionApprovals(
 
     const reasonSummary =
       (raw.reasonSummary ?? raw.reason ?? "").trim() || undefined;
+    const toolCallId =
+      (raw.toolCallId ?? raw.tool_call_id ?? "").trim() || undefined;
+    const autoApproveBlocked =
+      raw.autoApproveBlocked ?? raw.auto_approve_blocked;
+    const autoApproveBlockCode =
+      (raw.autoApproveBlockCode ?? raw.auto_approve_block_code ?? "").trim() ||
+      undefined;
+    const autoApproveBlockReason =
+      (
+        raw.autoApproveBlockReason ??
+        raw.auto_approve_block_reason ??
+        ""
+      ).trim() || undefined;
+    const reviewSource =
+      (raw.reviewSource ?? raw.review_source ?? "").trim() || undefined;
+    const reviewModel =
+      (raw.reviewModel ?? raw.review_model ?? "").trim() || undefined;
+    const rawLatency = raw.reviewLatencyMs ?? raw.review_latency_ms;
+    const reviewLatencyMs =
+      typeof rawLatency === "number" && Number.isFinite(rawLatency)
+        ? rawLatency
+        : undefined;
 
     deduped.set(approvalId, {
       approvalId,
+      toolCallId,
       sessionId,
       anchorMessageId,
       nodeName,
@@ -384,6 +430,12 @@ export function selectPendingSessionApprovals(
       createdAtMs,
       expiresAtMs,
       editable: raw.editable !== undefined ? Boolean(raw.editable) : true,
+      autoApproveBlocked,
+      autoApproveBlockCode,
+      autoApproveBlockReason,
+      reviewSource,
+      reviewModel,
+      reviewLatencyMs,
     });
   }
 

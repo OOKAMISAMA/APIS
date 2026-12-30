@@ -4,8 +4,15 @@ import {
   analyzeAuditCommand,
   buildAuditListCommandPreview,
   computeCommandDiff,
+  getAuditApprovalModeLabel,
+  getAuditReviewDecisionLabel,
+  getAuditReviewSourceLabel,
+  getTriggerMeta,
+  hasAuditReviewProvenance,
   splitDiffPartsByLine,
+  TRIGGER_TYPE_OPTIONS,
 } from "./auditUtils.ts";
+import { isExternalExecutionRecord } from "./externalApprovalHelpers.ts";
 
 describe("auditUtils command analysis and list preview", () => {
   it("analyzes single-line long pipeline and no-space token commands accurately", () => {
@@ -128,5 +135,53 @@ describe("auditUtils computeCommandDiff & splitDiffPartsByLine", () => {
     assert.deepEqual(lines[1], []);
     assert.deepEqual(lines[2], [{ type: "same", text: "line3" }]);
     assert.deepEqual(splitDiffPartsByLine([]), []);
+  });
+});
+
+describe("auditUtils Smart Auto Mode trigger_type & review provenance labels", () => {
+  it("maps auto_mode_llm_review trigger_type and web_auto_mode_llm_review approval_mode to localized Chinese labels", () => {
+    const meta = getTriggerMeta("auto_mode_llm_review");
+    assert.equal(meta.type, "auto_mode_llm_review");
+    assert.equal(meta.label, "AI 审查自动放行");
+    assert.equal(meta.badgeLabel, "⚡ AI 审查自动放行");
+    assert.ok(
+      TRIGGER_TYPE_OPTIONS.some(
+        (opt) =>
+          opt.value === "auto_mode_llm_review" && opt.label === "AI 审查自动放行"
+      )
+    );
+
+    assert.equal(
+      getAuditApprovalModeLabel("web_auto_mode_llm_review"),
+      "AI 审查自动放行"
+    );
+    assert.equal(
+      isExternalExecutionRecord({
+        session_id: "",
+        approval_mode: "web_auto_mode_llm_review",
+      }),
+      false
+    );
+  });
+
+  it("localizes review_source and review_decision and detects review provenance", () => {
+    assert.equal(hasAuditReviewProvenance({ review_source: "none" }), false);
+    assert.equal(hasAuditReviewProvenance({ review_source: "" }), false);
+    assert.equal(
+      hasAuditReviewProvenance({ review_source: "llm_reviewer" }),
+      true
+    );
+    assert.equal(
+      hasAuditReviewProvenance({ review_source: "static_guard" }),
+      true
+    );
+
+    assert.equal(getAuditReviewSourceLabel("static_guard"), "确定性 AST 护栏");
+    assert.equal(getAuditReviewSourceLabel("llm_reviewer"), "LLM 语义审查");
+    assert.equal(getAuditReviewDecisionLabel("allow"), "自动放行");
+    assert.equal(
+      getAuditReviewDecisionLabel("require_approval"),
+      "转人工审批"
+    );
   });
 });

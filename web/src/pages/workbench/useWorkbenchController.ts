@@ -5,6 +5,7 @@ import {
   APIError,
   formatAttachmentAPIError,
   type ApprovalDecisionRequest,
+  type AutoModeLevel,
   type ForkSessionResponse,
   type LLMProviderDTO,
   type ListSessionsQuery,
@@ -101,6 +102,19 @@ import {
   SPAWN_READONLY_SUBAGENT_TOOL_NAME,
   subagentModelToToolCard,
 } from "@/pages/workbench/subagentToolCard";
+import {
+  buildAutoModeReconciledToast,
+  clearReviewingApprovals,
+  computeAutoModeRemainingSec,
+  DEFAULT_AUTO_MODE_LEVEL,
+  enableAutoModeWithSessionFallback,
+  getAutoModeLevelMeta,
+  mergeApprovalRequiredPayload,
+  normalizeAutoModeLevel,
+  removeReviewingApproval,
+  upsertReviewingApproval,
+  type ReviewingApprovalItem,
+} from "@/pages/workbench/smartAutoModeHelpers";
 import type { ApprovalActionResult } from "@/components/ApprovalDock";
 import { computeServerClockOffsetMs } from "@/pages/audit/externalApprovalHelpers";
 import {
@@ -174,6 +188,7 @@ function normalizeSessionItem(s: SessionDTO): WorkbenchSessionItem {
     titleSource: s.title_source,
     llmProviderId: s.llm_provider_id ?? null,
     autoModeUntil: s.auto_mode_until ?? null,
+    autoModeLevel: normalizeAutoModeLevel(s.auto_mode_level),
     affinityEpoch: epoch,
     affinityKey: s.affinity_key || (s.id ? `${s.id}-e${epoch}` : ""),
     supportsAffinityRouting: Boolean(s.supports_affinity_routing),
@@ -532,6 +547,12 @@ export function useWorkbenchController() {
   });
 
   const [autoModeUntil, setAutoModeUntil] = useState<string | null>(null);
+  const [autoModeLevel, setAutoModeLevel] = useState<AutoModeLevel>(
+    DEFAULT_AUTO_MODE_LEVEL
+  );
+  const [reviewingApprovalsByKey, setReviewingApprovalsByKey] = useState<
+    Record<string, ReviewingApprovalItem>
+  >({});
   const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
   const [submittingApprovalIds, setSubmittingApprovalIds] = useState<Set<string>>(
     () => new Set()
@@ -564,6 +585,7 @@ export function useWorkbenchController() {
     activeSessionIdRef.current = activeSessionId;
     sseMessageArrivalTimeRef.current.clear();
     sseTerminalRunStateRef.current = null;
+    setReviewingApprovalsByKey(clearReviewingApprovals);
     setLogPreviewDrawer((prev) =>
       prev.open ? { open: false, sessionId: null, attachment: null } : prev
     );
@@ -821,13 +843,17 @@ export function useWorkbenchController() {
     }
   }, [isDemoMode, pendingApprovalCards.length, providers.length]);
 
-  // Auto-mode remaining countdown (ticks every 1s while active)
-  const autoModeRemainingSec = useMemo(() => {
-    if (!autoModeUntil) return 0;
-    const untilMs = Date.parse(autoModeUntil);
-    if (Number.isNaN(untilMs)) return 0;
-    return Math.max(0, Math.ceil((untilMs - nowMs) / 1000));
-  }, [autoModeUntil, nowMs]);
+  const reviewingApprovals = useMemo<ReviewingApprovalItem[]>(
+    () => Object.values(reviewingApprovalsByKey),
+    [reviewingApprovalsByKey]
+  );
+
+  // Auto-mode remaining countdown (ticks every 1s while active, calibrated with serverClockOffsetMs)
+  const autoModeRemainingSec = useMemo(
+    () =>
+      computeAutoModeRemainingSec(autoModeUntil, nowMs, serverClockOffsetMs),
+    [autoModeUntil, nowMs, serverClockOffsetMs]
+  );
 
   const isAutoModeActive = autoModeRemainingSec > 0;
 
@@ -846,23 +872,32 @@ export function useWorkbenchController() {
     if (autoExpiredHandledRef.current === autoModeUntil) return;
     autoExpiredHandledRef.current = autoModeUntil;
 
+    const expiredLevelMeta = getAutoModeLevelMeta(autoModeLevel);
     setAutoModeUntil(null);
-    setSessions((prev) =>
-      prev.map((s) =>
-        s.id === activeSessionId ? { ...s, autoModeUntil: null } : s
-      )
-    );
+    setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
+    setReviewingApprovalsByKey(clearReviewingApprovals);
+    patchSessionMetadata(activeSessionId || "", (s) => ({
+      ...s,
+      autoModeUntil: null,
+      autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
+    }));
     setMessages((prev) => [
       ...prev,
       {
         id: `sys-auto-exp-${Date.now()}`,
         session_id: activeSessionId || "",
         role: "system",
-        content: "— 临时全自动模式已到期自动关闭 —",
+        content: `— ${expiredLevelMeta.label}已到期自动关闭 —`,
         created_at: new Date().toISOString(),
       },
     ]);
-  }, [autoModeUntil, autoModeRemainingSec, activeSessionId]);
+  }, [
+    autoModeUntil,
+    autoModeRemainingSec,
+    autoModeLevel,
+    activeSessionId,
+    patchSessionMetadata,
+  ]);
 
   // Bounded post-turn title reconciliation: if a session still holds the default
   // placeholder title after reaching a naming boundary (run_completed, approval_required,
@@ -1012,7 +1047,14 @@ export function useWorkbenchController() {
           ...execCards,
           ...approvalCards,
         ]);
-        setAutoModeUntil(sess?.auto_mode_until ?? liveSess?.autoModeUntil ?? null);
+        const demoUntil = sess?.auto_mode_until ?? liveSess?.autoModeUntil ?? null;
+        const demoLevel = normalizeAutoModeLevel(
+          sess?.auto_mode_level ?? liveSess?.autoModeLevel
+        );
+        setNowMs(Date.now());
+        setAutoModeUntil(demoUntil);
+        setAutoModeLevel(demoUntil ? demoLevel : DEFAULT_AUTO_MODE_LEVEL);
+        setReviewingApprovalsByKey(clearReviewingApprovals);
         setStepLimit(
           ds.stepLimitBySession[sessionId] ?? {
             reached: false,
@@ -1058,6 +1100,7 @@ export function useWorkbenchController() {
           ? Date.parse(detail.server_time)
           : Number.NaN;
         const loadNowMs = Date.now();
+        setNowMs(loadNowMs);
         if (detail.server_time) {
           setServerClockOffsetMs(
             computeServerClockOffsetMs(detail.server_time, loadNowMs)
@@ -1121,7 +1164,13 @@ export function useWorkbenchController() {
           }
         }
 
-        setAutoModeUntil(detail.session.auto_mode_until ?? null);
+        const loadedUntil = detail.session.auto_mode_until ?? null;
+        const loadedLevel = loadedUntil
+          ? normalizeAutoModeLevel(detail.session.auto_mode_level)
+          : DEFAULT_AUTO_MODE_LEVEL;
+        setAutoModeUntil(loadedUntil);
+        setAutoModeLevel(loadedLevel);
+        setReviewingApprovalsByKey(clearReviewingApprovals);
         autoExpiredHandledRef.current = null;
         if (!(options?.preserveStreamingDraft && backendIsRunning)) {
           setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
@@ -1680,15 +1729,58 @@ export function useWorkbenchController() {
           }
           break;
         }
+        case "approval_reviewing": {
+          setReviewingApprovalsByKey((prev) =>
+            upsertReviewingApproval(prev, activeSessionId, evt)
+          );
+          break;
+        }
         case "approval_required": {
-          if (evt.approval) {
-            const card = approvalToToolCard(evt.approval);
+          const mergedApproval = evt.approval
+            ? mergeApprovalRequiredPayload(evt.approval, evt)
+            : null;
+          setReviewingApprovalsByKey((prev) =>
+            removeReviewingApproval(prev, {
+              taskId: mergedApproval?.task_id ?? evt.task_id,
+              toolCallId: mergedApproval?.tool_call_id ?? evt.tool_call_id,
+            })
+          );
+          if (mergedApproval) {
+            const card = approvalToToolCard(mergedApproval);
             sseTaskMutationTimeRef.current.set(card.taskId, Date.now());
             let addedPending = false;
             setToolCards((prev) => {
-              const exists = prev.some((c) => c.taskId === card.taskId);
-              if (exists) {
-                return prev.map((c) => (c.taskId === card.taskId ? card : c));
+              const existing = prev.find((c) => c.taskId === card.taskId);
+              if (existing) {
+                // In-place Upsert/Merge for B2 pending re-evaluation updates:
+                // keep stable identity/timestamps while updating review & block provenance.
+                return prev.map((c) =>
+                  c.taskId === card.taskId
+                    ? {
+                        ...c,
+                        toolCallId: card.toolCallId ?? c.toolCallId,
+                        nodeId: card.nodeId || c.nodeId,
+                        originalCommand: card.originalCommand || c.originalCommand,
+                        finalCommand: card.finalCommand || c.finalCommand,
+                        reason: card.reason ?? c.reason,
+                        riskLevel: card.riskLevel || c.riskLevel,
+                        ruleId: card.ruleId ?? c.ruleId,
+                        riskReason: card.riskReason ?? c.riskReason,
+                        expiresAt: card.expiresAt ?? c.expiresAt,
+                        timeoutSec: card.timeoutSec ?? c.timeoutSec,
+                        autoApproveBlocked:
+                          card.autoApproveBlocked ?? c.autoApproveBlocked,
+                        autoApproveBlockCode:
+                          card.autoApproveBlockCode ?? c.autoApproveBlockCode,
+                        autoApproveBlockReason:
+                          card.autoApproveBlockReason ?? c.autoApproveBlockReason,
+                        reviewSource: card.reviewSource ?? c.reviewSource,
+                        reviewModel: card.reviewModel ?? c.reviewModel,
+                        reviewLatencyMs:
+                          card.reviewLatencyMs ?? c.reviewLatencyMs,
+                      }
+                    : c
+                );
               }
               addedPending = true;
               return [...prev, card];
@@ -1705,6 +1797,10 @@ export function useWorkbenchController() {
         }
         case "approval_resolved": {
           const taskId = evt.task_id ?? evt.approval?.task_id;
+          const toolCallId = evt.tool_call_id ?? evt.approval?.tool_call_id;
+          setReviewingApprovalsByKey((prev) =>
+            removeReviewingApproval(prev, { taskId, toolCallId })
+          );
           if (!taskId) break;
           const now = Date.now();
           sseTaskMutationTimeRef.current.set(taskId, now);
@@ -1719,9 +1815,14 @@ export function useWorkbenchController() {
                 return {
                   ...card,
                   status: "rejected",
-                  triggerType: "rejected",
+                  triggerType: evt.trigger_type || "rejected",
                   isPendingApproval: false,
                   rejectReason: evt.content || card.rejectReason,
+                  reviewSource: evt.review_source ?? card.reviewSource,
+                  reviewDecision: evt.review_decision ?? card.reviewDecision,
+                  reviewModel: evt.review_model ?? card.reviewModel,
+                  reviewReason: evt.review_reason ?? card.reviewReason,
+                  reviewLatencyMs: evt.review_latency_ms ?? card.reviewLatencyMs,
                 };
               }
               return {
@@ -1729,9 +1830,15 @@ export function useWorkbenchController() {
                 status: "running",
                 finalCommand: evt.command || card.finalCommand,
                 triggerType:
-                  evt.action === "modify" ? "modified" : "approved",
+                  evt.trigger_type ||
+                  (evt.action === "modify" ? "modified" : "approved"),
                 isPendingApproval: false,
                 startedAtMs: card.startedAtMs ?? now,
+                reviewSource: evt.review_source ?? card.reviewSource,
+                reviewDecision: evt.review_decision ?? card.reviewDecision,
+                reviewModel: evt.review_model ?? card.reviewModel,
+                reviewReason: evt.review_reason ?? card.reviewReason,
+                reviewLatencyMs: evt.review_latency_ms ?? card.reviewLatencyMs,
               };
             })
           );
@@ -1745,6 +1852,12 @@ export function useWorkbenchController() {
         }
         case "command_start": {
           const taskId = evt.task_id;
+          setReviewingApprovalsByKey((prev) =>
+            removeReviewingApproval(prev, {
+              taskId,
+              toolCallId: evt.tool_call_id,
+            })
+          );
           if (!taskId) break;
           const now = Date.now();
           sseRunStateUpdatedAtRef.current = {
@@ -1760,12 +1873,19 @@ export function useWorkbenchController() {
                 c.taskId === taskId
                   ? {
                       ...c,
+                      toolCallId: evt.tool_call_id ?? c.toolCallId,
                       status: "running",
                       finalCommand: evt.command || c.finalCommand,
                       riskLevel: evt.risk_level || c.riskLevel,
                       triggerType: evt.trigger_type || c.triggerType,
                       startedAtMs: c.startedAtMs ?? now,
                       isPendingApproval: false,
+                      reviewSource: evt.review_source ?? c.reviewSource,
+                      reviewDecision: evt.review_decision ?? c.reviewDecision,
+                      reviewModel: evt.review_model ?? c.reviewModel,
+                      reviewReason: evt.review_reason ?? c.reviewReason,
+                      reviewLatencyMs:
+                        evt.review_latency_ms ?? c.reviewLatencyMs,
                     }
                   : c
               );
@@ -1773,6 +1893,7 @@ export function useWorkbenchController() {
             const newCard: ToolCardItem = {
               id: taskId,
               taskId,
+              toolCallId: evt.tool_call_id,
               sessionId: activeSessionId,
               messageId: evt.message_id ?? null,
               groupKey: evt.message_id || `live-${evt.timestamp?.slice(0, 19) || now}`,
@@ -1789,6 +1910,11 @@ export function useWorkbenchController() {
               startedAtMs: now,
               createdAt: evt.timestamp || new Date().toISOString(),
               isPendingApproval: false,
+              reviewSource: evt.review_source,
+              reviewDecision: evt.review_decision,
+              reviewModel: evt.review_model,
+              reviewReason: evt.review_reason,
+              reviewLatencyMs: evt.review_latency_ms,
             };
             return [...prev, newCard];
           });
@@ -1894,6 +2020,12 @@ export function useWorkbenchController() {
           break;
         }
         case "tool_result": {
+          setReviewingApprovalsByKey((prev) =>
+            removeReviewingApproval(prev, {
+              taskId: evt.task_id,
+              toolCallId: evt.tool_call_id,
+            })
+          );
           if (evt.tool_name === LOAD_SKILL_TOOL_NAME) {
             const card = skillEventToToolCard(evt, activeSessionId);
             if (!card) break;
@@ -1969,26 +2101,57 @@ export function useWorkbenchController() {
           break;
         }
         case "auto_mode_changed": {
-          setAutoModeUntil(evt.auto_mode_until ?? null);
+          const syncNowMs = Date.now();
+          const nextUntil =
+            evt.enabled === false ? null : (evt.auto_mode_until ?? null);
+          const nextLevel = nextUntil
+            ? normalizeAutoModeLevel(evt.auto_mode_level)
+            : DEFAULT_AUTO_MODE_LEVEL;
+          setNowMs(syncNowMs);
+          if (evt.server_time) {
+            setServerClockOffsetMs(
+              computeServerClockOffsetMs(evt.server_time, syncNowMs)
+            );
+          }
+          setAutoModeUntil(nextUntil);
+          setAutoModeLevel(nextLevel);
+          if (!nextUntil) {
+            setReviewingApprovalsByKey(clearReviewingApprovals);
+          }
           autoExpiredHandledRef.current = null;
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === activeSessionId
-                ? { ...s, autoModeUntil: evt.auto_mode_until ?? null }
-                : s
-            )
-          );
+          patchSessionMetadata(activeSessionId, (s) => ({
+            ...s,
+            autoModeUntil: nextUntil,
+            autoModeLevel: nextLevel,
+          }));
           break;
         }
         case "auto_mode_expired": {
+          const syncNowMs = Date.now();
+          setNowMs(syncNowMs);
+          if (evt.server_time) {
+            setServerClockOffsetMs(
+              computeServerClockOffsetMs(evt.server_time, syncNowMs)
+            );
+          }
+          const expiredMeta = getAutoModeLevelMeta(
+            evt.auto_mode_level ?? autoModeLevel
+          );
           setAutoModeUntil(null);
+          setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
+          setReviewingApprovalsByKey(clearReviewingApprovals);
+          patchSessionMetadata(activeSessionId, (s) => ({
+            ...s,
+            autoModeUntil: null,
+            autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
+          }));
           setMessages((prev) => [
             ...prev,
             {
               id: `sys-auto-exp-sse-${Date.now()}`,
               session_id: activeSessionId,
               role: "system",
-              content: "— 临时全自动模式已到期自动关闭 —",
+              content: `— ${expiredMeta.label}已到期自动关闭 —`,
               created_at: evt.timestamp || new Date().toISOString(),
             },
           ]);
@@ -2000,6 +2163,7 @@ export function useWorkbenchController() {
             at: Date.now(),
           };
           setIsRunning(false);
+          setReviewingApprovalsByKey(clearReviewingApprovals);
           setReasoningExpandedById((prev) =>
             clearStreamingReasoningExpanded(prev)
           );
@@ -2024,6 +2188,7 @@ export function useWorkbenchController() {
             at: termAt,
           };
           setIsRunning(false);
+          setReviewingApprovalsByKey(clearReviewingApprovals);
           setReasoningExpandedById((prev) =>
             clearStreamingReasoningExpanded(prev)
           );
@@ -2047,6 +2212,7 @@ export function useWorkbenchController() {
           };
           const partialDraft = flushPendingDelta();
           setIsRunning(false);
+          setReviewingApprovalsByKey(clearReviewingApprovals);
           resetStreamingDraft(null);
           if (
             partialDraft &&
@@ -2178,14 +2344,27 @@ export function useWorkbenchController() {
           void loadSessionDetail(activeSessionId, { silent: true });
           break;
         }
-        default:
+        default: {
+          const rawType = String(evt.type ?? "");
+          if (rawType === "tool_start") {
+            setReviewingApprovalsByKey((prev) =>
+              removeReviewingApproval(prev, {
+                taskId: evt.task_id,
+                toolCallId: evt.tool_call_id,
+              })
+            );
+          } else if (rawType === "done" || rawType === "error") {
+            setReviewingApprovalsByKey(clearReviewingApprovals);
+          }
           break;
+        }
       }
     });
 
     return unsubscribe;
   }, [
     activeSessionId,
+    autoModeLevel,
     cancelTitleReconcile,
     enqueueDelta,
     flushPendingDelta,
@@ -2341,6 +2520,7 @@ export function useWorkbenchController() {
           title: "新排障会话",
           llmProviderId: defaultProvider ?? null,
           autoModeUntil: null,
+          autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
           affinityEpoch: 0,
           affinityKey: `${id}-e0`,
           supportsAffinityRouting: true,
@@ -2384,6 +2564,8 @@ export function useWorkbenchController() {
         setReasoningExpandedById({});
         setToolCards([]);
         setAutoModeUntil(null);
+        setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
+        setReviewingApprovalsByKey(clearReviewingApprovals);
         setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
         return id;
       }
@@ -2492,6 +2674,8 @@ export function useWorkbenchController() {
             setMessages([]);
             setToolCards([]);
             setAutoModeUntil(null);
+            setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
+            setReviewingApprovalsByKey(clearReviewingApprovals);
           }
         }
         return remaining;
@@ -2921,27 +3105,39 @@ export function useWorkbenchController() {
   // =========================================================================
 
   const enableAutoMode = useCallback(
-    async (durationMinutes: 15 | 30 | 60) => {
-      if (!activeSessionId) return;
-      const untilIso = new Date(
-        Date.now() + durationMinutes * 60 * 1000
-      ).toISOString();
+    async (
+      durationMinutes: 15 | 30 | 60,
+      level: AutoModeLevel = DEFAULT_AUTO_MODE_LEVEL
+    ) => {
+      const normalizedLevel = normalizeAutoModeLevel(level);
+      const levelMeta = getAutoModeLevelMeta(normalizedLevel);
 
       if (isDemoMode) {
+        let sid = activeSessionIdRef.current;
+        if (!sid) {
+          sid = await ensureActiveSession();
+          if (!sid) return;
+        }
+        const syncNowMs = Date.now();
+        const untilIso = new Date(
+          syncNowMs + durationMinutes * 60 * 1000
+        ).toISOString();
         autoExpiredHandledRef.current = null;
+        setNowMs(syncNowMs);
         setAutoModeUntil(untilIso);
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === activeSessionId ? { ...s, autoModeUntil: untilIso } : s
-          )
-        );
+        setAutoModeLevel(normalizedLevel);
+        patchSessionMetadata(sid, (s) => ({
+          ...s,
+          autoModeUntil: untilIso,
+          autoModeLevel: normalizedLevel,
+        }));
         setMessages((prev) => [
           ...prev,
           {
             id: `sys-auto-on-${Date.now()}`,
-            session_id: activeSessionId,
+            session_id: sid!,
             role: "system",
-            content: `— 已开启临时全自动模式（${durationMinutes} 分钟，仅限当前会话，L3 红线依然拦截） —`,
+            content: `— 已开启${levelMeta.label}（${durationMinutes} 分钟，仅限当前会话，L3 红线依然拦截） —`,
             created_at: new Date().toISOString(),
           },
         ]);
@@ -2949,54 +3145,92 @@ export function useWorkbenchController() {
       }
 
       try {
-        const res = await api.sessions.setAutoMode(activeSessionId, {
-          enabled: true,
-          duration_minutes: durationMinutes,
+        const result = await enableAutoModeWithSessionFallback({
+          activeSessionId: activeSessionIdRef.current,
+          durationMinutes,
+          level: normalizedLevel,
+          ensureActiveSession,
+          setAutoMode: api.sessions.setAutoMode,
         });
-        const resolvedUntil = res.auto_mode_until ?? untilIso;
-        autoExpiredHandledRef.current = null;
-        setAutoModeUntil(resolvedUntil);
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === activeSessionId
-              ? { ...s, autoModeUntil: resolvedUntil }
-              : s
-          )
+        if (!result) return;
+        const { sessionId: sid, response: res } = result;
+        const syncNowMs = Date.now();
+        const fallbackUntilIso = new Date(
+          syncNowMs + durationMinutes * 60 * 1000
+        ).toISOString();
+        const resolvedUntil = res.auto_mode_until ?? fallbackUntilIso;
+        const resolvedLevel = normalizeAutoModeLevel(
+          res.auto_mode_level ?? normalizedLevel
         );
+
+        autoExpiredHandledRef.current = null;
+        setNowMs(syncNowMs);
+        if (res.server_time) {
+          setServerClockOffsetMs(
+            computeServerClockOffsetMs(res.server_time, syncNowMs)
+          );
+        }
+        setAutoModeUntil(resolvedUntil);
+        setAutoModeLevel(resolvedLevel);
+        patchSessionMetadata(sid, (s) => ({
+          ...s,
+          autoModeUntil: resolvedUntil,
+          autoModeLevel: resolvedLevel,
+        }));
+
+        const reconciledToast = buildAutoModeReconciledToast(
+          resolvedLevel,
+          res.reconciled_pending_count
+        );
+        if (reconciledToast) {
+          showToast(reconciledToast, "info", { durationMs: 6000 });
+        }
       } catch (err) {
-        setError(err instanceof Error ? err.message : "开启全自动模式失败");
+        setError(err instanceof Error ? err.message : "开启智能自动模式失败");
       }
     },
-    [activeSessionId, isDemoMode]
+    [ensureActiveSession, isDemoMode, patchSessionMetadata, showToast]
   );
 
   const disableAutoMode = useCallback(async () => {
     if (!activeSessionId) return;
+    const prevLevelMeta = getAutoModeLevelMeta(autoModeLevel);
     setAutoModeUntil(null);
-    setSessions((prev) =>
-      prev.map((s) =>
-        s.id === activeSessionId ? { ...s, autoModeUntil: null } : s
-      )
-    );
+    setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
+    setReviewingApprovalsByKey(clearReviewingApprovals);
+    patchSessionMetadata(activeSessionId, (s) => ({
+      ...s,
+      autoModeUntil: null,
+      autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
+    }));
     setMessages((prev) => [
       ...prev,
       {
         id: `sys-auto-off-${Date.now()}`,
         session_id: activeSessionId,
         role: "system",
-        content: "— 已手动关闭临时全自动模式 —",
+        content: `— 已手动关闭${prevLevelMeta.label} —`,
         created_at: new Date().toISOString(),
       },
     ]);
 
     if (!isDemoMode) {
       try {
-        await api.sessions.setAutoMode(activeSessionId, { enabled: false });
+        const res = await api.sessions.setAutoMode(activeSessionId, {
+          enabled: false,
+        });
+        if (res?.server_time) {
+          const syncNowMs = Date.now();
+          setNowMs(syncNowMs);
+          setServerClockOffsetMs(
+            computeServerClockOffsetMs(res.server_time, syncNowMs)
+          );
+        }
       } catch (err) {
-        setError(err instanceof Error ? err.message : "关闭全自动模式失败");
+        setError(err instanceof Error ? err.message : "关闭智能自动模式失败");
       }
     }
-  }, [activeSessionId, isDemoMode]);
+  }, [activeSessionId, autoModeLevel, isDemoMode, patchSessionMetadata]);
 
   const abortRun = useCallback(async () => {
     if (!activeSessionId) return;
@@ -3004,6 +3238,7 @@ export function useWorkbenchController() {
     const now = Date.now();
     sseRunStateUpdatedAtRef.current = { sessionId: activeSessionId, at: now };
     setIsRunning(false);
+    setReviewingApprovalsByKey(clearReviewingApprovals);
     setReasoningExpandedById((prev) => clearStreamingReasoningExpanded(prev));
     resetStreamingDraft(null);
     setToolCards((prev) =>
@@ -3043,11 +3278,13 @@ export function useWorkbenchController() {
   const emergencyAbort = useCallback(async () => {
     if (!activeSessionId) return;
     setAutoModeUntil(null);
-    setSessions((prev) =>
-      prev.map((s) =>
-        s.id === activeSessionId ? { ...s, autoModeUntil: null } : s
-      )
-    );
+    setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
+    setReviewingApprovalsByKey(clearReviewingApprovals);
+    patchSessionMetadata(activeSessionId, (s) => ({
+      ...s,
+      autoModeUntil: null,
+      autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
+    }));
     setMessages((prev) => [
       ...prev,
       {
@@ -3066,7 +3303,7 @@ export function useWorkbenchController() {
         // Ignore follow-up error after abort.
       }
     }
-  }, [abortRun, activeSessionId, isDemoMode]);
+  }, [abortRun, activeSessionId, isDemoMode, patchSessionMetadata]);
 
   const cancelTask = useCallback(
     async (taskId: string) => {
@@ -4910,8 +5147,11 @@ export function useWorkbenchController() {
     compactFeedback,
     stepLimit,
     autoModeUntil,
+    autoModeLevel,
     autoModeRemainingSec,
     isAutoModeActive,
+    reviewingApprovalsByKey,
+    reviewingApprovals,
     selectSession,
     createSession,
     deleteSession,

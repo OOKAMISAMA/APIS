@@ -328,6 +328,115 @@ func evaluateL1(stmts []*syntax.Stmt, policy *policySnapshot) Result {
 	}
 }
 
+// maxL1PipeSegments bounds pure L1 read-only pipelines to prevent pathological
+// pipe fan-out while preserving compatibility with audited 6-stage builtin Ops
+// Skills (e.g. linux-network-connectivity: ss | cut | sort | uniq -c | sort -rn | head).
+const maxL1PipeSegments = 8
+
+// isHarmlessStderrToStdoutRedir reports whether r is strictly `2>&1`
+// (source fd 2 duplicated onto target fd 1, with no dynamic words or file paths).
+func isHarmlessStderrToStdoutRedir(r *syntax.Redirect) bool {
+	if r == nil || r.Op != syntax.DplOut || r.N == nil || r.N.Value != "2" || r.Word == nil {
+		return false
+	}
+	w := l3.ResolveWord(r.Word)
+	return w.PlainLiteral && w.Literal == "1"
+}
+
+func allHarmlessL1Redirs(redirs []*syntax.Redirect) bool {
+	for _, r := range redirs {
+		if !isHarmlessStderrToStdoutRedir(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// unwrapSafeNonInteractiveSudo unwraps a single explicit non-interactive sudo
+// prefix (`sudo -n ...` or `sudo --non-interactive ...`) without allowing any
+// other sudo flags (`-u`, `-E`, `-i`, `-s`, `-C`, `-g`, `-D`, etc.), bare sudo,
+// inline env assignments, or nested sudo.
+func unwrapSafeNonInteractiveSudo(args []l3.ResolvedWord) (inner []l3.ResolvedWord, ok bool, reason string) {
+	if len(args) == 0 || !args[0].PlainLiteral || args[0].Literal != "sudo" {
+		return nil, false, ""
+	}
+	sawNonInteractive := false
+	idx := 1
+	for idx < len(args) {
+		if args[idx].HasGlob || args[idx].HasParamExp || args[idx].HasDynamic {
+			return nil, false, "sudo 选项包含通配符或动态展开，降级为 L2 审批"
+		}
+		tok := args[idx].Literal
+		if tok == "--" {
+			idx++
+			break
+		}
+		if tok == "-n" || tok == "--non-interactive" {
+			sawNonInteractive = true
+			idx++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			return nil, false, fmt.Sprintf("sudo 仅允许非交互选项 -n / --non-interactive，禁止选项 %q，降级为 L2 审批", tok)
+		}
+		break
+	}
+	if !sawNonInteractive {
+		return nil, false, "sudo 必须显式指定非交互开关 -n / --non-interactive，降级为 L2 审批"
+	}
+	if idx >= len(args) {
+		return nil, false, "sudo 缺少内层可执行命令，降级为 L2 审批"
+	}
+	if isEnvAssignment(args[idx].Literal) {
+		return nil, false, "sudo 禁止内联环境变量赋值，降级为 L2 审批"
+	}
+	if args[idx].Literal == "sudo" {
+		return nil, false, "禁止嵌套 sudo 调用，降级为 L2 审批"
+	}
+	return args[idx:], true, ""
+}
+
+// flattenPipeSegments flattens a syntax.Pipe binary tree into ordered pipeline
+// stage statements, rejecting unsupported outer flags or non-2>&1 redirections
+// on intermediate BinaryCmd nodes.
+func flattenPipeSegments(stmt *syntax.Stmt) (segs []*syntax.Stmt, failRes Result, ok bool) {
+	if stmt == nil || stmt.Cmd == nil {
+		return nil, Result{
+			Level:  RiskLevelL2,
+			RuleID: RuleL2DisallowedSyntax,
+			Reason: "空语句或不支持的 Shell 语法结构，降级为 L2 审批",
+		}, false
+	}
+	if stmt.Background || stmt.Negated || stmt.Coprocess || stmt.Disown {
+		return nil, Result{
+			Level:          RiskLevelL2,
+			RuleID:         RuleL2DisallowedSyntax,
+			Reason:         "L1 禁止后台执行(&)、取反(!)或协程语法，降级为 L2 审批",
+			MatchedCommand: l3.PrintNode(stmt),
+		}, false
+	}
+	if !allHarmlessL1Redirs(stmt.Redirs) {
+		return nil, Result{
+			Level:          RiskLevelL2,
+			RuleID:         RuleL2Redirection,
+			Reason:         "L1 仅允许无害 2>&1 重定向，禁止其他输入/输出重定向语法，降级为 L2 审批",
+			MatchedCommand: l3.PrintNode(stmt),
+		}, false
+	}
+	if bin, isBin := stmt.Cmd.(*syntax.BinaryCmd); isBin && bin.Op == syntax.Pipe {
+		left, lFail, lOK := flattenPipeSegments(bin.X)
+		if !lOK {
+			return nil, lFail, false
+		}
+		right, rFail, rOK := flattenPipeSegments(bin.Y)
+		if !rOK {
+			return nil, rFail, false
+		}
+		return append(left, right...), Result{}, true
+	}
+	return []*syntax.Stmt{stmt}, Result{}, true
+}
+
 func checkL1Stmt(stmt *syntax.Stmt, policy *policySnapshot) (failRes Result, usedCustom bool, ok bool) {
 	if stmt == nil || stmt.Cmd == nil {
 		return Result{
@@ -346,11 +455,11 @@ func checkL1Stmt(stmt *syntax.Stmt, policy *policySnapshot) (failRes Result, use
 		}, false, false
 	}
 
-	if len(stmt.Redirs) > 0 {
+	if !allHarmlessL1Redirs(stmt.Redirs) {
 		return Result{
 			Level:          RiskLevelL2,
 			RuleID:         RuleL2Redirection,
-			Reason:         "L1 严格禁止任何输入/输出重定向语法，降级为 L2 审批",
+			Reason:         "L1 仅允许无害 2>&1 重定向，禁止其他输入/输出重定向语法，降级为 L2 审批",
 			MatchedCommand: l3.PrintNode(stmt),
 		}, false, false
 	}
@@ -358,7 +467,31 @@ func checkL1Stmt(stmt *syntax.Stmt, policy *policySnapshot) (failRes Result, use
 	switch cmd := stmt.Cmd.(type) {
 	case *syntax.BinaryCmd:
 		switch cmd.Op {
-		case syntax.Pipe, syntax.AndStmt, syntax.OrStmt:
+		case syntax.Pipe:
+			segs, pipeFail, pipeOK := flattenPipeSegments(stmt)
+			if !pipeOK {
+				return pipeFail, false, false
+			}
+			if len(segs) > maxL1PipeSegments {
+				return Result{
+					Level:          RiskLevelL2,
+					RuleID:         RuleL2DisallowedSyntax,
+					Reason:         fmt.Sprintf("L1 只读管道链段数(%d)超过上限(%d)，降级为 L2 审批", len(segs), maxL1PipeSegments),
+					MatchedCommand: l3.PrintNode(stmt),
+				}, false, false
+			}
+			anyCustom := false
+			for _, seg := range segs {
+				segFail, segCustom, segOK := checkL1Stmt(seg, policy)
+				if !segOK {
+					return segFail, false, false
+				}
+				if segCustom {
+					anyCustom = true
+				}
+			}
+			return Result{}, anyCustom, true
+		case syntax.AndStmt, syntax.OrStmt:
 			leftFail, leftCustom, leftOK := checkL1Stmt(cmd.X, policy)
 			if !leftOK {
 				return leftFail, false, false
@@ -421,6 +554,20 @@ func checkL1CallExpr(call *syntax.CallExpr, policy *policySnapshot) (failRes Res
 	}
 
 	args := l3.ResolveWords(call.Args)
+
+	// Layer 1A: Safe non-interactive `sudo -n` / `sudo --non-interactive` unwrap.
+	if args[0].PlainLiteral && args[0].Literal == "sudo" {
+		inner, sudoOK, sudoReason := unwrapSafeNonInteractiveSudo(args)
+		if !sudoOK {
+			return Result{
+				Level:          RiskLevelL2,
+				RuleID:         RuleL2CommandNotAllowed,
+				Reason:         sudoReason,
+				MatchedCommand: l3.FormatCommandSummary(args),
+			}, false, false
+		}
+		args = inner
+	}
 
 	// L1 command name must be a single unquoted, unescaped literal without '/'.
 	cmdWord := args[0]

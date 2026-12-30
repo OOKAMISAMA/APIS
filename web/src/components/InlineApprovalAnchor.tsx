@@ -6,6 +6,7 @@ import {
   formatSingleLineCommandSummary,
   type PendingApprovalItem,
 } from "@/utils/approvalDockHelpers";
+import { classifyAutoApproveNotice } from "@/pages/workbench/smartAutoModeHelpers";
 
 export interface InlineApprovalAnchorProps {
   item: PendingApprovalItem;
@@ -37,6 +38,15 @@ export const InlineApprovalAnchor: React.FC<InlineApprovalAnchorProps> = ({
     item.nodeStatus as NodeAvailability | undefined
   );
   const singleLineCommand = formatSingleLineCommandSummary(item.command);
+  const autoApproveNotice = classifyAutoApproveNotice({
+    autoApproveBlocked: item.autoApproveBlocked,
+    autoApproveBlockCode: item.autoApproveBlockCode,
+    autoApproveBlockReason: item.autoApproveBlockReason,
+    reviewSource: item.reviewSource,
+    reviewModel: item.reviewModel,
+    reviewLatencyMs: item.reviewLatencyMs,
+    riskLevel: item.riskLevel,
+  });
 
   return (
     <article
@@ -124,6 +134,24 @@ export const InlineApprovalAnchor: React.FC<InlineApprovalAnchorProps> = ({
           >
             $ {singleLineCommand}
           </code>
+
+          {autoApproveNotice && (
+            <span
+              data-testid={`inline-approval-notice-${item.approvalId}`}
+              data-notice-kind={autoApproveNotice.kind}
+              title={autoApproveNotice.fullText}
+              className={cn(
+                "inline-flex max-w-[220px] shrink-0 items-center truncate rounded-md border px-1.5 py-0.5 text-[10px] font-medium",
+                autoApproveNotice.kind === "hard_block"
+                  ? "border-orange-500/50 bg-orange-500/15 text-orange-800 dark:border-rose-500/50 dark:bg-rose-500/20 dark:text-rose-200"
+                  : autoApproveNotice.kind === "llm_rejected"
+                    ? "border-amber-500/50 bg-amber-500/15 text-amber-900 dark:text-amber-200"
+                    : "border-slate-500/45 bg-slate-500/15 text-slate-700 dark:border-blue-400/40 dark:bg-slate-800/80 dark:text-slate-200"
+              )}
+            >
+              {autoApproveNotice.prefix}
+            </span>
+          )}
         </div>
 
         {/* Read-only guidance badge directing operator to ApprovalDock */}

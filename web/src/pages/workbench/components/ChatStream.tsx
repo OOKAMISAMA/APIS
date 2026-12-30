@@ -35,6 +35,7 @@ import { extractHandoffMetaFromMessage } from "@/pages/workbench/subagentToolCar
 import type { ReasoningExpandedMap } from "@/pages/workbench/timelineHelpers";
 import type {
   ForceExpandTaskSignal,
+  ReviewingApprovalItem,
   StepLimitState,
   TimelineItem,
   WorkbenchNode,
@@ -54,6 +55,7 @@ interface ChatStreamProps {
   highlightedMessageId?: string | null;
   forceExpandTask?: ForceExpandTaskSignal | null;
   pendingApprovalById?: Record<string, PendingApprovalItem>;
+  reviewingApprovalsByKey?: Readonly<Record<string, ReviewingApprovalItem>>;
   selectedDockApprovalId?: string | null;
   onFocusApprovalInDock?: (approvalId: string) => void;
   reserveTimelineSpace?: boolean;
@@ -641,6 +643,7 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
   highlightedMessageId = null,
   forceExpandTask = null,
   pendingApprovalById,
+  reviewingApprovalsByKey,
   selectedDockApprovalId = null,
   onFocusApprovalInDock,
   reserveTimelineSpace = false,
@@ -724,6 +727,7 @@ export const ChatStream: React.FC<ChatStreamProps> = ({
                   highlightedTaskTone={highlightedTaskTone}
                   forceExpandTask={forceExpandTask}
                   pendingApprovalById={pendingApprovalById}
+                  reviewingApprovalsByKey={reviewingApprovalsByKey}
                   selectedDockApprovalId={selectedDockApprovalId}
                   onFocusApprovalInDock={onFocusApprovalInDock}
                   onSubmitApproval={onSubmitApproval}

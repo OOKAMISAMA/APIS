@@ -1390,3 +1390,96 @@ func TestTokenUsage_GetBreakdownProviderModelAndAttribution(t *testing.T) {
 		t.Fatalf("invalid origin expected ErrInvalidInput, got %v", err)
 	}
 }
+
+func TestTokenUsage_AutoReview_WebOriginAndAttribution(t *testing.T) {
+	ctx := context.Background()
+	st := openTokenUsageTestStore(t)
+	repo := st.TokenUsageAnalytics()
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	if err := st.Sessions().Create(ctx, &Session{
+		ID:        "sess_ar_store",
+		Title:     "Auto Review Store Session",
+		CreatedAt: now.Add(-2 * time.Hour),
+		UpdatedAt: now.Add(-1 * time.Hour),
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	events := []*LLMUsageEvent{
+		{
+			ID: "usg_ar_store_1", CreatedAt: now.Add(-20 * time.Minute), Purpose: UsagePurposeAutoReview,
+			SessionID: "sess_ar_store", ActorType: UsageActorSystem,
+			ProviderID: "p_openai", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-4o-mini",
+			UncachedInputTokens: 320, CacheReadTokens: 0, CacheWriteTokens: 0, OutputTokens: 80,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 180,
+		},
+		{
+			ID: "usg_ar_store_2", CreatedAt: now.Add(-15 * time.Minute), Purpose: UsagePurposeChat,
+			SessionID: "sess_ar_store", ActorType: UsageActorUser,
+			ProviderID: "p_openai", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-4o",
+			UncachedInputTokens: 800, CacheReadTokens: 200, CacheWriteTokens: 0, OutputTokens: 200,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 450,
+		},
+		{
+			ID: "usg_ar_store_3", CreatedAt: now.Add(-10 * time.Minute), Purpose: UsagePurposeCron,
+			CronJobID: "crn_ar_1", ActorType: UsageActorCron,
+			ProviderID: "p_openai", ProviderName: "OpenAI", ProviderType: "openai", ModelID: "gpt-4o",
+			UncachedInputTokens: 500, CacheReadTokens: 0, CacheWriteTokens: 0, OutputTokens: 100,
+			UsageStatus: UsageStatusExact, Outcome: UsageOutcomeCompleted, LatencyMS: 300,
+		},
+	}
+	if err := repo.RecordBatch(ctx, events); err != nil {
+		t.Fatalf("RecordBatch failed: %v", err)
+	}
+
+	hotWeb := TokenUsageSummaryFilter{From: now.Add(-24 * time.Hour), To: now, Origin: ToolUsageOriginWeb}
+	coldWeb := TokenUsageSummaryFilter{From: now.Add(-30 * 24 * time.Hour), To: now, Origin: ToolUsageOriginWeb}
+
+	// 1. Both hot (events) and cold (daily_rollup) paths include auto_review under origin=web
+	// and expose an explicit "auto_review" attribution bucket.
+	attrHot, err := repo.GetTokenUsageBreakdown(ctx, hotWeb, TokenUsageBreakdownGroupAttribution)
+	if err != nil {
+		t.Fatalf("GetTokenUsageBreakdown(web, hot) failed: %v", err)
+	}
+	attrCold, err := repo.GetTokenUsageBreakdown(ctx, coldWeb, TokenUsageBreakdownGroupAttribution)
+	if err != nil {
+		t.Fatalf("GetTokenUsageBreakdown(web, cold) failed: %v", err)
+	}
+	if len(attrHot) != 2 || len(attrCold) != 2 {
+		t.Fatalf("web attribution len mismatch: hot=%+v cold=%+v", attrHot, attrCold)
+	}
+	for i := range attrHot {
+		if attrHot[i] != attrCold[i] {
+			t.Fatalf("web attribution[%d] hot vs cold drift:\nhot = %+v\ncold = %+v", i, attrHot[i], attrCold[i])
+		}
+	}
+	if attrHot[0].Attribution != "chat" || attrHot[0].TotalTokens != 1200 {
+		t.Fatalf("expected chat bucket first, got %+v", attrHot[0])
+	}
+	if attrHot[1].Attribution != "auto_review" || attrHot[1].TotalTokens != 400 || attrHot[1].CallCount != 1 {
+		t.Fatalf("expected auto_review bucket second (400 tokens, 1 call), got %+v", attrHot[1])
+	}
+
+	// 2. Top sessions filtered strictly to purpose=auto_review attributes session origin as "web".
+	top, err := repo.GetTokenUsageTopSessions(ctx, TokenUsageSummaryFilter{
+		From:    now.Add(-24 * time.Hour),
+		To:      now,
+		Purpose: UsagePurposeAutoReview,
+	}, 10)
+	if err != nil {
+		t.Fatalf("GetTokenUsageTopSessions(auto_review) failed: %v", err)
+	}
+	if len(top) != 1 || top[0].SessionID != "sess_ar_store" || top[0].Origin != ToolUsageOriginWeb || top[0].TotalTokens != 400 {
+		t.Fatalf("top sessions(auto_review) mismatch: %+v", top)
+	}
+
+	// 3. Session breakdown counts auto_review inside DirectBranchTokens and ByPurpose.
+	sessBD, err := st.TokenUsage().GetSessionBreakdown(ctx, "sess_ar_store")
+	if err != nil {
+		t.Fatalf("GetSessionBreakdown failed: %v", err)
+	}
+	if sessBD.DirectBranchTokens != 1600 || sessBD.SubagentTokens != 0 {
+		t.Fatalf("session breakdown direct=%d subagent=%d, want 1600/0", sessBD.DirectBranchTokens, sessBD.SubagentTokens)
+	}
+}

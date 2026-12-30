@@ -172,12 +172,26 @@ const (
 type TriggerType string
 
 const (
-	TriggerL1Auto   TriggerType = "l1_auto"
-	TriggerApproved TriggerType = "approved"
-	TriggerModified TriggerType = "modified"
-	TriggerAutoMode TriggerType = "auto_mode"
-	TriggerRejected TriggerType = "rejected"
+	TriggerL1Auto            TriggerType = "l1_auto"
+	TriggerApproved          TriggerType = "approved"
+	TriggerModified          TriggerType = "modified"
+	TriggerAutoMode          TriggerType = "auto_mode"
+	TriggerAutoModeLLMReview TriggerType = "auto_mode_llm_review"
+	TriggerRejected          TriggerType = "rejected"
 )
+
+// AutoModeLevel identifies the active Smart Auto Mode risk tier for a session.
+type AutoModeLevel string
+
+const (
+	AutoModeLevelSmartReadonly AutoModeLevel = "smart_readonly"
+	AutoModeLevelSmartOps      AutoModeLevel = "smart_ops"
+)
+
+// IsValid reports whether l is a recognized AutoModeLevel.
+func (l AutoModeLevel) IsValid() bool {
+	return l == AutoModeLevelSmartReadonly || l == AutoModeLevelSmartOps
+}
 
 // Well-known setting keys stored in the settings table.
 const (
@@ -186,6 +200,7 @@ const (
 	SettingKeyGlobalContext               = "global_context"
 	SettingKeyApprovalCacheWarmingEnabled = "approval_cache_warming_enabled"
 	SettingKeyAgentServerURL              = "agent_server_url"
+	SettingKeyAutoReview                  = "auto_review"
 )
 
 // Node maps to the `nodes` table (assets, relay topology, version metadata, and node context).
@@ -244,6 +259,7 @@ type Session struct {
 	TitleSource            SessionTitleSource
 	LLMProviderID          *string
 	AutoModeUntil          *time.Time
+	AutoModeLevel          AutoModeLevel
 	SystemPromptSnapshot   string
 	PromptSnapshotMetaJSON string
 	AffinityEpoch          int
@@ -414,6 +430,11 @@ type CommandExecution struct {
 	DurationMS      int64
 	StartedAt       *time.Time
 	CreatedAt       time.Time
+	ReviewSource    string
+	ReviewDecision  string
+	ReviewModel     string
+	ReviewReason    string
+	ReviewLatencyMS int64
 }
 
 // EffectiveStartedAt returns StartedAt when recorded (when execution entered running),
@@ -1894,6 +1915,7 @@ const (
 	UsagePurposeTriageExternal UsagePurpose = "triage_external"
 	UsagePurposeCron           UsagePurpose = "cron"
 	UsagePurposeConnectionTest UsagePurpose = "connection_test"
+	UsagePurposeAutoReview     UsagePurpose = "auto_review"
 	UsagePurposeUnknown        UsagePurpose = "unknown"
 )
 
@@ -1908,6 +1930,7 @@ func (p UsagePurpose) IsValid() bool {
 		UsagePurposeTriageExternal,
 		UsagePurposeCron,
 		UsagePurposeConnectionTest,
+		UsagePurposeAutoReview,
 		UsagePurposeUnknown:
 		return true
 	default:

@@ -11,6 +11,7 @@ import {
   Clock,
   Edit3,
   GitCompareArrows,
+  Info,
   Layers,
   ListChecks,
   Loader2,
@@ -21,6 +22,11 @@ import {
 } from "lucide-react";
 import { getNodeColorCapsule, type NodeAvailability } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
+import {
+  classifyAutoApproveNotice,
+  findReviewingApproval,
+  type ReviewingApprovalItem,
+} from "@/pages/workbench/smartAutoModeHelpers";
 import {
   applyApprovalDraftChange,
   BATCH_CONCURRENCY,
@@ -70,6 +76,8 @@ export interface ApprovalDockProps {
   externalFocusRequest?: ExternalFocusRequest | null;
   /** 服务端时间偏移量（ms） */
   serverClockOffsetMs?: number;
+  /** 正在进行 LLM 安全审查的命令映射（支持 taskId / toolCallId 双键查找） */
+  reviewingApprovalsByKey?: Readonly<Record<string, ReviewingApprovalItem>>;
   /** 点击“定位上下文”时通知消息流滚动并高亮对应锚点 */
   onJumpToAnchor: (anchorMessageId: string, approvalId: string) => void;
   /** 批准原始命令 */
@@ -117,6 +125,7 @@ export interface ApprovalDockViewProps {
   batchProgress: BatchSubmitProgress | null;
   nowMs: number;
   serverClockOffsetMs: number;
+  reviewingApprovalsByKey?: Readonly<Record<string, ReviewingApprovalItem>>;
   focusPulse: boolean;
   containerRef?: React.RefObject<HTMLElement>;
   onSelectApprovalId: (approvalId: string) => void;
@@ -189,6 +198,7 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
   batchProgress,
   nowMs,
   serverClockOffsetMs,
+  reviewingApprovalsByKey,
   focusPulse,
   containerRef,
   onSelectApprovalId,
@@ -219,8 +229,100 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
   onBatchRejectClick,
   onDockKeyDown,
 }) => {
+  const reviewingEntries = reviewingApprovalsByKey
+    ? Object.values(reviewingApprovalsByKey)
+    : [];
+
+  const renderAutoApproveNotice = (
+    item: PendingApprovalItem,
+    testId: string
+  ) => {
+    const notice = classifyAutoApproveNotice({
+      autoApproveBlocked: item.autoApproveBlocked,
+      autoApproveBlockCode: item.autoApproveBlockCode,
+      autoApproveBlockReason: item.autoApproveBlockReason,
+      reviewSource: item.reviewSource,
+      reviewModel: item.reviewModel,
+      reviewLatencyMs: item.reviewLatencyMs,
+      riskLevel: item.riskLevel,
+    });
+    if (!notice) return null;
+
+    return (
+      <div
+        role="note"
+        data-testid={testId}
+        data-notice-kind={notice.kind}
+        className={cn(
+          "flex min-w-0 items-start gap-2 rounded-lg border px-2.5 py-1.5 text-xs",
+          notice.kind === "hard_block"
+            ? "border-orange-500/55 bg-orange-500/12 text-orange-900 dark:border-rose-500/55 dark:bg-rose-500/15 dark:text-rose-200"
+            : notice.kind === "llm_rejected"
+              ? "border-amber-500/55 bg-amber-500/12 text-amber-900 dark:bg-amber-500/15 dark:text-amber-200"
+              : "border-slate-500/45 bg-slate-500/12 text-slate-800 dark:border-blue-400/40 dark:bg-slate-800/70 dark:text-slate-200"
+        )}
+      >
+        {notice.kind === "hard_block" ? (
+          <ShieldAlert
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-600 dark:text-rose-300"
+            aria-hidden="true"
+          />
+        ) : notice.kind === "llm_rejected" ? (
+          <AlertTriangle
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300"
+            aria-hidden="true"
+          />
+        ) : (
+          <Info
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-600 dark:text-blue-300"
+            aria-hidden="true"
+          />
+        )}
+        <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+          <strong className="font-semibold">{notice.prefix}</strong>
+          <span> · {notice.reason}</span>
+        </span>
+      </div>
+    );
+  };
+
   if (items.length === 0) {
-    return null;
+    if (reviewingEntries.length === 0) {
+      return null;
+    }
+    return (
+      <section
+        ref={containerRef}
+        role="status"
+        aria-live="polite"
+        aria-label="AI 正在安全审查命令"
+        data-testid="approval-dock-reviewing-bar"
+        className="min-w-0 max-w-full shrink-0 border-t border-indigo-500/40 bg-indigo-50/90 px-3 py-2 text-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-100 sm:px-5"
+      >
+        <div className="mx-auto flex w-full max-w-4xl flex-col gap-1.5">
+          {reviewingEntries.map((entry) => (
+            <div
+              key={entry.key}
+              data-testid={`approval-reviewing-item-${entry.key}`}
+              className="flex min-w-0 items-center gap-2 text-xs"
+            >
+              <Loader2
+                className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600 dark:text-indigo-300"
+                aria-hidden="true"
+              />
+              <span className="shrink-0 font-semibold">
+                AI 审查中（{entry.reviewModel || "审查模型"}）...
+              </span>
+              {entry.command && (
+                <code className="min-w-0 flex-1 truncate rounded bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] text-indigo-950 dark:bg-indigo-400/15 dark:text-indigo-100">
+                  $ {entry.command}
+                </code>
+              )}
+            </div>
+          ))}
+        </div>
+      </section>
+    );
   }
 
   const allSubmittingIds = new Set<string>(submittingIds);
@@ -1097,6 +1199,31 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
                           <span>{itemCountdown.label}</span>
                         </span>
                       )}
+
+                      {(() => {
+                        const matchedRev = findReviewingApproval(
+                          reviewingApprovalsByKey,
+                          {
+                            taskId: item.approvalId,
+                            toolCallId: item.toolCallId,
+                          }
+                        );
+                        if (!matchedRev) return null;
+                        return (
+                          <span
+                            data-testid={`approval-batch-reviewing-${item.approvalId}`}
+                            className="inline-flex items-center gap-1 rounded-md border border-indigo-500/45 bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-medium text-indigo-800 dark:text-indigo-200"
+                          >
+                            <Loader2
+                              className="h-3 w-3 shrink-0 animate-spin"
+                              aria-hidden="true"
+                            />
+                            <span>
+                              AI 审查中（{matchedRev.reviewModel || "审查模型"}）...
+                            </span>
+                          </span>
+                        );
+                      })()}
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
@@ -1137,6 +1264,12 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {/* Three-State Auto-Approve Notice in Batch Card */}
+                  {renderAutoApproveNotice(
+                    item,
+                    `approval-batch-auto-notice-${item.approvalId}`
+                  )}
 
                   {/* Command Preview */}
                   <div className="min-w-0 max-w-full overflow-hidden rounded-md border border-slate-700/80 bg-slate-950 text-slate-100">
@@ -1332,6 +1465,10 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
     nowMs,
     serverClockOffsetMs
   );
+  const currentReviewing = findReviewingApproval(reviewingApprovalsByKey, {
+    taskId: currentItem.approvalId,
+    toolCallId: currentItem.toolCallId,
+  });
 
   const approveGuard = evaluateApproveGuard({
     item: currentItem,
@@ -1497,6 +1634,19 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
                 <span>{countdown.label}</span>
               </span>
             )}
+
+            {/* Reviewing Indicator Badge (Dual-Key Lookup on taskId / toolCallId) */}
+            {currentReviewing && (
+              <span
+                data-testid="approval-dock-reviewing-badge"
+                className="inline-flex items-center gap-1 rounded-md border border-indigo-500/45 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-800 dark:text-indigo-200"
+              >
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                <span>
+                  AI 审查中（{currentReviewing.reviewModel || "审查模型"}）...
+                </span>
+              </span>
+            )}
           </div>
 
           {/* Right Header Controls: Mode Switcher, Jump to Context & Collapse */}
@@ -1534,6 +1684,11 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
 
         {/* Scrollable Body (Command Preview / Editor + Live Diff + Reason + L3 Check + Error) */}
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
+          {renderAutoApproveNotice(
+            currentItem,
+            "approval-dock-auto-block-notice"
+          )}
+
           {currentItem.reasonSummary && (
             <p
               data-testid="approval-dock-reason"
@@ -1988,6 +2143,7 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
   submittingIds,
   externalFocusRequest = null,
   serverClockOffsetMs = 0,
+  reviewingApprovalsByKey,
   onJumpToAnchor,
   onApprove,
   onApproveModified,
@@ -2164,8 +2320,11 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
 
   // Observe dock height changes so parent scroll container keeps bottom-anchored
   // ONLY when user was already reading at the bottom (<= 48px).
+  const reviewingCount = reviewingApprovalsByKey
+    ? Object.keys(reviewingApprovalsByKey).length
+    : 0;
   useEffect(() => {
-    if (items.length === 0) {
+    if (items.length === 0 && reviewingCount === 0) {
       onHeightChangeRef.current?.(0);
       return undefined;
     }
@@ -2187,7 +2346,7 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
     return () => {
       observer?.disconnect();
     };
-  }, [items.length, effectiveState.isCollapsed]);
+  }, [items.length, reviewingCount, effectiveState.isCollapsed]);
 
   const setItemError = useCallback((approvalId: string, errorMessage: string) => {
     setState((prev) => ({
@@ -3078,6 +3237,7 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
       batchProgress={batchProgress}
       nowMs={nowMs}
       serverClockOffsetMs={serverClockOffsetMs}
+      reviewingApprovalsByKey={reviewingApprovalsByKey}
       focusPulse={focusPulse}
       containerRef={containerRef}
       onSelectApprovalId={handleSelectApprovalId}

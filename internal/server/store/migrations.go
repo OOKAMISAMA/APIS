@@ -1003,6 +1003,174 @@ var schemaMigrations = []migration{
 				ON tool_usage_events(day_utc, duration_ms);`,
 		},
 	},
+	{
+		version:            23,
+		name:               "023_smart_auto_mode",
+		disableForeignKeys: true,
+		stmts: []string{
+			// 1. Add auto_mode_level tier column to sessions (backwards-compatible default).
+			`ALTER TABLE sessions
+				ADD COLUMN auto_mode_level TEXT NOT NULL DEFAULT 'smart_readonly'
+				CHECK (auto_mode_level IN ('smart_readonly', 'smart_ops'));`,
+
+			// 2. Rebuild command_executions to add 'auto_mode_llm_review' to trigger_type CHECK
+			//    and append review provenance columns while preserving all v001..v022 indexes & triggers.
+			`CREATE TABLE command_executions_v23 (
+				id                TEXT PRIMARY KEY,
+				session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+				message_id        TEXT REFERENCES messages(id) ON DELETE SET NULL,
+				node_id           TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+				original_command  TEXT NOT NULL,
+				final_command     TEXT NOT NULL,
+				risk_level        TEXT NOT NULL CHECK (risk_level IN ('L1', 'L2', 'L3')),
+				trigger_type      TEXT NOT NULL CHECK (trigger_type IN (
+				                      'l1_auto', 'approved', 'modified', 'auto_mode', 'auto_mode_llm_review', 'rejected'
+				                  )),
+				reject_reason     TEXT NOT NULL DEFAULT '',
+				status            TEXT NOT NULL,
+				exit_code         INTEGER,
+				output_text       TEXT NOT NULL DEFAULT '',
+				truncated         INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+				duration_ms       INTEGER NOT NULL DEFAULT 0,
+				started_at        INTEGER,
+				created_at        INTEGER NOT NULL,
+				review_source     TEXT NOT NULL DEFAULT 'none',
+				review_decision   TEXT NOT NULL DEFAULT '',
+				review_model      TEXT NOT NULL DEFAULT '',
+				review_reason     TEXT NOT NULL DEFAULT '',
+				review_latency_ms INTEGER NOT NULL DEFAULT 0 CHECK (review_latency_ms >= 0)
+			);`,
+			`INSERT INTO command_executions_v23 (
+				id, session_id, message_id, node_id, original_command, final_command,
+				risk_level, trigger_type, reject_reason, status, exit_code, output_text,
+				truncated, duration_ms, started_at, created_at,
+				review_source, review_decision, review_model, review_reason, review_latency_ms
+			)
+			SELECT
+				id, session_id, message_id, node_id, original_command, final_command,
+				risk_level, trigger_type, reject_reason, status, exit_code, output_text,
+				truncated, duration_ms, started_at, created_at,
+				'none', '', '', '', 0
+			FROM command_executions;`,
+			`DROP TABLE command_executions;`,
+			`ALTER TABLE command_executions_v23 RENAME TO command_executions;`,
+			`CREATE INDEX IF NOT EXISTS idx_cmd_exec_session_created ON command_executions(session_id, created_at ASC);`,
+			`CREATE INDEX IF NOT EXISTS idx_cmd_exec_node_created ON command_executions(node_id, created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_cmd_exec_created_at ON command_executions(created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_cmd_exec_created_id ON command_executions(created_at DESC, id DESC);`,
+			`CREATE TRIGGER IF NOT EXISTS trg_cmd_exec_search_ai
+			AFTER INSERT ON command_executions BEGIN
+				INSERT INTO search_documents(entity_type, entity_id, session_id, node_id, created_at)
+				VALUES ('command', new.id, new.session_id, new.node_id, new.created_at);
+				INSERT INTO search_documents_fts(rowid, body)
+				VALUES (
+					last_insert_rowid(),
+					CASE
+						WHEN new.final_command != '' AND new.final_command != new.original_command
+						THEN new.original_command || char(10) || new.final_command
+						ELSE COALESCE(NULLIF(new.final_command, ''), new.original_command)
+					END
+				);
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_cmd_exec_search_au
+			AFTER UPDATE OF original_command, final_command ON command_executions
+			WHEN old.original_command IS NOT new.original_command
+			  OR old.final_command IS NOT new.final_command BEGIN
+				DELETE FROM search_documents_fts
+					WHERE rowid = (
+						SELECT doc_id FROM search_documents
+						WHERE entity_type = 'command' AND entity_id = new.id
+					);
+				INSERT INTO search_documents_fts(rowid, body)
+					SELECT doc_id,
+						CASE
+							WHEN new.final_command != '' AND new.final_command != new.original_command
+							THEN new.original_command || char(10) || new.final_command
+							ELSE COALESCE(NULLIF(new.final_command, ''), new.original_command)
+						END
+					FROM search_documents
+					WHERE entity_type = 'command' AND entity_id = new.id;
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_cmd_exec_search_ad
+			AFTER DELETE ON command_executions BEGIN
+				DELETE FROM search_documents
+					WHERE entity_type = 'command' AND entity_id = old.id;
+			END;`,
+			`CREATE TRIGGER IF NOT EXISTS trg_cmd_exec_history_ai
+			AFTER INSERT ON command_executions
+			WHEN new.node_id != '' BEGIN
+				INSERT OR IGNORE INTO session_node_history(session_id, node_id, first_bound_at)
+				VALUES (new.session_id, new.node_id, new.created_at);
+			END;`,
+
+			// 3. Rebuild llm_usage_events to add 'auto_review' to purpose CHECK
+			//    while preserving all v020 indexes.
+			`CREATE TABLE llm_usage_events_v23 (
+				id                    TEXT    PRIMARY KEY,
+				created_at            INTEGER NOT NULL,
+				usage_date            TEXT    NOT NULL,
+
+				purpose               TEXT    NOT NULL CHECK (purpose IN (
+				                          'chat', 'rollup', 'title', 'warmer',
+				                          'triage_subagent', 'triage_external', 'cron',
+				                          'connection_test', 'auto_review', 'unknown'
+				                      )),
+				session_id            TEXT    NOT NULL DEFAULT '',
+				triage_run_id         TEXT    NOT NULL DEFAULT '',
+				cron_job_id           TEXT    NOT NULL DEFAULT '',
+				actor_type            TEXT    NOT NULL DEFAULT 'system' CHECK (actor_type IN (
+				                          'user', 'service_token', 'cron', 'system'
+				                      )),
+				actor_id              TEXT    NOT NULL DEFAULT '',
+
+				provider_id           TEXT    NOT NULL DEFAULT '',
+				provider_name         TEXT    NOT NULL DEFAULT '',
+				provider_type         TEXT    NOT NULL DEFAULT '',
+				wire_api              TEXT    NOT NULL DEFAULT '',
+				model_id              TEXT    NOT NULL DEFAULT '',
+
+				uncached_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (uncached_input_tokens >= 0),
+				cache_read_tokens     INTEGER NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0),
+				cache_write_tokens    INTEGER NOT NULL DEFAULT 0 CHECK (cache_write_tokens >= 0),
+				output_tokens         INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+				reasoning_tokens      INTEGER NOT NULL DEFAULT 0 CHECK (reasoning_tokens >= 0 AND reasoning_tokens <= output_tokens),
+				total_tokens          INTEGER NOT NULL DEFAULT 0 CHECK (total_tokens >= 0),
+
+				usage_status          TEXT    NOT NULL CHECK (usage_status IN ('exact', 'partial', 'unavailable')),
+				outcome               TEXT    NOT NULL CHECK (outcome IN ('completed', 'cancelled', 'error')),
+				stop_reason           TEXT    NOT NULL DEFAULT '',
+				affinity_hit          INTEGER NOT NULL DEFAULT 0 CHECK (affinity_hit IN (0, 1)),
+				latency_ms            INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms >= 0)
+			);`,
+			`INSERT INTO llm_usage_events_v23 (
+				id, created_at, usage_date, purpose, session_id, triage_run_id, cron_job_id,
+				actor_type, actor_id, provider_id, provider_name, provider_type, wire_api, model_id,
+				uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+				reasoning_tokens, total_tokens, usage_status, outcome, stop_reason, affinity_hit, latency_ms
+			)
+			SELECT
+				id, created_at, usage_date, purpose, session_id, triage_run_id, cron_job_id,
+				actor_type, actor_id, provider_id, provider_name, provider_type, wire_api, model_id,
+				uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+				reasoning_tokens, total_tokens, usage_status, outcome, stop_reason, affinity_hit, latency_ms
+			FROM llm_usage_events;`,
+			`DROP TABLE llm_usage_events;`,
+			`ALTER TABLE llm_usage_events_v23 RENAME TO llm_usage_events;`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_created_at
+				ON llm_usage_events(created_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_session
+				ON llm_usage_events(session_id, created_at DESC)
+				WHERE session_id != '';`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_triage
+				ON llm_usage_events(triage_run_id)
+				WHERE triage_run_id != '';`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_cron
+				ON llm_usage_events(cron_job_id, created_at DESC)
+				WHERE cron_job_id != '';`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_events_date_dims
+				ON llm_usage_events(usage_date, provider_id, model_id, purpose);`,
+		},
+	},
 }
 
 func ensureSessionForkLineageSchemaTx(ctx context.Context, tx *sql.Tx) error {

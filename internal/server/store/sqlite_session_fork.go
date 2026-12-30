@@ -27,9 +27,9 @@ type forkSourceMessageMeta struct {
 //   - UpToMessageID still exists in the source session and the prefix ordered by
 //     (created_at ASC, seq ASC, rowid ASC) matches ExpectedMessageCount /
 //     ExpectedSourceMessageIDs / len(Messages).
-//   - New session resets auto_mode_until = NULL, scope_generation = 0,
-//     affinity_epoch = 0, cache_stats_json = '{}', title_source = 'manual',
-//     node_history_complete = 1, and records forked_from_* lineage.
+//   - New session resets auto_mode_until = NULL, auto_mode_level = 'smart_readonly',
+//     scope_generation = 0, affinity_epoch = 0, cache_stats_json = '{}',
+//     title_source = 'manual', node_history_complete = 1, and records forked_from_* lineage.
 //   - FTS5 (search_documents / search_documents_fts) and session_node_history are
 //     maintained solely by existing SQLite AFTER INSERT triggers.
 //   - No command_executions, external_executions, triage_runs, or triage_executions
@@ -159,13 +159,13 @@ func (r *sqliteSessionRepo) ForkSession(ctx context.Context, params ForkSessionP
 		if _, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO sessions (
-				id, title, title_source, llm_provider_id, auto_mode_until,
+				id, title, title_source, llm_provider_id, auto_mode_until, auto_mode_level,
 				system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
 				cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
 				scope_generation, node_history_complete,
 				forked_from_session_id, forked_from_message_id, forked_from_title,
 				created_at, updated_at
-			) VALUES (?, ?, ?, ?, NULL, ?, ?, 0, '{}', ?, ?, 0, 1, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, NULL, 'smart_readonly', ?, ?, 0, '{}', ?, ?, 0, 1, ?, ?, ?, ?, ?)`,
 			newSessID,
 			newTitle,
 			string(SessionTitleSourceManual),

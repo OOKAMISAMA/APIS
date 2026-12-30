@@ -250,8 +250,9 @@ export const WorkbenchPage: React.FC = () => {
         compactFeedback={ctrl.compactFeedback}
         onCompactSession={() => void ctrl.compactSession()}
         isAutoModeActive={ctrl.isAutoModeActive}
+        autoModeLevel={ctrl.autoModeLevel}
         autoModeRemainingSec={ctrl.autoModeRemainingSec}
-        onEnableAutoMode={(mins) => void ctrl.enableAutoMode(mins)}
+        onEnableAutoMode={(mins, level) => void ctrl.enableAutoMode(mins, level)}
         onDisableAutoMode={() => void ctrl.disableAutoMode()}
         rightPanelOpen={rightPanelOpen}
         onToggleRightPanel={() => setRightPanelOpen((prev) => !prev)}
@@ -260,9 +261,10 @@ export const WorkbenchPage: React.FC = () => {
         onOpenSearch={() => handleOpenSearchModal()}
       />
 
-      {/* Persistent Amber-Red Temporary Auto-Mode Countdown Banner */}
+      {/* Persistent Dual-Tier Smart Auto-Mode Countdown Banner */}
       <AutoModeBanner
         active={ctrl.isAutoModeActive}
+        level={ctrl.autoModeLevel}
         remainingSec={ctrl.autoModeRemainingSec}
         onDisable={() => void ctrl.disableAutoMode()}
         onEmergencyAbort={() => void ctrl.emergencyAbort()}
@@ -384,6 +386,7 @@ export const WorkbenchPage: React.FC = () => {
                   highlightedMessageId={nav.highlightedMessageId}
                   forceExpandTask={forceExpandTask}
                   pendingApprovalById={pendingApprovalById}
+                  reviewingApprovalsByKey={ctrl.reviewingApprovalsByKey}
                   selectedDockApprovalId={selectedDockApprovalId}
                   onFocusApprovalInDock={handleFocusApprovalInDock}
                   reserveTimelineSpace={nav.showTimeline}
@@ -445,6 +448,7 @@ export const WorkbenchPage: React.FC = () => {
               submittingIds={ctrl.submittingApprovalIds}
               externalFocusRequest={dockFocusRequest}
               serverClockOffsetMs={ctrl.serverClockOffsetMs}
+              reviewingApprovalsByKey={ctrl.reviewingApprovalsByKey}
               onJumpToAnchor={nav.handleJumpToApprovalAnchor}
               onApprove={ctrl.approvePendingItem}
               onApproveModified={ctrl.approveModifiedPendingItem}

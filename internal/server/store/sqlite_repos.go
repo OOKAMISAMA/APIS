@@ -435,7 +435,7 @@ type sqliteSessionRepo struct {
 }
 
 const sessionSelectColumns = `
-	id, title, title_source, llm_provider_id, auto_mode_until,
+	id, title, title_source, llm_provider_id, auto_mode_until, auto_mode_level,
 	system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
 	cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
 	scope_generation, node_history_complete,
@@ -463,6 +463,18 @@ func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error 
 	}
 	session.TitleSource = titleSource
 
+	autoModeLevel := session.AutoModeLevel
+	if autoModeLevel == "" {
+		autoModeLevel = AutoModeLevelSmartReadonly
+	}
+	if !autoModeLevel.IsValid() {
+		return fmt.Errorf("create session: invalid auto_mode_level %q: %w", autoModeLevel, ErrInvalidInput)
+	}
+	if session.AutoModeUntil == nil {
+		autoModeLevel = AutoModeLevelSmartReadonly
+	}
+	session.AutoModeLevel = autoModeLevel
+
 	now := time.Now().UTC()
 	createdAt := timeOrNowMillis(session.CreatedAt)
 	updatedAt := createdAt
@@ -475,17 +487,18 @@ func (r *sqliteSessionRepo) Create(ctx context.Context, session *Session) error 
 	_, err := r.store.db.ExecContext(
 		ctx,
 		`INSERT INTO sessions (
-			id, title, title_source, llm_provider_id, auto_mode_until,
+			id, title, title_source, llm_provider_id, auto_mode_until, auto_mode_level,
 			system_prompt_snapshot, prompt_snapshot_meta_json, affinity_epoch,
 			cache_stats_json, rollup_anchor_message_id, rollup_summary_text,
 			forked_from_session_id, forked_from_message_id, forked_from_title,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID,
 		session.Title,
 		string(titleSource),
 		nullableStringToSQL(session.LLMProviderID),
 		nullableTimeToSQL(session.AutoModeUntil),
+		string(autoModeLevel),
 		session.SystemPromptSnapshot,
 		defaultIfEmpty(session.PromptSnapshotMetaJSON, "{}"),
 		session.AffinityEpoch,
@@ -511,6 +524,7 @@ func scanSession(scanner rowScanner) (*Session, error) {
 		titleSource         string
 		llmProviderID       sql.NullString
 		autoModeUntil       sql.NullInt64
+		autoModeLevel       string
 		nodeHistoryComplete int
 		forkedFromSessionID sql.NullString
 		createdAt           int64
@@ -522,6 +536,7 @@ func scanSession(scanner rowScanner) (*Session, error) {
 		&titleSource,
 		&llmProviderID,
 		&autoModeUntil,
+		&autoModeLevel,
 		&s.SystemPromptSnapshot,
 		&s.PromptSnapshotMetaJSON,
 		&s.AffinityEpoch,
@@ -542,6 +557,7 @@ func scanSession(scanner rowScanner) (*Session, error) {
 	s.TitleSource = SessionTitleSource(defaultIfEmpty(titleSource, string(SessionTitleSourceDefault)))
 	s.LLMProviderID = nullableStringFromSQL(llmProviderID)
 	s.AutoModeUntil = nullableTimeFromSQL(autoModeUntil)
+	s.AutoModeLevel = AutoModeLevel(defaultIfEmpty(autoModeLevel, string(AutoModeLevelSmartReadonly)))
 	s.PromptSnapshotMetaJSON = defaultIfEmpty(s.PromptSnapshotMetaJSON, "{}")
 	s.CacheStatsJSON = defaultIfEmpty(s.CacheStatsJSON, "{}")
 	s.NodeHistoryComplete = nodeHistoryComplete != 0
@@ -592,7 +608,7 @@ func (r *sqliteSessionRepo) List(ctx context.Context) ([]*Session, error) {
 }
 
 const sessionListSelectColumns = `
-	s.id, s.title, s.title_source, s.llm_provider_id, s.auto_mode_until,
+	s.id, s.title, s.title_source, s.llm_provider_id, s.auto_mode_until, s.auto_mode_level,
 	CASE WHEN TRIM(s.system_prompt_snapshot) != '' THEN 1 ELSE 0 END AS prompt_frozen,
 	s.prompt_snapshot_meta_json, s.affinity_epoch,
 	s.cache_stats_json, s.rollup_anchor_message_id, s.rollup_summary_text,
@@ -606,6 +622,7 @@ func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 		titleSource         string
 		llmProviderID       sql.NullString
 		autoModeUntil       sql.NullInt64
+		autoModeLevel       string
 		promptFrozen        int
 		nodeHistoryComplete int
 		forkedFromSessionID sql.NullString
@@ -618,6 +635,7 @@ func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 		&titleSource,
 		&llmProviderID,
 		&autoModeUntil,
+		&autoModeLevel,
 		&promptFrozen,
 		&s.PromptSnapshotMetaJSON,
 		&s.AffinityEpoch,
@@ -638,6 +656,7 @@ func scanSessionListRow(scanner rowScanner) (*SessionListRow, error) {
 	s.TitleSource = SessionTitleSource(defaultIfEmpty(titleSource, string(SessionTitleSourceDefault)))
 	s.LLMProviderID = nullableStringFromSQL(llmProviderID)
 	s.AutoModeUntil = nullableTimeFromSQL(autoModeUntil)
+	s.AutoModeLevel = AutoModeLevel(defaultIfEmpty(autoModeLevel, string(AutoModeLevelSmartReadonly)))
 	s.PromptSnapshotMetaJSON = defaultIfEmpty(s.PromptSnapshotMetaJSON, "{}")
 	s.CacheStatsJSON = defaultIfEmpty(s.CacheStatsJSON, "{}")
 	s.NodeHistoryComplete = nodeHistoryComplete != 0
@@ -783,11 +802,15 @@ func (r *sqliteSessionRepo) Update(ctx context.Context, session *Session) error 
 	return ensureRowsAffected(res, "update session")
 }
 
-// SetAutoModeUntil atomically updates only auto_mode_until and updated_at for a session.
+// SetAutoModeUntil atomically updates auto_mode_until and updated_at for a session.
+// When until is nil (disabling auto-mode), auto_mode_level is also reset to 'smart_readonly'.
 func (r *sqliteSessionRepo) SetAutoModeUntil(ctx context.Context, id string, until *time.Time, updatedAt time.Time) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return fmt.Errorf("set auto mode until: %w", ErrInvalidInput)
+	}
+	if until == nil {
+		return r.SetAutoMode(ctx, id, nil, AutoModeLevelSmartReadonly, updatedAt)
 	}
 	res, err := r.store.db.ExecContext(
 		ctx,
@@ -802,9 +825,43 @@ func (r *sqliteSessionRepo) SetAutoModeUntil(ctx context.Context, id string, unt
 	return ensureRowsAffected(res, "set auto mode until")
 }
 
-// ClearAutoModeIfExpired atomically clears auto_mode_until ONLY if it is currently set
-// and less than or equal to now, preventing a stale expiry timer from clearing a newly
-// re-enabled auto-mode window.
+// SetAutoMode atomically updates auto_mode_until, auto_mode_level, and updated_at.
+// When until is nil (disabling auto-mode), auto_mode_level is unconditionally reset
+// to 'smart_readonly'. An empty level defaults to 'smart_readonly'; any invalid
+// non-empty level is rejected with ErrInvalidInput.
+func (r *sqliteSessionRepo) SetAutoMode(ctx context.Context, id string, until *time.Time, level AutoModeLevel, updatedAt time.Time) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("set auto mode: %w", ErrInvalidInput)
+	}
+	effectiveLevel := AutoModeLevel(strings.TrimSpace(string(level)))
+	if until == nil {
+		effectiveLevel = AutoModeLevelSmartReadonly
+	} else {
+		if effectiveLevel == "" {
+			effectiveLevel = AutoModeLevelSmartReadonly
+		}
+		if !effectiveLevel.IsValid() {
+			return fmt.Errorf("set auto mode: invalid auto_mode_level %q: %w", effectiveLevel, ErrInvalidInput)
+		}
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE sessions SET auto_mode_until = ?, auto_mode_level = ?, updated_at = ? WHERE id = ?`,
+		nullableTimeToSQL(until),
+		string(effectiveLevel),
+		timeOrNowMillis(updatedAt),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("set auto mode", err)
+	}
+	return ensureRowsAffected(res, "set auto mode")
+}
+
+// ClearAutoModeIfExpired atomically clears auto_mode_until and resets auto_mode_level
+// to 'smart_readonly' ONLY if auto_mode_until is currently set and less than or equal
+// to now, preventing a stale expiry timer from clearing a newly re-enabled window.
 func (r *sqliteSessionRepo) ClearAutoModeIfExpired(ctx context.Context, id string, now time.Time) (bool, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -814,7 +871,7 @@ func (r *sqliteSessionRepo) ClearAutoModeIfExpired(ctx context.Context, id strin
 	res, err := r.store.db.ExecContext(
 		ctx,
 		`UPDATE sessions
-		SET auto_mode_until = NULL, updated_at = ?
+		SET auto_mode_until = NULL, auto_mode_level = 'smart_readonly', updated_at = ?
 		WHERE id = ? AND auto_mode_until IS NOT NULL AND auto_mode_until <= ?`,
 		nowMS,
 		id,
@@ -1499,19 +1556,25 @@ type sqliteCommandExecutionRepo struct {
 const cmdExecSelectColumns = `
 	id, session_id, message_id, node_id, original_command, final_command,
 	risk_level, trigger_type, reject_reason, status, exit_code, output_text,
-	truncated, duration_ms, started_at, created_at`
+	truncated, duration_ms, started_at, created_at,
+	review_source, review_decision, review_model, review_reason, review_latency_ms`
 
 func (r *sqliteCommandExecutionRepo) Create(ctx context.Context, exec *CommandExecution) error {
 	if exec == nil || exec.ID == "" || exec.SessionID == "" || exec.NodeID == "" {
 		return fmt.Errorf("create command execution: %w", ErrInvalidInput)
 	}
+	if exec.ReviewLatencyMS < 0 {
+		return fmt.Errorf("create command execution: negative review_latency_ms: %w", ErrInvalidInput)
+	}
+	reviewSource := defaultIfEmpty(exec.ReviewSource, "none")
 	_, err := r.store.db.ExecContext(
 		ctx,
 		`INSERT INTO command_executions (
 			id, session_id, message_id, node_id, original_command, final_command,
 			risk_level, trigger_type, reject_reason, status, exit_code, output_text,
-			truncated, duration_ms, started_at, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			truncated, duration_ms, started_at, created_at,
+			review_source, review_decision, review_model, review_reason, review_latency_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		exec.ID,
 		exec.SessionID,
 		nullableStringToSQL(exec.MessageID),
@@ -1528,6 +1591,11 @@ func (r *sqliteCommandExecutionRepo) Create(ctx context.Context, exec *CommandEx
 		exec.DurationMS,
 		nullableTimeToSQL(exec.StartedAt),
 		timeOrNowMillis(exec.CreatedAt),
+		reviewSource,
+		exec.ReviewDecision,
+		exec.ReviewModel,
+		exec.ReviewReason,
+		exec.ReviewLatencyMS,
 	)
 	if err != nil {
 		return mapSQLiteErr("create command execution", err)
@@ -1563,6 +1631,11 @@ func scanCommandExecution(scanner rowScanner) (*CommandExecution, error) {
 		&c.DurationMS,
 		&startedAt,
 		&createdAt,
+		&c.ReviewSource,
+		&c.ReviewDecision,
+		&c.ReviewModel,
+		&c.ReviewReason,
+		&c.ReviewLatencyMS,
 	)
 	if err != nil {
 		return nil, err
@@ -1574,6 +1647,7 @@ func scanCommandExecution(scanner rowScanner) (*CommandExecution, error) {
 	c.Truncated = truncated != 0
 	c.StartedAt = nullableTimeFromSQL(startedAt)
 	c.CreatedAt = time.UnixMilli(createdAt).UTC()
+	c.ReviewSource = defaultIfEmpty(c.ReviewSource, "none")
 	return &c, nil
 }
 
@@ -1594,12 +1668,17 @@ func (r *sqliteCommandExecutionRepo) Update(ctx context.Context, exec *CommandEx
 	if exec == nil || exec.ID == "" {
 		return fmt.Errorf("update command execution: %w", ErrInvalidInput)
 	}
+	if exec.ReviewLatencyMS < 0 {
+		return fmt.Errorf("update command execution: negative review_latency_ms: %w", ErrInvalidInput)
+	}
+	reviewSource := defaultIfEmpty(exec.ReviewSource, "none")
 	res, err := r.store.db.ExecContext(
 		ctx,
 		`UPDATE command_executions SET
 			message_id = ?, original_command = ?, final_command = ?,
 			risk_level = ?, trigger_type = ?, reject_reason = ?, status = ?,
-			exit_code = ?, output_text = ?, truncated = ?, duration_ms = ?, started_at = ?
+			exit_code = ?, output_text = ?, truncated = ?, duration_ms = ?, started_at = ?,
+			review_source = ?, review_decision = ?, review_model = ?, review_reason = ?, review_latency_ms = ?
 		WHERE id = ?`,
 		nullableStringToSQL(exec.MessageID),
 		exec.OriginalCommand,
@@ -1613,6 +1692,11 @@ func (r *sqliteCommandExecutionRepo) Update(ctx context.Context, exec *CommandEx
 		boolToSQL(exec.Truncated),
 		exec.DurationMS,
 		nullableTimeToSQL(exec.StartedAt),
+		reviewSource,
+		exec.ReviewDecision,
+		exec.ReviewModel,
+		exec.ReviewReason,
+		exec.ReviewLatencyMS,
 		exec.ID,
 	)
 	if err != nil {

@@ -391,6 +391,14 @@ func checkL3Stmt(stmt *syntax.Stmt, depth int, inCWD cwdSet, state *scanState) (
 			return Match{}, false, inCWD, inCWD
 		}
 		args := ResolveWords(cmd.Args)
+		// Inspect heredoc/herestring/file stdin fed directly into a shell binary
+		// first so `< /tmp/script.sh` attributes RuleNoAutoOpaqueShellPipe rather
+		// than being shadowed by generic interactive-shell RuleNoAutoInlineInterpreter.
+		for _, c := range inCWD.paths {
+			if res, hit := checkL3ShellStdinRedirs(args, stmt.Redirs, depth, c, state); hit {
+				return res, true, inCWD, inCWD
+			}
+		}
 		for _, c := range inCWD.paths {
 			if res, hit := checkL3CommandArgs(args, depth, c, state); hit {
 				return res, true, inCWD, inCWD
@@ -418,13 +426,6 @@ func checkL3Stmt(stmt *syntax.Stmt, depth int, inCWD cwdSet, state *scanState) (
 					fmt.Sprintf("花括号展开超过静态分析安全上限(%d)，无法证明无 L3 危险路径，按 fail-closed 拦截", maxBraceExpansions),
 					PrintNode(cmd),
 				)
-			}
-		}
-		// Inspect heredoc/herestring/file stdin fed directly into a shell binary
-		// (e.g. `bash <<< 'rm -rf /'` or `bash <<EOF\nrm -rf /\nEOF`).
-		for _, c := range inCWD.paths {
-			if res, hit := checkL3ShellStdinRedirs(args, stmt.Redirs, depth, c, state); hit {
-				return res, true, inCWD, inCWD
 			}
 		}
 		// Compute possible resulting CWDs (success vs failure) if this statement is `cd`/`pushd`/`popd`.
@@ -458,15 +459,15 @@ func checkL3Stmt(stmt *syntax.Stmt, depth int, inCWD cwdSet, state *scanState) (
 		if res, hit, _, _ := checkL3Stmt(cmd.X, depth, inCWD, state); hit {
 			return res, true, inCWD, inCWD
 		}
-		if res, hit, _, _ := checkL3Stmt(cmd.Y, depth, inCWD, state); hit {
-			return res, true, inCWD, inCWD
-		}
 		if cmd.Op == syntax.Pipe || cmd.Op == syntax.PipeAll {
 			for _, c := range inCWD.paths {
 				if res, hit := checkL3PipeToShell(cmd.X, cmd.Y, depth, c, state); hit {
 					return res, true, inCWD, inCWD
 				}
 			}
+		}
+		if res, hit, _, _ := checkL3Stmt(cmd.Y, depth, inCWD, state); hit {
+			return res, true, inCWD, inCWD
 		}
 		return Match{}, false, inCWD, inCWD
 
@@ -2872,12 +2873,12 @@ func checkNoAutoSed(base string, args []ResolvedWord, state *scanState) {
 					return
 				}
 				if IsLongOptPrefixMin(flag, "--in-place", 4) {
-					state.markNoAuto(
-						RuleNoAutoInlineInterpreter,
-						fmt.Sprintf("禁止全自动执行原地修改文件选项 %s 的 %s", tok, base),
-						FormatCommandSummary(args),
-					)
-					return
+					// Do not unconditionally mark `sed -i` as an inline interpreter:
+					// sensitive target writes are hard-blocked by Guard Layer 0
+					// (SENSITIVE_TARGET_BLOCK), while routine config edits such as
+					// `sed -i ... /etc/nginx/conf.d/app.conf` are evaluated in Layer 2.
+					// Script expressions are still inspected below for `e`/`w`/`W`.
+					continue
 				}
 				if IsLongOptPrefixMin(flag, "--expression", 4) {
 					hasExplicitScript = true
@@ -2907,12 +2908,10 @@ func checkNoAutoSed(base string, args []ResolvedWord, state *scanState) {
 						)
 						return
 					case 'i':
-						state.markNoAuto(
-							RuleNoAutoInlineInterpreter,
-							fmt.Sprintf("禁止全自动执行原地修改文件选项 -i 的 %s", base),
-							FormatCommandSummary(args),
-						)
-						return
+						// Optional backup suffix may be attached directly to -i (e.g. -i.bak);
+						// stop scanning this short-option token while still checking the sed
+						// script below for dangerous `e`/`w`/`W` commands.
+						handled = true
 					case 'e':
 						hasExplicitScript = true
 						if j+1 < len(tok) {

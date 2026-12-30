@@ -447,6 +447,7 @@ func (t *executeCommandTool) Execute(ctx context.Context, call ToolCallContext) 
 		call.AssistantMsgID,
 		tc,
 		call.ScopedNodes,
+		call.resolved,
 		call.EventSink,
 	)
 	return ToolExecutionOutcome{

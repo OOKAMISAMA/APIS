@@ -19,9 +19,10 @@ import {
 } from "./tokenUsageHelpers.ts";
 
 describe("tokenUsageHelpers metadata mappings", () => {
-  it("maps all 9 purpose enum values and safely degrades unknown/empty inputs", () => {
+  it("maps all 10 purpose enum values and safely degrades unknown/empty inputs", () => {
     const expected: Record<string, string> = {
       chat: "主对话",
+      auto_review: "智能自动审查",
       triage_subagent: "子代理分诊",
       triage_external: "外部委托",
       cron: "定时巡检",
@@ -44,7 +45,7 @@ describe("tokenUsageHelpers metadata mappings", () => {
     assert.equal(getUsagePurposeMeta(null).label, "未知");
     assert.equal(getUsagePurposeMeta(undefined).label, "未知");
 
-    assert.equal(TOKEN_USAGE_PURPOSE_OPTIONS.length, 9);
+    assert.equal(TOKEN_USAGE_PURPOSE_OPTIONS.length, 10);
     assert.deepEqual(
       TOKEN_USAGE_RANGE_OPTIONS.map((o) => o.value),
       ["24h", "7d", "30d", "90d"]

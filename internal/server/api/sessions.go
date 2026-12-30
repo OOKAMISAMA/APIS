@@ -70,6 +70,7 @@ type SessionResponse struct {
 	TitleSource             store.SessionTitleSource `json:"title_source,omitempty"`
 	LLMProviderID           *string                  `json:"llm_provider_id,omitempty"`
 	AutoModeUntil           *time.Time               `json:"auto_mode_until,omitempty"`
+	AutoModeLevel           store.AutoModeLevel      `json:"auto_mode_level"`
 	AffinityEpoch           int                      `json:"affinity_epoch"`
 	AffinityKey             string                   `json:"affinity_key"`
 	SupportsAffinityRouting bool                     `json:"supports_affinity_routing"`
@@ -141,6 +142,11 @@ type CommandExecutionResponse struct {
 	ToolName        string            `json:"tool_name,omitempty"`
 	ApprovalMode    string            `json:"approval_mode,omitempty"`
 	TriageRunID     string            `json:"triage_run_id,omitempty"`
+	ReviewSource    string            `json:"review_source,omitempty"`
+	ReviewDecision  string            `json:"review_decision,omitempty"`
+	ReviewModel     string            `json:"review_model,omitempty"`
+	ReviewReason    string            `json:"review_reason,omitempty"`
+	ReviewLatencyMS int64             `json:"review_latency_ms,omitempty"`
 }
 
 // SessionDetailResponse is returned by GET /api/v1/sessions/{id}.
@@ -185,8 +191,9 @@ type continueSessionRequest struct {
 }
 
 type autoModeRequest struct {
-	Enabled         bool `json:"enabled"`
-	DurationMinutes int  `json:"duration_minutes,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	DurationMinutes int    `json:"duration_minutes,omitempty"`
+	Level           string `json:"level,omitempty"`
 }
 
 type submitApprovalRequest struct {
@@ -325,6 +332,8 @@ func webTriggerToApprovalMode(trigger store.TriggerType, status string) string {
 		return "web_modified"
 	case store.TriggerAutoMode:
 		return "web_auto_mode"
+	case store.TriggerAutoModeLLMReview:
+		return "web_auto_mode_llm_review"
 	case store.TriggerRejected:
 		if strings.EqualFold(strings.TrimSpace(status), "blocked") {
 			return string(store.ExternalApprovalModeBlocked)
@@ -363,6 +372,11 @@ func toExecutionResponseAt(c *store.CommandExecution, now time.Time) CommandExec
 		OriginKind:      "web_session",
 		ToolName:        "execute_command",
 		ApprovalMode:    webTriggerToApprovalMode(c.TriggerType, c.Status),
+		ReviewSource:    c.ReviewSource,
+		ReviewDecision:  c.ReviewDecision,
+		ReviewModel:     c.ReviewModel,
+		ReviewReason:    c.ReviewReason,
+		ReviewLatencyMS: c.ReviewLatencyMS,
 	}
 	if store.IsRunningExecutionStatus(c.Status) {
 		elapsed := now.Sub(c.EffectiveStartedAt()).Milliseconds()
@@ -459,12 +473,18 @@ func (s *Server) buildSessionResponseFromParts(
 		LastRollupAt:    stats.LastRollupAt,
 	}
 
+	autoModeLevel := sess.AutoModeLevel
+	if !autoModeLevel.IsValid() {
+		autoModeLevel = store.AutoModeLevelSmartReadonly
+	}
+
 	return SessionResponse{
 		ID:                      sess.ID,
 		Title:                   sess.Title,
 		TitleSource:             sess.TitleSource,
 		LLMProviderID:           sess.LLMProviderID,
 		AutoModeUntil:           sess.AutoModeUntil,
+		AutoModeLevel:           autoModeLevel,
 		AffinityEpoch:           sess.AffinityEpoch,
 		AffinityKey:             wire.DeriveAffinityKey(sess.ID, sess.AffinityEpoch, ai.AffinityMaxKeyRunes),
 		SupportsAffinityRouting: supportsAffinity,
@@ -1800,6 +1820,16 @@ func (s *Server) handleSessionAutoMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	level := store.AutoModeLevelSmartReadonly
+	if rawLevel := strings.TrimSpace(req.Level); rawLevel != "" {
+		cand := store.AutoModeLevel(rawLevel)
+		if !cand.IsValid() {
+			writeAPIError(w, http.StatusBadRequest, "invalid auto_mode level; must be smart_readonly or smart_ops")
+			return
+		}
+		level = cand
+	}
+
 	if req.Enabled {
 		dur := ai.DefaultAutoModeDuration
 		if req.DurationMinutes > 0 {
@@ -1810,30 +1840,42 @@ func (s *Server) handleSessionAutoMode(w http.ResponseWriter, r *http.Request) {
 			dur = time.Duration(req.DurationMinutes) * time.Minute
 		}
 
-		var until time.Time
+		var (
+			until          time.Time
+			effectiveLevel = level
+			reconciled     int
+		)
 		if s.orchestrator != nil {
 			var err error
-			until, err = s.orchestrator.EnableAutoMode(r.Context(), id, dur)
+			until, effectiveLevel, reconciled, err = s.orchestrator.EnableAutoModeWithLevel(r.Context(), id, dur, level)
 			if err != nil {
-				if errors.Is(err, ai.ErrSessionNotFound) {
+				switch {
+				case errors.Is(err, ai.ErrSessionNotFound):
 					writeAPIError(w, http.StatusNotFound, "session not found")
-					return
+				case errors.Is(err, ai.ErrInvalidConfig):
+					writeAPIError(w, http.StatusBadRequest, "invalid auto mode configuration")
+				default:
+					writeAPIError(w, http.StatusInternalServerError, "failed to enable auto mode")
 				}
-				writeAPIError(w, http.StatusInternalServerError, "failed to enable auto mode")
 				return
 			}
 			if s.ownsSSE {
+				enabled := true
+				serverTime := s.now().UTC()
 				s.sse.PublishAIEvent(ai.Event{
-					Type:      ai.EventAutoModeChanged,
-					SessionID: id,
-					Timestamp: s.now(),
-					AutoUntil: &until,
+					Type:          ai.EventAutoModeChanged,
+					SessionID:     id,
+					Timestamp:     serverTime,
+					Enabled:       &enabled,
+					AutoUntil:     &until,
+					AutoModeLevel: effectiveLevel,
+					ServerTime:    &serverTime,
 				})
 			}
 		} else {
-			now := s.now()
+			now := s.now().UTC()
 			until = now.Add(dur)
-			if err := s.store.Sessions().SetAutoModeUntil(r.Context(), id, &until, now); err != nil {
+			if err := s.store.Sessions().SetAutoMode(r.Context(), id, &until, level, now); err != nil {
 				if errors.Is(err, store.ErrNotFound) {
 					writeAPIError(w, http.StatusNotFound, "session not found")
 					return
@@ -1841,18 +1883,27 @@ func (s *Server) handleSessionAutoMode(w http.ResponseWriter, r *http.Request) {
 				writeAPIError(w, http.StatusInternalServerError, "failed to enable auto mode")
 				return
 			}
+			enabled := true
+			serverTime := now
 			s.sse.PublishAIEvent(ai.Event{
-				Type:      ai.EventAutoModeChanged,
-				SessionID: id,
-				Timestamp: now,
-				AutoUntil: &until,
+				Type:          ai.EventAutoModeChanged,
+				SessionID:     id,
+				Timestamp:     now,
+				Enabled:       &enabled,
+				AutoUntil:     &until,
+				AutoModeLevel: level,
+				ServerTime:    &serverTime,
 			})
 		}
 
+		serverTime := s.now().UTC()
 		writeAPIJSON(w, http.StatusOK, map[string]any{
-			"session_id":      id,
-			"enabled":         true,
-			"auto_mode_until": until,
+			"session_id":               id,
+			"enabled":                  true,
+			"auto_mode_until":          until.UTC(),
+			"auto_mode_level":          effectiveLevel,
+			"server_time":              serverTime,
+			"reconciled_pending_count": reconciled,
 		})
 		return
 	}
@@ -1868,16 +1919,21 @@ func (s *Server) handleSessionAutoMode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.ownsSSE {
+			enabled := false
+			serverTime := s.now().UTC()
 			s.sse.PublishAIEvent(ai.Event{
-				Type:      ai.EventAutoModeChanged,
-				SessionID: id,
-				Timestamp: s.now(),
-				AutoUntil: nil,
+				Type:          ai.EventAutoModeChanged,
+				SessionID:     id,
+				Timestamp:     serverTime,
+				Enabled:       &enabled,
+				AutoUntil:     nil,
+				AutoModeLevel: store.AutoModeLevelSmartReadonly,
+				ServerTime:    &serverTime,
 			})
 		}
 	} else {
-		now := s.now()
-		if err := s.store.Sessions().SetAutoModeUntil(r.Context(), id, nil, now); err != nil {
+		now := s.now().UTC()
+		if err := s.store.Sessions().SetAutoMode(r.Context(), id, nil, store.AutoModeLevelSmartReadonly, now); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeAPIError(w, http.StatusNotFound, "session not found")
 				return
@@ -1885,18 +1941,27 @@ func (s *Server) handleSessionAutoMode(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusInternalServerError, "failed to disable auto mode")
 			return
 		}
+		enabled := false
+		serverTime := now
 		s.sse.PublishAIEvent(ai.Event{
-			Type:      ai.EventAutoModeChanged,
-			SessionID: id,
-			Timestamp: now,
-			AutoUntil: nil,
+			Type:          ai.EventAutoModeChanged,
+			SessionID:     id,
+			Timestamp:     now,
+			Enabled:       &enabled,
+			AutoUntil:     nil,
+			AutoModeLevel: store.AutoModeLevelSmartReadonly,
+			ServerTime:    &serverTime,
 		})
 	}
 
+	serverTime := s.now().UTC()
 	writeAPIJSON(w, http.StatusOK, map[string]any{
-		"session_id":      id,
-		"enabled":         false,
-		"auto_mode_until": nil,
+		"session_id":               id,
+		"enabled":                  false,
+		"auto_mode_until":          nil,
+		"auto_mode_level":          store.AutoModeLevelSmartReadonly,
+		"server_time":              serverTime,
+		"reconciled_pending_count": 0,
 	})
 }
 

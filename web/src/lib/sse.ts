@@ -1,9 +1,11 @@
 import type {
   AgentUpgradeStatus,
+  AutoModeLevel,
   ContextBudgetDTO,
   NodeMetrics,
   NodeStatus,
   PendingApprovalDTO,
+  ReviewSource,
   SelfUpdateCapabilityDTO,
   SessionCacheStatsDTO,
   SessionTitleSource,
@@ -20,6 +22,7 @@ export const AI_SSE_EVENT_TYPES = [
   "run_started",
   "assistant_delta",
   "assistant_message",
+  "approval_reviewing",
   "approval_required",
   "approval_resolved",
   "command_start",
@@ -151,7 +154,18 @@ export interface SSEAIEventPayload {
   duration_ms?: number;
   steps_used?: number;
   max_steps?: number;
+  enabled?: boolean;
   auto_mode_until?: string | null;
+  auto_mode_level?: AutoModeLevel;
+  server_time?: string;
+  auto_approve_blocked?: boolean;
+  auto_approve_block_code?: string;
+  auto_approve_block_reason?: string;
+  review_source?: ReviewSource | string;
+  review_decision?: string;
+  review_model?: string;
+  review_reason?: string;
+  review_latency_ms?: number;
   content?: string;
   reasoning_content?: string;
   usage?: TokenUsageDTO;

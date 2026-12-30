@@ -270,20 +270,26 @@ type ApprovalDecision struct {
 // deadline for human approval decision; it is omitted when session approvals do
 // not auto-expire.
 type PendingApproval struct {
-	TaskID          string          `json:"task_id"`
-	SessionID       string          `json:"session_id"`
-	MessageID       string          `json:"message_id"`
-	ToolCallID      string          `json:"tool_call_id"`
-	NodeID          string          `json:"node_id"`
-	Command         string          `json:"command"`
-	Reason          string          `json:"reason"`
-	TimeoutSec      int             `json:"timeout_sec"`
-	RiskLevel       guard.RiskLevel `json:"risk_level"`
-	RuleID          guard.RuleID    `json:"rule_id"`
-	RiskReason      string          `json:"risk_reason"`
-	ScopeGeneration int64           `json:"scope_generation,omitempty"`
-	CreatedAt       time.Time       `json:"created_at"`
-	ExpiresAt       string          `json:"expires_at,omitempty"`
+	TaskID                 string          `json:"task_id"`
+	SessionID              string          `json:"session_id"`
+	MessageID              string          `json:"message_id"`
+	ToolCallID             string          `json:"tool_call_id"`
+	NodeID                 string          `json:"node_id"`
+	Command                string          `json:"command"`
+	Reason                 string          `json:"reason"`
+	TimeoutSec             int             `json:"timeout_sec"`
+	RiskLevel              guard.RiskLevel `json:"risk_level"`
+	RuleID                 guard.RuleID    `json:"rule_id"`
+	RiskReason             string          `json:"risk_reason"`
+	ScopeGeneration        int64           `json:"scope_generation,omitempty"`
+	CreatedAt              time.Time       `json:"created_at"`
+	ExpiresAt              string          `json:"expires_at,omitempty"`
+	AutoApproveBlocked     bool            `json:"auto_approve_blocked,omitempty"`
+	AutoApproveBlockCode   string          `json:"auto_approve_block_code,omitempty"`
+	AutoApproveBlockReason string          `json:"auto_approve_block_reason,omitempty"`
+	ReviewSource           string          `json:"review_source,omitempty"`
+	ReviewModel            string          `json:"review_model,omitempty"`
+	ReviewLatencyMS        int64           `json:"review_latency_ms,omitempty"`
 }
 
 // RunStatus identifies the terminal state of a RunTurn/ContinueTurn/SummarizeTurn call.
@@ -318,11 +324,12 @@ type RunOptions struct {
 type EventType string
 
 const (
-	EventRunStarted       EventType = "run_started"
-	EventAssistantDelta   EventType = "assistant_delta"
-	EventAssistantMessage EventType = "assistant_message"
-	EventApprovalRequired EventType = "approval_required"
-	EventApprovalResolved EventType = "approval_resolved"
+	EventRunStarted        EventType = "run_started"
+	EventAssistantDelta    EventType = "assistant_delta"
+	EventAssistantMessage  EventType = "assistant_message"
+	EventApprovalReviewing EventType = "approval_reviewing"
+	EventApprovalRequired  EventType = "approval_required"
+	EventApprovalResolved  EventType = "approval_resolved"
 	EventCommandStart     EventType = "command_start"
 	EventCommandStream    EventType = "command_stream"
 	EventCommandDone      EventType = "command_done"
@@ -362,7 +369,18 @@ type Event struct {
 	DurationMS int64           `json:"duration_ms,omitempty"`
 	StepsUsed  int             `json:"steps_used,omitempty"`
 	MaxSteps   int             `json:"max_steps,omitempty"`
-	AutoUntil               *time.Time               `json:"auto_mode_until,omitempty"`
+	Enabled    *bool           `json:"enabled,omitempty"`
+	AutoUntil  *time.Time      `json:"auto_mode_until,omitempty"`
+	AutoModeLevel           store.AutoModeLevel      `json:"auto_mode_level,omitempty"`
+	ServerTime              *time.Time               `json:"server_time,omitempty"`
+	AutoApproveBlocked      bool                     `json:"auto_approve_blocked,omitempty"`
+	AutoApproveBlockCode    string                   `json:"auto_approve_block_code,omitempty"`
+	AutoApproveBlockReason  string                   `json:"auto_approve_block_reason,omitempty"`
+	ReviewSource            string                   `json:"review_source,omitempty"`
+	ReviewDecision          string                   `json:"review_decision,omitempty"`
+	ReviewModel             string                   `json:"review_model,omitempty"`
+	ReviewReason            string                   `json:"review_reason,omitempty"`
+	ReviewLatencyMS         int64                    `json:"review_latency_ms,omitempty"`
 	Content                 string                   `json:"content,omitempty"`
 	ReasoningContent        string                   `json:"reasoning_content,omitempty"`
 	Usage                   *UnifiedTokenUsage       `json:"usage,omitempty"`

@@ -51,7 +51,66 @@ const (
 	RuleL2NoAutoDynamicTarget   RuleID = RuleID(l3.RuleNoAutoDynamicTarget)
 	RuleL2NoAutoOpaqueShellPipe RuleID = RuleID(l3.RuleNoAutoOpaqueShellPipe)
 	RuleL2NoAutoInlineInterp    RuleID = RuleID(l3.RuleNoAutoInlineInterpreter)
+	RuleL2Layer0HardBlock       RuleID = "L2_LAYER0_HARD_BLOCK"
 )
+
+// Smart auto-mode tier levels (mirroring store.AutoModeLevel values).
+const (
+	AutoModeLevelSmartReadonly = "smart_readonly"
+	AutoModeLevelSmartOps      = "smart_ops"
+)
+
+// Structured AutoApproveBlockCode values describing why a command was not
+// auto-approved by the deterministic guard layers.
+const (
+	BlockCodeL3HardBlock           = "L3_HARD_BLOCK"
+	BlockCodeAnalysisTruncated     = "ANALYSIS_TRUNCATED"
+	BlockCodeInvalidNUL            = "INVALID_NUL"
+	BlockCodeASTParseError         = "AST_PARSE_ERROR"
+	BlockCodeEmptyCommand          = "EMPTY_COMMAND"
+	BlockCodeNoAutoDynamicCommand  = "NO_AUTO_DYNAMIC_COMMAND"
+	BlockCodeNoAutoDynamicTarget   = "NO_AUTO_DYNAMIC_TARGET"
+	BlockCodeNoAutoOpaqueShellPipe = "NO_AUTO_OPAQUE_SHELL_PIPE"
+	BlockCodeNoAutoInlineInterp    = "NO_AUTO_INLINE_INTERPRETER"
+	BlockCodeGTFOBinsFlagBlock     = "GTFOBINS_FLAG_BLOCK"
+	BlockCodeSensitiveTargetBlock  = "SENSITIVE_TARGET_BLOCK"
+	BlockCodeExfilFlagBlock        = "EXFIL_FLAG_BLOCK"
+	BlockCodeNotInStaticAllowlist  = "NOT_IN_STATIC_ALLOWLIST"
+)
+
+// Deterministic bounds applied when extracting ASTSummary to prevent oversized
+// commands from bloating Layer 2 LLM reviewer payloads.
+const (
+	MaxASTSummaryCommands       = 16
+	MaxASTSummaryArgsPerCommand = 32
+	MaxASTSummaryArgBytes       = 256
+	MaxASTSummaryRedirects      = 16
+)
+
+// ASTRedirect summarizes a single AST-extracted redirection node.
+type ASTRedirect struct {
+	Op     string `json:"op"`
+	FD     string `json:"fd,omitempty"`
+	Target string `json:"target"`
+}
+
+// ASTCommand summarizes a single AST-extracted CallExpr command invocation.
+type ASTCommand struct {
+	Name string   `json:"name"`
+	Args []string `json:"args,omitempty"`
+}
+
+// ASTSummary is a deterministic, bounded structural summary extracted from
+// mvdan.cc/sh/v3/syntax AST for downstream Layer 2 LLM semantic review.
+type ASTSummary struct {
+	StmtCount       int           `json:"stmt_count"`
+	HasPipe         bool          `json:"has_pipe"`
+	HasLogicalChain bool          `json:"has_logical_chain"`
+	HasSudo         bool          `json:"has_sudo"`
+	HasComments     bool          `json:"has_comments"`
+	Redirects       []ASTRedirect `json:"redirects"`
+	Commands        []ASTCommand  `json:"commands"`
+}
 
 // Sentinel errors returned when validating user-supplied guard policies.
 var (
@@ -65,11 +124,16 @@ var (
 
 // Result holds the deterministic security classification of a shell command.
 type Result struct {
-	Level              RiskLevel `json:"level"`
-	RuleID             RuleID    `json:"rule_id"`
-	Reason             string    `json:"reason"`
-	MatchedCommand     string    `json:"matched_command,omitempty"`
-	AutoApproveBlocked bool      `json:"auto_approve_blocked,omitempty"`
+	Level                  RiskLevel   `json:"level"`
+	RuleID                 RuleID      `json:"rule_id"`
+	Reason                 string      `json:"reason"`
+	MatchedCommand         string      `json:"matched_command,omitempty"`
+	AutoApproveBlocked     bool        `json:"auto_approve_blocked,omitempty"`
+	Layer0HardBlocked      bool        `json:"layer0_hard_blocked,omitempty"`
+	LLMReviewEligible      bool        `json:"llm_review_eligible,omitempty"`
+	AutoApproveBlockCode   string      `json:"auto_approve_block_code,omitempty"`
+	AutoApproveBlockReason string      `json:"auto_approve_block_reason,omitempty"`
+	ASTSummary             *ASTSummary `json:"ast_summary,omitempty"`
 }
 
 // IsUndecidable reports whether the Shell AST engine could not deterministically
@@ -121,4 +185,12 @@ type RuleMeta struct {
 // Evaluator is the decoupled interface consumed by the AI orchestration engine.
 type Evaluator interface {
 	Evaluate(command string) Result
+}
+
+// AutoModeEvaluator extends Evaluator with tier-aware evaluation for Smart Auto
+// Mode (`smart_readonly` vs `smart_ops`) while preserving backwards compatibility
+// with existing Evaluator mocks and callers.
+type AutoModeEvaluator interface {
+	Evaluator
+	EvaluateForAutoMode(command string, level string) Result
 }

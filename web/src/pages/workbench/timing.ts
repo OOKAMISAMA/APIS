@@ -319,6 +319,14 @@ export function mergeLoadedToolCards<
     durationMs: number;
     outputText: string;
     truncated: boolean;
+    autoApproveBlocked?: boolean;
+    autoApproveBlockCode?: string;
+    autoApproveBlockReason?: string;
+    reviewSource?: string;
+    reviewDecision?: string;
+    reviewModel?: string;
+    reviewReason?: string;
+    reviewLatencyMs?: number;
   },
 >(
   prevCards: T[],
@@ -367,6 +375,11 @@ export function mergeLoadedToolCards<
             ? prev.outputText
             : loaded.outputText,
         truncated: prev.truncated || loaded.truncated,
+        reviewSource: loaded.reviewSource ?? prev.reviewSource,
+        reviewDecision: loaded.reviewDecision ?? prev.reviewDecision,
+        reviewModel: loaded.reviewModel ?? prev.reviewModel,
+        reviewReason: loaded.reviewReason ?? prev.reviewReason,
+        reviewLatencyMs: loaded.reviewLatencyMs ?? prev.reviewLatencyMs,
       };
     }
 
@@ -377,10 +390,29 @@ export function mergeLoadedToolCards<
         ...loaded,
         outputText: loaded.outputText || prev.outputText,
         truncated: loaded.truncated || prev.truncated,
+        reviewSource: loaded.reviewSource ?? prev.reviewSource,
+        reviewDecision: loaded.reviewDecision ?? prev.reviewDecision,
+        reviewModel: loaded.reviewModel ?? prev.reviewModel,
+        reviewReason: loaded.reviewReason ?? prev.reviewReason,
+        reviewLatencyMs: loaded.reviewLatencyMs ?? prev.reviewLatencyMs,
       };
     }
 
-    return loaded;
+    // Pending approval: prefer loaded snapshot while preserving newer SSE
+    // review/block metadata if the snapshot raced ahead of an SSE update.
+    return {
+      ...loaded,
+      autoApproveBlocked: loaded.autoApproveBlocked ?? prev.autoApproveBlocked,
+      autoApproveBlockCode:
+        loaded.autoApproveBlockCode ?? prev.autoApproveBlockCode,
+      autoApproveBlockReason:
+        loaded.autoApproveBlockReason ?? prev.autoApproveBlockReason,
+      reviewSource: loaded.reviewSource ?? prev.reviewSource,
+      reviewDecision: loaded.reviewDecision ?? prev.reviewDecision,
+      reviewModel: loaded.reviewModel ?? prev.reviewModel,
+      reviewReason: loaded.reviewReason ?? prev.reviewReason,
+      reviewLatencyMs: loaded.reviewLatencyMs ?? prev.reviewLatencyMs,
+    };
   });
 
   // Preserve SSE-created cards for this session that arrived while the HTTP

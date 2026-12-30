@@ -22,12 +22,18 @@ import {
   Zap,
 } from "lucide-react";
 import type {
+  AutoModeLevel,
   ContextBudgetDTO,
   LLMProviderDTO,
   NodeDTO,
   SessionCacheStatsDTO,
   SessionRollupStateDTO,
 } from "@/lib/api";
+import {
+  AUTO_MODE_LEVEL_META,
+  DEFAULT_AUTO_MODE_LEVEL,
+  getAutoModeLevelMeta,
+} from "@/pages/workbench/smartAutoModeHelpers";
 import {
   getNodeColorCapsule,
   getNodeStatusMeta,
@@ -81,8 +87,9 @@ interface WorkbenchTopBarProps {
   compactFeedback: { type: "success" | "error"; message: string } | null;
   onCompactSession: () => void;
   isAutoModeActive: boolean;
+  autoModeLevel?: AutoModeLevel;
   autoModeRemainingSec: number;
-  onEnableAutoMode: (minutes: 15 | 30 | 60) => void;
+  onEnableAutoMode: (minutes: 15 | 30 | 60, level: AutoModeLevel) => void;
   onDisableAutoMode: () => void;
   rightPanelOpen: boolean;
   onToggleRightPanel: () => void;
@@ -121,6 +128,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   compactFeedback,
   onCompactSession,
   isAutoModeActive,
+  autoModeLevel = DEFAULT_AUTO_MODE_LEVEL,
   autoModeRemainingSec,
   onEnableAutoMode,
   onDisableAutoMode,
@@ -145,6 +153,9 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   const [draftNodeIds, setDraftNodeIds] = useState<string[]>([]);
 
   const [autoPopoverOpen, setAutoPopoverOpen] = useState(false);
+  const [selectedLevel, setSelectedLevel] = useState<AutoModeLevel>(
+    DEFAULT_AUTO_MODE_LEVEL
+  );
   const [selectedDuration, setSelectedDuration] = useState<15 | 30 | 60>(15);
 
   const [modelOpen, setModelOpen] = useState(false);
@@ -885,127 +896,256 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
           </PortalPopover>
         </div>
 
-        {/* Temporary Auto-Mode Button + Secondary Confirmation Popover */}
+        {/* Temporary Smart Auto-Mode Button + Dual-Tier Confirmation Popover */}
         <div className="relative">
-          <button
-            ref={autoTriggerRef}
-            type="button"
-            onClick={() => {
-              if (isAutoModeActive) {
-                onDisableAutoMode();
-                return;
-              }
-              setAutoPopoverOpen((prev) => !prev);
-              setScopeOpen(false);
-              setModelOpen(false);
-              setCacheCloseSignal((n) => n + 1);
-            }}
-            aria-expanded={autoPopoverOpen && !isAutoModeActive}
-            aria-haspopup="dialog"
-            data-testid="auto-mode-toggle-btn"
-            data-auto-active={isAutoModeActive ? "true" : "false"}
-            className={cn(
-              "inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors md:min-h-[36px]",
-              isAutoModeActive
-                ? "border-rose-500/70 bg-rose-500/20 text-rose-700 hover:bg-rose-500/30 dark:text-rose-300"
-                : "border-border bg-background text-muted-foreground hover:border-amber-500/50 hover:text-foreground"
-            )}
-          >
-            <Zap
-              className={cn(
-                "h-3.5 w-3.5",
-                isAutoModeActive ? "text-amber-600 dark:text-amber-300" : "text-muted-foreground"
-              )}
-              aria-hidden="true"
-            />
-            <span className="whitespace-nowrap">
-              {isAutoModeActive
-                ? `全自动: 开 ${formatCountdown(autoModeRemainingSec)}`
-                : "全自动: 关"}
-            </span>
-          </button>
+          {(() => {
+            const activeLevelMeta = getAutoModeLevelMeta(autoModeLevel);
+            const isOpsActive = activeLevelMeta.level === "smart_ops";
+            const selectedLevelMeta = getAutoModeLevelMeta(selectedLevel);
+            const isOpsSelected = selectedLevel === "smart_ops";
 
-          <PortalPopover
-            open={autoPopoverOpen && !isAutoModeActive}
-            onOpenChange={setAutoPopoverOpen}
-            triggerRef={autoTriggerRef}
-            align="end"
-            preferredSide="bottom"
-            sideOffset={8}
-            role="dialog"
-            ariaLabel="开启临时全自动模式二次确认"
-            testId="auto-mode-confirm-popover"
-            className="w-[340px] max-w-[calc(100vw-16px)] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border border-amber-500/50 bg-popover p-4 shadow-2xl"
-          >
-              <div className="flex items-start gap-2.5">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-500/15 text-rose-400">
-                  <ShieldAlert className="h-4 w-4" />
-                </div>
-                <div className="min-w-0">
-                  <h3 className="text-sm font-semibold text-foreground">
-                    开启临时全自动模式？
-                  </h3>
-                  <p className="mt-1 text-xs leading-relaxed text-amber-600 dark:text-amber-300">
-                    仅对当前会话生效，L2 普通变更命令将自动放行，
-                    <strong className="text-rose-500 dark:text-rose-400">
-                      L3 毁灭性红线依然拦截
-                    </strong>
-                    。
-                  </p>
-                </div>
-              </div>
-
-              {/* Duration Options: 15 / 30 / 60 min */}
-              <div className="mt-3.5">
-                <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">
-                  选择自动放行时长：
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {AUTO_MODE_DURATIONS.map((mins) => {
-                    const active = selectedDuration === mins;
-                    return (
-                      <button
-                        key={mins}
-                        type="button"
-                        onClick={() => setSelectedDuration(mins)}
-                        data-testid={`auto-duration-${mins}`}
-                        aria-pressed={active}
-                        className={cn(
-                          "min-h-[40px] rounded-lg border font-mono text-xs font-semibold transition-colors",
-                          active
-                            ? "border-rose-500 bg-rose-500/20 text-rose-600 dark:text-rose-300"
-                            : "border-border bg-background text-muted-foreground hover:border-amber-500/50 hover:text-foreground"
-                        )}
-                      >
-                        {mins} 分钟
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="mt-4 flex items-center justify-end gap-2 border-t border-border pt-3">
+            return (
+              <>
                 <button
-                  type="button"
-                  onClick={() => setAutoPopoverOpen(false)}
-                  data-testid="auto-mode-cancel-btn"
-                  className="min-h-[40px] rounded-lg border border-border px-3 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
-                >
-                  取消
-                </button>
-                <button
+                  ref={autoTriggerRef}
                   type="button"
                   onClick={() => {
-                    onEnableAutoMode(selectedDuration);
-                    setAutoPopoverOpen(false);
+                    if (isAutoModeActive) {
+                      onDisableAutoMode();
+                      return;
+                    }
+                    setSelectedLevel(DEFAULT_AUTO_MODE_LEVEL);
+                    setAutoPopoverOpen((prev) => !prev);
+                    setScopeOpen(false);
+                    setModelOpen(false);
+                    setCacheCloseSignal((n) => n + 1);
                   }}
-                  data-testid="auto-mode-confirm-btn"
-                  className="min-h-[40px] rounded-lg bg-rose-600 px-3.5 text-xs font-semibold text-white shadow-sm hover:bg-rose-500"
+                  aria-expanded={autoPopoverOpen && !isAutoModeActive}
+                  aria-haspopup="dialog"
+                  data-testid="auto-mode-toggle-btn"
+                  data-auto-active={isAutoModeActive ? "true" : "false"}
+                  data-auto-level={isAutoModeActive ? activeLevelMeta.level : ""}
+                  className={cn(
+                    "inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors md:min-h-[36px]",
+                    isAutoModeActive
+                      ? isOpsActive
+                        ? "border-orange-500/75 bg-orange-500/15 text-orange-800 hover:bg-orange-500/25 dark:border-rose-500/70 dark:bg-rose-500/20 dark:text-rose-200"
+                        : "border-amber-500/75 bg-amber-500/15 text-amber-900 hover:bg-amber-500/25 dark:border-amber-400/70 dark:bg-amber-500/20 dark:text-amber-200"
+                      : "border-border bg-background text-muted-foreground hover:border-amber-500/50 hover:text-foreground"
+                  )}
                 >
-                  确认开启 ({selectedDuration} 分钟)
+                  <Zap
+                    className={cn(
+                      "h-3.5 w-3.5",
+                      isAutoModeActive
+                        ? isOpsActive
+                          ? "text-orange-600 dark:text-rose-300"
+                          : "text-amber-600 dark:text-amber-300"
+                        : "text-muted-foreground"
+                    )}
+                    aria-hidden="true"
+                  />
+                  <span className="whitespace-nowrap">
+                    {isAutoModeActive
+                      ? `${activeLevelMeta.shortLabel}: 开 ${formatCountdown(autoModeRemainingSec)}`
+                      : "智能自动: 关"}
+                  </span>
                 </button>
-              </div>
-          </PortalPopover>
+
+                <PortalPopover
+                  open={autoPopoverOpen && !isAutoModeActive}
+                  onOpenChange={setAutoPopoverOpen}
+                  triggerRef={autoTriggerRef}
+                  align="end"
+                  preferredSide="bottom"
+                  sideOffset={8}
+                  role="dialog"
+                  ariaLabel="开启智能自动模式确认"
+                  testId="auto-mode-confirm-popover"
+                  className={cn(
+                    "w-[390px] max-w-[calc(100vw-16px)] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border bg-popover p-4 shadow-2xl",
+                    isOpsSelected
+                      ? "border-orange-500/60 dark:border-rose-500/60"
+                      : "border-amber-500/55"
+                  )}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <div
+                      className={cn(
+                        "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg",
+                        isOpsSelected
+                          ? "bg-orange-500/15 text-orange-700 dark:bg-rose-500/15 dark:text-rose-300"
+                          : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                      )}
+                    >
+                      <ShieldAlert className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-semibold text-foreground">
+                        开启智能自动模式
+                      </h3>
+                      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                        仅对当前会话限时生效，
+                        <strong className="text-rose-600 dark:text-rose-400">
+                          L3 绝对毁灭性红线与隐蔽执行载体始终强制拦截
+                        </strong>
+                        。
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Dual-Tier Strategy Cards */}
+                  <div className="mt-3.5 space-y-2">
+                    <div className="text-[11px] font-medium text-muted-foreground">
+                      选择自动放行档位：
+                    </div>
+                    <div
+                      role="radiogroup"
+                      aria-label="自动模式档位"
+                      className="space-y-2"
+                    >
+                      {(["smart_readonly", "smart_ops"] as const).map(
+                        (tier) => {
+                          const meta = AUTO_MODE_LEVEL_META[tier];
+                          const active = selectedLevel === tier;
+                          const isOps = tier === "smart_ops";
+                          return (
+                            <button
+                              key={tier}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              onClick={() => setSelectedLevel(tier)}
+                              data-testid={`auto-level-card-${tier}`}
+                              data-selected={active ? "true" : "false"}
+                              className={cn(
+                                "flex w-full items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors",
+                                active
+                                  ? isOps
+                                    ? "border-orange-500 bg-orange-500/10 ring-1 ring-orange-500/40 dark:border-rose-500 dark:bg-rose-500/15 dark:ring-rose-500/40"
+                                    : "border-amber-500 bg-amber-500/10 ring-1 ring-amber-500/40 dark:border-amber-400 dark:bg-amber-500/15"
+                                  : "border-border bg-background hover:border-amber-500/40 hover:bg-accent/60"
+                              )}
+                            >
+                              <span
+                                className={cn(
+                                  "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
+                                  active
+                                    ? isOps
+                                      ? "border-orange-600 bg-orange-600 text-white dark:border-rose-500 dark:bg-rose-500"
+                                      : "border-amber-600 bg-amber-500 text-white dark:border-amber-400"
+                                    : "border-muted-foreground/50 bg-background"
+                                )}
+                              >
+                                {active && <Check className="h-2.5 w-2.5" />}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={cn(
+                                      "text-xs font-semibold",
+                                      active
+                                        ? isOps
+                                          ? "text-orange-800 dark:text-rose-200"
+                                          : "text-amber-900 dark:text-amber-200"
+                                        : "text-foreground"
+                                    )}
+                                  >
+                                    {meta.label}
+                                  </span>
+                                  {tier === "smart_readonly" ? (
+                                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-200">
+                                      默认推荐
+                                    </span>
+                                  ) : (
+                                    <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-medium text-orange-800 dark:bg-rose-500/25 dark:text-rose-200">
+                                      含低风险变更
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                                  {meta.selectorDescription}
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        }
+                      )}
+                    </div>
+
+                    {isOpsSelected && selectedLevelMeta.warningText && (
+                      <div
+                        role="note"
+                        data-testid="auto-mode-ops-warning"
+                        className="flex items-start gap-2 rounded-lg border border-orange-500/45 bg-orange-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-orange-900 dark:border-rose-500/45 dark:bg-rose-500/15 dark:text-rose-200"
+                      >
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-600 dark:text-rose-300" />
+                        <span>{selectedLevelMeta.warningText}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Duration Options: 15 / 30 / 60 min */}
+                  <div className="mt-3.5">
+                    <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">
+                      选择自动放行时长：
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {AUTO_MODE_DURATIONS.map((mins) => {
+                        const active = selectedDuration === mins;
+                        return (
+                          <button
+                            key={mins}
+                            type="button"
+                            onClick={() => setSelectedDuration(mins)}
+                            data-testid={`auto-duration-${mins}`}
+                            aria-pressed={active}
+                            className={cn(
+                              "min-h-[44px] rounded-lg border font-mono text-xs font-semibold transition-colors md:min-h-[38px]",
+                              active
+                                ? isOpsSelected
+                                  ? "border-orange-500 bg-orange-500/15 text-orange-800 dark:border-rose-500 dark:bg-rose-500/20 dark:text-rose-200"
+                                  : "border-amber-500 bg-amber-500/15 text-amber-900 dark:border-amber-400 dark:bg-amber-500/20 dark:text-amber-200"
+                                : "border-border bg-background text-muted-foreground hover:border-amber-500/50 hover:text-foreground"
+                            )}
+                          >
+                            {mins} 分钟
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="mt-4 flex items-center justify-end gap-2 border-t border-border pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setAutoPopoverOpen(false)}
+                      data-testid="auto-mode-cancel-btn"
+                      className="min-h-[44px] rounded-lg border border-border px-3 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground md:min-h-[38px]"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onEnableAutoMode(selectedDuration, selectedLevel);
+                        setAutoPopoverOpen(false);
+                      }}
+                      data-testid="auto-mode-confirm-btn"
+                      className={cn(
+                        "min-h-[44px] rounded-lg px-3.5 text-xs font-semibold text-white shadow-sm transition-colors md:min-h-[38px]",
+                        isOpsSelected
+                          ? "bg-gradient-to-r from-orange-600 to-rose-600 hover:from-orange-500 hover:to-rose-500"
+                          : "bg-amber-600 hover:bg-amber-500"
+                      )}
+                    >
+                      确认开启{selectedLevelMeta.label} ({selectedDuration} 分钟)
+                    </button>
+                  </div>
+                </PortalPopover>
+              </>
+            );
+          })()}
         </div>
 
         {/* Desktop Right Context Panel Collapse Toggle */}

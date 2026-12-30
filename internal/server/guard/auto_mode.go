@@ -8,82 +8,125 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-// Positive Allowlist for Temporary Auto-Mode (auto_mode_until)
+// Layer 1B: Extended Positive Allowlist for Smart Auto Mode (`smart_ops` ONLY)
 //
-// Why a strict Positive Allowlist (Default-Deny) instead of a command blacklist?
-// Arbitrary static Linux utilities (GTFOBins such as tar --checkpoint-action=exec,
-// git -c alias.*=!, make, zip, rsync, ssh, openssl, find, etc.) can execute
-// arbitrary commands even inside a single static simple command without shell
-// metacharacters. Chasing GTFOBins with a denylist is structurally unsound.
+// In Smart Auto Mode v1.15.0:
+//   - `smart_readonly` ONLY auto-approves Layer 1A (L1 read-only allowlist) in
+//     the deterministic fast path and sends non-Layer-0 grey-zone commands to
+//     the Layer 2 LLM reviewer.
+//   - `smart_ops` additionally auto-approves Layer 1B commands in 0ms / 0 tokens
+//     when they pass ALL strict AST structural gates and match an explicitly
+//     validated, low-blast-radius operational L2 command family:
+//       * `systemctl`: start/stop/restart/reload/try-restart/reload-or-restart/
+//         enable/disable/reset-failed with safe static unit names, or `daemon-reload`.
+//       * `service`: `<static-service>` + status/start/stop/restart/reload.
+//       * `docker` / `podman`: start/stop/restart + static container names.
+//       * `docker compose` / `docker-compose`: up -d/--detach (no --build),
+//         restart/stop/start/pull/ps/logs (no -f/--follow) + static service names.
+//       * `nginx`: `-t`, `-T`, `-s reload`, `-s reopen`.
+//       * `supervisorctl`: status/start/stop/restart/reload + static process names.
+//       * `curl`: pure read-only GET/HEAD HTTP(S) health probes (strict flag allowlist).
+//       * `journalctl`: bounded `--vacuum-size=<literal>` / `--vacuum-time=<literal>`.
 //
-// Therefore, during temporary `auto_mode_until`, EVERY L2 command defaults to
-// AutoApproveBlocked=true unless it satisfies ALL strict static AST gates AND
-// matches an explicitly validated, low-blast-radius operational command family:
-//
-//  1. Not downgraded from L1/L3 with an explicit no-auto hazard.
-//  2. AST contains ONLY a single simple static CallExpr: no pipelines (`|`),
-//     no chaining (`;`, `&&`, `||`), no compound blocks `{ }`, no subshells `( )`,
-//     no control flow, no background/negated/coproc statements, no env assignments,
-//     and NO I/O redirections.
-//  3. No dynamic expansion whatsoever (`$VAR`, `$(...)`, `<(...)`, `{a,b}`,
-//     `$'...'`, `$((...))`, ExtGlob) and NO unquoted globs.
-//  4. Command name is an unquoted, unescaped, pathless static literal matching
-//     one of the explicitly validated operational L2 command families:
-//     - `systemctl`: start/stop/restart/reload/try-restart/reload-or-restart
-//       with safe static unit names, or `daemon-reload` (no dangerous options
-//       like `--root`/`-H`/`--host`, no power/mode target units).
-//     - `service`: `<static-service>` + status/start/stop/restart/reload.
-//     - `docker` / `podman`: start/stop/restart + static container names.
-//     - `nginx`: `-t`, `-T`, `-s reload`, `-s reopen`.
-//     - `supervisorctl`: status/start/stop/restart/reload + static process
-//       names (no config/auth options or dangerous subcommands).
-//
-// Why is `pm2` intentionally EXCLUDED from the auto_mode positive allowlist?
-//   1. `pm2 start <name>` falls back to `path.resolve(cwd, <name>)` when no
-//      existing process matches `<name>`, directly executing extensionless
-//      local files in the working directory as Node.js scripts. Filename
-//      extension denylists cannot close this process-name/file-path ambiguity.
-//   2. `pm2 restart` / `pm2 reload` / `pm2 stop` also accept local ecosystem
-//      config files (evaluating JS configs via `require()`), and PM2 CLI
-//      argument resolution semantics can drift across versions.
-//   Static AST inspection cannot prove a `pm2` argument resolves strictly to
-//   an already-registered process, so all `pm2` commands remain L2 with
-//   AutoApproveBlocked=true (explicit human approval required).
-//
-// All other L2 commands (including tar, git, make, zip, rsync, ssh, openssl,
-// find, curl, rm, chmod, etc.) are strictly AutoApproveBlocked=true and fall
-// back to explicit human approval. Human approval and L1 read-only allowlist
-// behavior remain unaffected.
+// Safe AST structural gate for Layer 1B:
+//   - Single top-level statement (no `;` or newline statement lists).
+//   - Bounded `&&` logical chain (up to 4 sub-statements); NO `||`, `&`, subshells,
+//     blocks, control flow, or env assignments.
+//   - Each sub-statement may be a single command or a bounded pipeline (<= 5 stages)
+//     whose head matches Layer 1A or Layer 1B and whose trailing stages ALL match
+//     Layer 1A (L1 read-only filters).
+//   - Harmless `2>&1` redirection allowed; ALL other redirections forbidden.
+//   - Restricted `sudo -n` / `sudo --non-interactive` prefix allowed (max 1 unwrap,
+//     no `-u`/`-E`/`-i`/`-s`/`-C`/`-g`/`-D`, no bare sudo).
+//   - Strict static WordPart allowlist: no `$VAR`, `$(...)`, `<(...)`, `{a,b}`,
+//     `$'...'`, `$((...))`, ExtGlob, or unquoted globs.
 
-const maxAutoModeArgLen = 128
+const (
+	maxAutoModeArgLen      = 128
+	maxAutoCurlArgLen      = 512
+	maxLayer1BChain        = 4
+	maxLayer1BPipeSegments = 5
+)
 
-// canAutoApproveL2 returns true ONLY when stmts is a single simple static
-// command that passes both strict AST structural gates and the positive L2
-// operational allowlist.
-func canAutoApproveL2(stmts []*syntax.Stmt) bool {
+// canAutoApproveL2 returns true ONLY when stmts passes Layer 1B structural gates
+// and every sub-statement satisfies Layer 1A (L1 read-only) or Layer 1B (safe L2).
+func canAutoApproveL2(stmts []*syntax.Stmt, policy *policySnapshot) bool {
 	if len(stmts) != 1 {
 		return false
 	}
-	return canAutoApproveL2Stmt(stmts[0])
+	chain, ok := flattenLayer1BAndChain(stmts[0])
+	if !ok || len(chain) == 0 || len(chain) > maxLayer1BChain {
+		return false
+	}
+	for _, sub := range chain {
+		if !canAutoApproveL2SubStmt(sub, policy) {
+			return false
+		}
+	}
+	return true
 }
 
-func canAutoApproveL2Stmt(stmt *syntax.Stmt) bool {
+func flattenLayer1BAndChain(stmt *syntax.Stmt) ([]*syntax.Stmt, bool) {
 	if stmt == nil || stmt.Cmd == nil {
-		return false
+		return nil, false
 	}
 	if stmt.Background || stmt.Negated || stmt.Coprocess || stmt.Disown {
+		return nil, false
+	}
+	if !allHarmlessL1Redirs(stmt.Redirs) {
+		return nil, false
+	}
+	if bin, ok := stmt.Cmd.(*syntax.BinaryCmd); ok {
+		if bin.Op == syntax.AndStmt {
+			left, lok := flattenLayer1BAndChain(bin.X)
+			if !lok {
+				return nil, false
+			}
+			right, rok := flattenLayer1BAndChain(bin.Y)
+			if !rok {
+				return nil, false
+			}
+			return append(left, right...), true
+		}
+		if bin.Op != syntax.Pipe {
+			// Reject `||`, `|&`, etc.
+			return nil, false
+		}
+	}
+	return []*syntax.Stmt{stmt}, true
+}
+
+func canAutoApproveL2SubStmt(stmt *syntax.Stmt, policy *policySnapshot) bool {
+	segs, _, ok := flattenPipeSegments(stmt)
+	if !ok || len(segs) == 0 || len(segs) > maxLayer1BPipeSegments {
 		return false
 	}
-	// Reject any I/O redirection (`>`, `>>`, `<>`, `>|`, `<`, `&>`, etc.).
-	if len(stmt.Redirs) > 0 {
+
+	// Head segment: must be a simple CallExpr matching either Layer 1A or Layer 1B.
+	headCall, isCall := segs[0].Cmd.(*syntax.CallExpr)
+	if !isCall || !allHarmlessL1Redirs(segs[0].Redirs) {
 		return false
 	}
-	// Require a single simple CallExpr (no pipelines, blocks, subshells, loops, etc.).
-	call, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok {
-		return false
+	if _, _, l1OK := checkL1CallExpr(headCall, policy); !l1OK {
+		if !canAutoApproveL2CallExpr(headCall) {
+			return false
+		}
 	}
-	return canAutoApproveL2CallExpr(call)
+
+	// All trailing pipeline stages MUST strictly satisfy Layer 1A (L1 read-only).
+	for _, seg := range segs[1:] {
+		if seg.Background || seg.Negated || seg.Coprocess || seg.Disown || !allHarmlessL1Redirs(seg.Redirs) {
+			return false
+		}
+		segCall, ok := seg.Cmd.(*syntax.CallExpr)
+		if !ok {
+			return false
+		}
+		if _, _, l1OK := checkL1CallExpr(segCall, policy); !l1OK {
+			return false
+		}
+	}
+	return true
 }
 
 func canAutoApproveL2CallExpr(call *syntax.CallExpr) bool {
@@ -101,18 +144,40 @@ func canAutoApproveL2CallExpr(call *syntax.CallExpr) bool {
 	if len(args) == 0 {
 		return false
 	}
+
+	// Allow restricted non-interactive `sudo -n` / `sudo --non-interactive` prefix.
+	if args[0].PlainLiteral && args[0].Literal == "sudo" {
+		inner, sudoOK, _ := unwrapSafeNonInteractiveSudo(args)
+		if !sudoOK {
+			return false
+		}
+		args = inner
+	}
+
 	// Command name must be a plain, unquoted, unescaped, pathless static literal.
 	cmdWord := args[0]
 	if !cmdWord.PlainLiteral || cmdWord.Literal == "" || strings.ContainsRune(cmdWord.Literal, '/') {
 		return false
 	}
+
 	// Reject any unquoted glob, empty argument, or control character across all args.
+	isCurl := cmdWord.Literal == "curl"
+	maxLen := maxAutoModeArgLen
+	if isCurl {
+		maxLen = maxAutoCurlArgLen
+	}
 	for _, arg := range args {
-		if arg.HasGlob || arg.Literal == "" || len(arg.Literal) > maxAutoModeArgLen {
+		if arg.HasGlob || arg.Literal == "" || len(arg.Literal) > maxLen {
 			return false
 		}
-		if hasControlOrWhitespace(arg.Literal) {
-			return false
+		if isCurl {
+			if hasASCIIControl(arg.Literal) {
+				return false
+			}
+		} else {
+			if hasControlOrWhitespace(arg.Literal) {
+				return false
+			}
 		}
 	}
 
@@ -126,15 +191,25 @@ func canAutoApproveL2CallExpr(call *syntax.CallExpr) bool {
 		return allowAutoSystemctl(literals[1:])
 	case "service":
 		return allowAutoService(literals[1:])
-	case "docker", "podman":
+	case "docker":
+		if len(literals) >= 2 && literals[1] == "compose" {
+			return allowAutoDockerCompose(literals[2:])
+		}
 		return allowAutoContainerRuntime(literals[1:])
+	case "podman":
+		return allowAutoContainerRuntime(literals[1:])
+	case "docker-compose":
+		return allowAutoDockerCompose(literals[1:])
 	case "nginx":
 		return allowAutoNginx(literals[1:])
 	case "supervisorctl":
 		return allowAutoSupervisorctl(literals[1:])
+	case "curl":
+		return allowAutoCurl(literals[1:])
+	case "journalctl":
+		return allowAutoJournalctlVacuum(literals[1:])
 	default:
-		// Strict default-deny: any command outside the positive allowlist
-		// requires explicit human approval even during auto_mode_until.
+		// Strict default-deny for Layer 1B fast-path.
 		return false
 	}
 }
@@ -165,7 +240,17 @@ func allowAutoSystemctl(args []string) bool {
 	switch sub {
 	case "daemon-reload":
 		return len(units) == 0
-	case "start", "stop", "restart", "reload", "try-restart", "reload-or-restart":
+	case "reset-failed":
+		if len(units) > 16 {
+			return false
+		}
+		for _, u := range units {
+			if !isSafeSystemdUnitName(u) {
+				return false
+			}
+		}
+		return true
+	case "start", "stop", "restart", "reload", "try-restart", "reload-or-restart", "enable", "disable":
 		if len(units) == 0 || len(units) > 16 {
 			return false
 		}
@@ -324,6 +409,170 @@ func allowAutoContainerRuntime(args []string) bool {
 	return len(containers) >= 1 && len(containers) <= 16
 }
 
+// allowAutoDockerCompose validates `docker compose` / `docker-compose` subcommands.
+// Strictly forbids global options before the subcommand (`-f`/`--file`/`--env-file`/
+// `--project-directory`), `--privileged`, `--build`, `exec`, `run`, `down`, `rm`, etc.
+func allowAutoDockerCompose(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	// Reject any global option before subcommand (including -f, --file, --env-file, etc.).
+	sub := args[0]
+	if strings.HasPrefix(sub, "-") {
+		return false
+	}
+	rest := args[1:]
+
+	switch sub {
+	case "up":
+		hasDetach := false
+		services := make([]string, 0, len(rest))
+		for i := 0; i < len(rest); i++ {
+			a := rest[i]
+			if strings.HasPrefix(a, "-") {
+				switch a {
+				case "-d", "--detach":
+					hasDetach = true
+				case "--no-build", "--no-deps", "--no-recreate", "--wait":
+					continue
+				default:
+					// Explicitly blocks --build, --privileged, -f, --file, --env-file, etc.
+					return false
+				}
+				continue
+			}
+			if !isSafeSimpleIdentifier(a, false) {
+				return false
+			}
+			services = append(services, a)
+		}
+		return hasDetach && len(services) <= 16
+
+	case "restart", "stop":
+		services := make([]string, 0, len(rest))
+		for i := 0; i < len(rest); i++ {
+			a := rest[i]
+			if strings.HasPrefix(a, "-") {
+				if a == "-t" || a == "--timeout" {
+					if i+1 >= len(rest) || !isBoundedSmallUint(rest[i+1], 300) {
+						return false
+					}
+					i++
+					continue
+				}
+				if strings.HasPrefix(a, "--timeout=") {
+					if !isBoundedSmallUint(strings.TrimPrefix(a, "--timeout="), 300) {
+						return false
+					}
+					continue
+				}
+				return false
+			}
+			if !isSafeSimpleIdentifier(a, false) {
+				return false
+			}
+			services = append(services, a)
+		}
+		return len(services) <= 16
+
+	case "start":
+		if len(rest) > 16 {
+			return false
+		}
+		for _, a := range rest {
+			if strings.HasPrefix(a, "-") || !isSafeSimpleIdentifier(a, false) {
+				return false
+			}
+		}
+		return true
+
+	case "pull":
+		services := make([]string, 0, len(rest))
+		for _, a := range rest {
+			if strings.HasPrefix(a, "-") {
+				if a == "-q" || a == "--quiet" {
+					continue
+				}
+				return false
+			}
+			if !isSafeSimpleIdentifier(a, false) {
+				return false
+			}
+			services = append(services, a)
+		}
+		return len(services) <= 16
+
+	case "ps":
+		services := make([]string, 0, len(rest))
+		for _, a := range rest {
+			if strings.HasPrefix(a, "-") {
+				switch a {
+				case "-a", "--all", "-q", "--quiet", "--services":
+					continue
+				default:
+					return false
+				}
+			}
+			if !isSafeSimpleIdentifier(a, false) {
+				return false
+			}
+			services = append(services, a)
+		}
+		return len(services) <= 16
+
+	case "logs":
+		services := make([]string, 0, len(rest))
+		for i := 0; i < len(rest); i++ {
+			a := rest[i]
+			if strings.HasPrefix(a, "-") {
+				switch {
+				case a == "-t" || a == "--timestamps" || a == "--no-color" || a == "--no-log-prefix":
+					continue
+				case a == "-n" || a == "--tail":
+					if i+1 >= len(rest) || !isBoundedSmallUint(rest[i+1], 2000) {
+						return false
+					}
+					i++
+					continue
+				case strings.HasPrefix(a, "--tail="):
+					if !isBoundedSmallUint(strings.TrimPrefix(a, "--tail="), 2000) {
+						return false
+					}
+					continue
+				case a == "--since" || a == "--until":
+					if i+1 >= len(rest) || !isSafeDurationOrTimestamp(rest[i+1]) {
+						return false
+					}
+					i++
+					continue
+				case strings.HasPrefix(a, "--since="):
+					if !isSafeDurationOrTimestamp(strings.TrimPrefix(a, "--since=")) {
+						return false
+					}
+					continue
+				case strings.HasPrefix(a, "--until="):
+					if !isSafeDurationOrTimestamp(strings.TrimPrefix(a, "--until=")) {
+						return false
+					}
+					continue
+				default:
+					// Strictly blocks -f / --follow and unknown options.
+					return false
+				}
+			}
+			if !isSafeSimpleIdentifier(a, false) {
+				return false
+			}
+			services = append(services, a)
+		}
+		return len(services) <= 16
+
+	default:
+		// Strictly blocks exec, run, down, rm, cp, build, config, etc.
+		return false
+	}
+}
+
 func allowAutoNginx(args []string) bool {
 	if len(args) == 1 {
 		return args[0] == "-t" || args[0] == "-T"
@@ -367,6 +616,237 @@ func allowAutoSupervisorctl(args []string) bool {
 	default:
 		return false
 	}
+}
+
+// allowAutoCurl allows strictly read-only GET/HEAD HTTP(S) health probes under
+// Layer 1B (`smart_ops`). All upload, write, @file, socket, config, non-HTTP(S),
+// and mutating HTTP method flags are rejected.
+func allowAutoCurl(args []string) bool {
+	allowedNoValShort := map[byte]bool{
+		's': true, 'S': true, 'f': true, 'I': true, 'i': true,
+		'L': true, 'k': true, 'v': true, '4': true, '6': true, 'g': true,
+	}
+	allowedValShort := map[byte]bool{
+		'm': true, 'w': true, 'H': true, 'A': true, 'X': true,
+	}
+	allowedNoValLong := map[string]bool{
+		"--silent": true, "--show-error": true, "--fail": true,
+		"--head": true, "--include": true, "--location": true,
+		"--insecure": true, "--verbose": true, "--ipv4": true, "--ipv6": true,
+		"--http1.1": true, "--http2": true, "--globoff": true, "--compressed": true,
+	}
+	allowedValLong := map[string]bool{
+		"--max-time": true, "--connect-timeout": true, "--write-out": true,
+		"--header": true, "--user-agent": true, "--resolve": true,
+		"--max-redirs": true, "--request": true,
+	}
+
+	endOfOpts := false
+	var urls []string
+
+	validateVal := func(flagName, val string) bool {
+		if val == "" {
+			return false
+		}
+		switch flagName {
+		case "-H", "--header", "-w", "--write-out":
+			if strings.HasPrefix(strings.TrimSpace(val), "@") {
+				return false
+			}
+		case "-X", "--request":
+			if val != "GET" && val != "HEAD" {
+				return false
+			}
+		case "-m", "--max-time", "--connect-timeout":
+			if !isSafePositiveFloatOrUint(val, 120) {
+				return false
+			}
+		case "--max-redirs":
+			if !isBoundedSmallUint(val, 20) {
+				return false
+			}
+		}
+		return true
+	}
+
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if !endOfOpts {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				eqVal := ""
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+					eqVal = tok[eq+1:]
+				}
+				if allowedNoValLong[flag] {
+					if hasEq {
+						return false
+					}
+					continue
+				}
+				if allowedValLong[flag] {
+					val := eqVal
+					if !hasEq {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+						val = args[i]
+					}
+					if !validateVal(flag, val) {
+						return false
+					}
+					continue
+				}
+				return false
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					if allowedNoValShort[ch] {
+						continue
+					}
+					if allowedValShort[ch] {
+						var val string
+						if j == len(tok)-1 {
+							if i+1 >= len(args) {
+								return false
+							}
+							i++
+							val = args[i]
+						} else {
+							val = tok[j+1:]
+						}
+						if !validateVal("-"+string(ch), val) {
+							return false
+						}
+						break
+					}
+					return false
+				}
+				continue
+			}
+			if tok == "-" {
+				return false
+			}
+		}
+		urls = append(urls, tok)
+	}
+
+	if len(urls) == 0 || len(urls) > 4 {
+		return false
+	}
+	for _, u := range urls {
+		if hasControlOrWhitespace(u) {
+			return false
+		}
+		lower := strings.ToLower(u)
+		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+			return false
+		}
+	}
+	return true
+}
+
+// allowAutoJournalctlVacuum allows bounded systemd journal log cleanup via
+// `--vacuum-size=<literal>` or `--vacuum-time=<literal>` under Layer 1B (`smart_ops`).
+func allowAutoJournalctlVacuum(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	hasVacuum := false
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		switch {
+		case tok == "--no-pager" || tok == "--quiet" || tok == "-q" || tok == "--system" || tok == "--user":
+			continue
+		case strings.HasPrefix(tok, "--vacuum-size="):
+			val := strings.TrimPrefix(tok, "--vacuum-size=")
+			if !isSafeVacuumLiteral(val) {
+				return false
+			}
+			hasVacuum = true
+		case tok == "--vacuum-size":
+			if i+1 >= len(args) || !isSafeVacuumLiteral(args[i+1]) {
+				return false
+			}
+			i++
+			hasVacuum = true
+		case strings.HasPrefix(tok, "--vacuum-time="):
+			val := strings.TrimPrefix(tok, "--vacuum-time=")
+			if !isSafeVacuumLiteral(val) {
+				return false
+			}
+			hasVacuum = true
+		case tok == "--vacuum-time":
+			if i+1 >= len(args) || !isSafeVacuumLiteral(args[i+1]) {
+				return false
+			}
+			i++
+			hasVacuum = true
+		default:
+			return false
+		}
+	}
+	return hasVacuum
+}
+
+func isSafeVacuumLiteral(s string) bool {
+	if s == "" || len(s) > 32 {
+		return false
+	}
+	if s[0] < '0' || s[0] > '9' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= '0' && c <= '9') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeDurationOrTimestamp(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	if strings.HasPrefix(s, "-") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= '0' && c <= '9') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			c == '-' || c == ':' || c == '.' || c == '+'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafePositiveFloatOrUint(s string, maxVal float64) bool {
+	if s == "" || len(s) > 16 {
+		return false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v <= 0 || v > maxVal {
+		return false
+	}
+	return true
 }
 
 func isSafeSupervisorProcessName(name string) bool {
@@ -414,7 +894,7 @@ func isSafeSimpleIdentifier(s string, allowAt bool) bool {
 }
 
 func isBoundedSmallUint(s string, maxVal int) bool {
-	if s == "" || len(s) > 4 {
+	if s == "" || len(s) > 5 {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -430,6 +910,16 @@ func hasControlOrWhitespace(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c <= 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
 			return true
 		}
 	}

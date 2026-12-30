@@ -97,7 +97,6 @@ func TestPhase2B_L1AllowlistExpansion_AdversarialNegative(t *testing.T) {
 		{name: "dmesg_clear_short_c", command: `dmesg -c`},
 		{name: "dmesg_clear_short_C", command: `dmesg -C`},
 		{name: "dmesg_console_level", command: `dmesg --console-level=1`},
-		{name: "journalctl_vacuum_time", command: `journalctl --vacuum-time=1d`},
 		{name: "journalctl_rotate", command: `journalctl --rotate`},
 		{name: "journalctl_flush", command: `journalctl --flush`},
 		{name: "sort_output_passwd", command: `sort -o /etc/passwd /tmp/evil`},
@@ -208,4 +207,20 @@ func TestPhase2B_L1AllowlistExpansion_AdversarialNegative(t *testing.T) {
 			}
 		})
 	}
+
+	// journalctl --vacuum-time=1d remains L2 (never L1) and is blocked under
+	// smart_readonly while permitted under smart_ops Layer 1B.
+	t.Run("journalctl_vacuum_time_tier_isolation", func(t *testing.T) {
+		t.Parallel()
+		roRes := eng.EvaluateForAutoMode(`journalctl --vacuum-time=1d`, AutoModeLevelSmartReadonly)
+		if roRes.Level != RiskLevelL2 || !roRes.RequiresApproval(false) || !roRes.RequiresApproval(true) {
+			t.Fatalf("journalctl --vacuum-time=1d in smart_readonly got level=%s req(false)=%v req(true)=%v, want L2/true/true",
+				roRes.Level, roRes.RequiresApproval(false), roRes.RequiresApproval(true))
+		}
+		opsRes := eng.EvaluateForAutoMode(`journalctl --vacuum-time=1d`, AutoModeLevelSmartOps)
+		if opsRes.Level != RiskLevelL2 || !opsRes.RequiresApproval(false) || opsRes.RequiresApproval(true) {
+			t.Fatalf("journalctl --vacuum-time=1d in smart_ops got level=%s req(false)=%v req(true)=%v, want L2/true/false",
+				opsRes.Level, opsRes.RequiresApproval(false), opsRes.RequiresApproval(true))
+		}
+	})
 }

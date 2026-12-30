@@ -242,6 +242,9 @@ func TestEvaluateL1ReadOnlyAllowlist(t *testing.T) {
 		{name: "hostname_fqdn", command: `hostname -f`},
 		{name: "file_readonly", command: `file /bin/sh`},
 		{name: "file_mime_type", command: `file --mime-type /bin/sh`},
+		// Layer 1A: harmless 2>&1 redirection and explicit non-interactive sudo -n
+		{name: "redir_stderr_to_stdout_l1a", command: `ls /nonexistent 2>&1`},
+		{name: "sudo_n_readonly_l1a", command: `sudo -n systemctl status nginx`},
 	}
 
 	for _, tc := range tests {
@@ -280,7 +283,7 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		{name: "sed_inplace", command: `sed -i 's/a/b/g' /etc/hosts`},
 		{name: "awk_print", command: `awk '{print $1}' /etc/passwd`},
 		{name: "curl_output_o", command: `curl -o /tmp/a https://example.com`},
-		{name: "curl_no_head", command: `curl https://example.com`},
+		{name: "curl_no_head", command: `curl https://example.com`, allowAuto: true},
 		{name: "curl_head_and_o", command: `curl -I -o /tmp/a https://example.com`},
 		{name: "curl_cluster_IO", command: `curl -IO https://example.com`},
 		{name: "curl_head_post", command: `curl -I -X POST https://example.com`},
@@ -301,10 +304,9 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		{name: "comment_only", command: `# just a comment`},
 		{name: "nul_byte_benign", command: "ls\x00-la"},
 
-		// --- Confirmed policy boundary #1: ALL redirects forbidden in L1 & auto-mode ---
+		// --- Policy boundary #1: non-2>&1 redirects remain forbidden in L1 & auto-mode ---
 		{name: "redir_write_file", command: `cat /etc/hosts > /tmp/out`},
 		{name: "redir_append_file", command: `echo hi >> /tmp/out`},
-		{name: "redir_stderr_to_stdout", command: `ls /nonexistent 2>&1`},
 		{name: "redir_stderr_to_devnull", command: `ls /nonexistent 2>/dev/null`},
 		{name: "redir_input_lt", command: `cat < /etc/hosts`},
 		{name: "redir_pipe_all", command: `ls |& grep foo`},
@@ -328,7 +330,7 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		{name: "sort_compress_program_rce", command: `sort --compress-program=sh /etc/hosts`},
 		{name: "sort_output_o", command: `sort -o /tmp/a /tmp/b`},
 		{name: "journalctl_setup_keys", command: `journalctl --setup-keys`},
-		{name: "journalctl_vacuum", command: `journalctl --vacuum-size=10M`},
+		{name: "journalctl_vacuum", command: `journalctl --vacuum-size=10M`, allowAuto: true},
 		{name: "journalctl_rotate", command: `journalctl --rotate`},
 		{name: "dmesg_clear_cluster", command: `dmesg -Tc`},
 		{name: "dmesg_clear_C", command: `dmesg -C`},

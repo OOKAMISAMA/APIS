@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OOKAMISAMA/APIS/internal/guard/l3"
@@ -72,6 +73,8 @@ type OrchestratorConfig struct {
 	// session approvals do not auto-expire and PendingApproval.ExpiresAt is
 	// omitted rather than fabricating a fake countdown from command timeout_sec.
 	ApprovalWaitTimeout time.Duration
+	AutoReviewer        CommandAutoReviewer
+	UsageSink           usage.EventSink
 	ToolUsageSink       usage.ToolUsageSink
 	EventSink           func(Event)
 	Logger              *slog.Logger
@@ -96,6 +99,25 @@ type activeSessionRun struct {
 	warmer            *approvalWarmer
 	titleResolved     resolvedLLM
 	titleHint         string
+	userIntent        string
+}
+
+func (r *activeSessionRun) setUserIntent(raw string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.userIntent = raw
+	r.mu.Unlock()
+}
+
+func (r *activeSessionRun) getUserIntent() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.userIntent
 }
 
 func (r *activeSessionRun) resetRoundLoadedSkills() {
@@ -293,18 +315,33 @@ func (r *activeSessionRun) findSubagentCancel(taskOrTriageID string) (context.Ca
 	return nil, false
 }
 
+type approvalReviewMeta struct {
+	source    string
+	decision  string
+	model     string
+	reason    string
+	latencyMS int64
+}
+
 type approvalOutcome struct {
 	decision        ApprovalDecision
 	reeval          *guard.Result
 	scopeRevoked    bool
 	revokeReason    string
 	approvalExpired bool
+	autoReconciled  bool
+	autoTrigger     store.TriggerType
+	reviewMeta      approvalReviewMeta
 }
 
 type pendingEntry struct {
 	info       PendingApproval
 	expiresAt  time.Time
 	decisionCh chan approvalOutcome
+	userIntent string
+	nodeMeta   AutoReviewNodeMeta
+	primaryLLM resolvedLLM
+	sink       func(Event)
 }
 
 type autoTimerEntry struct {
@@ -329,6 +366,7 @@ type Orchestrator struct {
 	maxAttachmentsPerMessage int
 	dispatcher               CommandDispatcher
 	guard                    guard.Evaluator
+	autoReviewer             CommandAutoReviewer
 	tools                    *ToolRegistry
 	subagentRunner           SubagentRunner
 	defaultClient            LLMClient
@@ -469,6 +507,18 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		warmingMaxPayload = DefaultCacheWarmingMaxPayloadBytes
 	}
 
+	autoReviewer := cfg.AutoReviewer
+	if autoReviewer == nil {
+		autoReviewer = NewAutoReviewer(AutoReviewerConfig{
+			Store:           cfg.Store,
+			ProviderFactory: provFactory,
+			ClientFactory:   cfg.ClientFactory,
+			UsageSink:       cfg.UsageSink,
+			Now:             nowFn,
+			Logger:          logger,
+		})
+	}
+
 	orch := &Orchestrator{
 		store:                    cfg.Store,
 		attachments:              cfg.Attachments,
@@ -476,6 +526,7 @@ func NewOrchestrator(cfg OrchestratorConfig) (*Orchestrator, error) {
 		maxAttachmentsPerMessage: maxAttPerMsg,
 		dispatcher:               cfg.Dispatcher,
 		guard:                    cfg.Guard,
+		autoReviewer:             autoReviewer,
 		subagentRunner:           cfg.SubagentRunner,
 		defaultClient:            cfg.LLMClient,
 		defaultUnifiedClient:     cfg.UnifiedLLMClient,
@@ -575,6 +626,9 @@ func (o *Orchestrator) Close() error {
 
 	for _, t := range timers {
 		t.Stop()
+	}
+	if o.autoReviewer != nil {
+		o.autoReviewer.ClearAllCaches()
 	}
 	for _, r := range runs {
 		r.cancel()
@@ -1320,19 +1374,39 @@ func (o *Orchestrator) getAutoModeLock(sessionID string) *sync.Mutex {
 }
 
 // EnableAutoMode activates temporary session-scoped auto-mode for duration
-// (default 15 minutes). L2 commands are auto-approved while active; L3 red-line
-// commands remain strictly blocked.
+// (default 15 minutes) under the default smart_readonly tier. Retained for
+// backwards compatibility with callers that do not pass an explicit tier.
 func (o *Orchestrator) EnableAutoMode(
 	ctx context.Context,
 	sessionID string,
 	duration time.Duration,
 ) (time.Time, error) {
+	until, _, _, err := o.EnableAutoModeWithLevel(ctx, sessionID, duration, store.AutoModeLevelSmartReadonly)
+	return until, err
+}
+
+// EnableAutoModeWithLevel activates temporary session-scoped Smart Auto Mode
+// for duration (default 15 minutes) at the specified risk tier
+// (`smart_readonly` or `smart_ops`), clears stale session review caches, and
+// reconciles any currently pending approvals under the R-09 scope barrier.
+func (o *Orchestrator) EnableAutoModeWithLevel(
+	ctx context.Context,
+	sessionID string,
+	duration time.Duration,
+	level store.AutoModeLevel,
+) (time.Time, store.AutoModeLevel, int, error) {
 	if ctx == nil {
-		return time.Time{}, fmt.Errorf("enable auto mode: nil context: %w", ErrInvalidConfig)
+		return time.Time{}, "", 0, fmt.Errorf("enable auto mode: nil context: %w", ErrInvalidConfig)
 	}
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
-		return time.Time{}, fmt.Errorf("enable auto mode: empty session_id: %w", ErrInvalidConfig)
+		return time.Time{}, "", 0, fmt.Errorf("enable auto mode: empty session_id: %w", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(string(level)) == "" {
+		level = store.AutoModeLevelSmartReadonly
+	}
+	if !level.IsValid() {
+		return time.Time{}, "", 0, fmt.Errorf("enable auto mode: invalid level %q: %w", level, ErrInvalidConfig)
 	}
 	if duration <= 0 {
 		duration = DefaultAutoModeDuration
@@ -1342,27 +1416,37 @@ func (o *Orchestrator) EnableAutoMode(
 	autoMu.Lock()
 	now := o.now()
 	until := now.Add(duration)
-	if err := o.store.Sessions().SetAutoModeUntil(ctx, sessionID, &until, now); err != nil {
+	if err := o.store.Sessions().SetAutoMode(ctx, sessionID, &until, level, now); err != nil {
 		autoMu.Unlock()
 		if errors.Is(err, store.ErrNotFound) {
-			return time.Time{}, fmt.Errorf("enable auto mode %q: %w", sessionID, ErrSessionNotFound)
+			return time.Time{}, "", 0, fmt.Errorf("enable auto mode %q: %w", sessionID, ErrSessionNotFound)
 		}
-		return time.Time{}, fmt.Errorf("enable auto mode persist %q: %w", sessionID, err)
+		return time.Time{}, "", 0, fmt.Errorf("enable auto mode persist %q: %w", sessionID, err)
+	}
+	if o.autoReviewer != nil {
+		o.autoReviewer.ClearSessionCache(sessionID)
 	}
 	o.scheduleAutoModeTimer(sessionID, until, duration)
 	autoMu.Unlock()
 
+	enabled := true
+	serverTime := now
 	o.emit(nil, Event{
-		Type:      EventAutoModeChanged,
-		SessionID: sessionID,
-		Timestamp: now,
-		AutoUntil: &until,
+		Type:          EventAutoModeChanged,
+		SessionID:     sessionID,
+		Timestamp:     now,
+		Enabled:       &enabled,
+		AutoUntil:     &until,
+		AutoModeLevel: level,
+		ServerTime:    &serverTime,
 	})
 
-	return until, nil
+	reconciled := o.reconcilePendingApprovalsForAutoMode(ctx, sessionID, level)
+	return until, level, reconciled, nil
 }
 
-// DisableAutoMode immediately disables temporary auto-mode for sessionID.
+// DisableAutoMode immediately disables temporary auto-mode for sessionID,
+// resets auto_mode_level to smart_readonly, and clears session review caches.
 func (o *Orchestrator) DisableAutoMode(ctx context.Context, sessionID string) error {
 	if ctx == nil {
 		return fmt.Errorf("disable auto mode: nil context: %w", ErrInvalidConfig)
@@ -1375,7 +1459,7 @@ func (o *Orchestrator) DisableAutoMode(ctx context.Context, sessionID string) er
 	autoMu := o.getAutoModeLock(sessionID)
 	autoMu.Lock()
 	now := o.now()
-	if err := o.store.Sessions().SetAutoModeUntil(ctx, sessionID, nil, now); err != nil {
+	if err := o.store.Sessions().SetAutoMode(ctx, sessionID, nil, store.AutoModeLevelSmartReadonly, now); err != nil {
 		autoMu.Unlock()
 		if errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("disable auto mode %q: %w", sessionID, ErrSessionNotFound)
@@ -1383,15 +1467,356 @@ func (o *Orchestrator) DisableAutoMode(ctx context.Context, sessionID string) er
 		return fmt.Errorf("disable auto mode persist %q: %w", sessionID, err)
 	}
 	o.cancelAutoModeTimer(sessionID)
+	if o.autoReviewer != nil {
+		o.autoReviewer.ClearSessionCache(sessionID)
+	}
 	autoMu.Unlock()
 
+	enabled := false
+	serverTime := now
 	o.emit(nil, Event{
-		Type:      EventAutoModeChanged,
-		SessionID: sessionID,
-		Timestamp: now,
-		AutoUntil: nil,
+		Type:          EventAutoModeChanged,
+		SessionID:     sessionID,
+		Timestamp:     now,
+		Enabled:       &enabled,
+		AutoUntil:     nil,
+		AutoModeLevel: store.AutoModeLevelSmartReadonly,
+		ServerTime:    &serverTime,
 	})
 	return nil
+}
+
+type pendingReconcileSnapshot struct {
+	entry      *pendingEntry
+	info       PendingApproval
+	userIntent string
+	nodeMeta   AutoReviewNodeMeta
+	primaryLLM resolvedLLM
+	sink       func(Event)
+}
+
+func (o *Orchestrator) reconcilePendingApprovalsForAutoMode(
+	ctx context.Context,
+	sessionID string,
+	level store.AutoModeLevel,
+) int {
+	// Step 1: Snapshot all pending entries for sessionID under leaf lock o.mu,
+	// then immediately release o.mu before any DB/LLM I/O.
+	o.mu.Lock()
+	var snapshots []pendingReconcileSnapshot
+	for _, entry := range o.pending {
+		if entry == nil || entry.info.SessionID != sessionID {
+			continue
+		}
+		snapshots = append(snapshots, pendingReconcileSnapshot{
+			entry:      entry,
+			info:       entry.info,
+			userIntent: entry.userIntent,
+			nodeMeta:   entry.nodeMeta,
+			primaryLLM: entry.primaryLLM,
+			sink:       entry.sink,
+		})
+	}
+	o.mu.Unlock()
+
+	if len(snapshots) == 0 {
+		return 0
+	}
+
+	reviewCfg := LoadAutoReviewConfig(ctx, o.store)
+	var fallbackPrimary resolvedLLM
+	var fallbackPrimaryOnce sync.Once
+	resolveFallbackPrimary := func() resolvedLLM {
+		fallbackPrimaryOnce.Do(func() {
+			if sess, err := o.store.Sessions().GetByID(ctx, sessionID); err == nil && sess != nil {
+				if r, rErr := o.resolveLLMClient(ctx, sess, RunOptions{}); rErr == nil {
+					fallbackPrimary = r
+				}
+			}
+		})
+		return fallbackPrimary
+	}
+
+	semCap := reviewCfg.MaxConcurrency
+	if semCap < MinAutoReviewMaxConcurrency {
+		semCap = MinAutoReviewMaxConcurrency
+	}
+	sem := make(chan struct{}, semCap)
+
+	var reconciled atomic.Int32
+	var wg sync.WaitGroup
+
+	for _, snap := range snapshots {
+		wg.Add(1)
+		go func(s pendingReconcileSnapshot) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+
+			guardRes := o.evaluateGuardForAutoMode(s.info.Command, level)
+
+			// Layer 0 hard block (including L3): NEVER call LLM; refresh block reason on pending card.
+			if guardRes.Layer0HardBlocked || guardRes.Level == guard.RiskLevelL3 {
+				o.updatePendingApprovalReviewMeta(
+					s.entry,
+					s.sink,
+					true,
+					guardRes.AutoApproveBlockCode,
+					guardRes.AutoApproveBlockReason,
+					ReviewSourceStaticGuard,
+					"",
+					0,
+				)
+				return
+			}
+
+			// Layer 1A / Layer 1B deterministic static fast-path.
+			if guardRes.Level == guard.RiskLevelL1 || (!guardRes.AutoApproveBlocked && !guardRes.LLMReviewEligible) {
+				trigger := store.TriggerAutoMode
+				meta := approvalReviewMeta{
+					source:   ReviewSourceStaticGuard,
+					decision: "allow",
+				}
+				if guardRes.Level == guard.RiskLevelL1 {
+					trigger = store.TriggerL1Auto
+					meta.source = ReviewSourceNone
+				}
+				if o.tryReconcileApprovePending(ctx, sessionID, level, s.entry, s.info, trigger, meta) {
+					reconciled.Add(1)
+				}
+				return
+			}
+
+			// Grey-zone L2 eligible for Layer 2 LLM semantic review.
+			if guardRes.LLMReviewEligible {
+				if !reviewCfg.Enabled || o.autoReviewer == nil {
+					// LLM review disabled: never emit approval_reviewing or LLM_REVIEW_ERROR.
+					o.updatePendingApprovalReviewMeta(
+						s.entry,
+						s.sink,
+						true,
+						guardRes.AutoApproveBlockCode,
+						guardRes.AutoApproveBlockReason,
+						ReviewSourceStaticGuard,
+						"",
+						0,
+					)
+					return
+				}
+
+				primary := s.primaryLLM
+				if primary.client == nil {
+					primary = resolveFallbackPrimary()
+				}
+				userIntent := s.userIntent
+				if userIntent == "" {
+					userIntent = o.loadCurrentTurnRawUserIntent(ctx, sessionID, nil)
+				}
+				nodeMeta := s.nodeMeta
+				if nodeMeta.NodeID == "" && nodeMeta.Hostname == "" {
+					if n, nErr := o.store.Nodes().GetByID(ctx, s.info.NodeID); nErr == nil && n != nil {
+						nodeMeta = buildAutoReviewNodeMeta(n, s.info.NodeID)
+					} else {
+						nodeMeta = buildAutoReviewNodeMeta(nil, s.info.NodeID)
+					}
+				}
+
+				// Emit lightweight approval_reviewing before entering Layer 2 LLM review.
+				o.emit(s.sink, Event{
+					Type:          EventApprovalReviewing,
+					SessionID:     sessionID,
+					MessageID:     s.info.MessageID,
+					TaskID:        s.info.TaskID,
+					ToolCallID:    s.info.ToolCallID,
+					NodeID:        s.info.NodeID,
+					Command:       s.info.Command,
+					AutoModeLevel: level,
+					ReviewModel:   o.autoReviewer.PreviewModel(ctx, primary),
+					Timestamp:     o.now(),
+				})
+
+				reviewRes := o.autoReviewer.Review(ctx, AutoReviewInput{
+					SessionID:     sessionID,
+					NodeID:        s.info.NodeID,
+					AutoModeLevel: level,
+					UserIntent:    userIntent,
+					NodeMeta:      nodeMeta,
+					CommandRaw:    s.info.Command,
+					ASTSummary:    guardRes.ASTSummary,
+					PrimaryLLM:    primary,
+				})
+				if !reviewRes.Allowed {
+					o.updatePendingApprovalReviewMeta(
+						s.entry,
+						s.sink,
+						true,
+						reviewRes.BlockCode,
+						reviewRes.BlockReason,
+						ReviewSourceLLMReviewer,
+						reviewRes.ReviewModel,
+						reviewRes.LatencyMS,
+					)
+					return
+				}
+
+				meta := approvalReviewMeta{
+					source:    ReviewSourceLLMReviewer,
+					decision:  reviewRes.Decision,
+					model:     reviewRes.ReviewModel,
+					reason:    reviewRes.Reason,
+					latencyMS: reviewRes.LatencyMS,
+				}
+				if o.tryReconcileApprovePending(ctx, sessionID, level, s.entry, s.info, store.TriggerAutoModeLLMReview, meta) {
+					reconciled.Add(1)
+				}
+				return
+			}
+
+			// Fallback static block (e.g. non-AutoModeEvaluator mock).
+			o.updatePendingApprovalReviewMeta(
+				s.entry,
+				s.sink,
+				true,
+				guardRes.AutoApproveBlockCode,
+				guardRes.AutoApproveBlockReason,
+				ReviewSourceStaticGuard,
+				"",
+				0,
+			)
+		}(snap)
+	}
+
+	wg.Wait()
+	return int(reconciled.Load())
+}
+
+// updatePendingApprovalReviewMeta updates entry.info under o.mu, makes a value
+// copy inside the lock to avoid data races, and emits a refreshed EventApprovalRequired.
+func (o *Orchestrator) updatePendingApprovalReviewMeta(
+	entry *pendingEntry,
+	sink func(Event),
+	blocked bool,
+	blockCode string,
+	blockReason string,
+	reviewSource string,
+	reviewModel string,
+	reviewLatencyMS int64,
+) {
+	if entry == nil {
+		return
+	}
+	o.mu.Lock()
+	cur, ok := o.pending[entry.info.TaskID]
+	if !ok || cur != entry {
+		o.mu.Unlock()
+		return
+	}
+	entry.info.AutoApproveBlocked = blocked
+	entry.info.AutoApproveBlockCode = blockCode
+	entry.info.AutoApproveBlockReason = blockReason
+	entry.info.ReviewSource = reviewSource
+	entry.info.ReviewModel = reviewModel
+	entry.info.ReviewLatencyMS = reviewLatencyMS
+	updatedCopy := entry.info
+	o.mu.Unlock()
+
+	o.emit(sink, buildApprovalRequiredEvent(updatedCopy, o.now()))
+}
+
+// tryReconcileApprovePending re-acquires the per-session R-09 scope RLock,
+// verifies node membership, ScopeGeneration, and live AutoModeUntil+AutoModeLevel
+// (preventing TOCTOU downgrade/disable races), atomically claims the pending
+// entry, and delivers a non-blocking autoReconciled outcome on entry.decisionCh.
+func (o *Orchestrator) tryReconcileApprovePending(
+	ctx context.Context,
+	sessionID string,
+	expectedLevel store.AutoModeLevel,
+	entry *pendingEntry,
+	snapInfo PendingApproval,
+	trigger store.TriggerType,
+	meta approvalReviewMeta,
+) bool {
+	if entry == nil {
+		return false
+	}
+	checkCtx := ctx
+	if checkCtx == nil || checkCtx.Err() != nil {
+		checkCtx = o.baseCtx
+	}
+
+	scopeMu := o.getSessionScopeLock(sessionID)
+	scopeMu.RLock()
+
+	inScope, scopeErr := o.isNodeInSessionScope(checkCtx, sessionID, snapInfo.NodeID)
+	curSess, sessErr := o.store.Sessions().GetByID(checkCtx, sessionID)
+	if scopeErr != nil || sessErr != nil {
+		scopeMu.RUnlock()
+		return false
+	}
+
+	if !inScope || curSess == nil || curSess.ScopeGeneration != snapInfo.ScopeGeneration {
+		scopeMu.RUnlock()
+		o.mu.Lock()
+		if cur, ok := o.pending[snapInfo.TaskID]; ok && cur == entry {
+			delete(o.pending, snapInfo.TaskID)
+			o.mu.Unlock()
+			select {
+			case entry.decisionCh <- approvalOutcome{
+				scopeRevoked: true,
+				revokeReason: "节点已移出当前会话作用域或会话作用域已变更，待审批命令已自动作废",
+			}:
+			default:
+			}
+		} else {
+			o.mu.Unlock()
+		}
+		return false
+	}
+
+	// TOCTOU guard: re-verify auto mode is still active AND tier still matches
+	// the exact level used during evaluation/review.
+	now := o.now()
+	if curSess.AutoModeUntil == nil || !now.Before(*curSess.AutoModeUntil) ||
+		normalizeAutoModeLevelEnum(curSess.AutoModeLevel) != normalizeAutoModeLevelEnum(expectedLevel) {
+		scopeMu.RUnlock()
+		return false
+	}
+
+	o.mu.Lock()
+	cur, ok := o.pending[snapInfo.TaskID]
+	if !ok || cur != entry {
+		o.mu.Unlock()
+		scopeMu.RUnlock()
+		return false
+	}
+	if !entry.expiresAt.IsZero() && !entry.expiresAt.After(now) {
+		delete(o.pending, snapInfo.TaskID)
+		o.mu.Unlock()
+		scopeMu.RUnlock()
+		select {
+		case entry.decisionCh <- approvalOutcome{approvalExpired: true}:
+		default:
+		}
+		return false
+	}
+	delete(o.pending, snapInfo.TaskID)
+	o.mu.Unlock()
+	scopeMu.RUnlock()
+
+	select {
+	case entry.decisionCh <- approvalOutcome{
+		autoReconciled: true,
+		autoTrigger:    trigger,
+		reviewMeta:     meta,
+	}:
+		return true
+	default:
+		return false
+	}
 }
 
 // ListPendingApprovals returns a snapshot of pending command approvals, optionally
@@ -1928,6 +2353,12 @@ func (o *Orchestrator) runLoop(
 		MaxSteps:  maxSteps,
 	})
 
+	// Capture the current turn's raw user intent strictly from persisted user
+	// text BEFORE any log/image attachment hydration for Layer 2 zero-trust isolation.
+	if rawHistory, hErr := o.store.Messages().ListBySession(runCtx, sessionID); hErr == nil {
+		run.setUserIntent(extractCurrentTurnRawUserIntent(rawHistory))
+	}
+
 	stepsUsed := 0
 	turnRotations := 0
 	proactiveRollupDone := false
@@ -2451,6 +2882,107 @@ func (o *Orchestrator) executeSingleToolCall(
 	}
 }
 
+func (o *Orchestrator) evaluateGuardForAutoMode(cmd string, level store.AutoModeLevel) guard.Result {
+	if ame, ok := o.guard.(guard.AutoModeEvaluator); ok {
+		return ame.EvaluateForAutoMode(cmd, string(normalizeAutoModeLevelEnum(level)))
+	}
+	return o.guard.Evaluate(cmd)
+}
+
+func extractCurrentTurnRawUserIntent(history []*store.Message) string {
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		if m == nil || m.Role != store.RoleUser {
+			continue
+		}
+		// Strictly take only raw user-entered text; never hydrate or include
+		// image payloads or log attachment file bodies.
+		if raw := strings.TrimSpace(m.Content); raw != "" {
+			return sanitizeAutoReviewUserIntent(raw)
+		}
+		if strings.TrimSpace(m.BlocksJSON) != "" {
+			if msg, ok := reconstructUnifiedMessageFromBlocks(m); ok {
+				var parts []string
+				for _, blk := range msg.Blocks {
+					if blk.Type == wire.BlockTypeText {
+						if t := strings.TrimSpace(blk.Text); t != "" {
+							parts = append(parts, t)
+						}
+					}
+				}
+				if len(parts) > 0 {
+					return sanitizeAutoReviewUserIntent(strings.Join(parts, "\n"))
+				}
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
+func (o *Orchestrator) loadCurrentTurnRawUserIntent(ctx context.Context, sessionID string, run *activeSessionRun) string {
+	if run != nil {
+		if cached := run.getUserIntent(); cached != "" {
+			return cached
+		}
+	}
+	if o == nil || o.store == nil || o.store.Messages() == nil {
+		return ""
+	}
+	history, err := o.store.Messages().ListBySession(ctx, sessionID)
+	if err != nil {
+		return ""
+	}
+	return extractCurrentTurnRawUserIntent(history)
+}
+
+func (o *Orchestrator) verifyAutoModeStillActiveForLevel(
+	ctx context.Context,
+	sessionID string,
+	expectedLevel store.AutoModeLevel,
+) (bool, error) {
+	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	if sess == nil || sess.AutoModeUntil == nil {
+		return false, nil
+	}
+	if !o.now().Before(*sess.AutoModeUntil) {
+		return false, nil
+	}
+	return normalizeAutoModeLevelEnum(sess.AutoModeLevel) == normalizeAutoModeLevelEnum(expectedLevel), nil
+}
+
+func nonEmptyReviewSource(source string) string {
+	if strings.TrimSpace(source) == "" {
+		return ReviewSourceNone
+	}
+	return source
+}
+
+func buildApprovalRequiredEvent(info PendingApproval, ts time.Time) Event {
+	infoCopy := info
+	return Event{
+		Type:                   EventApprovalRequired,
+		SessionID:              infoCopy.SessionID,
+		MessageID:              infoCopy.MessageID,
+		TaskID:                 infoCopy.TaskID,
+		ToolCallID:             infoCopy.ToolCallID,
+		NodeID:                 infoCopy.NodeID,
+		Timestamp:              ts,
+		Approval:               &infoCopy,
+		Command:                infoCopy.Command,
+		RiskLevel:              infoCopy.RiskLevel,
+		AutoApproveBlocked:     infoCopy.AutoApproveBlocked,
+		AutoApproveBlockCode:   infoCopy.AutoApproveBlockCode,
+		AutoApproveBlockReason: infoCopy.AutoApproveBlockReason,
+		ReviewSource:           infoCopy.ReviewSource,
+		ReviewModel:            infoCopy.ReviewModel,
+		ReviewLatencyMS:        infoCopy.ReviewLatencyMS,
+	}
+}
+
 func (o *Orchestrator) executeCommandToolCall(
 	runCtx context.Context,
 	run *activeSessionRun,
@@ -2458,6 +2990,7 @@ func (o *Orchestrator) executeCommandToolCall(
 	assistantMsgID string,
 	tc ToolCall,
 	scopedNodes map[string]*store.Node,
+	resolved resolvedLLM,
 	sink func(Event),
 ) (string, bool) {
 	args, err := ParseExecuteCommandArgs(tc.Function.Arguments)
@@ -2496,22 +3029,171 @@ func (o *Orchestrator) executeCommandToolCall(
 	taskID := newID("task")
 	createdAt := o.now()
 	originalCmd := args.Command
-	guardRes := o.guard.Evaluate(originalCmd)
-	autoActive := o.checkAutoModeActive(runCtx, sessionID, sink)
+	autoActive, activeLevel := o.getActiveAutoMode(runCtx, sessionID, sink)
+	evalLevel := store.AutoModeLevelSmartReadonly
+	if autoActive {
+		evalLevel = activeLevel
+	}
+	guardRes := o.evaluateGuardForAutoMode(originalCmd, evalLevel)
 
 	finalCmd := originalCmd
 	finalRisk := guardRes.Level
 	var trigger store.TriggerType
 	var approvalWaitMS int64
+	reviewMeta := approvalReviewMeta{source: ReviewSourceNone}
 
-	expectedScopeGen := int64(-1)
-	if !guardRes.RequiresApproval(autoActive) {
-		if guardRes.Level == guard.RiskLevelL1 {
-			trigger = store.TriggerL1Auto
+	nodeMeta := buildAutoReviewNodeMeta(node, args.NodeID)
+	userIntent := o.loadCurrentTurnRawUserIntent(runCtx, sessionID, run)
+
+	needApproval := false
+	var (
+		pendingAutoBlocked     bool
+		pendingBlockCode       string
+		pendingBlockReason     string
+		pendingReviewSource    string
+		pendingReviewModel     string
+		pendingReviewLatencyMS int64
+	)
+
+	switch {
+	case guardRes.Layer0HardBlocked || guardRes.Level == guard.RiskLevelL3:
+		// Layer 0 hard block: NEVER invoke AutoReviewer.
+		needApproval = true
+		if autoActive {
+			pendingAutoBlocked = true
+			pendingBlockCode = guardRes.AutoApproveBlockCode
+			pendingBlockReason = guardRes.AutoApproveBlockReason
+			pendingReviewSource = ReviewSourceStaticGuard
+		} else {
+			pendingReviewSource = ReviewSourceNone
+		}
+
+	case guardRes.Level == guard.RiskLevelL1:
+		// Layer 1A: read-only allowlist (0ms / 0 tokens).
+		trigger = store.TriggerL1Auto
+		reviewMeta = approvalReviewMeta{source: ReviewSourceNone}
+
+	case !autoActive:
+		// Auto-mode inactive: standard L2 manual approval.
+		needApproval = true
+		pendingReviewSource = ReviewSourceNone
+
+	case guardRes.Level == guard.RiskLevelL2 && !guardRes.AutoApproveBlocked && !guardRes.LLMReviewEligible:
+		// Layer 1B: extended safe operational L2 static allowlist (smart_ops only).
+		trigger = store.TriggerAutoMode
+		reviewMeta = approvalReviewMeta{
+			source:   ReviewSourceStaticGuard,
+			decision: "allow",
+		}
+
+	case guardRes.Level == guard.RiskLevelL2 && guardRes.LLMReviewEligible:
+		// Grey-zone L2: bounded Layer 2 LLM semantic review when enabled.
+		reviewCfg := LoadAutoReviewConfig(runCtx, o.store)
+		if !reviewCfg.Enabled || o.autoReviewer == nil {
+			needApproval = true
+			pendingAutoBlocked = true
+			pendingBlockCode = guardRes.AutoApproveBlockCode
+			pendingBlockReason = guardRes.AutoApproveBlockReason
+			pendingReviewSource = ReviewSourceStaticGuard
+		} else {
+			o.emit(sink, Event{
+				Type:          EventApprovalReviewing,
+				SessionID:     sessionID,
+				MessageID:     assistantMsgID,
+				TaskID:        taskID,
+				ToolCallID:    tc.ID,
+				NodeID:        args.NodeID,
+				Command:       originalCmd,
+				AutoModeLevel: activeLevel,
+				ReviewModel:   o.autoReviewer.PreviewModel(runCtx, resolved),
+				Timestamp:     o.now(),
+			})
+
+			reviewRes := o.autoReviewer.Review(runCtx, AutoReviewInput{
+				SessionID:     sessionID,
+				NodeID:        args.NodeID,
+				AutoModeLevel: activeLevel,
+				UserIntent:    userIntent,
+				NodeMeta:      nodeMeta,
+				CommandRaw:    originalCmd,
+				ASTSummary:    guardRes.ASTSummary,
+				PrimaryLLM:    resolved,
+			})
+
+			if reviewRes.Allowed {
+				// TOCTOU secondary verification: confirm auto-mode is still active
+				// AND tier has not changed/downgraded while LLM review was in flight.
+				stillValid, checkErr := o.verifyAutoModeStillActiveForLevel(runCtx, sessionID, activeLevel)
+				if checkErr == nil && stillValid {
+					trigger = store.TriggerAutoModeLLMReview
+					reviewMeta = approvalReviewMeta{
+						source:    ReviewSourceLLMReviewer,
+						decision:  reviewRes.Decision,
+						model:     reviewRes.ReviewModel,
+						reason:    reviewRes.Reason,
+						latencyMS: reviewRes.LatencyMS,
+					}
+					o.emit(sink, Event{
+						Type:            EventApprovalResolved,
+						SessionID:       sessionID,
+						MessageID:       assistantMsgID,
+						TaskID:          taskID,
+						ToolCallID:      tc.ID,
+						NodeID:          args.NodeID,
+						Timestamp:       o.now(),
+						Action:          ApprovalActionApprove,
+						Command:         originalCmd,
+						RiskLevel:       guardRes.Level,
+						Trigger:         trigger,
+						ReviewSource:    reviewMeta.source,
+						ReviewDecision:  reviewMeta.decision,
+						ReviewModel:     reviewMeta.model,
+						ReviewReason:    reviewMeta.reason,
+						ReviewLatencyMS: reviewMeta.latencyMS,
+					})
+				} else {
+					needApproval = true
+					pendingAutoBlocked = true
+					pendingBlockCode = BlockCodeLLMReviewRejected
+					pendingBlockReason = "自动模式状态或档位在审查期间已变更，已自动转入人工审批"
+					pendingReviewSource = ReviewSourceLLMReviewer
+					pendingReviewModel = reviewRes.ReviewModel
+					pendingReviewLatencyMS = reviewRes.LatencyMS
+				}
+			} else {
+				needApproval = true
+				pendingAutoBlocked = true
+				pendingBlockCode = reviewRes.BlockCode
+				pendingBlockReason = reviewRes.BlockReason
+				pendingReviewSource = ReviewSourceLLMReviewer
+				pendingReviewModel = reviewRes.ReviewModel
+				pendingReviewLatencyMS = reviewRes.LatencyMS
+			}
+		}
+
+	default:
+		// Defensive fallback (e.g., custom test Evaluator not implementing AutoModeEvaluator).
+		if guardRes.RequiresApproval(autoActive) {
+			needApproval = true
+			if autoActive {
+				pendingAutoBlocked = true
+				pendingBlockCode = guardRes.AutoApproveBlockCode
+				pendingBlockReason = guardRes.AutoApproveBlockReason
+				pendingReviewSource = ReviewSourceStaticGuard
+			} else {
+				pendingReviewSource = ReviewSourceNone
+			}
 		} else {
 			trigger = store.TriggerAutoMode
+			reviewMeta = approvalReviewMeta{
+				source:   ReviewSourceStaticGuard,
+				decision: "allow",
+			}
 		}
-	} else {
+	}
+
+	expectedScopeGen := int64(-1)
+	if needApproval {
 		timeoutSec := protocol.ExecReqPayload{TimeoutSec: args.TimeoutSec}.EffectiveTimeoutSec()
 		var scopeGen int64
 		if curSess, sessErr := o.store.Sessions().GetByID(runCtx, sessionID); sessErr == nil && curSess != nil {
@@ -2519,19 +3201,25 @@ func (o *Orchestrator) executeCommandToolCall(
 		}
 		expectedScopeGen = scopeGen
 		pendingInfo := PendingApproval{
-			TaskID:          taskID,
-			SessionID:       sessionID,
-			MessageID:       assistantMsgID,
-			ToolCallID:      tc.ID,
-			NodeID:          args.NodeID,
-			Command:         originalCmd,
-			Reason:          args.Reason,
-			TimeoutSec:      timeoutSec,
-			RiskLevel:       guardRes.Level,
-			RuleID:          guardRes.RuleID,
-			RiskReason:      guardRes.Reason,
-			ScopeGeneration: scopeGen,
-			CreatedAt:       createdAt,
+			TaskID:                 taskID,
+			SessionID:              sessionID,
+			MessageID:              assistantMsgID,
+			ToolCallID:             tc.ID,
+			NodeID:                 args.NodeID,
+			Command:                originalCmd,
+			Reason:                 args.Reason,
+			TimeoutSec:             timeoutSec,
+			RiskLevel:              guardRes.Level,
+			RuleID:                 guardRes.RuleID,
+			RiskReason:             guardRes.Reason,
+			ScopeGeneration:        scopeGen,
+			CreatedAt:              createdAt,
+			AutoApproveBlocked:     pendingAutoBlocked,
+			AutoApproveBlockCode:   pendingBlockCode,
+			AutoApproveBlockReason: pendingBlockReason,
+			ReviewSource:           pendingReviewSource,
+			ReviewModel:            pendingReviewModel,
+			ReviewLatencyMS:        pendingReviewLatencyMS,
 		}
 		var approvalExpiresAt time.Time
 		if o.approvalWaitTimeout > 0 {
@@ -2539,7 +3227,7 @@ func (o *Orchestrator) executeCommandToolCall(
 			pendingInfo.ExpiresAt = approvalExpiresAt.Format(time.RFC3339Nano)
 		}
 
-		outcome, waitErr := o.waitForApproval(runCtx, run, pendingInfo, approvalExpiresAt, sink)
+		outcome, waitErr := o.waitForApproval(runCtx, run, pendingInfo, approvalExpiresAt, userIntent, nodeMeta, resolved, sink)
 		approvalWaitMS = clampNonNegativeMS(o.now().Sub(createdAt).Milliseconds())
 		if waitErr != nil {
 			o.recordWebCommandUsage(sessionID, args.NodeID, originalCmd, guardRes.Level, store.ToolDecisionDirect, store.ToolStatusCanceled, store.ToolErrorCodeCanceled, nil, 0, approvalWaitMS)
@@ -2556,6 +3244,7 @@ func (o *Orchestrator) executeCommandToolCall(
 				NodeID:    args.NodeID,
 				Timestamp: o.now(),
 				Action:    ApprovalActionReject,
+				Trigger:   store.TriggerRejected,
 				Content:   expireReason,
 				RiskLevel: finalRisk,
 			})
@@ -2571,6 +3260,10 @@ func (o *Orchestrator) executeCommandToolCall(
 				RejectReason:    expireReason,
 				Status:          "rejected",
 				CreatedAt:       createdAt,
+				ReviewSource:    nonEmptyReviewSource(pendingReviewSource),
+				ReviewModel:     pendingReviewModel,
+				ReviewReason:    pendingBlockReason,
+				ReviewLatencyMS: pendingReviewLatencyMS,
 			}
 			_ = o.store.CommandExecutions().Create(runCtx, execRec)
 			o.emit(sink, Event{
@@ -2602,6 +3295,7 @@ func (o *Orchestrator) executeCommandToolCall(
 				NodeID:    args.NodeID,
 				Timestamp: o.now(),
 				Action:    ApprovalActionReject,
+				Trigger:   store.TriggerRejected,
 				Content:   revokeReason,
 				RiskLevel: finalRisk,
 			})
@@ -2617,6 +3311,10 @@ func (o *Orchestrator) executeCommandToolCall(
 				RejectReason:    revokeReason,
 				Status:          "rejected",
 				CreatedAt:       createdAt,
+				ReviewSource:    nonEmptyReviewSource(pendingReviewSource),
+				ReviewModel:     pendingReviewModel,
+				ReviewReason:    pendingBlockReason,
+				ReviewLatencyMS: pendingReviewLatencyMS,
 			}
 			_ = o.store.CommandExecutions().Create(runCtx, execRec)
 			o.emit(sink, Event{
@@ -2635,62 +3333,99 @@ func (o *Orchestrator) executeCommandToolCall(
 			return fmt.Sprintf("错误: 节点 %q 已从当前会话作用域移出，待审批命令已作废且未执行。", args.NodeID), true
 		}
 
-		o.emit(sink, Event{
-			Type:      EventApprovalResolved,
-			SessionID: sessionID,
-			MessageID: assistantMsgID,
-			TaskID:    taskID,
-			NodeID:    args.NodeID,
-			Timestamp: o.now(),
-			Action:    outcome.decision.Action,
-			Command:   outcome.decision.ModifiedCommand,
-			RiskLevel: finalRisk,
-		})
-
-		switch outcome.decision.Action {
-		case ApprovalActionReject:
-			rejectReason := outcome.decision.RejectReason
-			execRec := &store.CommandExecution{
-				ID:              taskID,
-				SessionID:       sessionID,
-				MessageID:       &assistantMsgID,
-				NodeID:          args.NodeID,
-				OriginalCommand: originalCmd,
-				FinalCommand:    originalCmd,
-				RiskLevel:       store.RiskLevel(guardRes.Level),
-				TriggerType:     store.TriggerRejected,
-				RejectReason:    rejectReason,
-				Status:          "rejected",
-				CreatedAt:       createdAt,
-			}
-			_ = o.store.CommandExecutions().Create(runCtx, execRec)
+		if outcome.autoReconciled {
+			trigger = outcome.autoTrigger
+			reviewMeta = outcome.reviewMeta
 			o.emit(sink, Event{
-				Type:      EventCommandDone,
+				Type:            EventApprovalResolved,
+				SessionID:       sessionID,
+				MessageID:       assistantMsgID,
+				TaskID:          taskID,
+				ToolCallID:      tc.ID,
+				NodeID:          args.NodeID,
+				Timestamp:       o.now(),
+				Action:          ApprovalActionApprove,
+				Command:         originalCmd,
+				RiskLevel:       finalRisk,
+				Trigger:         trigger,
+				ReviewSource:    reviewMeta.source,
+				ReviewDecision:  reviewMeta.decision,
+				ReviewModel:     reviewMeta.model,
+				ReviewReason:    reviewMeta.reason,
+				ReviewLatencyMS: reviewMeta.latencyMS,
+			})
+		} else {
+			var resolvedTrigger store.TriggerType
+			switch outcome.decision.Action {
+			case ApprovalActionReject:
+				resolvedTrigger = store.TriggerRejected
+			case ApprovalActionModify:
+				resolvedTrigger = store.TriggerModified
+			case ApprovalActionApprove:
+				resolvedTrigger = store.TriggerApproved
+			}
+			o.emit(sink, Event{
+				Type:      EventApprovalResolved,
 				SessionID: sessionID,
 				MessageID: assistantMsgID,
 				TaskID:    taskID,
 				NodeID:    args.NodeID,
 				Timestamp: o.now(),
-				Command:   originalCmd,
-				RiskLevel: guardRes.Level,
-				Trigger:   store.TriggerRejected,
-				Status:    "rejected",
+				Action:    outcome.decision.Action,
+				Command:   outcome.decision.ModifiedCommand,
+				RiskLevel: finalRisk,
+				Trigger:   resolvedTrigger,
 			})
-			o.recordWebCommandUsage(sessionID, args.NodeID, originalCmd, guardRes.Level, store.ToolDecisionRejected, store.ToolStatusBlocked, store.ToolErrorCodeApprovalRejected, nil, 0, approvalWaitMS)
-			if rejectReason != "" {
-				return fmt.Sprintf("命令已被用户拒绝执行（原因：%s）。请根据用户的拒绝理由调整方案，不要原样重试被拒绝的命令。", rejectReason), true
-			}
-			return "命令已被用户拒绝执行。请调整方案或向用户确认下一步操作。", true
 
-		case ApprovalActionModify:
-			finalCmd = outcome.decision.ModifiedCommand
-			if outcome.reeval != nil {
-				finalRisk = outcome.reeval.Level
-			}
-			trigger = store.TriggerModified
+			switch outcome.decision.Action {
+			case ApprovalActionReject:
+				rejectReason := outcome.decision.RejectReason
+				execRec := &store.CommandExecution{
+					ID:              taskID,
+					SessionID:       sessionID,
+					MessageID:       &assistantMsgID,
+					NodeID:          args.NodeID,
+					OriginalCommand: originalCmd,
+					FinalCommand:    originalCmd,
+					RiskLevel:       store.RiskLevel(guardRes.Level),
+					TriggerType:     store.TriggerRejected,
+					RejectReason:    rejectReason,
+					Status:          "rejected",
+					CreatedAt:       createdAt,
+					ReviewSource:    nonEmptyReviewSource(pendingReviewSource),
+					ReviewModel:     pendingReviewModel,
+					ReviewReason:    pendingBlockReason,
+					ReviewLatencyMS: pendingReviewLatencyMS,
+				}
+				_ = o.store.CommandExecutions().Create(runCtx, execRec)
+				o.emit(sink, Event{
+					Type:      EventCommandDone,
+					SessionID: sessionID,
+					MessageID: assistantMsgID,
+					TaskID:    taskID,
+					NodeID:    args.NodeID,
+					Timestamp: o.now(),
+					Command:   originalCmd,
+					RiskLevel: guardRes.Level,
+					Trigger:   store.TriggerRejected,
+					Status:    "rejected",
+				})
+				o.recordWebCommandUsage(sessionID, args.NodeID, originalCmd, guardRes.Level, store.ToolDecisionRejected, store.ToolStatusBlocked, store.ToolErrorCodeApprovalRejected, nil, 0, approvalWaitMS)
+				if rejectReason != "" {
+					return fmt.Sprintf("命令已被用户拒绝执行（原因：%s）。请根据用户的拒绝理由调整方案，不要原样重试被拒绝的命令。", rejectReason), true
+				}
+				return "命令已被用户拒绝执行。请调整方案或向用户确认下一步操作。", true
 
-		case ApprovalActionApprove:
-			trigger = store.TriggerApproved
+			case ApprovalActionModify:
+				finalCmd = outcome.decision.ModifiedCommand
+				if outcome.reeval != nil {
+					finalRisk = outcome.reeval.Level
+				}
+				trigger = store.TriggerModified
+
+			case ApprovalActionApprove:
+				trigger = store.TriggerApproved
+			}
 		}
 	}
 
@@ -2725,7 +3460,8 @@ func (o *Orchestrator) executeCommandToolCall(
 		if scopeGenMismatch {
 			revokeReason = "会话节点作用域已在审批后发生变更，拒绝下发旧审批命令"
 		}
-		if trigger == store.TriggerApproved || trigger == store.TriggerModified {
+		if trigger == store.TriggerApproved || trigger == store.TriggerModified ||
+			trigger == store.TriggerAutoMode || trigger == store.TriggerAutoModeLLMReview {
 			execRec := &store.CommandExecution{
 				ID:              taskID,
 				SessionID:       sessionID,
@@ -2738,6 +3474,11 @@ func (o *Orchestrator) executeCommandToolCall(
 				RejectReason:    revokeReason,
 				Status:          "rejected",
 				CreatedAt:       createdAt,
+				ReviewSource:    nonEmptyReviewSource(reviewMeta.source),
+				ReviewDecision:  reviewMeta.decision,
+				ReviewModel:     reviewMeta.model,
+				ReviewReason:    reviewMeta.reason,
+				ReviewLatencyMS: reviewMeta.latencyMS,
 			}
 			_ = o.store.CommandExecutions().Create(runCtx, execRec)
 			o.emit(sink, Event{
@@ -2772,6 +3513,11 @@ func (o *Orchestrator) executeCommandToolCall(
 		Status:          "running",
 		StartedAt:       &startedAtVal,
 		CreatedAt:       createdAt,
+		ReviewSource:    nonEmptyReviewSource(reviewMeta.source),
+		ReviewDecision:  reviewMeta.decision,
+		ReviewModel:     reviewMeta.model,
+		ReviewReason:    reviewMeta.reason,
+		ReviewLatencyMS: reviewMeta.latencyMS,
 	}
 	if err := o.store.CommandExecutions().Create(runCtx, execRec); err != nil {
 		scopeMu.RUnlock()
@@ -2967,7 +3713,7 @@ func mapWebGuardTier(level guard.RiskLevel) string {
 
 func mapWebTriggerDecision(trigger store.TriggerType) string {
 	switch trigger {
-	case store.TriggerL1Auto, store.TriggerAutoMode:
+	case store.TriggerL1Auto, store.TriggerAutoMode, store.TriggerAutoModeLLMReview:
 		return store.ToolDecisionAutoAllow
 	case store.TriggerApproved, store.TriggerModified:
 		return store.ToolDecisionApproved
@@ -3049,12 +3795,19 @@ func (o *Orchestrator) waitForApproval(
 	run *activeSessionRun,
 	info PendingApproval,
 	expiresAt time.Time,
+	userIntent string,
+	nodeMeta AutoReviewNodeMeta,
+	primaryLLM resolvedLLM,
 	sink func(Event),
 ) (approvalOutcome, error) {
 	entry := &pendingEntry{
 		info:       info,
 		expiresAt:  expiresAt,
 		decisionCh: make(chan approvalOutcome, 1),
+		userIntent: userIntent,
+		nodeMeta:   nodeMeta,
+		primaryLLM: primaryLLM,
+		sink:       sink,
 	}
 
 	o.mu.Lock()
@@ -3065,17 +3818,7 @@ func (o *Orchestrator) waitForApproval(
 	o.pending[info.TaskID] = entry
 	o.mu.Unlock()
 
-	o.emit(sink, Event{
-		Type:      EventApprovalRequired,
-		SessionID: info.SessionID,
-		MessageID: info.MessageID,
-		TaskID:    info.TaskID,
-		NodeID:    info.NodeID,
-		Timestamp: o.now(),
-		Approval:  &info,
-		Command:   info.Command,
-		RiskLevel: info.RiskLevel,
-	})
+	o.emit(sink, buildApprovalRequiredEvent(info, o.now()))
 
 	if titleResolved, hint := run.autoTitleHint(); titleResolved.client != nil {
 		o.maybeTriggerAutoTitle(runCtx, info.SessionID, titleResolved, hint, sink)
@@ -3126,36 +3869,43 @@ func (o *Orchestrator) waitForApproval(
 	}
 }
 
-func (o *Orchestrator) checkAutoModeActive(ctx context.Context, sessionID string, sink func(Event)) bool {
+func (o *Orchestrator) getActiveAutoMode(ctx context.Context, sessionID string, sink func(Event)) (bool, store.AutoModeLevel) {
 	autoMu := o.getAutoModeLock(sessionID)
 	autoMu.Lock()
 	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
 	if err != nil || sess.AutoModeUntil == nil {
 		autoMu.Unlock()
-		return false
+		return false, store.AutoModeLevelSmartReadonly
 	}
 
 	now := o.now()
 	if now.Before(*sess.AutoModeUntil) {
+		level := normalizeAutoModeLevelEnum(sess.AutoModeLevel)
 		autoMu.Unlock()
-		return true
+		return true, level
 	}
 
-	// Expired: atomically clear AutoModeUntil in SQLite only if still expired.
+	// Expired: atomically clear AutoModeUntil & reset level in SQLite only if still expired.
 	cleared, clearErr := o.store.Sessions().ClearAutoModeIfExpired(ctx, sessionID, now)
 	if clearErr == nil && cleared {
 		o.cancelAutoModeTimer(sessionID)
+		if o.autoReviewer != nil {
+			o.autoReviewer.ClearSessionCache(sessionID)
+		}
 	}
 	autoMu.Unlock()
 
 	if clearErr == nil && cleared {
+		serverTime := now
 		o.emit(sink, Event{
-			Type:      EventAutoModeExpired,
-			SessionID: sessionID,
-			Timestamp: now,
+			Type:          EventAutoModeExpired,
+			SessionID:     sessionID,
+			Timestamp:     now,
+			AutoModeLevel: store.AutoModeLevelSmartReadonly,
+			ServerTime:    &serverTime,
 		})
 	}
-	return false
+	return false, store.AutoModeLevelSmartReadonly
 }
 
 func (o *Orchestrator) scheduleAutoModeTimer(sessionID string, until time.Time, duration time.Duration) {
@@ -3222,15 +3972,21 @@ func (o *Orchestrator) onAutoModeTimerFired(sessionID string, gen uint64, until 
 	defer cancel()
 
 	cleared, err := o.store.Sessions().ClearAutoModeIfExpired(ctx, sessionID, now)
+	if err == nil && cleared && o.autoReviewer != nil {
+		o.autoReviewer.ClearSessionCache(sessionID)
+	}
 	autoMu.Unlock()
 	if err != nil || !cleared {
 		return
 	}
 
+	serverTime := now
 	o.emit(nil, Event{
-		Type:      EventAutoModeExpired,
-		SessionID: sessionID,
-		Timestamp: now,
+		Type:          EventAutoModeExpired,
+		SessionID:     sessionID,
+		Timestamp:     now,
+		AutoModeLevel: store.AutoModeLevelSmartReadonly,
+		ServerTime:    &serverTime,
 	})
 }
 

@@ -284,4 +284,77 @@ describe("APISSEClient BUG-02 switchSession & resync_required", () => {
 
     client.close();
   });
+
+  it("registers and dispatches approval_reviewing and Smart Auto Mode extension payloads", () => {
+    installMockEventSource();
+    assert.ok(
+      (ALL_SSE_EVENT_TYPES as readonly string[]).includes("approval_reviewing"),
+      "approval_reviewing must be registered in ALL_SSE_EVENT_TYPES"
+    );
+
+    const events: APISSEEventEnvelope[] = [];
+    const client = new APISSEClient({
+      endpoint: "/api/v1/events",
+      onEvent: (ev) => events.push(ev),
+    });
+    client.connect("sess_smart");
+
+    MockEventSource.instances[0].emitEvent("approval_reviewing", {
+      session_id: "sess_smart",
+      task_id: "task_1",
+      tool_call_id: "call_1",
+      node_id: "node_1",
+      command: "curl -sS http://127.0.0.1:8080/health",
+      auto_mode_level: "smart_readonly",
+      review_model: "gpt-4o-mini",
+      timestamp: "2026-12-30T10:00:00Z",
+    });
+
+    MockEventSource.instances[0].emitEvent("auto_mode_changed", {
+      session_id: "sess_smart",
+      enabled: true,
+      auto_mode_until: "2026-12-30T10:15:00Z",
+      auto_mode_level: "smart_ops",
+      server_time: "2026-12-30T10:00:00Z",
+      timestamp: "2026-12-30T10:00:00Z",
+    });
+
+    MockEventSource.instances[0].emitEvent("approval_resolved", {
+      session_id: "sess_smart",
+      task_id: "task_1",
+      trigger_type: "auto_mode_llm_review",
+      review_source: "llm_reviewer",
+      review_decision: "allow",
+      review_model: "gpt-4o-mini",
+      review_reason: "只读健康探测无副作用",
+      review_latency_ms: 420,
+    });
+
+    assert.equal(events.length, 3);
+    assert.equal(events[0].type, "approval_reviewing");
+    assert.equal(
+      (events[0].payload as Record<string, unknown>).review_model,
+      "gpt-4o-mini"
+    );
+    assert.equal(events[1].type, "auto_mode_changed");
+    assert.equal(
+      (events[1].payload as Record<string, unknown>).auto_mode_level,
+      "smart_ops"
+    );
+    assert.equal(
+      (events[1].payload as Record<string, unknown>).server_time,
+      "2026-12-30T10:00:00Z"
+    );
+    assert.equal(events[2].type, "approval_resolved");
+    assert.equal(
+      (events[2].payload as Record<string, unknown>).trigger_type,
+      "auto_mode_llm_review"
+    );
+    assert.equal(
+      (events[2].payload as Record<string, unknown>).review_latency_ms,
+      420
+    );
+
+    client.close();
+  });
 });

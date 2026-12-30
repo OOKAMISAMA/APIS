@@ -1,8 +1,15 @@
 import React from "react";
-import { AlertTriangle, OctagonX, PowerOff, Zap } from "lucide-react";
+import { AlertTriangle, OctagonX, PowerOff, ShieldCheck, Zap } from "lucide-react";
+import type { AutoModeLevel } from "@/lib/api";
+import { cn } from "@/lib/utils";
+import {
+  DEFAULT_AUTO_MODE_LEVEL,
+  getAutoModeLevelMeta,
+} from "@/pages/workbench/smartAutoModeHelpers";
 
 interface AutoModeBannerProps {
   active: boolean;
+  level?: AutoModeLevel;
   remainingSec: number;
   onDisable: () => void;
   onEmergencyAbort: () => void;
@@ -15,43 +22,62 @@ function formatMMSS(sec: number): string {
 }
 
 /**
- * Persistent amber-red countdown alert banner when temporary auto-mode is active.
- * - Desktop (>= 768px): full status detail + [立即关闭] + [紧急中止]
- * - Mobile (< 768px): compact single-line red bar `⚡ 全自动 14:32` + [关闭] [中止] (>= 44px touch targets)
+ * Persistent dual-tier countdown banner when Smart Auto Mode is active:
+ * - `smart_readonly`: Amber banner (`智能只读自动已开启 · 剩余 MM:SS · ...`)
+ * - `smart_ops`: Orange-Red warning banner (`智能运维自动已开启 · 剩余 MM:SS · ...`)
+ * - Mobile (< 768px): compact single-line bar with >= 44px touch targets.
  */
 export const AutoModeBanner: React.FC<AutoModeBannerProps> = ({
   active,
+  level = DEFAULT_AUTO_MODE_LEVEL,
   remainingSec,
   onDisable,
   onEmergencyAbort,
 }) => {
   if (!active) return null;
 
+  const meta = getAutoModeLevelMeta(level);
+  const isOps = meta.level === "smart_ops";
   const countdown = formatMMSS(remainingSec);
 
   return (
     <div
       role="alert"
       data-testid="auto-mode-banner"
-      className="relative z-10 shrink-0 border-b border-rose-500/60 bg-gradient-to-r from-amber-600/95 via-rose-600/95 to-rose-700/95 text-white shadow-md transition-all duration-200"
+      data-auto-level={meta.level}
+      className={cn(
+        "relative z-10 shrink-0 border-b text-white shadow-md transition-all duration-200",
+        isOps
+          ? "border-rose-500/70 bg-gradient-to-r from-orange-600/95 via-rose-600/95 to-red-700/95"
+          : "border-amber-500/70 bg-gradient-to-r from-amber-700/95 via-amber-600/95 to-amber-700/95"
+      )}
     >
       {/* Desktop Layout (>= 768px) */}
       <div className="hidden items-center justify-between gap-3 px-4 py-2 md:flex">
-        <div className="flex min-w-0 items-center gap-2.5 text-xs font-medium">
+        <div className="flex min-w-0 items-center gap-2 text-xs font-medium">
           <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/15">
-            <AlertTriangle className="h-3.5 w-3.5 text-amber-200" />
+            {isOps ? (
+              <AlertTriangle className="h-3.5 w-3.5 text-amber-100" />
+            ) : (
+              <ShieldCheck className="h-3.5 w-3.5 text-amber-100" />
+            )}
           </span>
-          <span className="font-semibold">临时全自动模式已开启</span>
-          <span className="opacity-50">|</span>
+          <span data-testid="auto-mode-banner-title" className="shrink-0 font-semibold">
+            {meta.bannerTitle}
+          </span>
+          <span className="opacity-60">·</span>
           <span
             data-testid="auto-mode-countdown"
-            className="rounded bg-black/25 px-2 py-0.5 font-mono text-xs font-bold tracking-wider"
+            className="shrink-0 rounded bg-black/25 px-2 py-0.5 font-mono text-xs font-bold tracking-wider"
           >
             剩余 {countdown}
           </span>
-          <span className="opacity-50">|</span>
-          <span className="truncate text-rose-50/95">
-            L2 命令自动放行（L3 仍拦截）
+          <span className="opacity-60">·</span>
+          <span
+            data-testid="auto-mode-banner-detail"
+            className="truncate text-white/95"
+          >
+            {meta.bannerDetail}
           </span>
         </div>
 
@@ -77,11 +103,11 @@ export const AutoModeBanner: React.FC<AutoModeBannerProps> = ({
         </div>
       </div>
 
-      {/* Mobile Compact Single-Line Red Bar (< 768px) */}
+      {/* Mobile Compact Single-Line Bar (< 768px) */}
       <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 md:hidden">
         <div className="flex min-w-0 items-center gap-1.5 text-xs font-bold">
-          <Zap className="h-4 w-4 shrink-0 text-amber-200" />
-          <span className="truncate">全自动</span>
+          <Zap className="h-4 w-4 shrink-0 text-amber-100" />
+          <span className="truncate">{meta.shortLabel}</span>
           <span
             data-testid="auto-mode-countdown-mobile"
             className="rounded bg-black/25 px-1.5 py-0.5 font-mono text-xs"

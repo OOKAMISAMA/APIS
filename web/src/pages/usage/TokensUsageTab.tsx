@@ -23,12 +23,13 @@ import {
   type TokenUsageTopSessionsResponse,
   type UsageOrigin,
 } from "@/api/usage";
-import { APIError, type LLMProviderDTO } from "@/lib/api";
+import { APIError, type LLMProviderDTO, type TokenUsagePurpose } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import {
   formatAuditShortTime,
   formatAuditTimestamp,
 } from "@/pages/audit/auditUtils";
+import { TOKEN_USAGE_PURPOSE_OPTIONS } from "@/pages/audit/tokenUsageHelpers";
 import { TokenDailyChart } from "./components/TokenDailyChart";
 import {
   buildWorkbenchSessionUrl,
@@ -54,8 +55,10 @@ export interface TokensUsageTabProps {
   origin: UsageOrigin | "";
   providerId: string;
   modelId: string;
+  purpose?: TokenUsagePurpose | "";
   onChangeProviderId: (providerId: string) => void;
   onChangeModelId: (modelId: string) => void;
+  onChangePurpose?: (purpose: TokenUsagePurpose | "") => void;
   knownProviders: LLMProviderDTO[];
   refreshToken: number;
   onOpenSessionDiagnostics: (sessionId: string, title?: string) => void;
@@ -71,8 +74,10 @@ export function TokensUsageTab({
   origin,
   providerId,
   modelId,
+  purpose = "",
   onChangeProviderId,
   onChangeModelId,
+  onChangePurpose,
   knownProviders,
   refreshToken,
   onOpenSessionDiagnostics,
@@ -89,10 +94,11 @@ export function TokensUsageTab({
         origin,
         providerId,
         modelId,
+        purpose,
         refreshToken,
         localRetryTick,
       ]),
-    [from, to, origin, providerId, modelId, refreshToken, localRetryTick]
+    [from, to, origin, providerId, modelId, purpose, refreshToken, localRetryTick]
   );
 
   const [state, setState] = useState<{
@@ -120,6 +126,7 @@ export function TokensUsageTab({
       origin: origin || undefined,
       provider_id: providerId || undefined,
       model_id: modelId || undefined,
+      purpose: purpose || undefined,
     };
 
     Promise.all([
@@ -175,6 +182,7 @@ export function TokensUsageTab({
     origin,
     providerId,
     modelId,
+    purpose,
     refreshToken,
     localRetryTick,
     initialData,
@@ -298,8 +306,30 @@ export function TokensUsageTab({
           </select>
         </label>
 
-        {(providerId || modelId) && (
-          <div className="flex items-end sm:col-span-2">
+        <label className="flex flex-col gap-1">
+          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+            <Layers className="h-3 w-3" />
+            调用用途
+          </span>
+          <select
+            value={purpose}
+            onChange={(e) =>
+              onChangePurpose?.(e.target.value as TokenUsagePurpose | "")
+            }
+            aria-label="筛选调用用途"
+            data-testid="usage-tokens-filter-purpose"
+            className="h-11 rounded-lg border border-input bg-background px-3 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9"
+          >
+            {TOKEN_USAGE_PURPOSE_OPTIONS.map((opt) => (
+              <option key={opt.value || "all"} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {(providerId || modelId || purpose) && (
+          <div className="flex items-end">
             <Button
               type="button"
               variant="outline"
@@ -307,11 +337,12 @@ export function TokensUsageTab({
               onClick={() => {
                 onChangeProviderId("");
                 onChangeModelId("");
+                onChangePurpose?.("");
               }}
               data-testid="usage-tokens-clear-local-filters"
               className="min-h-[44px] md:min-h-[36px]"
             >
-              清空模型筛选
+              清空局部筛选
             </Button>
           </div>
         )}
@@ -510,7 +541,7 @@ export function TokensUsageTab({
           <div className="mb-3">
             <h2 className="text-sm font-semibold text-foreground">归因分布</h2>
             <p className="text-xs text-muted-foreground">
-              按 chat / triage / cron / title / rollup / other 统计 Token 占比
+              按主对话、智能自动审查、自主排障、定时巡检、自动标题与上下文压缩统计 Token 占比
             </p>
           </div>
 

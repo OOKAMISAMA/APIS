@@ -104,6 +104,10 @@ const TRIGGER_LABELS: Record<TriggerType, { label: string; style: string }> = {
   approved: { label: "人工批准", style: SEMANTIC_STYLES.blue.badge },
   modified: { label: "修改后批准", style: SEMANTIC_STYLES.amber.badge },
   auto_mode: { label: "全自动放行", style: SEMANTIC_STYLES.amber.badge },
+  auto_mode_llm_review: {
+    label: "AI 审查自动放行",
+    style: SEMANTIC_STYLES.blue.badge,
+  },
   rejected: { label: "已拒绝", style: SEMANTIC_STYLES.rose.badge },
 };
 

@@ -2184,6 +2184,7 @@ func TestSecurityH02R1_PreMigrationLegacyUnbindAndDeleteFailClosed(t *testing.T)
 		`DROP TRIGGER IF EXISTS trg_cmd_exec_history_ai`,
 		`DROP TABLE IF EXISTS session_node_history`,
 		`ALTER TABLE sessions DROP COLUMN node_history_complete`,
+		`ALTER TABLE sessions DROP COLUMN auto_mode_level`,
 		`DELETE FROM schema_migrations WHERE version >= 14`,
 	} {
 		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {

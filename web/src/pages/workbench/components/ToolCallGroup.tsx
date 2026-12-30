@@ -16,6 +16,7 @@ import { isSkillLoadCard } from "@/pages/workbench/skillToolCard";
 import { isSubagentRunCard } from "@/pages/workbench/subagentToolCard";
 import type {
   ForceExpandTaskSignal,
+  ReviewingApprovalItem,
   ToolCardItem,
   WorkbenchNode,
 } from "@/pages/workbench/types";
@@ -29,6 +30,7 @@ interface ToolCallGroupProps {
   highlightedTaskTone?: "primary" | "amber";
   forceExpandTask?: ForceExpandTaskSignal | null;
   pendingApprovalById?: Record<string, PendingApprovalItem>;
+  reviewingApprovalsByKey?: Readonly<Record<string, ReviewingApprovalItem>>;
   selectedDockApprovalId?: string | null;
   onFocusApprovalInDock?: (approvalId: string) => void;
   onSubmitApproval: (
@@ -68,6 +70,7 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
   highlightedTaskTone = "amber",
   forceExpandTask = null,
   pendingApprovalById,
+  reviewingApprovalsByKey,
   selectedDockApprovalId = null,
   onFocusApprovalInDock,
   onSubmitApproval,
@@ -141,6 +144,7 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
     const parsedCreated = Date.parse(card.createdAt);
     return {
       approvalId: card.taskId,
+      toolCallId: card.toolCallId,
       sessionId: card.sessionId,
       anchorMessageId: card.messageId || card.taskId,
       nodeName: node?.name || card.nodeId || "unknown",
@@ -153,6 +157,12 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
       reasonSummary: card.reason,
       createdAtMs: Number.isFinite(parsedCreated) ? parsedCreated : 0,
       editable: true,
+      autoApproveBlocked: card.autoApproveBlocked,
+      autoApproveBlockCode: card.autoApproveBlockCode,
+      autoApproveBlockReason: card.autoApproveBlockReason,
+      reviewSource: card.reviewSource,
+      reviewModel: card.reviewModel,
+      reviewLatencyMs: card.reviewLatencyMs,
     };
   };
 
@@ -295,6 +305,7 @@ export const ToolCallGroup: React.FC<ToolCallGroupProps> = ({
                 <ToolCallCard
                   card={card}
                   node={node}
+                  reviewingApprovalsByKey={reviewingApprovalsByKey}
                   highlighted={highlightedTaskId === card.taskId}
                   highlightTone={highlightedTaskTone}
                   forceExpandOutputNonce={
