@@ -13,10 +13,14 @@ import {
   classifyAutoApproveNotice,
   clearReviewingApprovals,
   computeAutoModeRemainingSec,
+  disableAutoModePessimistic,
   enableAutoModeWithSessionFallback,
   findReviewingApproval,
   mergeApprovalRequiredPayload,
   removeReviewingApproval,
+  resolveEffectiveReviewingApprovals,
+  shouldApplyLoadedAutoModeSnapshot,
+  shouldCalibrateClockFromEvent,
   upsertReviewingApproval,
   type ReviewingApprovalItem,
 } from "@/pages/workbench/smartAutoModeHelpers";
@@ -529,5 +533,259 @@ describe("Smart Auto Mode dual-tier UI & three-state approval/tool card renderin
     assert.ok(approvedHtml.includes("gpt-4o-mini"));
     assert.ok(approvedHtml.includes("650 ms"));
     assert.equal(approvedHtml.includes("auto_mode_llm_review"), false);
+  });
+});
+
+describe("R1-B M-06 / L-03 / L-04 Frontend Security & State Consistency Regression", () => {
+  it("M-06: pessimistic disableAutoMode does NOT clear state on 500/network failure and immediately reconciles session detail", async () => {
+    const events: string[] = [];
+    let reconciledSid = "";
+    let localAutoUntil: string | null = "2026-12-30T10:15:00Z";
+
+    const failOutcome = await disableAutoModePessimistic({
+      sessionId: "sess_m06",
+      setAutoMode: async (sid, payload) => {
+        events.push(`setAutoMode:${sid}:${String(payload.enabled)}`);
+        throw new Error("HTTP 500 Internal Server Error");
+      },
+      reconcileSessionDetail: async (sid) => {
+        events.push(`reconcile:${sid}`);
+        reconciledSid = sid;
+      },
+    });
+
+    assert.equal(failOutcome.ok, false);
+    if (!failOutcome.ok) {
+      assert.ok(failOutcome.errorMessage.includes("500"));
+    }
+    assert.equal(reconciledSid, "sess_m06");
+    assert.deepEqual(events, [
+      "setAutoMode:sess_m06:false",
+      "reconcile:sess_m06",
+    ]);
+    // Local auto-mode state remains untouched until backend confirms 2xx.
+    assert.equal(localAutoUntil, "2026-12-30T10:15:00Z");
+
+    // On 2xx success, returns ok=true with server response and does not trigger error reconcile.
+    let reconcileCalls = 0;
+    const okOutcome = await disableAutoModePessimistic({
+      sessionId: "sess_m06",
+      setAutoMode: async () => ({
+        session_id: "sess_m06",
+        enabled: false,
+        auto_mode_until: null,
+        auto_mode_level: "smart_readonly",
+        server_time: "2026-12-30T10:02:00Z",
+        reconciled_pending_count: 0,
+      }),
+      reconcileSessionDetail: async () => {
+        reconcileCalls += 1;
+      },
+    });
+    assert.equal(okOutcome.ok, true);
+    assert.equal(reconcileCalls, 0);
+    if (okOutcome.ok) {
+      localAutoUntil = okOutcome.response.auto_mode_until;
+    }
+    assert.equal(localAutoUntil, null);
+  });
+
+  it("M-06: slow GET session detail snapshot MUST NOT overwrite newer SSE auto_mode_changed/expired state", () => {
+    const reqStartedAt = 1_700_000_000_000;
+    // SSE update arrived AFTER detail GET started -> MUST skip stale snapshot.
+    assert.equal(
+      shouldApplyLoadedAutoModeSnapshot({
+        sessionId: "sess_1",
+        requestStartedAtMs: reqStartedAt,
+        lastSseAutoModeUpdate: { sessionId: "sess_1", at: reqStartedAt + 50 },
+      }),
+      false
+    );
+    // SSE update arrived at exact same ms -> still skip stale snapshot.
+    assert.equal(
+      shouldApplyLoadedAutoModeSnapshot({
+        sessionId: "sess_1",
+        requestStartedAtMs: reqStartedAt,
+        lastSseAutoModeUpdate: { sessionId: "sess_1", at: reqStartedAt },
+      }),
+      false
+    );
+    // SSE update arrived BEFORE detail GET started -> safe to apply fresh detail snapshot.
+    assert.equal(
+      shouldApplyLoadedAutoModeSnapshot({
+        sessionId: "sess_1",
+        requestStartedAtMs: reqStartedAt,
+        lastSseAutoModeUpdate: { sessionId: "sess_1", at: reqStartedAt - 10 },
+      }),
+      true
+    );
+    // SSE update for a DIFFERENT session -> does not block current session load.
+    assert.equal(
+      shouldApplyLoadedAutoModeSnapshot({
+        sessionId: "sess_1",
+        requestStartedAtMs: reqStartedAt,
+        lastSseAutoModeUpdate: { sessionId: "sess_other", at: reqStartedAt + 50 },
+      }),
+      true
+    );
+  });
+
+  it("L-03: hides approval_reviewing badges & progress bars when !isAutoModeActive", () => {
+    const reviewingMap = upsertReviewingApproval({}, "sess_1", {
+      session_id: "sess_1",
+      task_id: "task_rev_1",
+      tool_call_id: "call_rev_1",
+      node_id: "node_1",
+      command: "systemctl restart nginx",
+      auto_mode_level: "smart_ops",
+      review_model: "gpt-4o-mini",
+    });
+
+    assert.equal(
+      Object.keys(resolveEffectiveReviewingApprovals(reviewingMap, true)).length,
+      1
+    );
+    assert.equal(
+      Object.keys(resolveEffectiveReviewingApprovals(reviewingMap, false)).length,
+      0
+    );
+
+    const noop = () => {};
+    // When isAutoModeActive=false, ApprovalDockView MUST render zero reviewing indicators
+    // even if a stale reviewingApprovalsByKey map is still passed in.
+    const inactiveHtml = renderToStaticMarkup(
+      <ApprovalDockView
+        activeSessionId="sess_1"
+        items={[]}
+        state={createInitialApprovalDockState("sess_1", [])}
+        submittingIds={new Set()}
+        localSubmittingIds={new Set()}
+        batchProgress={null}
+        nowMs={Date.parse("2026-12-30T10:00:00Z")}
+        serverClockOffsetMs={0}
+        isAutoModeActive={false}
+        reviewingApprovalsByKey={reviewingMap}
+        focusPulse={false}
+        onSelectApprovalId={noop}
+        onSetCollapsed={noop}
+        onSetViewMode={noop}
+        onStartEdit={noop}
+        onEditFromBatch={noop}
+        onOpenSingleForItem={noop}
+        onCancelEdit={noop}
+        onChangeDraft={noop}
+        onToggleExpandCommand={noop}
+        onToggleExpandCommands={noop}
+        onToggleL3Confirm={noop}
+        onToggleSelectBatchItem={noop}
+        onToggleSelectBatchGroup={noop}
+        onSelectAllEligibleL2={noop}
+        onClearBatchSelection={noop}
+        onToggleRejectReason={noop}
+        onChangeRejectReason={noop}
+        onPickRejectQuickTag={noop}
+        onToggleEditDiffCollapsed={noop}
+        onDismissBatchSummary={noop}
+        onJumpToAnchor={noop}
+        onApproveClick={noop}
+        onApproveModifiedClick={noop}
+        onRejectClick={noop}
+        onBatchApproveClick={noop}
+        onBatchRejectClick={noop}
+        onDockKeyDown={noop}
+      />
+    );
+    assert.equal(inactiveHtml.includes("approval-dock-reviewing-only"), false);
+    assert.equal(inactiveHtml.includes("approval-dock-reviewing-badge"), false);
+  });
+
+  it("L-04: replayable auto_mode_changed/auto_mode_expired SSE frames MUST NOT calibrate serverClockOffsetMs", () => {
+    assert.equal(shouldCalibrateClockFromEvent("sse_auto_mode_changed"), false);
+    assert.equal(shouldCalibrateClockFromEvent("sse_auto_mode_expired"), false);
+    assert.equal(shouldCalibrateClockFromEvent("http_response"), true);
+    assert.equal(shouldCalibrateClockFromEvent("sse_connected"), true);
+    assert.equal(shouldCalibrateClockFromEvent("sse_ping"), true);
+  });
+
+  it("M-06 UI: WorkbenchTopBar & AutoModeBanner render updating state cleanly while disable request is in flight", () => {
+    const noop = () => {};
+    const topbarHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <WorkbenchTopBar
+          sessionId="sess_1"
+          sessionTitle="Test"
+          onRenameSession={noop}
+          allNodes={[]}
+          boundNodes={[]}
+          onSetSessionNodeIds={noop}
+          onRemoveNode={noop}
+          providers={[]}
+          selectedProviderId={null}
+          onSelectProvider={noop}
+          affinityEpoch={0}
+          affinityKey="k"
+          supportsAffinityRouting={false}
+          promptFrozen={false}
+          cacheStats={null}
+          contextBudget={null}
+          rollupState={null}
+          isRunning={false}
+          rotatingAffinity={false}
+          onRotateAffinity={noop}
+          compactingSession={false}
+          canCompact={false}
+          compactFeedback={null}
+          onCompactSession={noop}
+          isAutoModeActive={true}
+          isUpdatingAutoMode={true}
+          autoModeLevel="smart_ops"
+          autoModeRemainingSec={420}
+          onEnableAutoMode={noop}
+          onDisableAutoMode={noop}
+          rightPanelOpen={true}
+          onToggleRightPanel={noop}
+          onOpenMobileSessions={noop}
+          onOpenMobileNodes={noop}
+          onOpenSearch={noop}
+        />
+      </MemoryRouter>
+    );
+    assert.ok(topbarHtml.includes('data-auto-updating="true"'));
+    assert.ok(topbarHtml.includes("智能运维: 关闭中..."));
+
+    const bannerHtml = renderToStaticMarkup(
+      <AutoModeBanner
+        active={true}
+        updating={true}
+        level="smart_ops"
+        remainingSec={420}
+        onDisable={noop}
+        onEmergencyAbort={noop}
+      />
+    );
+    assert.ok(bannerHtml.includes("关闭中..."));
+
+    // Verify new R1 block code localized notices classify accurately.
+    const imdsNotice = classifyAutoApproveNotice({
+      autoApproveBlocked: true,
+      autoApproveBlockCode: "CLOUD_METADATA_BLOCK",
+      reviewSource: "static_guard",
+    });
+    assert.equal(imdsNotice?.kind, "hard_block");
+    assert.ok(imdsNotice?.reason.includes("云元数据"));
+
+    const truncNotice = classifyAutoApproveNotice({
+      autoApproveBlocked: true,
+      autoApproveBlockCode: "AST_SUMMARY_TRUNCATED",
+      reviewSource: "static_guard",
+    });
+    assert.equal(truncNotice?.kind, "hard_block");
+
+    const secretNotice = classifyAutoApproveNotice({
+      autoApproveBlocked: true,
+      autoApproveBlockCode: "LLM_REVIEW_SECRET_DETECTED",
+      reviewSource: "llm_reviewer",
+    });
+    assert.equal(secretNotice?.kind, "llm_degraded");
   });
 });

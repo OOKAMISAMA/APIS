@@ -62,16 +62,33 @@ func walkSummaryNode(node syntax.Node, summary *ASTSummary) {
 			}
 		case *syntax.Redirect:
 			if len(summary.Redirects) < MaxASTSummaryRedirects {
-				summary.Redirects = append(summary.Redirects, summarizeRedirect(v))
+				redir, trunc := summarizeRedirect(v)
+				if trunc {
+					summary.Truncated = true
+				}
+				summary.Redirects = append(summary.Redirects, redir)
+			} else {
+				summary.Truncated = true
+				summary.OmittedRedirects++
 			}
 		case *syntax.CallExpr:
 			if len(v.Args) > 0 {
-				cmd := summarizeCallExpr(v)
+				cmd, omittedArgs, argTrunc := summarizeCallExpr(v)
 				if cmd.Name != astSummaryDynamicMarker && path.Base(cmd.Name) == "sudo" {
 					summary.HasSudo = true
 				}
 				if len(summary.Commands) < MaxASTSummaryCommands {
+					if omittedArgs > 0 {
+						summary.Truncated = true
+						summary.OmittedArgs += omittedArgs
+					}
+					if argTrunc {
+						summary.Truncated = true
+					}
 					summary.Commands = append(summary.Commands, cmd)
+				} else {
+					summary.Truncated = true
+					summary.OmittedCommands++
 				}
 			}
 		}
@@ -79,70 +96,79 @@ func walkSummaryNode(node syntax.Node, summary *ASTSummary) {
 	})
 }
 
-func summarizeRedirect(r *syntax.Redirect) ASTRedirect {
+func summarizeRedirect(r *syntax.Redirect) (ASTRedirect, bool) {
 	out := ASTRedirect{
 		Op: r.Op.String(),
 	}
 	if r.N != nil {
 		out.FD = r.N.Value
 	}
+	truncated := false
 	switch r.Op {
 	case syntax.Hdoc, syntax.DashHdoc:
 		if r.Hdoc != nil {
 			hw := l3.ResolveWord(r.Hdoc)
 			if hw.HasParamExp || hw.HasDynamic {
 				out.Target = astSummaryDynamicMarker
-				return out
+				return out, false
 			}
 		}
 		if r.Word != nil {
-			out.Target = summarizeWord(r.Word)
+			out.Target, truncated = summarizeWord(r.Word)
 		} else {
 			out.Target = "<heredoc>"
 		}
 	default:
 		if r.Word != nil {
-			out.Target = summarizeWord(r.Word)
+			out.Target, truncated = summarizeWord(r.Word)
 		}
 	}
-	return out
+	return out, truncated
 }
 
-func summarizeCallExpr(call *syntax.CallExpr) ASTCommand {
-	name := summarizeWord(call.Args[0])
-	argLimit := len(call.Args) - 1
+func summarizeCallExpr(call *syntax.CallExpr) (ASTCommand, int, bool) {
+	name, nameTrunc := summarizeWord(call.Args[0])
+	totalArgs := len(call.Args) - 1
+	argLimit := totalArgs
+	omittedArgs := 0
 	if argLimit > MaxASTSummaryArgsPerCommand {
+		omittedArgs = totalArgs - MaxASTSummaryArgsPerCommand
 		argLimit = MaxASTSummaryArgsPerCommand
 	}
 	args := make([]string, 0, argLimit)
+	anyTrunc := nameTrunc
 	for i := 1; i <= argLimit; i++ {
-		args = append(args, summarizeWord(call.Args[i]))
+		s, trunc := summarizeWord(call.Args[i])
+		if trunc {
+			anyTrunc = true
+		}
+		args = append(args, s)
 	}
 	return ASTCommand{
 		Name: name,
 		Args: args,
-	}
+	}, omittedArgs, anyTrunc
 }
 
-func summarizeWord(w *syntax.Word) string {
+func summarizeWord(w *syntax.Word) (string, bool) {
 	if w == nil {
-		return ""
+		return "", false
 	}
 	rw := l3.ResolveWord(w)
 	if rw.HasParamExp || rw.HasDynamic {
-		return astSummaryDynamicMarker
+		return astSummaryDynamicMarker, false
 	}
 	return truncateUTF8Bytes(rw.Literal, MaxASTSummaryArgBytes)
 }
 
-func truncateUTF8Bytes(s string, maxBytes int) string {
+func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
 	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
+		return s, false
 	}
 	// Trim at a valid UTF-8 rune boundary without exceeding maxBytes.
 	end := maxBytes
 	for end > 0 && !utf8.RuneStart(s[end]) {
 		end--
 	}
-	return strings.Clone(s[:end])
+	return strings.Clone(s[:end]), true
 }

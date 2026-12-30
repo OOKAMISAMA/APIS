@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils";
 import {
   classifyAutoApproveNotice,
   findReviewingApproval,
+  resolveEffectiveReviewingApprovals,
   type ReviewingApprovalItem,
 } from "@/pages/workbench/smartAutoModeHelpers";
 import {
@@ -76,6 +77,8 @@ export interface ApprovalDockProps {
   externalFocusRequest?: ExternalFocusRequest | null;
   /** 服务端时间偏移量（ms） */
   serverClockOffsetMs?: number;
+  /** 当前会话是否处于自动模式激活态（L-03：非激活态兜底不渲染 approval_reviewing 徽标与进度条） */
+  isAutoModeActive?: boolean;
   /** 正在进行 LLM 安全审查的命令映射（支持 taskId / toolCallId 双键查找） */
   reviewingApprovalsByKey?: Readonly<Record<string, ReviewingApprovalItem>>;
   /** 点击“定位上下文”时通知消息流滚动并高亮对应锚点 */
@@ -125,6 +128,7 @@ export interface ApprovalDockViewProps {
   batchProgress: BatchSubmitProgress | null;
   nowMs: number;
   serverClockOffsetMs: number;
+  isAutoModeActive?: boolean;
   reviewingApprovalsByKey?: Readonly<Record<string, ReviewingApprovalItem>>;
   focusPulse: boolean;
   containerRef?: React.RefObject<HTMLElement>;
@@ -198,6 +202,7 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
   batchProgress,
   nowMs,
   serverClockOffsetMs,
+  isAutoModeActive = true,
   reviewingApprovalsByKey,
   focusPulse,
   containerRef,
@@ -229,9 +234,12 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
   onBatchRejectClick,
   onDockKeyDown,
 }) => {
-  const reviewingEntries = reviewingApprovalsByKey
-    ? Object.values(reviewingApprovalsByKey)
-    : [];
+  // L-03: Hide approval_reviewing badges & progress bars whenever auto-mode is inactive.
+  const effectiveReviewingMap = resolveEffectiveReviewingApprovals(
+    reviewingApprovalsByKey,
+    isAutoModeActive
+  );
+  const reviewingEntries = Object.values(effectiveReviewingMap);
 
   const renderAutoApproveNotice = (
     item: PendingApprovalItem,
@@ -1202,7 +1210,7 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
 
                       {(() => {
                         const matchedRev = findReviewingApproval(
-                          reviewingApprovalsByKey,
+                          effectiveReviewingMap,
                           {
                             taskId: item.approvalId,
                             toolCallId: item.toolCallId,
@@ -1465,7 +1473,7 @@ export const ApprovalDockView: React.FC<ApprovalDockViewProps> = ({
     nowMs,
     serverClockOffsetMs
   );
-  const currentReviewing = findReviewingApproval(reviewingApprovalsByKey, {
+  const currentReviewing = findReviewingApproval(effectiveReviewingMap, {
     taskId: currentItem.approvalId,
     toolCallId: currentItem.toolCallId,
   });
@@ -2143,6 +2151,7 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
   submittingIds,
   externalFocusRequest = null,
   serverClockOffsetMs = 0,
+  isAutoModeActive = true,
   reviewingApprovalsByKey,
   onJumpToAnchor,
   onApprove,
@@ -2320,9 +2329,11 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
 
   // Observe dock height changes so parent scroll container keeps bottom-anchored
   // ONLY when user was already reading at the bottom (<= 48px).
-  const reviewingCount = reviewingApprovalsByKey
-    ? Object.keys(reviewingApprovalsByKey).length
-    : 0;
+  const effectiveDockReviewingMap = resolveEffectiveReviewingApprovals(
+    reviewingApprovalsByKey,
+    isAutoModeActive
+  );
+  const reviewingCount = Object.keys(effectiveDockReviewingMap).length;
   useEffect(() => {
     if (items.length === 0 && reviewingCount === 0) {
       onHeightChangeRef.current?.(0);
@@ -3237,7 +3248,8 @@ export const ApprovalDock: React.FC<ApprovalDockProps> = ({
       batchProgress={batchProgress}
       nowMs={nowMs}
       serverClockOffsetMs={serverClockOffsetMs}
-      reviewingApprovalsByKey={reviewingApprovalsByKey}
+      isAutoModeActive={isAutoModeActive}
+      reviewingApprovalsByKey={effectiveDockReviewingMap}
       focusPulse={focusPulse}
       containerRef={containerRef}
       onSelectApprovalId={handleSelectApprovalId}

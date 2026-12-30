@@ -2,7 +2,10 @@ package guard
 
 import (
 	"fmt"
+	"net/netip"
+	"net/url"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/OOKAMISAMA/APIS/internal/guard/l3"
@@ -15,61 +18,411 @@ type layer0Block struct {
 	matched string
 }
 
+const maxLayer0TrackedCWDs = 8
+
+// layer0CWDSet tracks the finite set of candidate POSIX working directories
+// along AST control-flow and command chains. Empty string "" represents an
+// unknown/dynamic CWD (fail-closed for relative write targets).
+type layer0CWDSet struct {
+	paths []string
+}
+
+func unknownLayer0CWDSet() layer0CWDSet {
+	return layer0CWDSet{paths: []string{""}}
+}
+
+func (c layer0CWDSet) union(other layer0CWDSet) layer0CWDSet {
+	if len(c.paths) == 0 {
+		return other
+	}
+	if len(other.paths) == 0 {
+		return c
+	}
+	seen := make(map[string]bool, len(c.paths)+len(other.paths))
+	out := make([]string, 0, len(c.paths)+len(other.paths))
+	add := func(p string) {
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	for _, p := range c.paths {
+		add(p)
+	}
+	for _, p := range other.paths {
+		add(p)
+	}
+	if len(out) > maxLayer0TrackedCWDs {
+		if !seen[""] {
+			out = append(out[:maxLayer0TrackedCWDs-1], "")
+		} else {
+			out = out[:maxLayer0TrackedCWDs]
+		}
+	}
+	return layer0CWDSet{paths: out}
+}
+
+func (c layer0CWDSet) equal(other layer0CWDSet) bool {
+	if len(c.paths) != len(other.paths) {
+		return false
+	}
+	seen := make(map[string]bool, len(c.paths))
+	for _, p := range c.paths {
+		seen[p] = true
+	}
+	for _, p := range other.paths {
+		if !seen[p] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c layer0CWDSet) applyCDTarget(target string) layer0CWDSet {
+	if len(c.paths) == 0 {
+		return unknownLayer0CWDSet()
+	}
+	seen := make(map[string]bool, len(c.paths))
+	out := make([]string, 0, len(c.paths))
+	for _, p := range c.paths {
+		resolved := l3.ResolveCDTarget(p, target)
+		if !seen[resolved] {
+			seen[resolved] = true
+			out = append(out, resolved)
+		}
+	}
+	return layer0CWDSet{paths: out}
+}
+
 // checkLayer0 performs deterministic AST-level hard-blocking checks that MUST
 // never reach the Layer 2 LLM reviewer under any auto-mode tier:
 //  1. Background / coprocess / disown execution (`&`).
 //  2. GTFOBins indirect execution escape flags and generic indirect executors.
-//  3. Sensitive credential / privilege escalation / persistence commands & targets.
-//  4. Local file exfiltration and arbitrary file-write flags on curl / wget.
+//  3. Sensitive credential / privilege escalation / persistence commands & targets
+//     with CWD tracking (`cd`, `sudo -D`, `env -C/--chdir`), `-t` basename joining,
+//     brace-expanded redirects, and Fail-Closed dynamic/unknown-CWD handling.
+//  4. Cloud metadata SSRF hard-blocking and local file exfiltration / disk-write
+//     flags on curl / wget.
 func checkLayer0(stmts []*syntax.Stmt) (layer0Block, bool) {
+	blk, hit, _, _ := checkLayer0StmtsSet(stmts, unknownLayer0CWDSet())
+	return blk, hit
+}
+
+func checkLayer0StmtsSet(stmts []*syntax.Stmt, inCWD layer0CWDSet) (layer0Block, bool, layer0CWDSet, layer0CWDSet) {
+	if len(stmts) == 0 {
+		return layer0Block{}, false, inCWD, inCWD
+	}
+	cur := inCWD
+	lastSucc, lastFail := inCWD, inCWD
+	for _, stmt := range stmts {
+		blk, hit, succ, fail := checkLayer0Stmt(stmt, cur)
+		if hit {
+			return blk, true, succ, fail
+		}
+		lastSucc, lastFail = succ, fail
+		cur = succ.union(fail)
+	}
+	return layer0Block{}, false, lastSucc, lastFail
+}
+
+func checkLayer0Stmt(stmt *syntax.Stmt, inCWD layer0CWDSet) (layer0Block, bool, layer0CWDSet, layer0CWDSet) {
+	if stmt == nil {
+		return layer0Block{}, false, inCWD, inCWD
+	}
+	if stmt.Background || stmt.Coprocess || stmt.Disown {
+		return layer0Block{
+			code:    BlockCodeGTFOBinsFlagBlock,
+			reason:  "禁止自动放行后台常驻(&)或协程任务，需人工审批",
+			matched: l3.PrintNode(stmt),
+		}, true, inCWD, inCWD
+	}
+
+	for _, r := range stmt.Redirs {
+		if r == nil {
+			continue
+		}
+		if r.Word != nil {
+			if blk, hit := checkLayer0Embedded(r.Word, inCWD); hit {
+				return blk, true, inCWD, inCWD
+			}
+		}
+		if r.Hdoc != nil {
+			if blk, hit := checkLayer0Embedded(r.Hdoc, inCWD); hit {
+				return blk, true, inCWD, inCWD
+			}
+		}
+		if blk, hit := checkLayer0Redirect(r, inCWD); hit {
+			return blk, true, inCWD, inCWD
+		}
+	}
+
+	if stmt.Cmd == nil {
+		return layer0Block{}, false, inCWD, inCWD
+	}
+
+	switch cmd := stmt.Cmd.(type) {
+	case *syntax.CallExpr:
+		for _, a := range cmd.Assigns {
+			if a != nil {
+				if blk, hit := checkLayer0Embedded(a, inCWD); hit {
+					return blk, true, inCWD, inCWD
+				}
+			}
+		}
+		for _, w := range cmd.Args {
+			if w != nil {
+				if blk, hit := checkLayer0Embedded(w, inCWD); hit {
+					return blk, true, inCWD, inCWD
+				}
+			}
+		}
+		if len(cmd.Args) == 0 {
+			return layer0Block{}, false, inCWD, inCWD
+		}
+		if blk, hit := checkLayer0CallExpr(cmd, inCWD); hit {
+			return blk, true, inCWD, inCWD
+		}
+		succCWD, failCWD := computeLayer0CDOutcome(l3.ResolveWords(cmd.Args), inCWD)
+		return layer0Block{}, false, succCWD, failCWD
+
+	case *syntax.BinaryCmd:
+		if cmd.Op == syntax.AndStmt {
+			blk, hit, xSucc, xFail := checkLayer0Stmt(cmd.X, inCWD)
+			if hit {
+				return blk, true, xSucc, xFail
+			}
+			blk, hit, ySucc, yFail := checkLayer0Stmt(cmd.Y, xSucc)
+			if hit {
+				return blk, true, ySucc, yFail
+			}
+			return layer0Block{}, false, ySucc, xFail.union(yFail)
+		}
+		if cmd.Op == syntax.OrStmt {
+			blk, hit, xSucc, xFail := checkLayer0Stmt(cmd.X, inCWD)
+			if hit {
+				return blk, true, xSucc, xFail
+			}
+			blk, hit, ySucc, yFail := checkLayer0Stmt(cmd.Y, xFail)
+			if hit {
+				return blk, true, ySucc, yFail
+			}
+			return layer0Block{}, false, xSucc.union(ySucc), yFail
+		}
+		// Pipelines do not propagate cd to downstream stages or parent shell.
+		if blk, hit, _, _ := checkLayer0Stmt(cmd.X, inCWD); hit {
+			return blk, true, inCWD, inCWD
+		}
+		if blk, hit, _, _ := checkLayer0Stmt(cmd.Y, inCWD); hit {
+			return blk, true, inCWD, inCWD
+		}
+		return layer0Block{}, false, inCWD, inCWD
+
+	case *syntax.Subshell:
+		if blk, hit, _, _ := checkLayer0StmtsSet(cmd.Stmts, inCWD); hit {
+			return blk, true, inCWD, inCWD
+		}
+		return layer0Block{}, false, inCWD, inCWD
+
+	case *syntax.Block:
+		return checkLayer0StmtsSet(cmd.Stmts, inCWD)
+
+	case *syntax.IfClause:
+		blk, hit, condSucc, condFail := checkLayer0StmtsSet(cmd.Cond, inCWD)
+		if hit {
+			return blk, true, condSucc, condFail
+		}
+		blk, hit, thenSucc, thenFail := checkLayer0StmtsSet(cmd.Then, condSucc)
+		if hit {
+			return blk, true, thenSucc, thenFail
+		}
+		if cmd.Else != nil {
+			blk, hit, elseSucc, elseFail := checkLayer0Stmt(&syntax.Stmt{Cmd: cmd.Else}, condFail)
+			if hit {
+				return blk, true, elseSucc, elseFail
+			}
+			return layer0Block{}, false, thenSucc.union(elseSucc), thenFail.union(elseFail)
+		}
+		return layer0Block{}, false, thenSucc.union(condFail), thenFail.union(condFail)
+
+	case *syntax.WhileClause:
+		blk, hit, condSucc, condFail := checkLayer0StmtsSet(cmd.Cond, inCWD)
+		if hit {
+			return blk, true, condSucc, condFail
+		}
+		blk, hit, doSucc, doFail := checkLayer0StmtsSet(cmd.Do, condSucc)
+		if hit {
+			return blk, true, doSucc, doFail
+		}
+		all := condSucc.union(condFail).union(doSucc).union(doFail)
+		if !all.equal(inCWD) {
+			unk := unknownLayer0CWDSet()
+			if blk, hit, _, _ := checkLayer0StmtsSet(cmd.Cond, unk); hit {
+				return blk, true, unk, unk
+			}
+			if blk, hit, _, _ := checkLayer0StmtsSet(cmd.Do, unk); hit {
+				return blk, true, unk, unk
+			}
+			return layer0Block{}, false, unk, unk
+		}
+		return layer0Block{}, false, inCWD, inCWD
+
+	case *syntax.ForClause:
+		if cmd.Loop != nil {
+			if blk, hit := checkLayer0Embedded(cmd.Loop, inCWD); hit {
+				return blk, true, inCWD, inCWD
+			}
+		}
+		blk, hit, doSucc, doFail := checkLayer0StmtsSet(cmd.Do, inCWD)
+		if hit {
+			return blk, true, doSucc, doFail
+		}
+		all := doSucc.union(doFail)
+		if !all.equal(inCWD) {
+			unk := unknownLayer0CWDSet()
+			if blk, hit, _, _ := checkLayer0StmtsSet(cmd.Do, unk); hit {
+				return blk, true, unk, unk
+			}
+			return layer0Block{}, false, unk, unk
+		}
+		return layer0Block{}, false, inCWD, inCWD
+
+	case *syntax.CaseClause:
+		if cmd.Word != nil {
+			if blk, hit := checkLayer0Embedded(cmd.Word, inCWD); hit {
+				return blk, true, inCWD, inCWD
+			}
+		}
+		outSucc := inCWD
+		outFail := inCWD
+		for _, item := range cmd.Items {
+			if item == nil {
+				continue
+			}
+			for _, pat := range item.Patterns {
+				if pat != nil {
+					if blk, hit := checkLayer0Embedded(pat, inCWD); hit {
+						return blk, true, inCWD, inCWD
+					}
+				}
+			}
+			blk, hit, itemSucc, itemFail := checkLayer0StmtsSet(item.Stmts, inCWD)
+			if hit {
+				return blk, true, itemSucc, itemFail
+			}
+			outSucc = outSucc.union(itemSucc)
+			outFail = outFail.union(itemFail)
+		}
+		return layer0Block{}, false, outSucc, outFail
+
+	case *syntax.FuncDecl:
+		if blk, hit, _, _ := checkLayer0Stmt(cmd.Body, inCWD); hit {
+			return blk, true, inCWD, inCWD
+		}
+		return layer0Block{}, false, inCWD, inCWD
+
+	case *syntax.TimeClause:
+		return checkLayer0Stmt(cmd.Stmt, inCWD)
+
+	case *syntax.CoprocClause:
+		if cmd.Name != nil {
+			if blk, hit := checkLayer0Embedded(cmd.Name, inCWD); hit {
+				return blk, true, inCWD, inCWD
+			}
+		}
+		if blk, hit, _, _ := checkLayer0Stmt(cmd.Stmt, inCWD); hit {
+			return blk, true, inCWD, inCWD
+		}
+		return layer0Block{}, false, inCWD, inCWD
+
+	case *syntax.DeclClause:
+		for _, a := range cmd.Args {
+			if a != nil {
+				if blk, hit := checkLayer0Embedded(a, inCWD); hit {
+					return blk, true, inCWD, inCWD
+				}
+			}
+		}
+		return layer0Block{}, false, inCWD, inCWD
+
+	default:
+		if blk, hit := checkLayer0Embedded(cmd, inCWD); hit {
+			return blk, true, inCWD, inCWD
+		}
+		return layer0Block{}, false, inCWD, inCWD
+	}
+}
+
+func checkLayer0Embedded(node syntax.Node, inCWD layer0CWDSet) (layer0Block, bool) {
+	if node == nil {
+		return layer0Block{}, false
+	}
 	var (
 		blocked layer0Block
 		hit     bool
 	)
-
-	for _, root := range stmts {
-		if hit {
-			break
+	syntax.Walk(node, func(n syntax.Node) bool {
+		if hit || n == nil {
+			return false
 		}
-		syntax.Walk(root, func(n syntax.Node) bool {
-			if hit || n == nil {
-				return false
+		switch sub := n.(type) {
+		case *syntax.CmdSubst:
+			if blk, ok, _, _ := checkLayer0StmtsSet(sub.Stmts, inCWD); ok {
+				blocked = blk
+				hit = true
 			}
-			switch v := n.(type) {
-			case *syntax.Stmt:
-				if v.Background || v.Coprocess || v.Disown {
-					blocked = layer0Block{
-						code:    BlockCodeGTFOBinsFlagBlock,
-						reason:  "禁止自动放行后台常驻(&)或协程任务，需人工审批",
-						matched: l3.PrintNode(v),
-					}
-					hit = true
-					return false
-				}
-				for _, r := range v.Redirs {
-					if blk, ok := checkLayer0Redirect(r); ok {
-						blocked = blk
-						hit = true
-						return false
-					}
-				}
-			case *syntax.CallExpr:
-				if len(v.Args) == 0 {
-					return true
-				}
-				if blk, ok := checkLayer0CallExpr(v); ok {
-					blocked = blk
-					hit = true
-					return false
-				}
+			return false
+		case *syntax.ProcSubst:
+			if blk, ok, _, _ := checkLayer0StmtsSet(sub.Stmts, inCWD); ok {
+				blocked = blk
+				hit = true
 			}
-			return true
-		})
-	}
+			return false
+		}
+		return true
+	})
 	return blocked, hit
 }
 
-func checkLayer0Redirect(r *syntax.Redirect) (layer0Block, bool) {
+func computeLayer0CDOutcome(args []l3.ResolvedWord, inCWD layer0CWDSet) (layer0CWDSet, layer0CWDSet) {
+	if len(args) == 0 || args[0].HasParamExp || args[0].HasDynamic {
+		return inCWD, inCWD
+	}
+	base := path.Base(args[0].Literal)
+	if base == "popd" {
+		return unknownLayer0CWDSet(), inCWD
+	}
+	if base != "cd" && base != "pushd" {
+		return inCWD, inCWD
+	}
+	idx := 1
+	for idx < len(args) {
+		tok := args[idx].Literal
+		if tok == "--" {
+			idx++
+			break
+		}
+		if base == "cd" && (tok == "-L" || tok == "-P" || tok == "-e" || tok == "-@") {
+			idx++
+			continue
+		}
+		if base == "pushd" && tok == "-n" {
+			idx++
+			continue
+		}
+		break
+	}
+	if idx >= len(args) {
+		return unknownLayer0CWDSet(), inCWD
+	}
+	target := args[idx]
+	if target.HasParamExp || target.HasDynamic {
+		return unknownLayer0CWDSet(), inCWD
+	}
+	return inCWD.applyCDTarget(target.Literal), inCWD
+}
+
+func checkLayer0Redirect(r *syntax.Redirect, inCWD layer0CWDSet) (layer0Block, bool) {
 	if r == nil || r.Word == nil {
 		return layer0Block{}, false
 	}
@@ -89,32 +442,35 @@ func checkLayer0Redirect(r *syntax.Redirect) (layer0Block, bool) {
 		return layer0Block{}, false
 	}
 
-	rw := l3.ResolveWord(r.Word)
-	if rw.HasParamExp || rw.HasDynamic {
-		// Dynamic targets are also caught by l3.RuleNoAutoDynamicTarget;
-		// check static prefix defensively in case a sensitive prefix is visible.
-		if rw.StaticPrefix != "" && isSensitiveTargetPath(rw.StaticPrefix) {
+	matched := l3.PrintNode(r)
+
+	// Perform bounded Bash brace expansion on the redirect word so payloads such
+	// as `echo x > /etc/{passwd,shadow}` cannot bypass sensitive-path matching.
+	var candidates []l3.ResolvedWord
+	if expanded, hasBrace, trunc := l3.ExpandWordsBraces([]*syntax.Word{r.Word}); hasBrace {
+		if trunc {
 			return layer0Block{
-				code:    BlockCodeSensitiveTargetBlock,
-				reason:  fmt.Sprintf("禁止自动放行重定向写入敏感系统路径 %q，需人工审批", rw.Raw),
-				matched: l3.PrintNode(r),
+				code:    BlockCodeAnalysisTruncated,
+				reason:  "重定向目标花括号展开超出静态分析安全上限，禁止自动放行，需人工审批",
+				matched: matched,
 			}, true
 		}
-		return layer0Block{}, false
+		candidates = expanded
+	} else {
+		candidates = []l3.ResolvedWord{l3.ResolveWord(r.Word)}
 	}
 
-	// Exempt pure discard redirections to /dev/null: >/dev/null, 1>/dev/null,
-	// 2>/dev/null, &>/dev/null (and append/clobber equivalents).
-	if isHarmlessDevNullDiscardRedir(r, rw) {
-		return layer0Block{}, false
-	}
-
-	if isSensitiveTargetPath(rw.Literal) {
-		return layer0Block{
-			code:    BlockCodeSensitiveTargetBlock,
-			reason:  fmt.Sprintf("禁止自动放行重定向写入敏感凭据或系统持久化路径 %q，需人工审批", rw.Literal),
-			matched: l3.PrintNode(r),
-		}, true
+	for _, rw := range candidates {
+		// Exempt pure discard redirections to /dev/null: >/dev/null, 1>/dev/null,
+		// 2>/dev/null, &>/dev/null (and append/clobber equivalents).
+		if isHarmlessDevNullDiscardRedir(r, rw) {
+			continue
+		}
+		for _, cwd := range inCWD.paths {
+			if blk, hit := evaluateLayer0WriteWord("redirect", rw, writeTargetPath, cwd, matched); hit {
+				return blk, true
+			}
+		}
 	}
 	return layer0Block{}, false
 }
@@ -151,13 +507,15 @@ func isPureDigits(s string) bool {
 	return true
 }
 
-func checkLayer0CallExpr(call *syntax.CallExpr) (layer0Block, bool) {
+func checkLayer0CallExpr(call *syntax.CallExpr, inCWD layer0CWDSet) (layer0Block, bool) {
 	args := l3.ResolveWords(call.Args)
 	if len(args) == 0 {
 		return layer0Block{}, false
 	}
-	if blk, hit := checkLayer0ResolvedCallArgs(args); hit {
-		return blk, true
+	for _, cwd := range inCWD.paths {
+		if blk, hit := checkLayer0ResolvedCallArgs(args, cwd); hit {
+			return blk, true
+		}
 	}
 
 	// Also inspect bounded Bash brace expansions so obfuscations such as
@@ -165,8 +523,10 @@ func checkLayer0CallExpr(call *syntax.CallExpr) (layer0Block, bool) {
 	// cannot bypass Layer 0 static argument checks.
 	if expanded, hasBrace, trunc := l3.ExpandWordsBraces(call.Args); hasBrace {
 		if len(expanded) > 0 {
-			if blk, hit := checkLayer0ResolvedCallArgs(expanded); hit {
-				return blk, true
+			for _, cwd := range inCWD.paths {
+				if blk, hit := checkLayer0ResolvedCallArgs(expanded, cwd); hit {
+					return blk, true
+				}
 			}
 		}
 		if trunc {
@@ -180,7 +540,7 @@ func checkLayer0CallExpr(call *syntax.CallExpr) (layer0Block, bool) {
 	return layer0Block{}, false
 }
 
-func checkLayer0ResolvedCallArgs(args []l3.ResolvedWord) (layer0Block, bool) {
+func checkLayer0ResolvedCallArgs(args []l3.ResolvedWord, cwd string) (layer0Block, bool) {
 	// Pre-unwrap checks: catch wrappers that are themselves Layer 0 blocked
 	// (`env -S`, `nohup`) before UnwrapCommandArgs peels or splices them.
 	if blk, hit := checkLayer0PreUnwrap(args); hit {
@@ -188,10 +548,9 @@ func checkLayer0ResolvedCallArgs(args []l3.ResolvedWord) (layer0Block, bool) {
 	}
 
 	// Unwrap known command wrappers (sudo, env, timeout, nice, command, etc.)
-	// so wrapped GTFOBins / sensitive writes / exfil flags cannot evade Layer 0.
-	// Note: bare `sudo` without Layer 0 inner commands is intentionally NOT
-	// hard-blocked here so it can enter the Layer 2 grey zone.
-	unwrapped, _, trunc, envSInvalid := l3.UnwrapCommandArgs(args, "")
+	// and PRESERVE the effective working directory (`effCWD`) produced by
+	// `sudo -D <dir>`, `env -C <dir>`, `env --chdir=<dir>`, `chroot`, etc.
+	unwrapped, effCWD, trunc, envSInvalid := l3.UnwrapCommandArgs(args, cwd)
 	if trunc || envSInvalid {
 		return layer0Block{
 			code:    BlockCodeGTFOBinsFlagBlock,
@@ -200,7 +559,7 @@ func checkLayer0ResolvedCallArgs(args []l3.ResolvedWord) (layer0Block, bool) {
 		}, true
 	}
 
-	if blk, hit := checkLayer0CommandArgs(unwrapped); hit {
+	if blk, hit := checkLayer0CommandArgs(unwrapped, effCWD); hit {
 		return blk, true
 	}
 	return layer0Block{}, false
@@ -291,7 +650,7 @@ func isEnvAssignment(s string) bool {
 	return true
 }
 
-func checkLayer0CommandArgs(args []l3.ResolvedWord) (layer0Block, bool) {
+func checkLayer0CommandArgs(args []l3.ResolvedWord, effCWD string) (layer0Block, bool) {
 	if len(args) == 0 || args[0].HasParamExp || args[0].HasDynamic {
 		return layer0Block{}, false
 	}
@@ -302,12 +661,14 @@ func checkLayer0CommandArgs(args []l3.ResolvedWord) (layer0Block, bool) {
 		return blk, true
 	}
 
-	// 2. Sensitive credential / privilege escalation / persistence commands & targets.
-	if blk, hit := checkLayer0SensitiveCommandsAndTargets(base, args); hit {
+	// 2. Unified write-target & sensitive credential / privilege escalation /
+	//    persistence hard-blocks (CWD-aware, fail-closed on dynamic/unknown-CWD).
+	if blk, hit := checkLayer0SensitiveCommandsAndTargets(base, args, effCWD); hit {
 		return blk, true
 	}
 
-	// 3. Local file exfiltration / arbitrary disk write flags on curl / wget.
+	// 3. Cloud metadata SSRF hard-block and local file exfiltration / disk-write
+	//    flags on curl / wget.
 	if blk, hit := checkLayer0ExfilFlags(base, args); hit {
 		return blk, true
 	}
@@ -343,6 +704,24 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 			reason:  "禁止自动放行 nohup 后台包装执行器，需人工审批",
 			matched: summary,
 		}, true
+	case "vim", "vi", "nvim":
+		return layer0Block{
+			code:    BlockCodeGTFOBinsFlagBlock,
+			reason:  fmt.Sprintf("禁止自动放行 %s 交互式/脚本编辑器（支持外部命令执行），需人工审批", base),
+			matched: summary,
+		}, true
+	case "watch":
+		return layer0Block{
+			code:    BlockCodeGTFOBinsFlagBlock,
+			reason:  "禁止自动放行 watch 周期性间接命令执行器，需人工审批",
+			matched: summary,
+		}, true
+	case "systemd-run":
+		return layer0Block{
+			code:    BlockCodeGTFOBinsFlagBlock,
+			reason:  "禁止自动放行 systemd-run 瞬态单元间接命令执行器，需人工审批",
+			matched: summary,
+		}, true
 
 	case "tar":
 		for i := 1; i < len(args); i++ {
@@ -355,10 +734,10 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 				if eq := strings.IndexByte(tok, '='); eq >= 0 {
 					flag = tok[:eq]
 				}
-				if l3.IsLongOptPrefixMin(flag, "--checkpoint-action", 12) ||
-					l3.IsLongOptPrefixMin(flag, "--to-command", 6) ||
+				if l3.IsLongOptPrefixMin(flag, "--checkpoint-action", 13) ||
+					l3.IsLongOptPrefixMin(flag, "--to-command", 5) ||
 					l3.IsLongOptPrefixMin(flag, "--use-compress-program", 6) ||
-					l3.IsLongOptPrefixMin(flag, "--rsh-command", 6) {
+					l3.IsLongOptPrefixMin(flag, "--rsh-command", 5) {
 					return layer0Block{
 						code:    BlockCodeGTFOBinsFlagBlock,
 						reason:  fmt.Sprintf("禁止自动放行 tar 逃逸执行参数 %q（GTFOBins），需人工审批", tok),
@@ -397,7 +776,10 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 				if eq := strings.IndexByte(tok, '='); eq >= 0 {
 					flag = tok[:eq]
 				}
-				if flag == "--upload-pack" || flag == "--receive-pack" || flag == "--exec-path" || flag == "--config-env" {
+				if l3.IsLongOptPrefixMin(flag, "--upload-pack", 6) ||
+					l3.IsLongOptPrefixMin(flag, "--receive-pack", 6) ||
+					l3.IsLongOptPrefixMin(flag, "--exec-path", 6) ||
+					l3.IsLongOptPrefixMin(flag, "--config-env", 9) {
 					return layer0Block{
 						code:    BlockCodeGTFOBinsFlagBlock,
 						reason:  fmt.Sprintf("禁止自动放行 git 逃逸执行参数 %q（GTFOBins），需人工审批", tok),
@@ -438,10 +820,12 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 				if eq := strings.IndexByte(tok, '='); eq >= 0 {
 					flag = tok[:eq]
 				}
-				if flag == "--rsh" || flag == "--rsync-path" {
+				if l3.IsLongOptPrefixMin(flag, "--rsh", 5) ||
+					l3.IsLongOptPrefixMin(flag, "--rsync-path", 7) ||
+					l3.IsLongOptPrefixMin(flag, "--inplace", 5) {
 					return layer0Block{
 						code:    BlockCodeGTFOBinsFlagBlock,
-						reason:  fmt.Sprintf("禁止自动放行 rsync 远程命令逃逸参数 %q（GTFOBins），需人工审批", tok),
+						reason:  fmt.Sprintf("禁止自动放行 rsync 高危执行/原地覆写参数 %q（GTFOBins），需人工审批", tok),
 						matched: summary,
 					}, true
 				}
@@ -478,6 +862,13 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 						matched: summary,
 					}, true
 				}
+				if (base == "scp" || base == "sftp") && ch == 'S' {
+					return layer0Block{
+						code:    BlockCodeGTFOBinsFlagBlock,
+						reason:  fmt.Sprintf("禁止自动放行 %s 自定义加密连接程序参数 -S（GTFOBins），需人工审批", base),
+						matched: summary,
+					}, true
+				}
 				if ch == 'o' {
 					var optVal string
 					if j+1 < len(tok) {
@@ -509,7 +900,8 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 				if eq := strings.IndexByte(tok, '='); eq >= 0 {
 					flag = tok[:eq]
 				}
-				if flag == "--test" || flag == "--unzip-command" {
+				if l3.IsLongOptPrefixMin(flag, "--test", 5) ||
+					l3.IsLongOptPrefixMin(flag, "--unzip-command", 6) {
 					return layer0Block{
 						code:    BlockCodeGTFOBinsFlagBlock,
 						reason:  fmt.Sprintf("禁止自动放行 zip 外部命令参数 %q（GTFOBins），需人工审批", tok),
@@ -523,34 +915,6 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 					return layer0Block{
 						code:    BlockCodeGTFOBinsFlagBlock,
 						reason:  fmt.Sprintf("禁止自动放行 zip 测试命令逃逸参数 %q（GTFOBins），需人工审批", tok),
-						matched: summary,
-					}, true
-				}
-			}
-		}
-
-	case "unzip":
-		for i := 1; i < len(args); i++ {
-			tok := args[i].Literal
-			if tok == "--" {
-				break
-			}
-			if tok == "-d" && i+1 < len(args) {
-				dest := args[i+1].Literal
-				if strings.Contains(dest, "..") || isSensitiveTargetPath(dest) {
-					return layer0Block{
-						code:    BlockCodeSensitiveTargetBlock,
-						reason:  fmt.Sprintf("禁止自动放行 unzip 解压至高危或路径穿越目标 %q，需人工审批", dest),
-						matched: summary,
-					}, true
-				}
-				i++
-			} else if strings.HasPrefix(tok, "-d") && len(tok) > 2 {
-				dest := tok[2:]
-				if strings.Contains(dest, "..") || isSensitiveTargetPath(dest) {
-					return layer0Block{
-						code:    BlockCodeSensitiveTargetBlock,
-						reason:  fmt.Sprintf("禁止自动放行 unzip 解压至高危或路径穿越目标 %q，需人工审批", dest),
 						matched: summary,
 					}, true
 				}
@@ -616,7 +980,25 @@ func isDangerousSSHConfigOption(val string) bool {
 	return false
 }
 
-func checkLayer0SensitiveCommandsAndTargets(base string, args []l3.ResolvedWord) (layer0Block, bool) {
+// ============================================================================
+// Unified Layer 0 Write-Target Resolver (H-02)
+// ============================================================================
+
+type writeTargetKind int
+
+const (
+	writeTargetPath       writeTargetKind = iota // Direct file/dir path target
+	writeTargetDir                               // Target directory (e.g. cp/mv/ln/install -t, multi-src dest)
+	writeTargetArchiveDir                        // Archive extraction dir (tar -C, unzip -d) — ancestors of sensitive paths blocked
+)
+
+type writeTarget struct {
+	word        l3.ResolvedWord
+	kind        writeTargetKind
+	sourceNames []l3.ResolvedWord // Source operands whose basenames are joined onto target dir
+}
+
+func checkLayer0SensitiveCommandsAndTargets(base string, args []l3.ResolvedWord, effCWD string) (layer0Block, bool) {
 	summary := l3.FormatCommandSummary(args)
 
 	// 1. Direct account / privilege / sudoers management tools.
@@ -638,63 +1020,284 @@ func checkLayer0SensitiveCommandsAndTargets(base string, args []l3.ResolvedWord)
 		return layer0Block{}, false
 	}
 
-	// 2. Write / delete / permission / attribute commands targeting sensitive paths.
-	var targets []l3.ResolvedWord
+	// 2. Unified write/delete/permission/archive target collection.
+	targets := collectLayer0WriteTargets(base, args)
+	for _, wt := range targets {
+		if blk, hit := evaluateLayer0WriteTarget(base, wt, effCWD, summary); hit {
+			return blk, true
+		}
+	}
+
+	return layer0Block{}, false
+}
+
+func collectLayer0WriteTargets(base string, args []l3.ResolvedWord) []writeTarget {
+	wrapPaths := func(words []l3.ResolvedWord, kind writeTargetKind) []writeTarget {
+		out := make([]writeTarget, 0, len(words))
+		for _, w := range words {
+			out = append(out, writeTarget{word: w, kind: kind})
+		}
+		return out
+	}
+
 	switch base {
 	case "tee":
-		targets = collectPositionalArgs(args[1:], nil, nil)
+		return wrapPaths(collectPositionalArgs(args[1:], nil, nil), writeTargetPath)
+	case "touch":
+		return wrapPaths(collectPositionalArgs(args[1:], map[byte]bool{'d': true, 'r': true, 't': true}, map[string]bool{"--date": true, "--reference": true, "--time": true}), writeTargetPath)
 	case "rm", "unlink", "shred":
-		targets = collectPositionalArgs(args[1:], map[byte]bool{'n': true, 's': true}, map[string]bool{"--iterations": true, "--size": true})
+		return wrapPaths(collectPositionalArgs(args[1:], map[byte]bool{'n': true, 's': true}, map[string]bool{"--iterations": true, "--size": true, "--random-source": true}), writeTargetPath)
 	case "truncate":
-		targets = collectPositionalArgs(args[1:], map[byte]bool{'r': true, 's': true}, map[string]bool{"--reference": true, "--size": true})
+		return wrapPaths(collectPositionalArgs(args[1:], map[byte]bool{'r': true, 's': true}, map[string]bool{"--reference": true, "--size": true}), writeTargetPath)
 	case "chmod", "chown":
-		targets = collectPositionalArgs(args[1:], nil, map[string]bool{"--reference": true, "--from": true})
+		return wrapPaths(collectChmodChownPaths(base, args[1:]), writeTargetPath)
 	case "chattr":
-		// chattr options include +i, -i, =a, -R, -v <ver>, -p <proj>
-		targets = collectChattrPaths(args[1:])
+		return wrapPaths(collectChattrPaths(args[1:]), writeTargetPath)
 	case "setfacl":
-		targets = collectPositionalArgs(
+		return wrapPaths(collectPositionalArgs(
 			args[1:],
 			map[byte]bool{'m': true, 'M': true, 'x': true, 'X': true},
 			map[string]bool{"--modify": true, "--modify-file": true, "--remove": true, "--remove-file": true, "--set": true, "--set-file": true, "--restore": true},
-		)
-	case "sed":
+		), writeTargetPath)
+	case "sed", "gsed":
 		if !sedHasInPlaceFlag(args[1:]) {
-			return layer0Block{}, false
+			return nil
 		}
-		targets = collectPositionalArgs(args[1:], map[byte]bool{'e': true, 'f': true, 'l': true}, map[string]bool{"--expression": true, "--file": true, "--line-length": true})
-	case "cp", "mv", "ln", "install":
-		targets = collectCopyMoveTargets(args[1:])
+		return wrapPaths(collectSedInPlaceTargetFiles(args[1:]), writeTargetPath)
+	case "cp", "install":
+		return collectCopyMoveWriteTargets(args[1:], false)
+	case "mv", "ln":
+		// mv and ln mutate/alias BOTH source and destination paths.
+		return collectCopyMoveWriteTargets(args[1:], true)
+	case "rsync":
+		return collectRsyncWriteTargets(args[1:])
 	case "dd":
+		var out []writeTarget
 		for _, a := range args[1:] {
 			if strings.HasPrefix(a.StaticPrefix, "of=") {
 				w := a
 				w.Literal = strings.TrimPrefix(a.Literal, "of=")
 				w.StaticPrefix = strings.TrimPrefix(a.StaticPrefix, "of=")
-				targets = append(targets, w)
+				out = append(out, writeTarget{word: w, kind: writeTargetPath})
 			}
 		}
+		return out
 	case "sort":
-		targets = collectSortOutputTargets(args[1:])
+		return wrapPaths(collectSortOutputTargets(args[1:]), writeTargetPath)
+	case "uniq":
+		return wrapPaths(collectUniqOutputTargets(args[1:]), writeTargetPath)
+	case "tar":
+		return collectTarWriteTargets(args[1:])
+	case "find":
+		return wrapPaths(collectFindWriteTargets(args[1:]), writeTargetPath)
+	case "zip":
+		return wrapPaths(collectZipOutputTargets(args[1:]), writeTargetPath)
+	case "unzip":
+		return collectUnzipDestTargets(args[1:])
 	default:
-		return layer0Block{}, false
+		return nil
+	}
+}
+
+func evaluateLayer0WriteTarget(base string, wt writeTarget, effCWD string, summary string) (layer0Block, bool) {
+	if blk, hit := evaluateLayer0WriteWord(base, wt.word, wt.kind, effCWD, summary); hit {
+		return blk, true
 	}
 
-	for _, t := range targets {
-		cand := t.Literal
-		if t.HasParamExp || t.HasDynamic {
-			cand = t.StaticPrefix
-		}
-		if cand != "" && isSensitiveTargetPath(cand) {
+	// For directory targets (`-t /etc /tmp/sudoers`, `install -t /etc /tmp/sudoers`,
+	// multi-source `cp /tmp/a /tmp/sudoers /etc`), join each source's basename
+	// onto the resolved directory and check sensitivity.
+	if wt.kind == writeTargetDir && len(wt.sourceNames) > 0 {
+		dirResolved, dirUnknown, dirSensitive := resolveTargetPathForCWD(wt.word.Literal, effCWD)
+		if dirUnknown || dirSensitive {
 			return layer0Block{
 				code:    BlockCodeSensitiveTargetBlock,
-				reason:  fmt.Sprintf("禁止自动放行 %s 修改/操作敏感凭据或系统持久化路径 %q，需人工审批", base, cand),
+				reason:  fmt.Sprintf("禁止自动放行 %s 写入高危或未知目录目标 %q，需人工审批", base, wt.word.Raw),
 				matched: summary,
 			}, true
+		}
+		for _, src := range wt.sourceNames {
+			if src.HasParamExp || src.HasDynamic {
+				return layer0Block{
+					code:    BlockCodeNoAutoDynamicTarget,
+					reason:  fmt.Sprintf("禁止自动放行 %s 将动态源 %s 写入目录 %q，需人工审批", base, src.Raw, wt.word.Raw),
+					matched: summary,
+				}, true
+			}
+			srcBase := path.Base(strings.TrimRight(strings.TrimSpace(src.Literal), "/"))
+			if srcBase == "" || srcBase == "." || srcBase == "/" {
+				continue
+			}
+			joined := strings.TrimRight(dirResolved, "/") + "/" + srcBase
+			if isSensitiveTargetPath(joined) {
+				return layer0Block{
+					code:    BlockCodeSensitiveTargetBlock,
+					reason:  fmt.Sprintf("禁止自动放行 %s 拼接目录目标写入敏感系统路径 %q，需人工审批", base, joined),
+					matched: summary,
+				}, true
+			}
 		}
 	}
 
 	return layer0Block{}, false
+}
+
+func evaluateLayer0WriteWord(base string, w l3.ResolvedWord, kind writeTargetKind, effCWD string, summary string) (layer0Block, bool) {
+	// 1. Dynamic/unresolvable write target -> Fail-Closed (Layer 0 hard block).
+	if w.HasParamExp || w.HasDynamic {
+		if w.StaticPrefix != "" && isSensitiveTargetPath(w.StaticPrefix) {
+			return layer0Block{
+				code:    BlockCodeSensitiveTargetBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 写入敏感动态目标 %q，需人工审批", base, w.Raw),
+				matched: summary,
+			}, true
+		}
+		return layer0Block{
+			code:    BlockCodeNoAutoDynamicTarget,
+			reason:  fmt.Sprintf("禁止自动放行 %s 写入动态/不可静态解析目标 %q，需人工审批", base, w.Raw),
+			matched: summary,
+		}, true
+	}
+
+	raw := strings.TrimSpace(w.Literal)
+	if raw == "" {
+		return layer0Block{}, false
+	}
+
+	// Skip pure /dev/null discard destination for dd/tee/etc.
+	if kind == writeTargetPath && raw == "/dev/null" {
+		return layer0Block{}, false
+	}
+
+	// 2. Check tilde paths (`~/...`, `~user/...`) explicitly (H-02 detail #2).
+	if strings.HasPrefix(raw, "~") {
+		if isSensitiveTildePath(raw, kind == writeTargetArchiveDir) {
+			return layer0Block{
+				code:    BlockCodeSensitiveTargetBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 写入敏感家目录/SSH 路径 %q，需人工审批", base, raw),
+				matched: summary,
+			}, true
+		}
+		return layer0Block{}, false
+	}
+
+	// 3. Relative path resolution against tracked effective CWD.
+	//    Unknown/dynamic CWD (`effCWD == ""`) MUST fail closed for write targets.
+	if !strings.HasPrefix(raw, "/") {
+		if isSensitiveTargetPath(raw) {
+			return layer0Block{
+				code:    BlockCodeSensitiveTargetBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 修改敏感路径 %q，需人工审批", base, raw),
+				matched: summary,
+			}, true
+		}
+		if effCWD == "" {
+			return layer0Block{
+				code:    BlockCodeSensitiveTargetBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 在未知工作目录下写入相对路径 %q（无法静态排除敏感目录），需人工审批", base, raw),
+				matched: summary,
+			}, true
+		}
+		joined := strings.TrimRight(effCWD, "/") + "/" + raw
+		norm, unknownBase := l3.NormalizeMagicProcPath(joined)
+		if unknownBase {
+			return layer0Block{
+				code:    BlockCodeSensitiveTargetBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 写入不可静态解析路径 %q，需人工审批", base, joined),
+				matched: summary,
+			}, true
+		}
+		if kind == writeTargetArchiveDir {
+			if strings.Contains(raw, "..") || isSensitiveArchiveDir(norm) {
+				return layer0Block{
+					code:    BlockCodeSensitiveTargetBlock,
+					reason:  fmt.Sprintf("禁止自动放行 %s 解压至高危目录或敏感路径祖先目录 %q，需人工审批", base, norm),
+					matched: summary,
+				}, true
+			}
+			return layer0Block{}, false
+		}
+		if isSensitiveTargetPath(norm) {
+			return layer0Block{
+				code:    BlockCodeSensitiveTargetBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 修改/操作敏感凭据或系统持久化路径 %q（解析自 %q），需人工审批", base, norm, raw),
+				matched: summary,
+			}, true
+		}
+		return layer0Block{}, false
+	}
+
+	// 4. Absolute path normalization and sensitivity check.
+	norm, unknownBase := l3.NormalizeMagicProcPath(raw)
+	if unknownBase {
+		return layer0Block{
+			code:    BlockCodeSensitiveTargetBlock,
+			reason:  fmt.Sprintf("禁止自动放行 %s 写入高危符号链接路径 %q，需人工审批", base, raw),
+			matched: summary,
+		}, true
+	}
+	if kind == writeTargetArchiveDir {
+		if strings.Contains(raw, "..") || isSensitiveArchiveDir(norm) {
+			return layer0Block{
+				code:    BlockCodeSensitiveTargetBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 解压至高危目录或敏感路径祖先目录 %q，需人工审批", base, norm),
+				matched: summary,
+			}, true
+		}
+		return layer0Block{}, false
+	}
+	if isSensitiveTargetPath(norm) {
+		return layer0Block{
+			code:    BlockCodeSensitiveTargetBlock,
+			reason:  fmt.Sprintf("禁止自动放行 %s 修改/操作敏感凭据或系统持久化路径 %q，需人工审批", base, norm),
+			matched: summary,
+		}, true
+	}
+	return layer0Block{}, false
+}
+
+func resolveTargetPathForCWD(raw, effCWD string) (resolved string, unknown bool, sensitive bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", true, false
+	}
+	if strings.HasPrefix(s, "~") {
+		return s, false, isSensitiveTildePath(s, false)
+	}
+	if !strings.HasPrefix(s, "/") {
+		if effCWD == "" {
+			return "", true, isSensitiveTargetPath(s)
+		}
+		joined := strings.TrimRight(effCWD, "/") + "/" + s
+		norm, unk := l3.NormalizeMagicProcPath(joined)
+		return norm, unk, isSensitiveTargetPath(norm)
+	}
+	norm, unk := l3.NormalizeMagicProcPath(s)
+	return norm, unk, isSensitiveTargetPath(norm)
+}
+
+func isSensitiveTildePath(raw string, isArchiveDir bool) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	// Any `..` traversal from `~` or `~user` can escape into `/etc`, `/root`, etc.
+	if strings.Contains(s, "..") {
+		return true
+	}
+	// Extracting an archive directly into `~` or `~root` can overwrite `~/.ssh/authorized_keys`
+	// or shell startup files (`.bashrc`/`.profile`).
+	if isArchiveDir {
+		return true
+	}
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		rest := path.Clean(s[idx:])
+		if rest == "/.ssh" || strings.HasPrefix(rest, "/.ssh/") ||
+			rest == "/.bashrc" || rest == "/.bash_profile" || rest == "/.profile" || rest == "/.zshrc" {
+			return true
+		}
+	}
+	return false
 }
 
 func isReadOnlyCrontab(args []l3.ResolvedWord) bool {
@@ -734,10 +1337,13 @@ func sedHasInPlaceFlag(args []l3.ResolvedWord) bool {
 			if eq := strings.IndexByte(tok, '='); eq >= 0 {
 				flag = tok[:eq]
 			}
-			if flag == "--in-place" {
+			if l3.IsLongOptPrefixMin(flag, "--in-place", 4) {
 				return true
 			}
-			if !strings.ContainsRune(tok, '=') && (flag == "--expression" || flag == "--file" || flag == "--line-length") {
+			if !strings.ContainsRune(tok, '=') &&
+				(l3.IsLongOptPrefixMin(flag, "--expression", 4) ||
+					l3.IsLongOptPrefixMin(flag, "--file", 4) ||
+					l3.IsLongOptPrefixMin(flag, "--line-length", 4)) {
 				i++
 			}
 			continue
@@ -760,12 +1366,15 @@ func sedHasInPlaceFlag(args []l3.ResolvedWord) bool {
 	return false
 }
 
-func collectPositionalArgs(args []l3.ResolvedWord, shortVal map[byte]bool, longVal map[string]bool) []l3.ResolvedWord {
-	var out []l3.ResolvedWord
+func collectSedInPlaceTargetFiles(args []l3.ResolvedWord) []l3.ResolvedWord {
+	hasExplicitScript := false
+	var positionals []l3.ResolvedWord
 	endOfOpts := false
+
 	for i := 0; i < len(args); i++ {
-		tok := args[i].Literal
-		if !endOfOpts {
+		w := args[i]
+		tok := w.Literal
+		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
 			if tok == "--" {
 				endOfOpts = true
 				continue
@@ -777,7 +1386,145 @@ func collectPositionalArgs(args []l3.ResolvedWord, shortVal map[byte]bool, longV
 					flag = tok[:eq]
 					hasEq = true
 				}
-				if !hasEq && longVal[flag] {
+				if l3.IsLongOptPrefixMin(flag, "--expression", 4) || l3.IsLongOptPrefixMin(flag, "--file", 4) {
+					hasExplicitScript = true
+					if !hasEq {
+						i++
+					}
+					continue
+				}
+				if !hasEq && l3.IsLongOptPrefixMin(flag, "--line-length", 4) {
+					i++
+				}
+				continue
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					if ch == 'e' || ch == 'f' {
+						hasExplicitScript = true
+						if j == len(tok)-1 {
+							i++
+						}
+						break
+					}
+					if ch == 'i' {
+						// Remainder of token is optional backup suffix (e.g. -i.bak).
+						break
+					}
+					if ch == 'l' {
+						if j == len(tok)-1 {
+							i++
+						}
+						break
+					}
+				}
+				continue
+			}
+		}
+		positionals = append(positionals, w)
+	}
+
+	if hasExplicitScript {
+		return positionals
+	}
+	if len(positionals) >= 2 {
+		return positionals[1:]
+	}
+	return nil
+}
+
+func collectChmodChownPaths(base string, args []l3.ResolvedWord) []l3.ResolvedWord {
+	hasReference := false
+	endOfOpts := false
+	var operands []l3.ResolvedWord
+
+	isChmodShortFlagCluster := func(tok string) bool {
+		if len(tok) < 2 || tok[0] != '-' {
+			return false
+		}
+		for j := 1; j < len(tok); j++ {
+			switch tok[j] {
+			case 'R', 'c', 'f', 'v', 'H', 'L', 'P':
+			default:
+				return false
+			}
+		}
+		return true
+	}
+
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		tok := w.Literal
+		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+				}
+				if l3.IsLongOptPrefixMin(flag, "--reference", 5) {
+					hasReference = true
+					if !hasEq {
+						i++
+					}
+					continue
+				}
+				if base == "chown" && l3.IsLongOptPrefixMin(flag, "--from", 4) {
+					if !hasEq {
+						i++
+					}
+					continue
+				}
+				continue
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				if base == "chmod" {
+					if isChmodShortFlagCluster(tok) {
+						continue
+					}
+					// Symbolic mode operand starting with '-' (e.g. -x): falls through as operand.
+				} else {
+					continue
+				}
+			}
+		}
+		operands = append(operands, w)
+	}
+
+	if hasReference {
+		return operands
+	}
+	if len(operands) >= 2 {
+		return operands[1:]
+	}
+	return nil
+}
+
+func collectPositionalArgs(args []l3.ResolvedWord, shortVal map[byte]bool, longVal map[string]bool) []l3.ResolvedWord {
+	var out []l3.ResolvedWord
+	endOfOpts := false
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		tok := w.Literal
+		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+				}
+				if !hasEq && l3.MatchesLongValFlag(flag, longVal) {
 					i++
 				}
 				continue
@@ -794,7 +1541,7 @@ func collectPositionalArgs(args []l3.ResolvedWord, shortVal map[byte]bool, longV
 				continue
 			}
 		}
-		out = append(out, args[i])
+		out = append(out, w)
 	}
 	return out
 }
@@ -803,8 +1550,9 @@ func collectChattrPaths(args []l3.ResolvedWord) []l3.ResolvedWord {
 	var out []l3.ResolvedWord
 	endOfOpts := false
 	for i := 0; i < len(args); i++ {
-		tok := args[i].Literal
-		if !endOfOpts {
+		w := args[i]
+		tok := w.Literal
+		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
 			if tok == "--" {
 				endOfOpts = true
 				continue
@@ -817,23 +1565,79 @@ func collectChattrPaths(args []l3.ResolvedWord) []l3.ResolvedWord {
 				continue
 			}
 		}
-		out = append(out, args[i])
+		out = append(out, w)
 	}
 	return out
 }
 
-func collectCopyMoveTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
+// collectCopyMoveWriteTargets parses cp/mv/ln/install targets, capturing:
+//   - `-t` / `--target-directory` (including dynamic `-t "$DIR"` and attached `-t/etc`),
+//     binding all positional sources for basename joining;
+//   - default destination (last positional), also binding source basenames when joining;
+//   - when includeSources is true (`mv`, `ln`), ALL source operands as sensitive-path targets too.
+func collectCopyMoveWriteTargets(args []l3.ResolvedWord, includeSources bool) []writeTarget {
 	var (
 		explicitTargets []l3.ResolvedWord
 		positionals     []l3.ResolvedWord
 		endOfOpts       bool
 	)
-	valShort := map[byte]bool{'S': true, 'g': true, 'm': true, 'o': true}
-	valLong := map[string]bool{"--suffix": true, "--backup": true, "--mode": true, "--owner": true, "--group": true}
+	valShort := map[byte]bool{'S': true, 'g': true, 'm': true, 'o': true, 'Z': true}
+	valLong := map[string]bool{
+		"--suffix": true, "--backup": true, "--mode": true, "--owner": true,
+		"--group": true, "--context": true, "--preserve": true, "--no-preserve": true,
+		"--reflink": true, "--sparse": true, "--strip-program": true,
+	}
 
 	for i := 0; i < len(args); i++ {
-		tok := args[i].Literal
-		if !endOfOpts {
+		w := args[i]
+		tok := w.Literal
+
+		// Catch attached `--target-directory=<val>` or `-t<val>` even when <val> is dynamic.
+		if !endOfOpts && strings.HasPrefix(w.StaticPrefix, "-") {
+			if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 && l3.IsLongOptPrefixMin(w.StaticPrefix[:eq], "--target-directory", 4) {
+				tw := l3.ResolvedWord{
+					Literal:      strings.TrimPrefix(w.Literal, w.StaticPrefix[:eq+1]),
+					StaticPrefix: w.StaticPrefix[eq+1:],
+					ScriptText:   strings.TrimPrefix(w.ScriptText, w.StaticPrefix[:eq+1]),
+					Raw:          w.Raw,
+					HasParamExp:  w.HasParamExp,
+					HasDynamic:   w.HasDynamic,
+				}
+				explicitTargets = append(explicitTargets, tw)
+				continue
+			}
+			if !strings.HasPrefix(w.StaticPrefix, "--") && len(w.StaticPrefix) >= 2 {
+				handledT := false
+				for j := 1; j < len(w.StaticPrefix); j++ {
+					if w.StaticPrefix[j] == 't' {
+						if j+1 < len(w.StaticPrefix) || w.HasParamExp || w.HasDynamic {
+							litVal := ""
+							if j+1 < len(w.Literal) {
+								litVal = w.Literal[j+1:]
+							}
+							tw := l3.ResolvedWord{
+								Literal:      litVal,
+								StaticPrefix: w.StaticPrefix[j+1:],
+								Raw:          w.Raw,
+								HasParamExp:  w.HasParamExp,
+								HasDynamic:   w.HasDynamic,
+							}
+							explicitTargets = append(explicitTargets, tw)
+							handledT = true
+						}
+						break
+					}
+					if valShort[w.StaticPrefix[j]] {
+						break
+					}
+				}
+				if handledT {
+					continue
+				}
+			}
+		}
+
+		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
 			if tok == "--" {
 				endOfOpts = true
 				continue
@@ -847,19 +1651,19 @@ func collectCopyMoveTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
 					hasEq = true
 					eqVal = tok[eq+1:]
 				}
-				if l3.IsLongOptPrefixMin(flag, "--target-directory", 8) {
+				if l3.IsLongOptPrefixMin(flag, "--target-directory", 4) {
 					if hasEq {
-						w := args[i]
-						w.Literal = eqVal
-						w.StaticPrefix = eqVal
-						explicitTargets = append(explicitTargets, w)
+						tw := w
+						tw.Literal = eqVal
+						tw.StaticPrefix = eqVal
+						explicitTargets = append(explicitTargets, tw)
 					} else if i+1 < len(args) {
 						i++
 						explicitTargets = append(explicitTargets, args[i])
 					}
 					continue
 				}
-				if !hasEq && valLong[flag] {
+				if !hasEq && l3.MatchesLongValFlag(flag, valLong) {
 					i++
 				}
 				continue
@@ -869,10 +1673,10 @@ func collectCopyMoveTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
 					ch := tok[j]
 					if ch == 't' {
 						if j+1 < len(tok) {
-							w := args[i]
-							w.Literal = tok[j+1:]
-							w.StaticPrefix = tok[j+1:]
-							explicitTargets = append(explicitTargets, w)
+							tw := w
+							tw.Literal = tok[j+1:]
+							tw.StaticPrefix = tok[j+1:]
+							explicitTargets = append(explicitTargets, tw)
 						} else if i+1 < len(args) {
 							i++
 							explicitTargets = append(explicitTargets, args[i])
@@ -889,26 +1693,183 @@ func collectCopyMoveTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
 				continue
 			}
 		}
-		positionals = append(positionals, args[i])
+		positionals = append(positionals, w)
 	}
 
+	var out []writeTarget
 	if len(explicitTargets) > 0 {
-		return explicitTargets
+		for _, dir := range explicitTargets {
+			out = append(out, writeTarget{
+				word:        dir,
+				kind:        writeTargetDir,
+				sourceNames: positionals,
+			})
+		}
+		if includeSources {
+			for _, src := range positionals {
+				out = append(out, writeTarget{word: src, kind: writeTargetPath})
+			}
+		}
+		return out
 	}
+
 	if len(positionals) >= 2 {
-		return []l3.ResolvedWord{positionals[len(positionals)-1]}
+		srcs := positionals[:len(positionals)-1]
+		dst := positionals[len(positionals)-1]
+		out = append(out, writeTarget{
+			word:        dst,
+			kind:        writeTargetDir,
+			sourceNames: srcs,
+		})
+		if includeSources {
+			for _, src := range srcs {
+				out = append(out, writeTarget{word: src, kind: writeTargetPath})
+			}
+		}
+		return out
 	}
-	return positionals
+
+	for _, p := range positionals {
+		out = append(out, writeTarget{word: p, kind: writeTargetPath})
+	}
+	return out
+}
+
+func collectRsyncWriteTargets(args []l3.ResolvedWord) []writeTarget {
+	shortVal := map[byte]bool{'e': true, 'T': true, 'f': true, 'B': true, 'M': true}
+	longVal := map[string]bool{
+		"--rsh": true, "--rsync-path": true, "--temp-dir": true, "--backup-dir": true,
+		"--log-file": true, "--log-file-format": true, "--exclude": true, "--exclude-from": true,
+		"--include": true, "--include-from": true, "--files-from": true, "--filter": true,
+		"--chmod": true, "--chown": true, "--compare-dest": true, "--copy-dest": true,
+		"--link-dest": true, "--partial-dir": true, "--port": true, "--timeout": true,
+		"--contimeout": true, "--bwlimit": true, "--max-size": true, "--min-size": true,
+		"--modify-window": true, "--block-size": true, "--address": true, "--password-file": true,
+		"--sockopts": true, "--out-format": true, "--iconv": true, "--skip-compress": true,
+		"--suffix": true, "--write-batch": true, "--only-write-batch": true, "--read-batch": true,
+	}
+
+	isWriteOpt := func(flag string) bool {
+		return l3.IsLongOptPrefixMin(flag, "--backup-dir", 8) ||
+			l3.IsLongOptPrefixMin(flag, "--temp-dir", 6) ||
+			l3.IsLongOptPrefixMin(flag, "--log-file", 6) ||
+			l3.IsLongOptPrefixMin(flag, "--write-batch", 8) ||
+			l3.IsLongOptPrefixMin(flag, "--only-write-batch", 8)
+	}
+
+	var (
+		out         []writeTarget
+		positionals []l3.ResolvedWord
+		endOfOpts   bool
+	)
+
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		tok := w.Literal
+
+		if !endOfOpts && strings.HasPrefix(w.StaticPrefix, "--") {
+			if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 && isWriteOpt(w.StaticPrefix[:eq]) {
+				tw := l3.ResolvedWord{
+					Literal:      strings.TrimPrefix(w.Literal, w.StaticPrefix[:eq+1]),
+					StaticPrefix: w.StaticPrefix[eq+1:],
+					Raw:          w.Raw,
+					HasParamExp:  w.HasParamExp,
+					HasDynamic:   w.HasDynamic,
+				}
+				out = append(out, writeTarget{word: tw, kind: writeTargetPath})
+				continue
+			}
+		}
+
+		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+				}
+				if !hasEq && isWriteOpt(flag) {
+					if i+1 < len(args) {
+						i++
+						out = append(out, writeTarget{word: args[i], kind: writeTargetPath})
+					}
+					continue
+				}
+				if !hasEq && l3.MatchesLongValFlag(flag, longVal) {
+					i++
+				}
+				continue
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				for j := 1; j < len(tok); j++ {
+					if shortVal[tok[j]] {
+						if j == len(tok)-1 {
+							i++
+						}
+						break
+					}
+				}
+				continue
+			}
+		}
+		positionals = append(positionals, w)
+	}
+
+	if len(positionals) >= 2 {
+		srcs := positionals[:len(positionals)-1]
+		dst := positionals[len(positionals)-1]
+		// Skip remote `host:path` / `rsync://` destinations (local path checks only;
+		// dynamic remote/local destinations still fail closed).
+		if dst.HasParamExp || dst.HasDynamic || !isRsyncRemoteSpec(dst.Literal) {
+			out = append(out, writeTarget{
+				word:        dst,
+				kind:        writeTargetDir,
+				sourceNames: srcs,
+			})
+		}
+	}
+	return out
+}
+
+func isRsyncRemoteSpec(s string) bool {
+	if strings.HasPrefix(strings.ToLower(s), "rsync://") {
+		return true
+	}
+	colon := strings.IndexByte(s, ':')
+	if colon <= 0 {
+		return false
+	}
+	slash := strings.IndexByte(s, '/')
+	return slash < 0 || colon < slash
 }
 
 func collectSortOutputTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
 	var out []l3.ResolvedWord
 	for i := 0; i < len(args); i++ {
-		tok := args[i].Literal
-		if tok == "--" {
+		w := args[i]
+		tok := w.Literal
+		if !w.HasParamExp && !w.HasDynamic && tok == "--" {
 			break
 		}
-		if strings.HasPrefix(tok, "--") {
+		if strings.HasPrefix(w.StaticPrefix, "--") {
+			if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 && l3.IsLongOptPrefix(w.StaticPrefix[:eq], "--output") {
+				tw := l3.ResolvedWord{
+					Literal:      strings.TrimPrefix(w.Literal, w.StaticPrefix[:eq+1]),
+					StaticPrefix: w.StaticPrefix[eq+1:],
+					Raw:          w.Raw,
+					HasParamExp:  w.HasParamExp,
+					HasDynamic:   w.HasDynamic,
+				}
+				out = append(out, tw)
+				continue
+			}
+		}
+		if !w.HasParamExp && !w.HasDynamic && strings.HasPrefix(tok, "--") {
 			flag := tok
 			hasEq := false
 			eqVal := ""
@@ -919,10 +1880,10 @@ func collectSortOutputTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
 			}
 			if l3.IsLongOptPrefix(flag, "--output") {
 				if hasEq {
-					w := args[i]
-					w.Literal = eqVal
-					w.StaticPrefix = eqVal
-					out = append(out, w)
+					tw := w
+					tw.Literal = eqVal
+					tw.StaticPrefix = eqVal
+					out = append(out, tw)
 				} else if i+1 < len(args) {
 					i++
 					out = append(out, args[i])
@@ -930,14 +1891,21 @@ func collectSortOutputTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
 			}
 			continue
 		}
-		if len(tok) >= 2 && tok[0] == '-' {
-			for j := 1; j < len(tok); j++ {
-				if tok[j] == 'o' {
-					if j+1 < len(tok) {
-						w := args[i]
-						w.Literal = tok[j+1:]
-						w.StaticPrefix = tok[j+1:]
-						out = append(out, w)
+		if len(w.StaticPrefix) >= 2 && w.StaticPrefix[0] == '-' && !strings.HasPrefix(w.StaticPrefix, "--") {
+			for j := 1; j < len(w.StaticPrefix); j++ {
+				if w.StaticPrefix[j] == 'o' {
+					if j+1 < len(w.StaticPrefix) || w.HasParamExp || w.HasDynamic {
+						litVal := ""
+						if j+1 < len(w.Literal) {
+							litVal = w.Literal[j+1:]
+						}
+						out = append(out, l3.ResolvedWord{
+							Literal:      litVal,
+							StaticPrefix: w.StaticPrefix[j+1:],
+							Raw:          w.Raw,
+							HasParamExp:  w.HasParamExp,
+							HasDynamic:   w.HasDynamic,
+						})
 					} else if i+1 < len(args) {
 						i++
 						out = append(out, args[i])
@@ -948,6 +1916,270 @@ func collectSortOutputTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
 		}
 	}
 	return out
+}
+
+func collectUniqOutputTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
+	positionals := collectPositionalArgs(
+		args,
+		map[byte]bool{'f': true, 's': true, 'w': true},
+		map[string]bool{"--skip-fields": true, "--skip-chars": true, "--check-chars": true},
+	)
+	if len(positionals) >= 2 {
+		return positionals[1:]
+	}
+	return nil
+}
+
+func collectTarWriteTargets(args []l3.ResolvedWord) []writeTarget {
+	var (
+		out         []writeTarget
+		isWriteMode bool
+		archiveFile *l3.ResolvedWord
+		endOfOpts   bool
+	)
+
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		tok := w.Literal
+
+		// Catch attached `--directory=<val>` or `--file=<val>` (including dynamic <val>).
+		if !endOfOpts && strings.HasPrefix(w.StaticPrefix, "--") {
+			if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 {
+				flag := w.StaticPrefix[:eq]
+				tw := l3.ResolvedWord{
+					Literal:      strings.TrimPrefix(w.Literal, w.StaticPrefix[:eq+1]),
+					StaticPrefix: w.StaticPrefix[eq+1:],
+					Raw:          w.Raw,
+					HasParamExp:  w.HasParamExp,
+					HasDynamic:   w.HasDynamic,
+				}
+				if l3.IsLongOptPrefixMin(flag, "--directory", 5) {
+					out = append(out, writeTarget{word: tw, kind: writeTargetArchiveDir})
+					continue
+				}
+				if l3.IsLongOptPrefixMin(flag, "--file", 4) {
+					archiveFile = &tw
+					continue
+				}
+			}
+		}
+
+		// Catch attached `-C<val>` even when dynamic.
+		if !endOfOpts && len(w.StaticPrefix) >= 2 && w.StaticPrefix[0] == '-' && !strings.HasPrefix(w.StaticPrefix, "--") {
+			handledC := false
+			for j := 1; j < len(w.StaticPrefix); j++ {
+				ch := w.StaticPrefix[j]
+				if ch == 'c' || ch == 'r' || ch == 'u' {
+					isWriteMode = true
+				}
+				if ch == 'C' {
+					if j+1 < len(w.StaticPrefix) || w.HasParamExp || w.HasDynamic {
+						litVal := ""
+						if j+1 < len(w.Literal) {
+							litVal = w.Literal[j+1:]
+						}
+						tw := l3.ResolvedWord{
+							Literal:      litVal,
+							StaticPrefix: w.StaticPrefix[j+1:],
+							Raw:          w.Raw,
+							HasParamExp:  w.HasParamExp,
+							HasDynamic:   w.HasDynamic,
+						}
+						out = append(out, writeTarget{word: tw, kind: writeTargetArchiveDir})
+						handledC = true
+					}
+					break
+				}
+				if ch == 'f' {
+					if j+1 < len(w.StaticPrefix) || w.HasParamExp || w.HasDynamic {
+						litVal := ""
+						if j+1 < len(w.Literal) {
+							litVal = w.Literal[j+1:]
+						}
+						tw := l3.ResolvedWord{
+							Literal:      litVal,
+							StaticPrefix: w.StaticPrefix[j+1:],
+							Raw:          w.Raw,
+							HasParamExp:  w.HasParamExp,
+							HasDynamic:   w.HasDynamic,
+						}
+						archiveFile = &tw
+						handledC = true
+					}
+					break
+				}
+			}
+			if handledC {
+				continue
+			}
+		}
+
+		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
+			if tok == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--") {
+				flag := tok
+				hasEq := false
+				if eq := strings.IndexByte(tok, '='); eq >= 0 {
+					flag = tok[:eq]
+					hasEq = true
+				}
+				if l3.IsLongOptPrefixMin(flag, "--create", 5) ||
+					l3.IsLongOptPrefixMin(flag, "--append", 5) ||
+					l3.IsLongOptPrefixMin(flag, "--update", 5) {
+					isWriteMode = true
+					continue
+				}
+				if !hasEq && l3.IsLongOptPrefixMin(flag, "--directory", 5) {
+					if i+1 < len(args) {
+						i++
+						out = append(out, writeTarget{word: args[i], kind: writeTargetArchiveDir})
+					}
+					continue
+				}
+				if !hasEq && l3.IsLongOptPrefixMin(flag, "--file", 4) {
+					if i+1 < len(args) {
+						i++
+						cp := args[i]
+						archiveFile = &cp
+					}
+					continue
+				}
+				continue
+			}
+			if len(tok) >= 2 && tok[0] == '-' {
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					if ch == 'c' || ch == 'r' || ch == 'u' {
+						isWriteMode = true
+					}
+					if ch == 'C' {
+						if j == len(tok)-1 && i+1 < len(args) {
+							i++
+							out = append(out, writeTarget{word: args[i], kind: writeTargetArchiveDir})
+						}
+						break
+					}
+					if ch == 'f' {
+						if j == len(tok)-1 && i+1 < len(args) {
+							i++
+							cp := args[i]
+							archiveFile = &cp
+						}
+						break
+					}
+				}
+				continue
+			}
+			// Traditional BSD-style first arg without leading '-' (e.g. `tar cf /etc/sudoers ...`).
+			if i == 0 && !strings.ContainsRune(tok, '/') {
+				if strings.ContainsAny(tok, "cru") {
+					isWriteMode = true
+				}
+				if strings.ContainsRune(tok, 'f') && i+1 < len(args) {
+					i++
+					cp := args[i]
+					archiveFile = &cp
+				}
+				continue
+			}
+		}
+	}
+
+	if isWriteMode && archiveFile != nil && archiveFile.Literal != "-" {
+		out = append(out, writeTarget{word: *archiveFile, kind: writeTargetPath})
+	}
+	return out
+}
+
+func collectFindWriteTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
+	var out []l3.ResolvedWord
+	for i := 0; i < len(args); i++ {
+		tok := args[i].Literal
+		switch tok {
+		case "-fprint", "-fprint0", "-fls":
+			if i+1 < len(args) {
+				i++
+				out = append(out, args[i])
+			}
+		case "-fprintf":
+			if i+1 < len(args) {
+				i++
+				out = append(out, args[i])
+				if i+1 < len(args) {
+					i++ // skip format argument
+				}
+			}
+		}
+	}
+	return out
+}
+
+func collectZipOutputTargets(args []l3.ResolvedWord) []l3.ResolvedWord {
+	positionals := collectPositionalArgs(
+		args,
+		map[byte]bool{'b': true, 'n': true, 't': true, 'x': true, 'i': true, 'P': true},
+		map[string]bool{"--temp-path": true, "--suffixes": true, "--exclude": true, "--include": true, "--password": true},
+	)
+	if len(positionals) >= 1 && positionals[0].Literal != "-" {
+		return []l3.ResolvedWord{positionals[0]}
+	}
+	return nil
+}
+
+func collectUnzipDestTargets(args []l3.ResolvedWord) []writeTarget {
+	var out []writeTarget
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		tok := w.Literal
+		if !w.HasParamExp && !w.HasDynamic && tok == "--" {
+			break
+		}
+		if len(w.StaticPrefix) >= 2 && w.StaticPrefix[0] == '-' && !strings.HasPrefix(w.StaticPrefix, "--") {
+			if w.StaticPrefix == "-d" && !w.HasParamExp && !w.HasDynamic {
+				if i+1 < len(args) {
+					i++
+					out = append(out, writeTarget{word: args[i], kind: writeTargetArchiveDir})
+				}
+				continue
+			}
+			if strings.HasPrefix(w.StaticPrefix, "-d") && (len(w.StaticPrefix) > 2 || w.HasParamExp || w.HasDynamic) {
+				litVal := ""
+				if len(w.Literal) > 2 {
+					litVal = w.Literal[2:]
+				}
+				out = append(out, writeTarget{
+					word: l3.ResolvedWord{
+						Literal:      litVal,
+						StaticPrefix: w.StaticPrefix[2:],
+						Raw:          w.Raw,
+						HasParamExp:  w.HasParamExp,
+						HasDynamic:   w.HasDynamic,
+					},
+					kind: writeTargetArchiveDir,
+				})
+				continue
+			}
+		}
+	}
+	return out
+}
+
+// isSensitiveArchiveDir reports whether extracting an opaque archive into dir
+// (e.g. `tar -xf evil.tar -C /etc`, `unzip evil.zip -d /etc`) could overwrite
+// any sensitive credential/persistence file or directory.
+func isSensitiveArchiveDir(norm string) bool {
+	if isSensitiveTargetPath(norm) {
+		return true
+	}
+	switch norm {
+	case "/", "/etc", "/root", "/var", "/var/spool", "/lib", "/lib/systemd",
+		"/usr", "/usr/lib", "/usr/lib/systemd", "/boot", "/dev", "/proc", "/sys":
+		return true
+	}
+	return false
 }
 
 // isSensitiveTargetPath reports whether raw matches any credential, privilege,
@@ -965,12 +2197,7 @@ func isSensitiveTargetPath(raw string) bool {
 		return true
 	}
 	if strings.HasPrefix(s, "~") {
-		if idx := strings.IndexByte(s, '/'); idx >= 0 {
-			rest := s[idx:]
-			if rest == "/.ssh" || strings.HasPrefix(rest, "/.ssh/") {
-				return true
-			}
-		}
+		return isSensitiveTildePath(s, false)
 	}
 
 	var norm string
@@ -1024,17 +2251,295 @@ func isSensitiveTargetPath(raw string) bool {
 	return false
 }
 
+// ============================================================================
+// Layer 0 Cloud Metadata SSRF Hard-Block (H-04) & Exfil/Write Flags (H-02/H-03)
+// ============================================================================
+
 func checkLayer0ExfilFlags(base string, args []l3.ResolvedWord) (layer0Block, bool) {
 	summary := l3.FormatCommandSummary(args)
 
 	switch base {
 	case "curl":
+		if blk, hit := checkLayer0CloudMetadata(base, args[1:], summary); hit {
+			return blk, true
+		}
 		return checkLayer0CurlExfil(args[1:], summary)
 	case "wget":
+		if blk, hit := checkLayer0CloudMetadata(base, args[1:], summary); hit {
+			return blk, true
+		}
 		return checkLayer0WgetExfil(args[1:], summary)
 	default:
 		return layer0Block{}, false
 	}
+}
+
+// checkLayer0CloudMetadata deterministically hard-blocks cloud instance metadata
+// SSRF endpoints and headers across both `smart_readonly` and `smart_ops` tiers.
+// Uses standard library `net/url` and `net/netip` (`ParseAddr` + `Unmap()`) with
+// trailing-dot domain normalization and deterministic parsing.
+func checkLayer0CloudMetadata(base string, args []l3.ResolvedWord, summary string) (layer0Block, bool) {
+	for i := 0; i < len(args); i++ {
+		tok := strings.TrimSpace(args[i].Literal)
+		if tok == "" {
+			continue
+		}
+
+		// 1. Check cloud metadata HTTP header values (inline or separate value token).
+		if isCloudMetadataHeader(tok) {
+			return layer0Block{
+				code:    BlockCodeCloudMetadataBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 携带云元数据访问请求头（SSRF 红线），需人工审批", base),
+				matched: summary,
+			}, true
+		}
+
+		// 2. Check attached flag values (`-H...`, `--header=...`, `--proxy-header=...`,
+		//    `--resolve=host:port:ip`, `--connect-to=h1:p1:h2:p2`).
+		if strings.HasPrefix(tok, "--") {
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flag := tok[:eq]
+				val := tok[eq+1:]
+				if isCloudMetadataHeader(val) {
+					return layer0Block{
+						code:    BlockCodeCloudMetadataBlock,
+						reason:  fmt.Sprintf("禁止自动放行 %s 携带云元数据访问请求头（SSRF 红线），需人工审批", base),
+						matched: summary,
+					}, true
+				}
+				if l3.IsLongOptPrefixMin(flag, "--resolve", 6) || l3.IsLongOptPrefixMin(flag, "--connect-to", 9) {
+					if hitHost, hit := findCloudMetadataInColonList(val); hit {
+						return layer0Block{
+							code:    BlockCodeCloudMetadataBlock,
+							reason:  fmt.Sprintf("禁止自动放行 %s 通过 %s 指向云元数据地址 %q（SSRF 红线），需人工审批", base, flag, hitHost),
+							matched: summary,
+						}, true
+					}
+				}
+				if hitHost, hit := extractCloudMetadataHostFromToken(val); hit {
+					return layer0Block{
+						code:    BlockCodeCloudMetadataBlock,
+						reason:  fmt.Sprintf("禁止自动放行 %s 访问云元数据地址 %q（SSRF 红线），需人工审批", base, hitHost),
+						matched: summary,
+					}, true
+				}
+			}
+			continue
+		}
+
+		if strings.HasPrefix(tok, "-H") && len(tok) > 2 {
+			if isCloudMetadataHeader(tok[2:]) {
+				return layer0Block{
+					code:    BlockCodeCloudMetadataBlock,
+					reason:  fmt.Sprintf("禁止自动放行 %s 携带云元数据访问请求头（SSRF 红线），需人工审批", base),
+					matched: summary,
+				}, true
+			}
+			continue
+		}
+
+		// 3. Check `--resolve` / `--connect-to` next token values and general URL/host tokens.
+		if hitHost, hit := findCloudMetadataInColonList(tok); hit {
+			return layer0Block{
+				code:    BlockCodeCloudMetadataBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 访问云元数据地址 %q（SSRF 红线），需人工审批", base, hitHost),
+				matched: summary,
+			}, true
+		}
+		if hitHost, hit := extractCloudMetadataHostFromToken(tok); hit {
+			return layer0Block{
+				code:    BlockCodeCloudMetadataBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 访问云元数据地址 %q（SSRF 红线），需人工审批", base, hitHost),
+				matched: summary,
+			}, true
+		}
+	}
+	return layer0Block{}, false
+}
+
+func isCloudMetadataHeader(val string) bool {
+	s := strings.TrimSpace(val)
+	colon := strings.IndexByte(s, ':')
+	if colon <= 0 {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(s[:colon]))
+	switch name {
+	case "metadata-flavor", "metadata", "x-aws-ec2-metadata-token", "x-aws-ec2-metadata-token-ttl-seconds":
+		return true
+	default:
+		return false
+	}
+}
+
+func findCloudMetadataInColonList(val string) (string, bool) {
+	// Handles curl --resolve `host:port:addr[,addr2]` and --connect-to `h1:p1:h2:p2`.
+	// Avoid splitting IPv6 literals prematurely by checking bracketed segments first.
+	for _, commaPart := range strings.Split(val, ",") {
+		p := strings.TrimSpace(commaPart)
+		if p == "" {
+			continue
+		}
+		// Extract any bracketed IPv6 literal `[...]` inside the tuple.
+		rest := p
+		for {
+			l := strings.IndexByte(rest, '[')
+			if l < 0 {
+				break
+			}
+			r := strings.IndexByte(rest[l+1:], ']')
+			if r < 0 {
+				break
+			}
+			inner := rest[l+1 : l+1+r]
+			if isCloudMetadataHost(inner) {
+				return inner, true
+			}
+			rest = rest[l+1+r+1:]
+		}
+		if strings.Contains(p, "://") {
+			continue
+		}
+		parts := strings.Split(p, ":")
+		if len(parts) >= 3 {
+			for _, seg := range parts {
+				if isCloudMetadataHost(seg) {
+					return seg, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func extractCloudMetadataHostFromToken(tok string) (string, bool) {
+	s := strings.TrimSpace(tok)
+	if s == "" || strings.HasPrefix(s, "-") {
+		return "", false
+	}
+
+	// Direct host/IP check first (handles bare `169.254.169.254` or `metadata.google.internal`).
+	if isCloudMetadataHost(strings.Trim(s, "[]")) {
+		return s, true
+	}
+
+	parseCandidate := s
+	if !strings.Contains(parseCandidate, "://") {
+		parseCandidate = "http://" + parseCandidate
+	}
+	u, err := url.Parse(parseCandidate)
+	if err != nil {
+		return "", false
+	}
+	host := u.Hostname()
+	if host != "" && isCloudMetadataHost(host) {
+		return host, true
+	}
+	return "", false
+}
+
+func isCloudMetadataHost(rawHost string) bool {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return false
+	}
+	// Strip IPv6 zone identifier if present (e.g. `fd00:ec2::254%eth0`).
+	if zoneIdx := strings.IndexByte(h, '%'); zoneIdx >= 0 {
+		h = h[:zoneIdx]
+	}
+
+	// Domain check with trailing dot normalization (H-04 detail #3).
+	normDomain := strings.TrimRight(strings.ToLower(h), ".")
+	switch normDomain {
+	case "metadata.google.internal", "metadata.goog", "metadata.azure.com",
+		"instance-data", "instance-data.ec2.internal":
+		return true
+	}
+
+	// Standard IPv4 / IPv6 / IPv4-mapped IPv6 check via net/netip + Unmap().
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return isCloudMetadataAddr(addr.Unmap())
+	}
+
+	// Non-standard numeric IPv4 representations accepted by curl/glibc inet_aton
+	// (e.g. decimal `2852039166`, hex `0xa9fea9fe`, octal `0251.0376.0251.0376`,
+	// shorthand `169.254.43518`).
+	if addr, ok := parseLooseIPv4Addr(h); ok {
+		return isCloudMetadataAddr(addr)
+	}
+
+	return false
+}
+
+func isCloudMetadataAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		b := addr.As4()
+		// 169.254.0.0/16 (AWS/GCP/Azure/OpenStack IMDS 169.254.169.254, ECS 169.254.170.2, etc.)
+		if b[0] == 169 && b[1] == 254 {
+			return true
+		}
+		// Alibaba Cloud metadata endpoint 100.100.100.200
+		if b[0] == 100 && b[1] == 100 && b[2] == 100 && b[3] == 200 {
+			return true
+		}
+		return false
+	}
+	// AWS EC2 IPv6 IMDS fd00:ec2::254
+	ec2V6 := netip.MustParseAddr("fd00:ec2::254")
+	return addr == ec2V6
+}
+
+// parseLooseIPv4Addr parses inet_aton-style single-integer, 2-part, 3-part, or
+// 4-part decimal/octal/hex IPv4 literals via deterministic byte scanning.
+func parseLooseIPv4Addr(s string) (netip.Addr, bool) {
+	if s == "" || strings.ContainsAny(s, ":/ \t\r\n") {
+		return netip.Addr{}, false
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, p := range parts {
+		if p == "" {
+			return netip.Addr{}, false
+		}
+		v, err := strconv.ParseUint(p, 0, 32)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip uint32
+	switch len(vals) {
+	case 1:
+		ip = uint32(vals[0])
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1])
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2])
+	case 4:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3])
+	}
+	return netip.AddrFrom4([4]byte{
+		byte(ip >> 24),
+		byte(ip >> 16),
+		byte(ip >> 8),
+		byte(ip),
+	}), true
 }
 
 func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, bool) {
@@ -1045,6 +2550,15 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 		'e': true, 'E': true, 'F': true, 'H': true, 'K': true, 'm': true,
 		'o': true, 'r': true, 'T': true, 'u': true, 'U': true, 'w': true,
 		'x': true, 'X': true, 'Y': true, 'y': true, 'z': true,
+	}
+
+	isCurlLocalCookieFile := func(val string) bool {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return false
+		}
+		// In curl, `-b @file` or `-b /path/to/file` (without `=`) reads a local file.
+		return strings.HasPrefix(trimmed, "@") || !strings.ContainsRune(trimmed, '=')
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -1062,24 +2576,60 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 				eqVal = tok[eq+1:]
 			}
 
-			switch flag {
-			case "--upload-file", "--form", "--form-string",
-				"--output", "--remote-name", "--remote-name-all",
-				"--config", "--stderr", "--libcurl",
-				"--dump-header", "--cookie-jar", "--trace", "--trace-ascii":
+			// Always-blocked upload / disk-write / config / local-file flags
+			// (with GNU long-option prefix matching where unambiguous).
+			if l3.IsLongOptPrefixMin(flag, "--upload-file", 8) ||
+				l3.IsLongOptPrefixMin(flag, "--form-string", 7) ||
+				flag == "--form" ||
+				l3.IsLongOptPrefixMin(flag, "--output", 6) ||
+				l3.IsLongOptPrefixMin(flag, "--remote-name-all", 14) ||
+				l3.IsLongOptPrefixMin(flag, "--remote-name", 10) ||
+				l3.IsLongOptPrefixMin(flag, "--config", 6) ||
+				l3.IsLongOptPrefixMin(flag, "--stderr", 6) ||
+				l3.IsLongOptPrefixMin(flag, "--libcurl", 6) ||
+				l3.IsLongOptPrefixMin(flag, "--dump-header", 6) ||
+				l3.IsLongOptPrefixMin(flag, "--cookie-jar", 9) ||
+				l3.IsLongOptPrefixMin(flag, "--trace-ascii", 8) ||
+				flag == "--trace" ||
+				l3.IsLongOptPrefixMin(flag, "--etag-save", 7) ||
+				flag == "--hsts" ||
+				l3.IsLongOptPrefixMin(flag, "--alt-svc", 6) ||
+				l3.IsLongOptPrefixMin(flag, "--netrc-file", 8) ||
+				flag == "--cert" || flag == "--key" {
 				return layer0Block{
 					code:    BlockCodeExfilFlagBlock,
-					reason:  fmt.Sprintf("禁止自动放行 curl 文件上传或本地写盘参数 %q，需人工审批", tok),
+					reason:  fmt.Sprintf("禁止自动放行 curl 文件上传、凭据读取或本地写盘参数 %q，需人工审批", tok),
 					matched: summary,
 				}, true
+			}
 
-			case "--data", "--data-binary", "--data-raw", "--data-ascii", "--json", "--header":
+			if l3.IsLongOptPrefixMin(flag, "--cookie", 8) && flag == "--cookie" {
 				val := eqVal
-				if !hasEq {
-					if i+1 < len(args) {
-						i++
-						val = args[i].Literal
-					}
+				if !hasEq && i+1 < len(args) {
+					i++
+					val = args[i].Literal
+				}
+				if isCurlLocalCookieFile(val) {
+					return layer0Block{
+						code:    BlockCodeExfilFlagBlock,
+						reason:  fmt.Sprintf("禁止自动放行 curl 通过 %s 读取并外传本地文件，需人工审批", flag),
+						matched: summary,
+					}, true
+				}
+				continue
+			}
+
+			if flag == "--data" ||
+				l3.IsLongOptPrefixMin(flag, "--data-binary", 8) ||
+				l3.IsLongOptPrefixMin(flag, "--data-raw", 8) ||
+				l3.IsLongOptPrefixMin(flag, "--data-ascii", 8) ||
+				flag == "--json" ||
+				l3.IsLongOptPrefixMin(flag, "--header", 6) ||
+				l3.IsLongOptPrefixMin(flag, "--proxy-header", 8) {
+				val := eqVal
+				if !hasEq && i+1 < len(args) {
+					i++
+					val = args[i].Literal
 				}
 				if strings.HasPrefix(strings.TrimSpace(val), "@") {
 					return layer0Block{
@@ -1088,14 +2638,14 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 						matched: summary,
 					}, true
 				}
+				continue
+			}
 
-			case "--data-urlencode":
+			if l3.IsLongOptPrefixMin(flag, "--data-urlencode", 8) {
 				val := eqVal
-				if !hasEq {
-					if i+1 < len(args) {
-						i++
-						val = args[i].Literal
-					}
+				if !hasEq && i+1 < len(args) {
+					i++
+					val = args[i].Literal
 				}
 				// curl --data-urlencode supports both `@file` and `name@file`.
 				if strings.ContainsRune(val, '@') {
@@ -1105,6 +2655,7 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 						matched: summary,
 					}, true
 				}
+				continue
 			}
 			continue
 		}
@@ -1113,12 +2664,28 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 			for j := 1; j < len(tok); j++ {
 				ch := tok[j]
 				switch ch {
-				case 'T', 'F', 'o', 'O', 'K', 'D', 'c':
+				case 'T', 'F', 'o', 'O', 'K', 'D', 'c', 'E':
 					return layer0Block{
 						code:    BlockCodeExfilFlagBlock,
-						reason:  fmt.Sprintf("禁止自动放行 curl 文件上传或本地写盘参数 -%c（来自 %q），需人工审批", ch, tok),
+						reason:  fmt.Sprintf("禁止自动放行 curl 文件上传、证书读取或本地写盘参数 -%c（来自 %q），需人工审批", ch, tok),
 						matched: summary,
 					}, true
+				case 'b':
+					var val string
+					if j+1 < len(tok) {
+						val = tok[j+1:]
+					} else if i+1 < len(args) {
+						i++
+						val = args[i].Literal
+					}
+					if isCurlLocalCookieFile(val) {
+						return layer0Block{
+							code:    BlockCodeExfilFlagBlock,
+							reason:  "禁止自动放行 curl 通过 -b 读取并外传本地文件，需人工审批",
+							matched: summary,
+						}, true
+					}
+					j = len(tok)
 				case 'd', 'H':
 					var val string
 					if j+1 < len(tok) {
@@ -1171,20 +2738,29 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 				eqVal = tok[eq+1:]
 			}
 
-			switch flag {
-			case "--post-file", "--output-file", "--append-output", "--directory-prefix":
+			// GNU getopt_long prefix matching for wget exfil/write options.
+			if l3.IsLongOptPrefixMin(flag, "--post-file", 8) ||
+				l3.IsLongOptPrefixMin(flag, "--body-file", 8) ||
+				l3.IsLongOptPrefixMin(flag, "--output-file", 10) ||
+				l3.IsLongOptPrefixMin(flag, "--append-output", 8) ||
+				l3.IsLongOptPrefixMin(flag, "--directory-prefix", 11) ||
+				l3.IsLongOptPrefixMin(flag, "--save-cookies", 7) ||
+				l3.IsLongOptPrefixMin(flag, "--load-cookies", 7) ||
+				l3.IsLongOptPrefixMin(flag, "--warc-file", 7) ||
+				l3.IsLongOptPrefixMin(flag, "--input-file", 7) ||
+				l3.IsLongOptPrefixMin(flag, "--config", 6) {
 				return layer0Block{
 					code:    BlockCodeExfilFlagBlock,
 					reason:  fmt.Sprintf("禁止自动放行 wget 本地文件外传或落盘参数 %q，需人工审批", tok),
 					matched: summary,
 				}, true
-			case "--output-document":
+			}
+
+			if l3.IsLongOptPrefixMin(flag, "--output-document", 10) {
 				val := eqVal
-				if !hasEq {
-					if i+1 < len(args) {
-						i++
-						val = args[i].Literal
-					}
+				if !hasEq && i+1 < len(args) {
+					i++
+					val = args[i].Literal
 				}
 				if strings.TrimSpace(val) != "-" {
 					return layer0Block{
@@ -1193,6 +2769,7 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 						matched: summary,
 					}, true
 				}
+				continue
 			}
 			continue
 		}
@@ -1201,10 +2778,10 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 			for j := 1; j < len(tok); j++ {
 				ch := tok[j]
 				switch ch {
-				case 'o', 'a', 'P':
+				case 'o', 'a', 'P', 'i':
 					return layer0Block{
 						code:    BlockCodeExfilFlagBlock,
-						reason:  fmt.Sprintf("禁止自动放行 wget 本地落盘参数 -%c（来自 %q），需人工审批", ch, tok),
+						reason:  fmt.Sprintf("禁止自动放行 wget 本地文件读取或落盘参数 -%c（来自 %q），需人工审批", ch, tok),
 						matched: summary,
 					}, true
 				case 'O':

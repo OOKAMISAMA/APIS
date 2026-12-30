@@ -887,6 +887,29 @@ func (r *sqliteSessionRepo) ClearAutoModeIfExpired(ctx context.Context, id strin
 	return affected > 0, nil
 }
 
+// ClearAllExpiredAutoModes batch-clears stale expired auto_mode_until windows
+// across all sessions (called on server startup so persisted stale `smart_ops`
+// rows are normalized immediately without waiting for lazy session access).
+func (r *sqliteSessionRepo) ClearAllExpiredAutoModes(ctx context.Context, now time.Time) (int64, error) {
+	nowMS := timeOrNowMillis(now)
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE sessions
+		SET auto_mode_until = NULL, auto_mode_level = 'smart_readonly', updated_at = ?
+		WHERE auto_mode_until IS NOT NULL AND auto_mode_until <= ?`,
+		nowMS,
+		nowMS,
+	)
+	if err != nil {
+		return 0, mapSQLiteErr("clear all expired auto modes", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("clear all expired auto modes rows affected: %w", err)
+	}
+	return affected, nil
+}
+
 // TouchUpdatedAt updates only sessions.updated_at without touching title, provider, or auto_mode_until.
 func (r *sqliteSessionRepo) TouchUpdatedAt(ctx context.Context, id string, updatedAt time.Time) error {
 	id = strings.TrimSpace(id)

@@ -225,9 +225,28 @@ func (e *Engine) EvaluateForAutoMode(command string, level string) Result {
 		return res
 	}
 
-	// Grey-zone L2: passed Layer 0 hard blocks but missed static Layer 1A/1B.
-	// Static guard blocks direct auto-approve while marking LLMReviewEligible=true
-	// so Lane B's bounded LLM reviewer can evaluate it according to the active tier.
+	// M-02 Fail-Closed gate: if ASTSummary was truncated (too many commands,
+	// arguments, argument bytes, or redirects), NEVER pass an incomplete summary
+	// to the Layer 2 LLM reviewer; hard-block directly to manual approval.
+	if summary != nil && summary.Truncated {
+		const reason = "命令结构过长或包含过多参数/重定向，AST 摘要已截断，按安全原则强制转人工审批"
+		return Result{
+			Level:                  RiskLevelL2,
+			RuleID:                 RuleL2Layer0HardBlock,
+			Reason:                 reason,
+			MatchedCommand:         res.MatchedCommand,
+			AutoApproveBlocked:     true,
+			Layer0HardBlocked:      true,
+			LLMReviewEligible:      false,
+			AutoApproveBlockCode:   BlockCodeASTSummaryTruncated,
+			AutoApproveBlockReason: reason,
+			ASTSummary:             summary,
+		}
+	}
+
+	// Grey-zone L2: passed Layer 0 hard blocks and complete AST summary gate,
+	// but missed static Layer 1A/1B. Static guard blocks direct auto-approve while
+	// marking LLMReviewEligible=true so Lane B's bounded LLM reviewer can evaluate it.
 	res.AutoApproveBlocked = true
 	res.Layer0HardBlocked = false
 	res.LLMReviewEligible = true

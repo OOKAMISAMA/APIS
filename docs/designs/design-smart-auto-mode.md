@@ -98,28 +98,29 @@ Layer 0 全部在 `internal/server/guard/` 与 `internal/guard/l3/` 中通过 `m
    * 通用间接执行器：`xargs`、`env -S`、`make`、`pm2`（执行外部或本地脚本）、`nohup` 包装未识别脚本、后台常驻 `&`。
 4. **敏感凭据、提权、持久化目标与本地文件外传硬拦截**：
    * 任何重定向或已知写命令（`tee`、`cp`、`mv`、`sed -i`、`chmod`、`chown`）目标静态匹配以下高危路径前缀或文件：`/etc/sudoers`、`/etc/sudoers.d/`、`/etc/passwd`、`/etc/shadow`、`/etc/gshadow`、`/etc/ssh/`、`~/.ssh/authorized_keys`、`/root/.ssh/`、`/etc/cron`、`/var/spool/cron`、`/etc/systemd/system/`、`/lib/systemd/system/`、`/boot/`、`/dev/`；
-   * 网络传输工具携带本地文件上传或任意落盘标志：`curl` 含 `-T`、`--upload-file`、`-d @`、`--data-binary @`、`-F`、`--form`、`-o`、`-O`、`--output`；`wget` 含 `--post-file`、`-O`（非 `-O -`）。
+   * 网络传输工具携带本地文件上传或任意落盘标志：`curl` 含 `-T`、`--upload-file`、`-d @`、`--data-binary @`、`--proxy-header @`、`-b @`、`--cookie @`、`-F`、`--form`、`-o`、`-O`、`--output`、`--etag-save`、`--hsts`、`--alt-svc`；`wget` 含 `--post-file`、`--save-cookies`、`--warc-file`、`-O`（非 `-O -`），并统一按 GNU 长选项前缀匹配；
+   * **云元数据 SSRF 硬拦截（`CLOUD_METADATA_BLOCK`）**：`curl` / `wget` 参数中静态命中云元数据 IP/域名（含 `169.254.0.0/16`、`100.100.100.200`、`fd00:ec2::254`、IPv4-mapped IPv6 如 `[::ffff:169.254.169.254]`、`metadata.google.internal`、`metadata.goog` 及末尾点域名）或元数据专用头（`Metadata-Flavor`、`Metadata`、`X-aws-ec2-metadata-token`），双档直接 Layer 0 硬拦截，永不进入 LLM。
 
 ### 3.2 Layer 1：确定性快放（0ms 延迟 / 0 Token 消耗）
 
 #### Layer 1A：L1 只读白名单增强（两档通用）
 在保持 `internal/server/guard/l1.go` 只读安全边界的前提下，放宽高频无害只读组合结构，减少不必要的灰区落入：
 * 允许无害标准错误合并重定向 `2>&1`（严格限定源 fd 为 `2`、目标 fd 为 `1`，禁止其他文件重定向）；
-* 允许安全只读管道链（管道长度不超过 5 段，所有分段均通过 L1 只读校验，如 `journalctl -u nginx -n 100 --no-pager 2>&1 | grep -i error | tail -n 30`）；
+* 允许安全只读管道链（纯 L1 只读管道上限为 `8` 段，以兼容内置 6 段 `linux-network-connectivity` 运维技能，且所有分段均必须通过 L1 只读校验，如 `journalctl -u nginx -n 100 --no-pager 2>&1 | grep -i error | tail -n 30`）；
 * 允许安全 `sudo` 只读解包：仅接受白名单内的非交互无害开关（`-n`、`--non-interactive`），禁止 `-u` 切换任意用户、`-E`、`-i`、`-s`、`-C`、`-g`、`-D`，且解包后的内层命令必须完全满足 L1 只读校验。
 
 #### Layer 1B：扩展安全 L2 白名单（仅 `smart_ops` 档生效）
-在保留原 5 类单条安全命令族（`systemctl`、`service`、`docker`/`podman`、`nginx`、`supervisorctl`）的基础上，按以下严格 AST 条件扩充：
+在保留原 5 类单条安全命令族（`systemctl`、`service`、`docker`/`podman`、`nginx`、`supervisorctl`）的基础上，按以下严格 AST 条件扩充（v1.15.0 R1 审计收口后已移除 `curl` 及 `docker compose up`/`pull`）：
 * **安全 AST 结构门**：
   * 允许有限长度 `&&` 逻辑串联（最多 4 条语句），每条子语句必须分别命中 Layer 1A（L1 只读）或 Layer 1B（安全 L2），例如 `nginx -t && systemctl reload nginx`、`systemctl restart app && systemctl status app --no-pager`；
-  * 允许尾部挂载 L1 只读过滤管道（如 `| tail -n 50`、`| head -n 50`、`| grep ...`）与无害 `2>&1`；
+  * 允许尾部挂载 L1 只读过滤管道（管道上限保持 `5` 段，如 `| tail -n 50`、`| head -n 50`、`| grep ...`）与无害 `2>&1`；
   * 允许受限 `sudo` 前缀（仅允许 `-n`，禁止 `-E`/`-i`/`-s`/`-u` 等），解包后内层命令须满足 Layer 1B；
   * 依然严格禁止 `||`、`;`、后台 `&`、非 `2>&1` 文件重定向、子 Shell、变量动态展开 `$VAR`、`$(...)` 及未引号通配符 `*`。
 * **扩展内置安全 L2 命令族**：
   * `systemctl`：在原有 `daemon-reload` / `start` / `stop` / `restart` / `reload` / `try-restart` / `reload-or-restart` 基础上，补充 `enable`、`disable`、`reset-failed`（复用原有安全 unit 校验，严禁 `.target` 及电源/模式 unit）；
-  * `docker compose` / `docker-compose`：仅允许 `up -d`、`restart`、`stop`、`start`、`pull`、`ps`、`logs` + 静态服务名，严禁 `-f` / `--file` 指定外部任意路径、`--privileged`、`--env-file`、`exec`、`run`；
-  * `curl`：放行纯只读 GET/HEAD 健康探测（支持 `-s`、`-S`、`-f`、`-I`、`-i`、`-L`、`-k`、`-m`/`--max-time`、`--connect-timeout`、`-w`、`-H` 静态字面量），严禁 Layer 0 禁止的上传/写文件参数及 `-X POST/PUT/DELETE/PATCH`；
-  * `journalctl`：放行受限日志回收参数 `--vacuum-size=<字面量>`、`--vacuum-time=<字面量>`。
+  * `docker compose` / `docker-compose`：仅允许作用于既有容器的 `restart`、`stop`、`start`、`ps`、`logs`（禁 `-f`/`--follow`），且**强制要求至少 1 个显式静态服务名**（禁止 0 参数操作全部服务）；已移出 `up` 与 `pull`（防止可变 `compose.yaml` 在 0ms 内启动特权容器），严禁 `-f` / `--file`、`--privileged`、`--env-file`、`exec`、`run`；
+  * `journalctl`：放行受限日志回收参数 `--vacuum-size=<字面量>`、`--vacuum-time=<字面量>`；
+  * *(说明：`curl` 已移出 Layer 1B 0ms 快放白名单以彻底消除任意 URL / 内网 SSRF 风险；常规本地健康探测改由 Layer 2 LLM 语义审查并受会话精确缓存加速，云元数据目标则在 Layer 0 硬拦截。)*
 
 ### 3.3 Layer 2：有界 LLM 语义审查（灰区裁判）
 仅当同时满足“会话处于有效 `auto_mode_until`”、“已通过 Layer 0 硬拦截”、“未命中 Layer 1 快放”且系统设置 `auto_review.enabled == true` 时进入 Layer 2。

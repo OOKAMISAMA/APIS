@@ -473,8 +473,15 @@ func (s *Server) buildSessionResponseFromParts(
 		LastRollupAt:    stats.LastRollupAt,
 	}
 
+	autoModeUntil := sess.AutoModeUntil
 	autoModeLevel := sess.AutoModeLevel
 	if !autoModeLevel.IsValid() {
+		autoModeLevel = store.AutoModeLevelSmartReadonly
+	}
+	// L-01: Normalize stale expired auto-mode rows on read so UI/API never
+	// displays an active/smart_ops state past auto_mode_until.
+	if autoModeUntil == nil || !autoModeUntil.After(s.now()) {
+		autoModeUntil = nil
 		autoModeLevel = store.AutoModeLevelSmartReadonly
 	}
 
@@ -483,7 +490,7 @@ func (s *Server) buildSessionResponseFromParts(
 		Title:                   sess.Title,
 		TitleSource:             sess.TitleSource,
 		LLMProviderID:           sess.LLMProviderID,
-		AutoModeUntil:           sess.AutoModeUntil,
+		AutoModeUntil:           autoModeUntil,
 		AutoModeLevel:           autoModeLevel,
 		AffinityEpoch:           sess.AffinityEpoch,
 		AffinityKey:             wire.DeriveAffinityKey(sess.ID, sess.AffinityEpoch, ai.AffinityMaxKeyRunes),

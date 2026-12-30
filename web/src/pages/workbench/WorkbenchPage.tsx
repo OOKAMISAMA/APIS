@@ -250,6 +250,7 @@ export const WorkbenchPage: React.FC = () => {
         compactFeedback={ctrl.compactFeedback}
         onCompactSession={() => void ctrl.compactSession()}
         isAutoModeActive={ctrl.isAutoModeActive}
+        isUpdatingAutoMode={ctrl.isUpdatingAutoMode}
         autoModeLevel={ctrl.autoModeLevel}
         autoModeRemainingSec={ctrl.autoModeRemainingSec}
         onEnableAutoMode={(mins, level) => void ctrl.enableAutoMode(mins, level)}
@@ -264,6 +265,7 @@ export const WorkbenchPage: React.FC = () => {
       {/* Persistent Dual-Tier Smart Auto-Mode Countdown Banner */}
       <AutoModeBanner
         active={ctrl.isAutoModeActive}
+        updating={ctrl.isUpdatingAutoMode}
         level={ctrl.autoModeLevel}
         remainingSec={ctrl.autoModeRemainingSec}
         onDisable={() => void ctrl.disableAutoMode()}
@@ -448,6 +450,7 @@ export const WorkbenchPage: React.FC = () => {
               submittingIds={ctrl.submittingApprovalIds}
               externalFocusRequest={dockFocusRequest}
               serverClockOffsetMs={ctrl.serverClockOffsetMs}
+              isAutoModeActive={ctrl.isAutoModeActive}
               reviewingApprovalsByKey={ctrl.reviewingApprovalsByKey}
               onJumpToAnchor={nav.handleJumpToApprovalAnchor}
               onApprove={ctrl.approvePendingItem}

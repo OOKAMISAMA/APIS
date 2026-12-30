@@ -53,6 +53,7 @@ type SessionRepository interface {
 	SetAutoModeUntil(ctx context.Context, id string, until *time.Time, updatedAt time.Time) error
 	SetAutoMode(ctx context.Context, id string, until *time.Time, level AutoModeLevel, updatedAt time.Time) error
 	ClearAutoModeIfExpired(ctx context.Context, id string, now time.Time) (bool, error)
+	ClearAllExpiredAutoModes(ctx context.Context, now time.Time) (int64, error)
 	TouchUpdatedAt(ctx context.Context, id string, updatedAt time.Time) error
 	UpdateAutoTitle(ctx context.Context, id, title string, updatedAt time.Time) (bool, error)
 	FreezePromptSnapshot(ctx context.Context, id, snapshot, metaJSON string, updatedAt time.Time) error

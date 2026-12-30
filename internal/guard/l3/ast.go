@@ -1649,6 +1649,12 @@ func ExpandWordsBraces(words []*syntax.Word) (expanded []ResolvedWord, hasBrace 
 	return expandWordsBraces(words)
 }
 
+// ResolveCDTarget updates a tracked POSIX working directory after `cd <target>`.
+// Returns "" when the resulting directory cannot be statically determined.
+func ResolveCDTarget(cwd, target string) string {
+	return resolveCDTarget(cwd, target)
+}
+
 // NormalizeMagicProcPath resolves Linux procfs/devfs magic symlink aliases
 // (/proc/<pid>/root, /proc/<pid>/cwd, /proc/<pid>/fd/<n>, /dev/fd/<n>) before
 // collapsing `..` segments across symlink boundaries.

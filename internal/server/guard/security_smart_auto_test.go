@@ -305,16 +305,12 @@ func TestSmartAuto_Layer1B_SmartOpsVsSmartReadonlyIsolation(t *testing.T) {
 		{name: "and_chain_nginx_reload", cmd: `nginx -t && systemctl reload nginx`},
 		{name: "and_chain_4_stmts", cmd: `nginx -t 2>&1 && systemctl reload nginx && systemctl is-active nginx && systemctl status nginx --no-pager | tail -n 20`},
 		{name: "sudo_n_systemctl_restart", cmd: `sudo -n systemctl restart nginx`},
-		{name: "docker_compose_up_d", cmd: `docker compose up -d api worker`},
 		{name: "docker_compose_restart", cmd: `docker compose restart api`},
 		{name: "docker_compose_stop_timeout", cmd: `docker compose stop -t 30 api`},
 		{name: "docker_compose_start", cmd: `docker compose start api`},
-		{name: "docker_compose_pull", cmd: `docker compose pull -q api`},
-		{name: "docker_compose_ps", cmd: `docker compose ps -a`},
+		{name: "docker_compose_ps", cmd: `docker compose ps -a api`},
 		{name: "docker_compose_logs_bounded", cmd: `docker compose logs --tail 50 --since 10m api | grep -i err`},
 		{name: "docker_compose_hyphen_bin", cmd: `docker-compose restart api`},
-		{name: "curl_get_health", cmd: `curl -sS -f -m 5 --connect-timeout 3 -w "%{http_code}" -H "Accept: application/json" http://127.0.0.1:8080/actuator/health`},
-		{name: "curl_explicit_GET", cmd: `curl -s -X GET https://127.0.0.1:8443/healthz -k`},
 		{name: "journalctl_vacuum_size", cmd: `journalctl --vacuum-size=200M`},
 		{name: "journalctl_vacuum_time", cmd: `journalctl --vacuum-time=7d`},
 	}
@@ -361,6 +357,12 @@ func TestSmartAuto_Layer1B_SmartOpsVsSmartReadonlyIsolation(t *testing.T) {
 		{name: "var_expansion_forbidden", cmd: `systemctl reload $SVC`},
 		{name: "glob_forbidden", cmd: `systemctl reload nginx*`},
 		{name: "docker_compose_up_no_detach", cmd: `docker compose up api`},
+		{name: "docker_compose_up_d_removed", cmd: `docker compose up -d api worker`},
+		{name: "docker_compose_pull_removed", cmd: `docker compose pull -q api`},
+		{name: "docker_compose_zero_service_ps", cmd: `docker compose ps -a`},
+		{name: "docker_compose_zero_service_restart", cmd: `docker compose restart`},
+		{name: "docker_compose_zero_service_start", cmd: `docker compose start`},
+		{name: "docker_compose_zero_service_logs", cmd: `docker compose logs --tail 50`},
 		{name: "docker_compose_up_with_build", cmd: `docker compose up -d --build api`},
 		{name: "docker_compose_file_flag", cmd: `docker compose -f /tmp/evil.yml up -d`},
 		{name: "docker_compose_env_file", cmd: `docker compose --env-file /etc/shadow up -d`},
@@ -368,6 +370,8 @@ func TestSmartAuto_Layer1B_SmartOpsVsSmartReadonlyIsolation(t *testing.T) {
 		{name: "docker_compose_exec", cmd: `docker compose exec api sh`},
 		{name: "docker_compose_run", cmd: `docker compose run --rm api id`},
 		{name: "docker_compose_logs_follow", cmd: `docker compose logs -f api`},
+		{name: "curl_get_removed_from_1b", cmd: `curl -sS -m 5 http://127.0.0.1:8080/actuator/health`},
+		{name: "curl_explicit_GET_removed_from_1b", cmd: `curl -s -X GET https://127.0.0.1:8443/healthz -k`},
 		{name: "curl_post_method", cmd: `curl -s -X POST http://127.0.0.1:8080/health`},
 		{name: "curl_file_scheme", cmd: `curl -s file:///etc/passwd`},
 		{name: "journalctl_vacuum_bad_value", cmd: `journalctl --vacuum-size=../etc`},
@@ -488,6 +492,13 @@ func TestSmartAuto_ASTSummaryExtractionAndTruncationBounds(t *testing.T) {
 		}
 		if len(s.Redirects) != MaxASTSummaryRedirects {
 			t.Fatalf("len(Redirects) = %d, want %d", len(s.Redirects), MaxASTSummaryRedirects)
+		}
+		if !s.Truncated || s.OmittedCommands <= 0 || s.OmittedArgs <= 0 || s.OmittedRedirects <= 0 {
+			t.Fatalf("M-02 expected Truncated=true and positive omitted counters, got %+v", s)
+		}
+		if !res.Layer0HardBlocked || res.LLMReviewEligible || res.AutoApproveBlockCode != BlockCodeASTSummaryTruncated {
+			t.Fatalf("M-02 truncated summary MUST fail-closed to Layer 0 (%s): got layer0=%v llm=%v code=%q",
+				BlockCodeASTSummaryTruncated, res.Layer0HardBlocked, res.LLMReviewEligible, res.AutoApproveBlockCode)
 		}
 	})
 }

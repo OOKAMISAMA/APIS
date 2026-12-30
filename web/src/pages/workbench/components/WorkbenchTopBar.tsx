@@ -87,6 +87,7 @@ interface WorkbenchTopBarProps {
   compactFeedback: { type: "success" | "error"; message: string } | null;
   onCompactSession: () => void;
   isAutoModeActive: boolean;
+  isUpdatingAutoMode?: boolean;
   autoModeLevel?: AutoModeLevel;
   autoModeRemainingSec: number;
   onEnableAutoMode: (minutes: 15 | 30 | 60, level: AutoModeLevel) => void;
@@ -128,6 +129,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   compactFeedback,
   onCompactSession,
   isAutoModeActive,
+  isUpdatingAutoMode = false,
   autoModeLevel = DEFAULT_AUTO_MODE_LEVEL,
   autoModeRemainingSec,
   onEnableAutoMode,
@@ -909,6 +911,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
                 <button
                   ref={autoTriggerRef}
                   type="button"
+                  disabled={isUpdatingAutoMode}
                   onClick={() => {
                     if (isAutoModeActive) {
                       onDisableAutoMode();
@@ -924,9 +927,10 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
                   aria-haspopup="dialog"
                   data-testid="auto-mode-toggle-btn"
                   data-auto-active={isAutoModeActive ? "true" : "false"}
+                  data-auto-updating={isUpdatingAutoMode ? "true" : "false"}
                   data-auto-level={isAutoModeActive ? activeLevelMeta.level : ""}
                   className={cn(
-                    "inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors md:min-h-[36px]",
+                    "inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:cursor-wait disabled:opacity-70 md:min-h-[36px]",
                     isAutoModeActive
                       ? isOpsActive
                         ? "border-orange-500/75 bg-orange-500/15 text-orange-800 hover:bg-orange-500/25 dark:border-rose-500/70 dark:bg-rose-500/20 dark:text-rose-200"
@@ -947,8 +951,12 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
                   />
                   <span className="whitespace-nowrap">
                     {isAutoModeActive
-                      ? `${activeLevelMeta.shortLabel}: 开 ${formatCountdown(autoModeRemainingSec)}`
-                      : "智能自动: 关"}
+                      ? isUpdatingAutoMode
+                        ? `${activeLevelMeta.shortLabel}: 关闭中...`
+                        : `${activeLevelMeta.shortLabel}: 开 ${formatCountdown(autoModeRemainingSec)}`
+                      : isUpdatingAutoMode
+                        ? "智能自动: 开启中..."
+                        : "智能自动: 关"}
                   </span>
                 </button>
 

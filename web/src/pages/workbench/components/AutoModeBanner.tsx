@@ -9,6 +9,7 @@ import {
 
 interface AutoModeBannerProps {
   active: boolean;
+  updating?: boolean;
   level?: AutoModeLevel;
   remainingSec: number;
   onDisable: () => void;
@@ -29,6 +30,7 @@ function formatMMSS(sec: number): string {
  */
 export const AutoModeBanner: React.FC<AutoModeBannerProps> = ({
   active,
+  updating = false,
   level = DEFAULT_AUTO_MODE_LEVEL,
   remainingSec,
   onDisable,
@@ -84,12 +86,13 @@ export const AutoModeBanner: React.FC<AutoModeBannerProps> = ({
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
+            disabled={updating}
             onClick={onDisable}
             data-testid="auto-banner-disable-btn"
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/30 bg-white/15 px-3 text-xs font-semibold text-white transition-colors hover:bg-white/25"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/30 bg-white/15 px-3 text-xs font-semibold text-white transition-colors hover:bg-white/25 disabled:cursor-wait disabled:opacity-70"
           >
             <PowerOff className="h-3.5 w-3.5" />
-            <span>立即关闭</span>
+            <span>{updating ? "关闭中..." : "立即关闭"}</span>
           </button>
           <button
             type="button"
@@ -119,11 +122,12 @@ export const AutoModeBanner: React.FC<AutoModeBannerProps> = ({
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
+            disabled={updating}
             onClick={onDisable}
             data-testid="auto-banner-disable-btn-mobile"
-            className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-white/35 bg-white/15 px-3 text-xs font-semibold text-white active:bg-white/25"
+            className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-white/35 bg-white/15 px-3 text-xs font-semibold text-white active:bg-white/25 disabled:cursor-wait disabled:opacity-70"
           >
-            关闭
+            {updating ? "关闭中" : "关闭"}
           </button>
           <button
             type="button"

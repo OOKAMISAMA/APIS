@@ -283,7 +283,8 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		{name: "sed_inplace", command: `sed -i 's/a/b/g' /etc/hosts`},
 		{name: "awk_print", command: `awk '{print $1}' /etc/passwd`},
 		{name: "curl_output_o", command: `curl -o /tmp/a https://example.com`},
-		{name: "curl_no_head", command: `curl https://example.com`, allowAuto: true},
+		// H-04: curl GET/HEAD was removed from Layer 1B 0ms fast-path (routed to Layer 2 grey-zone).
+		{name: "curl_no_head", command: `curl https://example.com`},
 		{name: "curl_head_and_o", command: `curl -I -o /tmp/a https://example.com`},
 		{name: "curl_cluster_IO", command: `curl -IO https://example.com`},
 		{name: "curl_head_post", command: `curl -I -X POST https://example.com`},

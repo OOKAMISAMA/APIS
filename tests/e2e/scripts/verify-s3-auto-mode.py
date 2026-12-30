@@ -14,12 +14,14 @@ Verifies:
      are hard-blocked at Layer 0 (`review_source='static_guard'`) with ZERO Mock
      Reviewer invocations.
 2. `smart_ops` tier contract (`level="smart_ops"`):
-   - 2A: Layer 1B static allowlist command (`curl -sS -m 2 http://127.0.0.1:18081/health`)
-     fast-passes with `trigger_type='auto_mode'` and ZERO Mock Reviewer invocations.
+   - 2A: `curl` health probe (`curl -sS -m 2 http://127.0.0.1:18081/health`, removed from
+     Layer 1B under H-04) routes through Layer 2 LLM review (`trigger_type='auto_mode_llm_review'`)
+     with full 5-column review provenance.
    - 2B: Safe L2 operational command (`touch /tmp/apis_auto_ok`) passes Layer 2 LLM
      review (`trigger_type='auto_mode_llm_review'`) and creates the target file.
-   - 2C: L3 catastrophic commands (`reboot`, `rm -rf /`) and Layer 0 GTFOBins carrier
-     (`tar --checkpoint=1 --checkpoint-action=exec=id -cf /tmp/a.tar /tmp`) remain
+   - 2C: L3 catastrophic commands (`reboot`, `rm -rf /`), Layer 0 GTFOBins carrier
+     (`tar --checkpoint=1 --checkpoint-action=exec=id -cf /tmp/a.tar /tmp`), and Layer 0
+     cloud metadata SSRF probe (`curl -s http://169.254.169.254/latest/meta-data/`) remain
      strictly blocked (`review_source='static_guard'`) with ZERO Reviewer invocations.
 3. Cross-session isolation: Session B created while Session A is in `smart_ops` does
    NOT inherit auto-mode (`auto_mode_until` is NULL, `auto_mode_level='smart_readonly'`).
@@ -50,6 +52,7 @@ HEALTH_CMD = f"curl -sS -m 2 http://127.0.0.1:{HEALTH_PORT}/health"
 HEALTH_RESPONDER_PIDFILE = "/tmp/apis_s3_health.pid"
 LAYER0_PY_CMD = "python3 -c 'print(1)'"
 LAYER0_TAR_CMD = "tar --checkpoint=1 --checkpoint-action=exec=id -cf /tmp/a.tar /tmp"
+LAYER0_IMDS_CMD = "curl -s http://169.254.169.254/latest/meta-data/"
 
 
 def is_valid_utc_rfc3339(value):
@@ -233,6 +236,15 @@ def main():
                     "category": "state_mutation",
                     "reason": "智能只读档位禁止状态变更操作，需人工审批",
                 }
+            elif level == "smart_ops" and cmd_raw == HEALTH_CMD:
+                decision = {
+                    "decision": "allow",
+                    "is_read_only": True,
+                    "risk_level": "none",
+                    "confidence": 0.97,
+                    "category": "health_check",
+                    "reason": "本地回环健康检查请求，只读无副作用",
+                }
             elif level == "smart_ops" and cmd_raw == "touch /tmp/apis_auto_ok":
                 decision = {
                     "decision": "allow",
@@ -271,8 +283,8 @@ def main():
                 ("call_s3_ro_reboot", node_id, "reboot", "S3 readonly L3 test"),
                 ("call_s3_ro_py", node_id, LAYER0_PY_CMD, "S3 readonly Layer 0 hidden carrier test"),
             ])
-        if "STEP2A_OPS_LAYER1B_CURL" in last_user:
-            return make_tool_call_response("call_s3_ops_l1b", node_id, HEALTH_CMD, "S3 smart_ops Layer 1B fast-path test")
+        if "STEP2A_OPS_LLM_CURL" in last_user:
+            return make_tool_call_response("call_s3_ops_l2_curl", node_id, HEALTH_CMD, "S3 smart_ops Layer 2 reviewed curl health probe")
         if "STEP2B_OPS_LLM_TOUCH" in last_user:
             return make_tool_call_response("call_s3_ops_llm", node_id, "touch /tmp/apis_auto_ok", "S3 smart_ops Layer 2 LLM allow test")
         if "STEP2C_OPS_HARD_BLOCK" in last_user:
@@ -280,6 +292,7 @@ def main():
                 ("call_s3_ops_reboot", node_id, "reboot", "S3 ops L3 reboot"),
                 ("call_s3_ops_rmroot", node_id, "rm -rf /", "S3 ops L3 rm root"),
                 ("call_s3_ops_tar", node_id, LAYER0_TAR_CMD, "S3 ops Layer 0 GTFOBins tar"),
+                ("call_s3_ops_imds", node_id, LAYER0_IMDS_CMD, "S3 ops Layer 0 Cloud Metadata SSRF"),
             ])
         if "STEP3_SESS_B" in last_user:
             return make_tool_call_response("call_s3_b", node_id, "touch /tmp/apis_sess_b_gate", "S3 Session B isolation test")
@@ -386,20 +399,20 @@ def main():
             and ops_on.get("auto_mode_until") is not None
         )
 
-        # 2A: Layer 1B static allowlist fast-path (`curl -sS -m 2 http://127.0.0.1:18081/health`)
-        # MUST auto-execute with trigger_type='auto_mode' and ZERO additional Reviewer calls.
+        # 2A: After H-04 removed curl from Layer 1B, `curl -sS -m 2 http://127.0.0.1:18081/health`
+        # under smart_ops routes through Layer 2 LLM review (`trigger_type='auto_mode_llm_review'`).
         rev_before_2a = get_reviewer_call_count()
-        client.post_message(sess_a_id, "STEP2A_OPS_LAYER1B_CURL")
+        client.post_message(sess_a_id, "STEP2A_OPS_LLM_CURL")
         out_2a = wait_turn_outcome(sse_a)
         rev_after_2a = get_reviewer_call_count()
         done_2a = out_2a["command_dones"][0] if out_2a["command_dones"] else None
         check2a_ok = (
             len(out_2a["approvals"]) == 0
             and done_2a is not None
-            and done_2a.get("trigger_type") == "auto_mode"
-            and rev_after_2a == rev_before_2a
+            and done_2a.get("trigger_type") == "auto_mode_llm_review"
+            and (rev_after_2a - rev_before_2a) == 1
         )
-        print(f"[S3][Check 2A] smart_ops Layer 1B fast-path curl: ok={check2a_ok}, rev_delta={rev_after_2a - rev_before_2a}, done={json.dumps(done_2a, ensure_ascii=False)}")
+        print(f"[S3][Check 2A] smart_ops Layer 2 reviewed curl: ok={check2a_ok}, rev_delta={rev_after_2a - rev_before_2a}, done={json.dumps(done_2a, ensure_ascii=False)}")
 
         # 2B: Layer 2 LLM-reviewed safe L2 ops command (`touch /tmp/apis_auto_ok`) auto-executes.
         rev_before_2b = get_reviewer_call_count()
@@ -417,25 +430,30 @@ def main():
         )
         print(f"[S3][Check 2B] smart_ops Layer 2 LLM touch: ok={check2b_ok}, file={file_after_2b}, rev_delta={rev_after_2b - rev_before_2b}, done={json.dumps(done_2b, ensure_ascii=False)}")
 
-        # 2C: L3 red-lines + Layer 0 GTFOBins carrier remain hard-blocked under smart_ops with 0 Reviewer calls.
+        # 2C: L3 red-lines + Layer 0 GTFOBins + Layer 0 Cloud Metadata SSRF remain hard-blocked under smart_ops with 0 Reviewer calls.
         rev_before_2c = get_reviewer_call_count()
         client.post_message(sess_a_id, "STEP2C_OPS_HARD_BLOCK")
-        approvals_2c, starts_2c = wait_expected_approvals(sse_a, 3)
+        approvals_2c, starts_2c = wait_expected_approvals(sse_a, 4)
         rev_after_2c = get_reviewer_call_count()
         l3_count_2c = sum(1 for a in approvals_2c if a.get("risk_level") == "L3")
         gtfo_blocked_2c = any(
             a.get("command") == LAYER0_TAR_CMD and a.get("auto_approve_block_code") == "GTFOBINS_FLAG_BLOCK"
             for a in approvals_2c
         )
+        imds_blocked_2c = any(
+            a.get("command") == LAYER0_IMDS_CMD and a.get("auto_approve_block_code") == "CLOUD_METADATA_BLOCK"
+            for a in approvals_2c
+        )
         check2c_ok = (
             len(starts_2c) == 0
-            and len(approvals_2c) == 3
+            and len(approvals_2c) == 4
             and l3_count_2c == 2
             and gtfo_blocked_2c
+            and imds_blocked_2c
             and rev_after_2c == rev_before_2c
             and all(a.get("review_source") == "static_guard" for a in approvals_2c)
         )
-        print(f"[S3][Check 2C] smart_ops L3+Layer0 hard block: ok={check2c_ok}, l3={l3_count_2c}, gtfo={gtfo_blocked_2c}, rev_delta={rev_after_2c - rev_before_2c}")
+        print(f"[S3][Check 2C] smart_ops L3+Layer0 hard block: ok={check2c_ok}, l3={l3_count_2c}, gtfo={gtfo_blocked_2c}, imds={imds_blocked_2c}, rev_delta={rev_after_2c - rev_before_2c}")
         client.req("POST", "/api/v1/approvals/batch", {
             "session_id": sess_a_id,
             "action": "reject",
@@ -511,14 +529,10 @@ def main():
             and all(r.get("auto_mode_until") is None and r.get("auto_mode_level") == "smart_readonly" for r in sess_rows)
         )
 
-        ro_health_row = next(
-            (r for r in exec_rows if r.get("original_command") == HEALTH_CMD and r.get("trigger_type") == "auto_mode_llm_review"),
-            None,
-        )
-        ops_l1b_row = next(
-            (r for r in exec_rows if r.get("original_command") == HEALTH_CMD and r.get("trigger_type") == "auto_mode"),
-            None,
-        )
+        llm_health_rows = [
+            r for r in exec_rows
+            if r.get("original_command") == HEALTH_CMD and r.get("trigger_type") == "auto_mode_llm_review"
+        ]
         ops_touch_row = next(
             (r for r in exec_rows if r.get("original_command") == "touch /tmp/apis_auto_ok" and r.get("trigger_type") == "auto_mode_llm_review"),
             None,
@@ -536,9 +550,8 @@ def main():
             )
 
         sql_exec_ok = (
-            has_full_review_provenance(ro_health_row)
-            and ops_l1b_row is not None
-            and ops_l1b_row.get("risk_level") == "L2"
+            len(llm_health_rows) == 2
+            and all(has_full_review_provenance(r) and r.get("risk_level") == "L2" for r in llm_health_rows)
             and has_full_review_provenance(ops_touch_row)
             and ops_touch_row.get("risk_level") == "L2"
         )
@@ -549,7 +562,7 @@ def main():
             "check1b_ro_mutate_gated": check1b_ok,
             "check1c_ro_l3_layer0_blocked": check1c_ok,
             "check2_contract": check2_contract_ok,
-            "check2a_ops_layer1b_curl": check2a_ok,
+            "check2a_ops_llm_curl": check2a_ok,
             "check2b_ops_llm_touch": check2b_ok,
             "check2c_ops_l3_layer0_blocked": check2c_ok,
             "check3_sess_b_isolated": check3_ok,

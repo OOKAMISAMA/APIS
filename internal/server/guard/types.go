@@ -75,6 +75,8 @@ const (
 	BlockCodeGTFOBinsFlagBlock     = "GTFOBINS_FLAG_BLOCK"
 	BlockCodeSensitiveTargetBlock  = "SENSITIVE_TARGET_BLOCK"
 	BlockCodeExfilFlagBlock        = "EXFIL_FLAG_BLOCK"
+	BlockCodeCloudMetadataBlock    = "CLOUD_METADATA_BLOCK"
+	BlockCodeASTSummaryTruncated   = "AST_SUMMARY_TRUNCATED"
 	BlockCodeNotInStaticAllowlist  = "NOT_IN_STATIC_ALLOWLIST"
 )
 
@@ -103,13 +105,17 @@ type ASTCommand struct {
 // ASTSummary is a deterministic, bounded structural summary extracted from
 // mvdan.cc/sh/v3/syntax AST for downstream Layer 2 LLM semantic review.
 type ASTSummary struct {
-	StmtCount       int           `json:"stmt_count"`
-	HasPipe         bool          `json:"has_pipe"`
-	HasLogicalChain bool          `json:"has_logical_chain"`
-	HasSudo         bool          `json:"has_sudo"`
-	HasComments     bool          `json:"has_comments"`
-	Redirects       []ASTRedirect `json:"redirects"`
-	Commands        []ASTCommand  `json:"commands"`
+	StmtCount        int           `json:"stmt_count"`
+	HasPipe          bool          `json:"has_pipe"`
+	HasLogicalChain  bool          `json:"has_logical_chain"`
+	HasSudo          bool          `json:"has_sudo"`
+	HasComments      bool          `json:"has_comments"`
+	Truncated        bool          `json:"truncated,omitempty"`
+	OmittedCommands  int           `json:"omitted_commands,omitempty"`
+	OmittedArgs      int           `json:"omitted_args,omitempty"`
+	OmittedRedirects int           `json:"omitted_redirects,omitempty"`
+	Redirects        []ASTRedirect `json:"redirects"`
+	Commands         []ASTCommand  `json:"commands"`
 }
 
 // Sentinel errors returned when validating user-supplied guard policies.

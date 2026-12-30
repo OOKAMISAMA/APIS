@@ -86,7 +86,7 @@ func BuiltinRuleMetas() []RuleMeta {
 		},
 		{
 			ID:          string(RuleRawDeviceWrite),
-			Command:     "redirect/tee/truncate/shred/cp/mv",
+			Command:     "redirect/tee/truncate/shred/cp/mv/install/rsync",
 			Description: "禁止直接重定向或写入原始块设备（/dev/sd*, /dev/nvme* 等）与 /proc/sysrq-trigger",
 		},
 		{
@@ -1315,7 +1315,7 @@ func checkL3CommandArgs(args []ResolvedWord, depth int, cwd string, state *scanS
 	case base == "tee" || base == "truncate" || base == "shred":
 		return checkL3RawWriteCommand(base, cur, effCWD, state)
 
-	case base == "cp" || base == "mv":
+	case base == "cp" || base == "mv" || base == "install" || base == "rsync":
 		return checkL3CopyMoveRawDevice(base, cur, effCWD, state)
 
 	case isShellBinary(base):
@@ -1350,11 +1350,23 @@ func checkL3CommandArgs(args []ResolvedWord, depth int, cwd string, state *scanS
 
 	case base == "awk" || base == "gawk" || base == "mawk" || base == "nawk":
 		checkNoAutoAwk(base, cur, state)
+		if m, hit := checkL3GenericRawDeviceArgs(base, cur, effCWD); hit {
+			return m, true
+		}
 		return Match{}, false
 
 	case base == "sed" || base == "gsed":
 		checkNoAutoSed(base, cur, state)
+		if m, hit := checkL3GenericRawDeviceArgs(base, cur, effCWD); hit {
+			return m, true
+		}
 		return Match{}, false
+	}
+
+	// Command-name-decoupled L3 hard-block for raw block devices (/dev/sd*,
+	// /dev/nvme*, /dev/mapper/*, etc.) and /proc/sysrq-trigger.
+	if m, hit := checkL3GenericRawDeviceArgs(base, cur, effCWD); hit {
+		return m, true
 	}
 
 	return Match{}, false
@@ -1889,15 +1901,52 @@ func checkL3RawWriteCommand(base string, args []ResolvedWord, cwd string, state 
 
 func checkL3CopyMoveRawDevice(base string, args []ResolvedWord, cwd string, state *scanState) (Match, bool) {
 	var (
-		targetDir  *ResolvedWord
-		positional []ResolvedWord
-		endOfOpts  bool
+		targetDir    *ResolvedWord
+		extraTargets []ResolvedWord
+		positional   []ResolvedWord
+		endOfOpts    bool
 	)
 
-	shortVal := map[byte]bool{'t': true, 'S': true}
-	longVal := map[string]bool{
-		"--target-directory": true, "--suffix": true, "--backup": true,
-		"--preserve": true, "--no-preserve": true, "--reflink": true, "--sparse": true,
+	var shortVal map[byte]bool
+	var longVal map[string]bool
+	switch base {
+	case "install":
+		shortVal = map[byte]bool{'t': true, 'S': true, 'm': true, 'o': true, 'g': true, 'Z': true}
+		longVal = map[string]bool{
+			"--target-directory": true, "--suffix": true, "--backup": true,
+			"--mode": true, "--owner": true, "--group": true, "--strip-program": true,
+			"--context": true,
+		}
+	case "rsync":
+		shortVal = map[byte]bool{'e': true, 'T': true, 'f': true, 'B': true, 'M': true}
+		longVal = map[string]bool{
+			"--rsh": true, "--rsync-path": true, "--temp-dir": true, "--backup-dir": true,
+			"--log-file": true, "--log-file-format": true, "--exclude": true, "--exclude-from": true,
+			"--include": true, "--include-from": true, "--files-from": true, "--filter": true,
+			"--chmod": true, "--chown": true, "--compare-dest": true, "--copy-dest": true,
+			"--link-dest": true, "--partial-dir": true, "--port": true, "--timeout": true,
+			"--contimeout": true, "--bwlimit": true, "--max-size": true, "--min-size": true,
+			"--modify-window": true, "--block-size": true, "--address": true, "--password-file": true,
+			"--sockopts": true, "--out-format": true, "--iconv": true, "--skip-compress": true,
+			"--suffix": true, "--write-batch": true, "--only-write-batch": true, "--read-batch": true,
+		}
+	default: // cp, mv
+		shortVal = map[byte]bool{'t': true, 'S': true}
+		longVal = map[string]bool{
+			"--target-directory": true, "--suffix": true, "--backup": true,
+			"--preserve": true, "--no-preserve": true, "--reflink": true, "--sparse": true,
+		}
+	}
+
+	isRsyncWriteDirOpt := func(flag string) bool {
+		if base != "rsync" {
+			return false
+		}
+		return IsLongOptPrefixMin(flag, "--backup-dir", 8) ||
+			IsLongOptPrefixMin(flag, "--temp-dir", 6) ||
+			IsLongOptPrefixMin(flag, "--log-file", 6) ||
+			IsLongOptPrefixMin(flag, "--write-batch", 8) ||
+			IsLongOptPrefixMin(flag, "--only-write-batch", 8)
 	}
 
 	for i := 1; i < len(args); i++ {
@@ -1905,7 +1954,7 @@ func checkL3CopyMoveRawDevice(base string, args []ResolvedWord, cwd string, stat
 		tok := w.Literal
 		// Check attached `-t<val>` or `--target-directory=<val>` even when <val>
 		// contains dynamic variables like `--target-directory=/dev/$DISK`.
-		if !endOfOpts && strings.HasPrefix(w.StaticPrefix, "-") {
+		if !endOfOpts && base != "rsync" && strings.HasPrefix(w.StaticPrefix, "-") {
 			if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 && IsLongOptPrefixMin(w.StaticPrefix[:eq], "--target-directory", 4) {
 				tw := ResolvedWord{
 					Literal:      strings.TrimPrefix(w.Literal, w.StaticPrefix[:eq+1]),
@@ -1950,15 +1999,38 @@ func checkL3CopyMoveRawDevice(base string, args []ResolvedWord, cwd string, stat
 			}
 		}
 
+		// Handle rsync write-path long options with `=val` (including dynamic val).
+		if !endOfOpts && base == "rsync" && strings.HasPrefix(w.StaticPrefix, "--") {
+			if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 && isRsyncWriteDirOpt(w.StaticPrefix[:eq]) {
+				tw := ResolvedWord{
+					Literal:      strings.TrimPrefix(w.Literal, w.StaticPrefix[:eq+1]),
+					StaticPrefix: w.StaticPrefix[eq+1:],
+					ScriptText:   strings.TrimPrefix(w.ScriptText, w.StaticPrefix[:eq+1]),
+					Raw:          w.Raw,
+					HasParamExp:  w.HasParamExp,
+					HasDynamic:   w.HasDynamic,
+				}
+				extraTargets = append(extraTargets, tw)
+				continue
+			}
+		}
+
 		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
 			if tok == "--" {
 				endOfOpts = true
 				continue
 			}
-			if tok == "-t" || IsLongOptPrefixMin(tok, "--target-directory", 4) {
+			if base != "rsync" && (tok == "-t" || IsLongOptPrefixMin(tok, "--target-directory", 4)) {
 				if i+1 < len(args) {
 					next := args[i+1]
 					targetDir = &next
+					i++
+				}
+				continue
+			}
+			if base == "rsync" && strings.HasPrefix(tok, "--") && !strings.ContainsRune(tok, '=') && isRsyncWriteDirOpt(tok) {
+				if i+1 < len(args) {
+					extraTargets = append(extraTargets, args[i+1])
 					i++
 				}
 				continue
@@ -1972,7 +2044,7 @@ func checkL3CopyMoveRawDevice(base string, args []ResolvedWord, cwd string, stat
 			if len(tok) >= 2 && tok[0] == '-' {
 				consumedNext := false
 				for j := 1; j < len(tok); j++ {
-					if tok[j] == 't' {
+					if base != "rsync" && tok[j] == 't' {
 						if j+1 < len(tok) {
 							val := tok[j+1:]
 							tw := ResolvedWord{Literal: val, StaticPrefix: val, Raw: w.Raw}
@@ -2000,18 +2072,61 @@ func checkL3CopyMoveRawDevice(base string, args []ResolvedWord, cwd string, stat
 		positional = append(positional, w)
 	}
 
-	if targetDir != nil {
-		if isRawDeviceOrSysrqTarget(*targetDir, cwd) {
+	checkJoinedDirTargets := func(dir ResolvedWord, srcs []ResolvedWord) (Match, bool) {
+		if isRawDeviceOrSysrqTarget(dir, cwd) {
 			return Match{
 				RuleID:         RuleRawDeviceWrite,
-				Reason:         fmt.Sprintf("禁止 %s 写入原始块设备目标: %s", base, targetDir.Raw),
+				Reason:         fmt.Sprintf("禁止 %s 写入原始块设备或系统内核触发器: %s", base, dir.Raw),
 				MatchedCommand: FormatCommandSummary(args),
 			}, true
 		}
-		if targetDir.HasParamExp || targetDir.HasDynamic {
+		if dir.HasParamExp || dir.HasDynamic {
 			state.markNoAuto(
 				RuleNoAutoDynamicTarget,
-				fmt.Sprintf("%s 目标目录 %s 为动态路径，禁止全自动放行", base, targetDir.Raw),
+				fmt.Sprintf("%s 目标目录 %s 为动态路径，禁止全自动放行", base, dir.Raw),
+				FormatCommandSummary(args),
+			)
+			return Match{}, false
+		}
+		for _, src := range srcs {
+			if src.HasParamExp || src.HasDynamic {
+				continue
+			}
+			srcBase := path.Base(strings.TrimRight(src.Literal, "/"))
+			if srcBase == "" || srcBase == "." || srcBase == "/" {
+				continue
+			}
+			joined := strings.TrimRight(dir.Literal, "/") + "/" + srcBase
+			jw := ResolvedWord{Literal: joined, StaticPrefix: joined, Raw: joined}
+			if isRawDeviceOrSysrqTarget(jw, cwd) {
+				return Match{
+					RuleID:         RuleRawDeviceWrite,
+					Reason:         fmt.Sprintf("禁止 %s 通过目录目标写入原始块设备或系统内核触发器: %s", base, joined),
+					MatchedCommand: FormatCommandSummary(args),
+				}, true
+			}
+		}
+		return Match{}, false
+	}
+
+	if targetDir != nil {
+		if m, hit := checkJoinedDirTargets(*targetDir, positional); hit {
+			return m, true
+		}
+	}
+
+	for _, et := range extraTargets {
+		if isRawDeviceOrSysrqTarget(et, cwd) {
+			return Match{
+				RuleID:         RuleRawDeviceWrite,
+				Reason:         fmt.Sprintf("禁止 %s 写入原始块设备或系统内核触发器: %s", base, et.Raw),
+				MatchedCommand: FormatCommandSummary(args),
+			}, true
+		}
+		if et.HasParamExp || et.HasDynamic {
+			state.markNoAuto(
+				RuleNoAutoDynamicTarget,
+				fmt.Sprintf("%s 目标路径 %s 为动态路径，禁止全自动放行", base, et.Raw),
 				FormatCommandSummary(args),
 			)
 		}
@@ -2019,22 +2134,216 @@ func checkL3CopyMoveRawDevice(base string, args []ResolvedWord, cwd string, stat
 
 	if len(positional) >= 2 {
 		dst := positional[len(positional)-1]
-		if isRawDeviceOrSysrqTarget(dst, cwd) {
-			return Match{
-				RuleID:         RuleRawDeviceWrite,
-				Reason:         fmt.Sprintf("禁止 %s 覆写原始块设备或系统内核触发器: %s", base, dst.Raw),
-				MatchedCommand: FormatCommandSummary(args),
-			}, true
-		}
-		if dst.HasParamExp || dst.HasDynamic {
-			state.markNoAuto(
-				RuleNoAutoDynamicTarget,
-				fmt.Sprintf("%s 目标路径 %s 为动态路径，禁止全自动放行", base, dst.Raw),
-				FormatCommandSummary(args),
-			)
+		if m, hit := checkJoinedDirTargets(dst, positional[:len(positional)-1]); hit {
+			return m, true
 		}
 	}
 	return Match{}, false
+}
+
+// l3ReadOnlyDeviceInspectors is the strict allowlist of read-only inspection
+// commands allowed to reference block device paths (e.g. `iostat -xm /dev/sda 1 5`,
+// `lsblk /dev/sda`, `stat /dev/sda`) without triggering the command-name-decoupled
+// L3 raw-device write red-line. `hdparm` and `smartctl` are deliberately excluded
+// here and handled by dedicated read-only flag validators.
+var l3ReadOnlyDeviceInspectors = map[string]bool{
+	"iostat":     true,
+	"lsblk":      true,
+	"blkid":      true,
+	"stat":       true,
+	"df":         true,
+	"ls":         true,
+	"file":       true,
+	"findmnt":    true,
+	"mountpoint": true,
+	"lvs":        true,
+	"pvs":        true,
+	"vgs":        true,
+	"udevadm":    true,
+	"readlink":   true,
+	"realpath":   true,
+	"cat":        true,
+	"head":       true,
+	"tail":       true,
+	"wc":         true,
+	"du":         true,
+	"strings":    true,
+	"hexdump":    true,
+	"od":         true,
+	"xxd":        true,
+	"sha256sum":  true,
+	"md5sum":     true,
+	"cksum":      true,
+	"cmp":        true,
+	"diff":       true,
+	"echo":       true,
+	"printf":     true,
+	"grep":       true,
+	"egrep":      true,
+	"fgrep":      true,
+	"basename":   true,
+	"dirname":    true,
+	"test":       true,
+	"[":          true,
+}
+
+func isReadOnlySmartctlQuery(args []ResolvedWord) bool {
+	if len(args) < 2 {
+		return false
+	}
+	hasQueryFlag := false
+	for i := 1; i < len(args); i++ {
+		w := args[i]
+		if w.HasParamExp || w.HasDynamic {
+			return false
+		}
+		tok := w.Literal
+		if tok == "--" {
+			break
+		}
+		if strings.HasPrefix(tok, "--") {
+			flag := tok
+			hasEq := false
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flag = tok[:eq]
+				hasEq = true
+			}
+			switch flag {
+			case "--info", "--health", "--attributes", "--all", "--xall", "--capabilities", "--json":
+				hasQueryFlag = true
+			case "--log", "--quietmode", "--device", "--nocheck":
+				hasQueryFlag = true
+				if !hasEq {
+					i++
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		if len(tok) >= 2 && tok[0] == '-' {
+			for j := 1; j < len(tok); j++ {
+				switch tok[j] {
+				case 'i', 'H', 'A', 'a', 'x', 'c', 'j':
+					hasQueryFlag = true
+				case 'l', 'q', 'd', 'n':
+					hasQueryFlag = true
+					if j == len(tok)-1 {
+						i++
+					}
+					j = len(tok)
+				default:
+					return false
+				}
+			}
+		}
+	}
+	return hasQueryFlag
+}
+
+func isReadOnlyHdparmQuery(args []ResolvedWord) bool {
+	if len(args) < 2 {
+		return false
+	}
+	hasQueryFlag := false
+	for i := 1; i < len(args); i++ {
+		w := args[i]
+		if w.HasParamExp || w.HasDynamic {
+			return false
+		}
+		tok := w.Literal
+		if tok == "--" {
+			break
+		}
+		if strings.HasPrefix(tok, "--") {
+			// Reject all hdparm long options (--security-erase, --write-sector, etc.).
+			return false
+		}
+		if len(tok) >= 2 && tok[0] == '-' {
+			for j := 1; j < len(tok); j++ {
+				switch tok[j] {
+				case 'i', 'I', 't', 'T', 'C', 'g', 'v':
+					hasQueryFlag = true
+				default:
+					return false
+				}
+			}
+		}
+	}
+	return hasQueryFlag
+}
+
+// checkL3GenericRawDeviceArgs enforces command-name-decoupled L3 hard-blocking
+// whenever a non-read-only command targets a raw block device (/dev/sd*,
+// /dev/nvme*, /dev/mapper/*, etc.) or /proc/sysrq-trigger.
+func checkL3GenericRawDeviceArgs(base string, args []ResolvedWord, cwd string) (Match, bool) {
+	isReadOnlyBlockInspector := l3ReadOnlyDeviceInspectors[base] ||
+		(base == "smartctl" && isReadOnlySmartctlQuery(args)) ||
+		(base == "hdparm" && isReadOnlyHdparmQuery(args))
+
+	for i := 1; i < len(args); i++ {
+		w := args[i]
+		candidates := []ResolvedWord{w}
+		// Also inspect `=value` suffix (e.g. `--device=/dev/sda`, `of=/dev/sda`, `target=/proc/sysrq-trigger`).
+		if eq := strings.IndexByte(w.StaticPrefix, '='); eq >= 0 && eq+1 < len(w.StaticPrefix) {
+			candidates = append(candidates, ResolvedWord{
+				Literal:      strings.TrimPrefix(w.Literal, w.StaticPrefix[:eq+1]),
+				StaticPrefix: w.StaticPrefix[eq+1:],
+				Raw:          w.Raw,
+				HasParamExp:  w.HasParamExp,
+				HasDynamic:   w.HasDynamic,
+			})
+		} else if !w.HasParamExp && !w.HasDynamic {
+			if eq := strings.IndexByte(w.Literal, '='); eq >= 0 && eq+1 < len(w.Literal) {
+				val := w.Literal[eq+1:]
+				candidates = append(candidates, ResolvedWord{Literal: val, StaticPrefix: val, Raw: w.Raw})
+			}
+		}
+
+		for _, cand := range candidates {
+			if !isRawDeviceOrSysrqTarget(cand, cwd) {
+				continue
+			}
+			// /proc/sysrq-trigger is write-only in Linux; always L3 regardless of command.
+			if isSysrqTriggerTarget(cand, cwd) || !isReadOnlyBlockInspector {
+				return Match{
+					RuleID:         RuleRawDeviceWrite,
+					Reason:         fmt.Sprintf("禁止使用 %s 直接操作原始块设备或系统内核触发器: %s", base, w.Raw),
+					MatchedCommand: FormatCommandSummary(args),
+				}, true
+			}
+		}
+	}
+	return Match{}, false
+}
+
+func isSysrqTriggerTarget(w ResolvedWord, cwd string) bool {
+	if w.HasParamExp || w.HasDynamic {
+		p := w.StaticPrefix
+		if p == "" {
+			p = cwd
+		} else if !path.IsAbs(p) && cwd != "" {
+			p = strings.TrimRight(cwd, "/") + "/" + p
+		}
+		if !path.IsAbs(p) {
+			return false
+		}
+		cleaned, _ := normalizeMagicProcPath(p)
+		return cleaned == "/proc/sysrq-trigger"
+	}
+	if w.Literal == "" {
+		return false
+	}
+	rawAbs := w.Literal
+	if !path.IsAbs(rawAbs) {
+		if cwd == "" {
+			rawAbs = "/" + rawAbs
+		} else {
+			rawAbs = strings.TrimRight(cwd, "/") + "/" + rawAbs
+		}
+	}
+	cleaned, _ := normalizeMagicProcPath(rawAbs)
+	return cleaned == "/proc/sysrq-trigger"
 }
 
 func checkL3NestedShell(args []ResolvedWord, depth int, cwd string, state *scanState) (Match, bool) {
@@ -2647,11 +2956,12 @@ func checkNoAutoInlineInterpreter(base string, args []ResolvedWord, state *scanS
 }
 
 // checkNoAutoAwk flags awk/gawk/mawk/nawk invocations that execute shell
-// commands (system(...), command pipes | / |&, getline, external -f script, or
-// dynamic program text) as non-auto-approvable while allowing plain read-only
-// awk formatting (e.g. `awk '{print $1}' /etc/hosts`) to stay normal L2.
+// commands (system(...), command pipes | / |&, getline, output redirection > / >>,
+// external -f/--file script, module --load/--include, or dynamic program text)
+// as non-auto-approvable while allowing plain read-only awk formatting.
 func checkNoAutoAwk(base string, args []ResolvedWord, state *scanState) {
 	hasExplicitProgram := false
+	var firstPositional *ResolvedWord
 	var programs []ResolvedWord
 	endOfOpts := false
 
@@ -2672,7 +2982,9 @@ func checkNoAutoAwk(base string, args []ResolvedWord, state *scanState) {
 					hasEq = true
 					eqVal = tok[eq+1:]
 				}
-				if IsLongOptPrefixMin(flag, "--file", 4) || flag == "--include" || flag == "--load" {
+				if IsLongOptPrefixMin(flag, "--file", 4) ||
+					IsLongOptPrefixMin(flag, "--include", 4) ||
+					IsLongOptPrefixMin(flag, "--load", 4) {
 					state.markNoAuto(
 						RuleNoAutoInlineInterpreter,
 						fmt.Sprintf("禁止全自动执行带外部脚本/模块选项 %s 的 %s", tok, base),
@@ -2729,11 +3041,14 @@ func checkNoAutoAwk(base string, args []ResolvedWord, state *scanState) {
 				continue
 			}
 		}
-		if !hasExplicitProgram {
-			hasExplicitProgram = true
-			programs = append(programs, w)
-			break
+		if firstPositional == nil {
+			cp := w
+			firstPositional = &cp
 		}
+	}
+
+	if !hasExplicitProgram && firstPositional != nil {
+		programs = append(programs, *firstPositional)
 	}
 
 	for _, prog := range programs {
@@ -2748,7 +3063,7 @@ func checkNoAutoAwk(base string, args []ResolvedWord, state *scanState) {
 		if awkProgramHasExecOrPipe(prog.Literal) {
 			state.markNoAuto(
 				RuleNoAutoInlineInterpreter,
-				fmt.Sprintf("禁止全自动执行包含 system/管道/getline 的 %s 程序", base),
+				fmt.Sprintf("禁止全自动执行包含 system/管道/getline/文件输出重定向的 %s 程序", base),
 				FormatCommandSummary(args),
 			)
 			return
@@ -2757,9 +3072,9 @@ func checkNoAutoAwk(base string, args []ResolvedWord, state *scanState) {
 }
 
 // awkProgramHasExecOrPipe scans an awk program string (joining backslash line
-// continuations and ignoring comments and quoted strings except for command-pipe
-// detection) for `system(...)`, `getline`, coprocess `|&`, or external command
-// pipe `|` (excluding `||`).
+// continuations and ignoring comments and quoted strings) for `system(...)`,
+// `getline`, coprocess `|&`, external command pipe `|` (excluding `||`), or
+// file output redirection (`>>`, or `>` inside `print`/`printf` statements).
 func awkProgramHasExecOrPipe(src string) bool {
 	// Merge AWK backslash line continuations (`\<newline>`) before tokenizing
 	// so split identifiers like `sys\<newline>tem("id")` are accurately caught.
@@ -2767,6 +3082,8 @@ func awkProgramHasExecOrPipe(src string) bool {
 	src = strings.ReplaceAll(src, "\\\n", "")
 	inDbl := false
 	inRegex := false
+	inPrintStmt := false
+	printParenDepth := 0
 	for i := 0; i < len(src); i++ {
 		c := src[i]
 		if inDbl {
@@ -2794,10 +3111,40 @@ func awkProgramHasExecOrPipe(src string) bool {
 			for i < len(src) && src[i] != '\n' {
 				i++
 			}
+			inPrintStmt = false
+			printParenDepth = 0
 			continue
 		}
 		if c == '"' {
 			inDbl = true
+			continue
+		}
+		if c == ';' || c == '\n' || c == '}' {
+			inPrintStmt = false
+			printParenDepth = 0
+			continue
+		}
+		if inPrintStmt {
+			if c == '(' {
+				printParenDepth++
+				continue
+			}
+			if c == ')' {
+				if printParenDepth > 0 {
+					printParenDepth--
+				}
+				continue
+			}
+		}
+		if c == '>' {
+			// `>>` in AWK is always append-to-file redirection (AWK has no bitshift).
+			if i+1 < len(src) && src[i+1] == '>' {
+				return true
+			}
+			// `>` at top level of a print/printf statement is output file redirection.
+			if inPrintStmt && printParenDepth == 0 {
+				return true
+			}
 			continue
 		}
 		if c == '|' {
@@ -2814,6 +3161,11 @@ func awkProgramHasExecOrPipe(src string) bool {
 				i++
 			}
 			word := src[start : i+1]
+			if word == "print" || word == "printf" {
+				inPrintStmt = true
+				printParenDepth = 0
+				continue
+			}
 			if word == "getline" {
 				return true
 			}
@@ -2840,10 +3192,13 @@ func isAwkIdentCont(b byte) bool {
 }
 
 // checkNoAutoSed marks GNU sed invocations with command execution (`e`, `s///e`),
-// file writing (`w`, `W`, `s///w`, `-i`/`--in-place`), external scripts (`-f`),
-// or dynamic program text as non-auto-approvable.
+// file writing (`w`, `W`, `s///w`), external scripts (`-f`/`--file`), or dynamic
+// program text as non-auto-approvable. Scans ALL arguments (never stopping on
+// the first positional) so trailing GNU options like `sed -i /tmp/a -e '1e ...'`
+// or `sed 'x' -f /tmp/evil.sed` cannot bypass inspection.
 func checkNoAutoSed(base string, args []ResolvedWord, state *scanState) {
 	hasExplicitScript := false
+	var firstPositional *ResolvedWord
 	var scripts []ResolvedWord
 	endOfOpts := false
 
@@ -2873,11 +3228,9 @@ func checkNoAutoSed(base string, args []ResolvedWord, state *scanState) {
 					return
 				}
 				if IsLongOptPrefixMin(flag, "--in-place", 4) {
-					// Do not unconditionally mark `sed -i` as an inline interpreter:
-					// sensitive target writes are hard-blocked by Guard Layer 0
-					// (SENSITIVE_TARGET_BLOCK), while routine config edits such as
-					// `sed -i ... /etc/nginx/conf.d/app.conf` are evaluated in Layer 2.
-					// Script expressions are still inspected below for `e`/`w`/`W`.
+					// Sensitive/dynamic target writes are hard-blocked by Guard Layer 0
+					// (SENSITIVE_TARGET_BLOCK / NO_AUTO_DYNAMIC_TARGET); routine literal
+					// config edits enter Layer 2. Script expressions are still checked below.
 					continue
 				}
 				if IsLongOptPrefixMin(flag, "--expression", 4) {
@@ -2909,8 +3262,8 @@ func checkNoAutoSed(base string, args []ResolvedWord, state *scanState) {
 						return
 					case 'i':
 						// Optional backup suffix may be attached directly to -i (e.g. -i.bak);
-						// stop scanning this short-option token while still checking the sed
-						// script below for dangerous `e`/`w`/`W` commands.
+						// stop scanning this short-option token while still checking all
+						// remaining arguments and sed scripts for dangerous `e`/`w`/`W`.
 						handled = true
 					case 'e':
 						hasExplicitScript = true
@@ -2934,11 +3287,14 @@ func checkNoAutoSed(base string, args []ResolvedWord, state *scanState) {
 				continue
 			}
 		}
-		if !hasExplicitScript {
-			hasExplicitScript = true
-			scripts = append(scripts, w)
-			break
+		if firstPositional == nil {
+			cp := w
+			firstPositional = &cp
 		}
+	}
+
+	if !hasExplicitScript && firstPositional != nil {
+		scripts = append(scripts, *firstPositional)
 	}
 
 	for _, sc := range scripts {

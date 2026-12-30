@@ -21,11 +21,10 @@ import (
 //         enable/disable/reset-failed with safe static unit names, or `daemon-reload`.
 //       * `service`: `<static-service>` + status/start/stop/restart/reload.
 //       * `docker` / `podman`: start/stop/restart + static container names.
-//       * `docker compose` / `docker-compose`: up -d/--detach (no --build),
-//         restart/stop/start/pull/ps/logs (no -f/--follow) + static service names.
+//       * `docker compose` / `docker-compose`: restart/stop/start/ps/logs
+//         (no -f/--follow, no up/pull) + at least 1 explicit static service name.
 //       * `nginx`: `-t`, `-T`, `-s reload`, `-s reopen`.
 //       * `supervisorctl`: status/start/stop/restart/reload + static process names.
-//       * `curl`: pure read-only GET/HEAD HTTP(S) health probes (strict flag allowlist).
 //       * `journalctl`: bounded `--vacuum-size=<literal>` / `--vacuum-time=<literal>`.
 //
 // Safe AST structural gate for Layer 1B:
@@ -43,7 +42,6 @@ import (
 
 const (
 	maxAutoModeArgLen      = 128
-	maxAutoCurlArgLen      = 512
 	maxLayer1BChain        = 4
 	maxLayer1BPipeSegments = 5
 )
@@ -160,24 +158,13 @@ func canAutoApproveL2CallExpr(call *syntax.CallExpr) bool {
 		return false
 	}
 
-	// Reject any unquoted glob, empty argument, or control character across all args.
-	isCurl := cmdWord.Literal == "curl"
-	maxLen := maxAutoModeArgLen
-	if isCurl {
-		maxLen = maxAutoCurlArgLen
-	}
+	// Reject any unquoted glob, empty argument, or control/whitespace character across all args.
 	for _, arg := range args {
-		if arg.HasGlob || arg.Literal == "" || len(arg.Literal) > maxLen {
+		if arg.HasGlob || arg.Literal == "" || len(arg.Literal) > maxAutoModeArgLen {
 			return false
 		}
-		if isCurl {
-			if hasASCIIControl(arg.Literal) {
-				return false
-			}
-		} else {
-			if hasControlOrWhitespace(arg.Literal) {
-				return false
-			}
+		if hasControlOrWhitespace(arg.Literal) {
+			return false
 		}
 	}
 
@@ -204,8 +191,6 @@ func canAutoApproveL2CallExpr(call *syntax.CallExpr) bool {
 		return allowAutoNginx(literals[1:])
 	case "supervisorctl":
 		return allowAutoSupervisorctl(literals[1:])
-	case "curl":
-		return allowAutoCurl(literals[1:])
 	case "journalctl":
 		return allowAutoJournalctlVacuum(literals[1:])
 	default:
@@ -411,7 +396,10 @@ func allowAutoContainerRuntime(args []string) bool {
 
 // allowAutoDockerCompose validates `docker compose` / `docker-compose` subcommands.
 // Strictly forbids global options before the subcommand (`-f`/`--file`/`--env-file`/
-// `--project-directory`), `--privileged`, `--build`, `exec`, `run`, `down`, `rm`, etc.
+// `--project-directory`), `up`, `pull`, `--privileged`, `--build`, `exec`, `run`,
+// `down`, `rm`, etc. Only existing-container operational subcommands (`restart`,
+// `stop`, `start`, `ps`, `logs` without `-f`/`--follow`) with at least 1 explicit
+// static service name are allowed in Layer 1B.
 func allowAutoDockerCompose(args []string) bool {
 	if len(args) == 0 {
 		return false
@@ -424,30 +412,6 @@ func allowAutoDockerCompose(args []string) bool {
 	rest := args[1:]
 
 	switch sub {
-	case "up":
-		hasDetach := false
-		services := make([]string, 0, len(rest))
-		for i := 0; i < len(rest); i++ {
-			a := rest[i]
-			if strings.HasPrefix(a, "-") {
-				switch a {
-				case "-d", "--detach":
-					hasDetach = true
-				case "--no-build", "--no-deps", "--no-recreate", "--wait":
-					continue
-				default:
-					// Explicitly blocks --build, --privileged, -f, --file, --env-file, etc.
-					return false
-				}
-				continue
-			}
-			if !isSafeSimpleIdentifier(a, false) {
-				return false
-			}
-			services = append(services, a)
-		}
-		return hasDetach && len(services) <= 16
-
 	case "restart", "stop":
 		services := make([]string, 0, len(rest))
 		for i := 0; i < len(rest); i++ {
@@ -473,10 +437,10 @@ func allowAutoDockerCompose(args []string) bool {
 			}
 			services = append(services, a)
 		}
-		return len(services) <= 16
+		return len(services) >= 1 && len(services) <= 16
 
 	case "start":
-		if len(rest) > 16 {
+		if len(rest) == 0 || len(rest) > 16 {
 			return false
 		}
 		for _, a := range rest {
@@ -485,22 +449,6 @@ func allowAutoDockerCompose(args []string) bool {
 			}
 		}
 		return true
-
-	case "pull":
-		services := make([]string, 0, len(rest))
-		for _, a := range rest {
-			if strings.HasPrefix(a, "-") {
-				if a == "-q" || a == "--quiet" {
-					continue
-				}
-				return false
-			}
-			if !isSafeSimpleIdentifier(a, false) {
-				return false
-			}
-			services = append(services, a)
-		}
-		return len(services) <= 16
 
 	case "ps":
 		services := make([]string, 0, len(rest))
@@ -518,7 +466,7 @@ func allowAutoDockerCompose(args []string) bool {
 			}
 			services = append(services, a)
 		}
-		return len(services) <= 16
+		return len(services) >= 1 && len(services) <= 16
 
 	case "logs":
 		services := make([]string, 0, len(rest))
@@ -565,10 +513,10 @@ func allowAutoDockerCompose(args []string) bool {
 			}
 			services = append(services, a)
 		}
-		return len(services) <= 16
+		return len(services) >= 1 && len(services) <= 16
 
 	default:
-		// Strictly blocks exec, run, down, rm, cp, build, config, etc.
+		// Strictly blocks up, pull, exec, run, down, rm, cp, build, config, etc.
 		return false
 	}
 }
@@ -616,143 +564,6 @@ func allowAutoSupervisorctl(args []string) bool {
 	default:
 		return false
 	}
-}
-
-// allowAutoCurl allows strictly read-only GET/HEAD HTTP(S) health probes under
-// Layer 1B (`smart_ops`). All upload, write, @file, socket, config, non-HTTP(S),
-// and mutating HTTP method flags are rejected.
-func allowAutoCurl(args []string) bool {
-	allowedNoValShort := map[byte]bool{
-		's': true, 'S': true, 'f': true, 'I': true, 'i': true,
-		'L': true, 'k': true, 'v': true, '4': true, '6': true, 'g': true,
-	}
-	allowedValShort := map[byte]bool{
-		'm': true, 'w': true, 'H': true, 'A': true, 'X': true,
-	}
-	allowedNoValLong := map[string]bool{
-		"--silent": true, "--show-error": true, "--fail": true,
-		"--head": true, "--include": true, "--location": true,
-		"--insecure": true, "--verbose": true, "--ipv4": true, "--ipv6": true,
-		"--http1.1": true, "--http2": true, "--globoff": true, "--compressed": true,
-	}
-	allowedValLong := map[string]bool{
-		"--max-time": true, "--connect-timeout": true, "--write-out": true,
-		"--header": true, "--user-agent": true, "--resolve": true,
-		"--max-redirs": true, "--request": true,
-	}
-
-	endOfOpts := false
-	var urls []string
-
-	validateVal := func(flagName, val string) bool {
-		if val == "" {
-			return false
-		}
-		switch flagName {
-		case "-H", "--header", "-w", "--write-out":
-			if strings.HasPrefix(strings.TrimSpace(val), "@") {
-				return false
-			}
-		case "-X", "--request":
-			if val != "GET" && val != "HEAD" {
-				return false
-			}
-		case "-m", "--max-time", "--connect-timeout":
-			if !isSafePositiveFloatOrUint(val, 120) {
-				return false
-			}
-		case "--max-redirs":
-			if !isBoundedSmallUint(val, 20) {
-				return false
-			}
-		}
-		return true
-	}
-
-	for i := 0; i < len(args); i++ {
-		tok := args[i]
-		if !endOfOpts {
-			if tok == "--" {
-				endOfOpts = true
-				continue
-			}
-			if strings.HasPrefix(tok, "--") {
-				flag := tok
-				hasEq := false
-				eqVal := ""
-				if eq := strings.IndexByte(tok, '='); eq >= 0 {
-					flag = tok[:eq]
-					hasEq = true
-					eqVal = tok[eq+1:]
-				}
-				if allowedNoValLong[flag] {
-					if hasEq {
-						return false
-					}
-					continue
-				}
-				if allowedValLong[flag] {
-					val := eqVal
-					if !hasEq {
-						if i+1 >= len(args) {
-							return false
-						}
-						i++
-						val = args[i]
-					}
-					if !validateVal(flag, val) {
-						return false
-					}
-					continue
-				}
-				return false
-			}
-			if len(tok) >= 2 && tok[0] == '-' {
-				for j := 1; j < len(tok); j++ {
-					ch := tok[j]
-					if allowedNoValShort[ch] {
-						continue
-					}
-					if allowedValShort[ch] {
-						var val string
-						if j == len(tok)-1 {
-							if i+1 >= len(args) {
-								return false
-							}
-							i++
-							val = args[i]
-						} else {
-							val = tok[j+1:]
-						}
-						if !validateVal("-"+string(ch), val) {
-							return false
-						}
-						break
-					}
-					return false
-				}
-				continue
-			}
-			if tok == "-" {
-				return false
-			}
-		}
-		urls = append(urls, tok)
-	}
-
-	if len(urls) == 0 || len(urls) > 4 {
-		return false
-	}
-	for _, u := range urls {
-		if hasControlOrWhitespace(u) {
-			return false
-		}
-		lower := strings.ToLower(u)
-		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
-			return false
-		}
-	}
-	return true
 }
 
 // allowAutoJournalctlVacuum allows bounded systemd journal log cleanup via
@@ -838,17 +649,6 @@ func isSafeDurationOrTimestamp(s string) bool {
 	return true
 }
 
-func isSafePositiveFloatOrUint(s string, maxVal float64) bool {
-	if s == "" || len(s) > 16 {
-		return false
-	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v <= 0 || v > maxVal {
-		return false
-	}
-	return true
-}
-
 func isSafeSupervisorProcessName(name string) bool {
 	if name == "" || len(name) > maxAutoModeArgLen {
 		return false
@@ -910,16 +710,6 @@ func hasControlOrWhitespace(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c <= 0x20 || c == 0x7f {
-			return true
-		}
-	}
-	return false
-}
-
-func hasASCIIControl(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < 0x20 || c == 0x7f {
 			return true
 		}
 	}

@@ -232,6 +232,12 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 		logger.Info("recovered stale running command executions on startup", "count", recovered)
 	}
 
+	if clearedAuto, cerr := st.Sessions().ClearAllExpiredAutoModes(ctx, time.Now().UTC()); cerr != nil {
+		logger.Warn("clear expired session auto modes on startup failed", "err", cerr)
+	} else if clearedAuto > 0 {
+		logger.Info("cleared expired session auto modes on startup", "count", clearedAuto)
+	}
+
 	var orphanedCronEvents []store.OrphanedCronBreakEvent
 	if recoveredTriage, cronEvents, terr := st.Triage().MarkOrphanedRunningAsFailedDetailed(
 		ctx,

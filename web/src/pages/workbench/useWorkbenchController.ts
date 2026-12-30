@@ -107,12 +107,17 @@ import {
   clearReviewingApprovals,
   computeAutoModeRemainingSec,
   DEFAULT_AUTO_MODE_LEVEL,
+  disableAutoModePessimistic,
   enableAutoModeWithSessionFallback,
   getAutoModeLevelMeta,
   mergeApprovalRequiredPayload,
   normalizeAutoModeLevel,
   removeReviewingApproval,
+  resolveEffectiveReviewingApprovals,
+  shouldApplyLoadedAutoModeSnapshot,
+  shouldCalibrateClockFromEvent,
   upsertReviewingApproval,
+  type AutoModeSSEUpdateStamp,
   type ReviewingApprovalItem,
 } from "@/pages/workbench/smartAutoModeHelpers";
 import type { ApprovalActionResult } from "@/components/ApprovalDock";
@@ -550,6 +555,7 @@ export function useWorkbenchController() {
   const [autoModeLevel, setAutoModeLevel] = useState<AutoModeLevel>(
     DEFAULT_AUTO_MODE_LEVEL
   );
+  const [isUpdatingAutoMode, setIsUpdatingAutoMode] = useState<boolean>(false);
   const [reviewingApprovalsByKey, setReviewingApprovalsByKey] = useState<
     Record<string, ReviewingApprovalItem>
   >({});
@@ -561,6 +567,7 @@ export function useWorkbenchController() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const autoExpiredHandledRef = useRef<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  const isAutoModeActiveRef = useRef<boolean>(false);
   const loadSeqRef = useRef(0);
   const sseTaskMutationTimeRef = useRef<Map<string, number>>(new Map());
   const sseMessageArrivalTimeRef = useRef<Map<string, number>>(new Map());
@@ -572,6 +579,7 @@ export function useWorkbenchController() {
     sessionId: string;
     at: number;
   } | null>(null);
+  const sseAutoModeUpdatedAtRef = useRef<AutoModeSSEUpdateStamp | null>(null);
 
   const [logPreviewDrawer, setLogPreviewDrawer] = useState<LogPreviewDrawerState>(
     () => ({
@@ -843,11 +851,6 @@ export function useWorkbenchController() {
     }
   }, [isDemoMode, pendingApprovalCards.length, providers.length]);
 
-  const reviewingApprovals = useMemo<ReviewingApprovalItem[]>(
-    () => Object.values(reviewingApprovalsByKey),
-    [reviewingApprovalsByKey]
-  );
-
   // Auto-mode remaining countdown (ticks every 1s while active, calibrated with serverClockOffsetMs)
   const autoModeRemainingSec = useMemo(
     () =>
@@ -856,6 +859,22 @@ export function useWorkbenchController() {
   );
 
   const isAutoModeActive = autoModeRemainingSec > 0;
+  isAutoModeActiveRef.current = isAutoModeActive;
+
+  // L-03: Never expose lingering reviewing indicators once auto-mode is inactive.
+  const effectiveReviewingApprovalsByKey = useMemo(
+    () =>
+      resolveEffectiveReviewingApprovals(
+        reviewingApprovalsByKey,
+        isAutoModeActive
+      ),
+    [reviewingApprovalsByKey, isAutoModeActive]
+  );
+
+  const reviewingApprovals = useMemo<ReviewingApprovalItem[]>(
+    () => Object.values(effectiveReviewingApprovalsByKey),
+    [effectiveReviewingApprovalsByKey]
+  );
 
   useEffect(() => {
     if (!autoModeUntil) return undefined;
@@ -1168,10 +1187,18 @@ export function useWorkbenchController() {
         const loadedLevel = loadedUntil
           ? normalizeAutoModeLevel(detail.session.auto_mode_level)
           : DEFAULT_AUTO_MODE_LEVEL;
-        setAutoModeUntil(loadedUntil);
-        setAutoModeLevel(loadedLevel);
-        setReviewingApprovalsByKey(clearReviewingApprovals);
-        autoExpiredHandledRef.current = null;
+        if (
+          shouldApplyLoadedAutoModeSnapshot({
+            sessionId,
+            requestStartedAtMs,
+            lastSseAutoModeUpdate: sseAutoModeUpdatedAtRef.current,
+          })
+        ) {
+          setAutoModeUntil(loadedUntil);
+          setAutoModeLevel(loadedLevel);
+          setReviewingApprovalsByKey(clearReviewingApprovals);
+          autoExpiredHandledRef.current = null;
+        }
         if (!(options?.preserveStreamingDraft && backendIsRunning)) {
           setStepLimit({ reached: false, stepsUsed: 0, maxSteps: 15 });
           resetStreamingDraft(null);
@@ -1730,6 +1757,10 @@ export function useWorkbenchController() {
           break;
         }
         case "approval_reviewing": {
+          // L-03: Ignore late reviewing frames when auto-mode is already inactive.
+          if (!isAutoModeActiveRef.current) {
+            break;
+          }
           setReviewingApprovalsByKey((prev) =>
             upsertReviewingApproval(prev, activeSessionId, evt)
           );
@@ -2102,13 +2133,21 @@ export function useWorkbenchController() {
         }
         case "auto_mode_changed": {
           const syncNowMs = Date.now();
+          sseAutoModeUpdatedAtRef.current = {
+            sessionId: activeSessionId,
+            at: syncNowMs,
+          };
           const nextUntil =
             evt.enabled === false ? null : (evt.auto_mode_until ?? null);
           const nextLevel = nextUntil
             ? normalizeAutoModeLevel(evt.auto_mode_level)
             : DEFAULT_AUTO_MODE_LEVEL;
           setNowMs(syncNowMs);
-          if (evt.server_time) {
+          // L-04: Do NOT calibrate serverClockOffsetMs from replayable auto_mode_changed frames.
+          if (
+            evt.server_time &&
+            shouldCalibrateClockFromEvent("sse_auto_mode_changed")
+          ) {
             setServerClockOffsetMs(
               computeServerClockOffsetMs(evt.server_time, syncNowMs)
             );
@@ -2128,8 +2167,16 @@ export function useWorkbenchController() {
         }
         case "auto_mode_expired": {
           const syncNowMs = Date.now();
+          sseAutoModeUpdatedAtRef.current = {
+            sessionId: activeSessionId,
+            at: syncNowMs,
+          };
           setNowMs(syncNowMs);
-          if (evt.server_time) {
+          // L-04: Do NOT calibrate serverClockOffsetMs from replayable auto_mode_expired frames.
+          if (
+            evt.server_time &&
+            shouldCalibrateClockFromEvent("sse_auto_mode_expired")
+          ) {
             setServerClockOffsetMs(
               computeServerClockOffsetMs(evt.server_time, syncNowMs)
             );
@@ -3144,6 +3191,7 @@ export function useWorkbenchController() {
         return;
       }
 
+      setIsUpdatingAutoMode(true);
       try {
         const result = await enableAutoModeWithSessionFallback({
           activeSessionId: activeSessionIdRef.current,
@@ -3164,8 +3212,12 @@ export function useWorkbenchController() {
         );
 
         autoExpiredHandledRef.current = null;
+        sseAutoModeUpdatedAtRef.current = { sessionId: sid, at: syncNowMs };
         setNowMs(syncNowMs);
-        if (res.server_time) {
+        if (
+          res.server_time &&
+          shouldCalibrateClockFromEvent("http_response")
+        ) {
           setServerClockOffsetMs(
             computeServerClockOffsetMs(res.server_time, syncNowMs)
           );
@@ -3187,6 +3239,8 @@ export function useWorkbenchController() {
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : "开启智能自动模式失败");
+      } finally {
+        setIsUpdatingAutoMode(false);
       }
     },
     [ensureActiveSession, isDemoMode, patchSessionMetadata, showToast]
@@ -3195,42 +3249,90 @@ export function useWorkbenchController() {
   const disableAutoMode = useCallback(async () => {
     if (!activeSessionId) return;
     const prevLevelMeta = getAutoModeLevelMeta(autoModeLevel);
-    setAutoModeUntil(null);
-    setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
-    setReviewingApprovalsByKey(clearReviewingApprovals);
-    patchSessionMetadata(activeSessionId, (s) => ({
-      ...s,
-      autoModeUntil: null,
-      autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
-    }));
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `sys-auto-off-${Date.now()}`,
-        session_id: activeSessionId,
-        role: "system",
-        content: `— 已手动关闭${prevLevelMeta.label} —`,
-        created_at: new Date().toISOString(),
-      },
-    ]);
 
-    if (!isDemoMode) {
-      try {
-        const res = await api.sessions.setAutoMode(activeSessionId, {
-          enabled: false,
-        });
-        if (res?.server_time) {
-          const syncNowMs = Date.now();
-          setNowMs(syncNowMs);
-          setServerClockOffsetMs(
-            computeServerClockOffsetMs(res.server_time, syncNowMs)
-          );
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "关闭智能自动模式失败");
-      }
+    if (isDemoMode) {
+      sseAutoModeUpdatedAtRef.current = {
+        sessionId: activeSessionId,
+        at: Date.now(),
+      };
+      setAutoModeUntil(null);
+      setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
+      setReviewingApprovalsByKey(clearReviewingApprovals);
+      patchSessionMetadata(activeSessionId, (s) => ({
+        ...s,
+        autoModeUntil: null,
+        autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
+      }));
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `sys-auto-off-${Date.now()}`,
+          session_id: activeSessionId,
+          role: "system",
+          content: `— 已手动关闭${prevLevelMeta.label} —`,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+      return;
     }
-  }, [activeSessionId, autoModeLevel, isDemoMode, patchSessionMetadata]);
+
+    // M-06 pessimistic disable: keep current active state visible while request
+    // is in flight; clear local auto-mode ONLY after 2xx confirmation. On failure,
+    // immediately reconcile from session detail and surface an explicit error.
+    setIsUpdatingAutoMode(true);
+    try {
+      const outcome = await disableAutoModePessimistic({
+        sessionId: activeSessionId,
+        setAutoMode: api.sessions.setAutoMode,
+        reconcileSessionDetail: (sid) =>
+          loadSessionDetail(sid, { silent: true }),
+      });
+      if (!outcome.ok) {
+        setError(outcome.errorMessage);
+        return;
+      }
+      const syncNowMs = Date.now();
+      sseAutoModeUpdatedAtRef.current = {
+        sessionId: activeSessionId,
+        at: syncNowMs,
+      };
+      setNowMs(syncNowMs);
+      if (
+        outcome.response?.server_time &&
+        shouldCalibrateClockFromEvent("http_response")
+      ) {
+        setServerClockOffsetMs(
+          computeServerClockOffsetMs(outcome.response.server_time, syncNowMs)
+        );
+      }
+      setAutoModeUntil(null);
+      setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
+      setReviewingApprovalsByKey(clearReviewingApprovals);
+      patchSessionMetadata(activeSessionId, (s) => ({
+        ...s,
+        autoModeUntil: null,
+        autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
+      }));
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `sys-auto-off-${Date.now()}`,
+          session_id: activeSessionId,
+          role: "system",
+          content: `— 已手动关闭${prevLevelMeta.label} —`,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    } finally {
+      setIsUpdatingAutoMode(false);
+    }
+  }, [
+    activeSessionId,
+    autoModeLevel,
+    isDemoMode,
+    loadSessionDetail,
+    patchSessionMetadata,
+  ]);
 
   const abortRun = useCallback(async () => {
     if (!activeSessionId) return;
@@ -3277,33 +3379,89 @@ export function useWorkbenchController() {
 
   const emergencyAbort = useCallback(async () => {
     if (!activeSessionId) return;
-    setAutoModeUntil(null);
-    setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
-    setReviewingApprovalsByKey(clearReviewingApprovals);
-    patchSessionMetadata(activeSessionId, (s) => ({
-      ...s,
-      autoModeUntil: null,
-      autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
-    }));
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `sys-abort-${Date.now()}`,
-        session_id: activeSessionId,
-        role: "system",
-        content: "— 已触发紧急中止：所有运行中命令已强杀并关闭全自动模式 —",
-        created_at: new Date().toISOString(),
-      },
-    ]);
     await abortRun();
-    if (!isDemoMode) {
-      try {
-        await api.sessions.setAutoMode(activeSessionId, { enabled: false });
-      } catch {
-        // Ignore follow-up error after abort.
-      }
+
+    if (isDemoMode) {
+      sseAutoModeUpdatedAtRef.current = {
+        sessionId: activeSessionId,
+        at: Date.now(),
+      };
+      setAutoModeUntil(null);
+      setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
+      setReviewingApprovalsByKey(clearReviewingApprovals);
+      patchSessionMetadata(activeSessionId, (s) => ({
+        ...s,
+        autoModeUntil: null,
+        autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
+      }));
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `sys-abort-${Date.now()}`,
+          session_id: activeSessionId,
+          role: "system",
+          content: "— 已触发紧急中止：所有运行中命令已强杀并关闭全自动模式 —",
+          created_at: new Date().toISOString(),
+        },
+      ]);
+      return;
     }
-  }, [abortRun, activeSessionId, isDemoMode, patchSessionMetadata]);
+
+    // M-06: Pessimistically disable auto-mode and NEVER swallow disable errors.
+    setIsUpdatingAutoMode(true);
+    try {
+      const outcome = await disableAutoModePessimistic({
+        sessionId: activeSessionId,
+        setAutoMode: api.sessions.setAutoMode,
+        reconcileSessionDetail: (sid) =>
+          loadSessionDetail(sid, { silent: true }),
+      });
+      if (!outcome.ok) {
+        setError(`紧急中止已发送，但关闭自动模式失败：${outcome.errorMessage}`);
+        return;
+      }
+      const syncNowMs = Date.now();
+      sseAutoModeUpdatedAtRef.current = {
+        sessionId: activeSessionId,
+        at: syncNowMs,
+      };
+      setNowMs(syncNowMs);
+      if (
+        outcome.response?.server_time &&
+        shouldCalibrateClockFromEvent("http_response")
+      ) {
+        setServerClockOffsetMs(
+          computeServerClockOffsetMs(outcome.response.server_time, syncNowMs)
+        );
+      }
+      setAutoModeUntil(null);
+      setAutoModeLevel(DEFAULT_AUTO_MODE_LEVEL);
+      setReviewingApprovalsByKey(clearReviewingApprovals);
+      patchSessionMetadata(activeSessionId, (s) => ({
+        ...s,
+        autoModeUntil: null,
+        autoModeLevel: DEFAULT_AUTO_MODE_LEVEL,
+      }));
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `sys-abort-${Date.now()}`,
+          session_id: activeSessionId,
+          role: "system",
+          content: "— 已触发紧急中止：所有运行中命令已强杀并关闭全自动模式 —",
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    } finally {
+      setIsUpdatingAutoMode(false);
+    }
+  }, [
+    abortRun,
+    activeSessionId,
+    isDemoMode,
+    loadSessionDetail,
+    patchSessionMetadata,
+  ]);
 
   const cancelTask = useCallback(
     async (taskId: string) => {
@@ -5150,7 +5308,8 @@ export function useWorkbenchController() {
     autoModeLevel,
     autoModeRemainingSec,
     isAutoModeActive,
-    reviewingApprovalsByKey,
+    isUpdatingAutoMode,
+    reviewingApprovalsByKey: effectiveReviewingApprovalsByKey,
     reviewingApprovals,
     selectSession,
     createSession,

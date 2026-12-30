@@ -126,6 +126,102 @@ export async function enableAutoModeWithSessionFallback(params: {
   return { sessionId: sid, response };
 }
 
+/**
+ * Pure orchestration helper for M-06 (pessimistic auto-mode disable):
+ * NEVER clears local auto-mode state before a 2xx backend response.
+ * On request failure, immediately reconciles session detail from the server
+ * and returns `{ ok: false, errorMessage }` so the UI never falsely displays "OFF".
+ */
+export async function disableAutoModePessimistic(params: {
+  sessionId: string;
+  setAutoMode: (
+    sessionId: string,
+    payload: SetAutoModeRequest
+  ) => Promise<SetAutoModeResponse>;
+  reconcileSessionDetail: (sessionId: string) => Promise<unknown>;
+}): Promise<
+  | { ok: true; response: SetAutoModeResponse }
+  | { ok: false; errorMessage: string }
+> {
+  try {
+    const response = await params.setAutoMode(params.sessionId, {
+      enabled: false,
+    });
+    return { ok: true, response };
+  } catch (err) {
+    const errorMessage =
+      err instanceof Error ? err.message : "关闭智能自动模式失败";
+    try {
+      await params.reconcileSessionDetail(params.sessionId);
+    } catch {
+      // Best-effort reconcile; original disable error still surfaces to the user.
+    }
+    return { ok: false, errorMessage };
+  }
+}
+
+export interface AutoModeSSEUpdateStamp {
+  sessionId: string;
+  at: number;
+}
+
+/**
+ * M-06 stale detail guard: returns false if a newer `auto_mode_changed` or
+ * `auto_mode_expired` SSE update arrived for `sessionId` at or after the
+ * session-detail HTTP request started, preventing an older GET snapshot from
+ * overwriting live auto-mode state.
+ */
+export function shouldApplyLoadedAutoModeSnapshot(params: {
+  sessionId: string;
+  requestStartedAtMs: number;
+  lastSseAutoModeUpdate: AutoModeSSEUpdateStamp | null;
+}): boolean {
+  const stamp = params.lastSseAutoModeUpdate;
+  if (!stamp) return true;
+  if (stamp.sessionId !== params.sessionId) return true;
+  return stamp.at < params.requestStartedAtMs;
+}
+
+const EMPTY_REVIEWING_MAP: Readonly<Record<string, ReviewingApprovalItem>> =
+  Object.freeze({});
+
+/**
+ * L-03 reviewing badge visibility guard: when auto-mode is NOT active,
+ * force-hide any lingering `approval_reviewing` indicators.
+ */
+export function resolveEffectiveReviewingApprovals(
+  map: Readonly<Record<string, ReviewingApprovalItem>> | undefined,
+  isAutoModeActive: boolean
+): Readonly<Record<string, ReviewingApprovalItem>> {
+  if (!isAutoModeActive || !map) {
+    return EMPTY_REVIEWING_MAP;
+  }
+  return map;
+}
+
+export type ClockCalibrationSource =
+  | "http_response"
+  | "sse_connected"
+  | "sse_ping"
+  | "sse_auto_mode_changed"
+  | "sse_auto_mode_expired";
+
+/**
+ * L-04 clock offset calibration policy: ONLY calibrate `serverClockOffsetMs`
+ * from real-time HTTP responses (`setAutoMode`, `loadSessionDetail`) and live
+ * `connected` / `ping` SSE frames. Replayable `auto_mode_changed` and
+ * `auto_mode_expired` frames MUST NOT overwrite the clock offset.
+ */
+export function shouldCalibrateClockFromEvent(
+  source: ClockCalibrationSource
+): boolean {
+  return (
+    source === "http_response" ||
+    source === "sse_connected" ||
+    source === "sse_ping"
+  );
+}
+
 // ============================================================================
 // Reviewing Approval State Map & Reliable Cleanup Reducers
 // ============================================================================
@@ -336,13 +432,19 @@ const BLOCK_CODE_FALLBACK_REASONS: Record<string, string> = {
   NO_AUTO_INLINE_INTERPRETER: "包含内联脚本解释器执行参数，强制人工审批",
   GTFOBINS_FLAG_BLOCK: "命中高危间接执行参数，自动模式禁止放行",
   SENSITIVE_PATH_BLOCK: "涉及敏感系统路径或持久化目标，强制人工审批",
+  SENSITIVE_TARGET_BLOCK: "涉及敏感系统路径或持久化目标，强制人工审批",
   DATA_EXFIL_FLAG_BLOCK: "包含本地文件上传或任意落盘参数，强制人工审批",
+  EXFIL_FLAG_BLOCK: "包含本地文件上传或任意落盘参数，强制人工审批",
+  CLOUD_METADATA_BLOCK: "禁止自动放行访问云元数据地址或携带云元数据请求头（SSRF 红线）",
+  AST_SUMMARY_TRUNCATED: "命令结构过长导致 AST 摘要截断，按安全原则强制转人工审批",
   PARSE_ERROR: "命令语法解析失败，按安全原则强制转人工审批",
   LLM_REVIEW_REJECTED: "AI 审查判定该命令存在变更或安全风险，需人工确认",
   LLM_REVIEW_TIMEOUT: "AI 审查超时，已自动降级为人工审批",
   LLM_REVIEW_ERROR: "AI 审查服务暂时不可用，已自动降级为人工审批",
   LLM_REVIEW_LOW_CONFIDENCE: "AI 审查置信度未达放行阈值，已自动降级为人工审批",
   LLM_REVIEW_INVALID_OUTPUT: "AI 审查输出校验未通过，已自动降级为人工审批",
+  LLM_REVIEW_COMMAND_TOO_LONG: "待审查命令长度超限，已强制转人工审批",
+  LLM_REVIEW_SECRET_DETECTED: "待审查命令疑似包含密钥或凭据，已强制转人工审批",
   LLM_REVIEW_DISABLED: "系统未启用 LLM 语义审查，已转人工审批",
   LLM_REVIEW_READONLY_GUARD: "智能只读自动仅允许无副作用只读命令，已转人工审批",
 };
@@ -352,6 +454,8 @@ const DEGRADED_LLM_CODES = new Set([
   "LLM_REVIEW_ERROR",
   "LLM_REVIEW_LOW_CONFIDENCE",
   "LLM_REVIEW_INVALID_OUTPUT",
+  "LLM_REVIEW_COMMAND_TOO_LONG",
+  "LLM_REVIEW_SECRET_DETECTED",
   "LLM_REVIEW_DISABLED",
 ]);
 
@@ -410,11 +514,14 @@ export function classifyAutoApproveNotice(input: {
     reviewSource === "static_guard" ||
     input.riskLevel === "L3" ||
     blockCode === "L3_HARD_BLOCK" ||
+    blockCode === "CLOUD_METADATA_BLOCK" ||
+    blockCode === "AST_SUMMARY_TRUNCATED" ||
     blockCode.startsWith("NO_AUTO_") ||
     blockCode.startsWith("L2_NO_AUTO_") ||
     blockCode.startsWith("GTFOBINS_") ||
     blockCode.startsWith("SENSITIVE_") ||
     blockCode.startsWith("DATA_EXFIL_") ||
+    blockCode.startsWith("EXFIL_") ||
     blockCode === "PARSE_ERROR";
 
   if (isHardBlock) {

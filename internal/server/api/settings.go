@@ -442,6 +442,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusInternalServerError, "failed to persist auto_review")
 			return
 		}
+		if s.orchestrator != nil {
+			s.orchestrator.ClearAutoReviewCaches()
+		}
 		resp["auto_review"] = normalizedAutoReview
 	}
 
@@ -1759,6 +1762,9 @@ func (s *Server) handleUpdateLLMProvider(w http.ResponseWriter, r *http.Request)
 	if pendingToConsume != "" && s.oauthMgr != nil {
 		_, _ = s.oauthMgr.ConsumePendingOAuth(pendingToConsume)
 	}
+	if s.orchestrator != nil {
+		s.orchestrator.ClearAutoReviewCaches()
+	}
 
 	if fresh, loadErr := s.store.LLMProviders().GetByID(r.Context(), existing.ID); loadErr == nil && fresh != nil {
 		existing = fresh
@@ -1781,6 +1787,9 @@ func (s *Server) handleSetDefaultLLMProvider(w http.ResponseWriter, r *http.Requ
 		}
 		writeAPIError(w, http.StatusInternalServerError, "failed to set default llm provider")
 		return
+	}
+	if s.orchestrator != nil {
+		s.orchestrator.ClearAutoReviewCaches()
 	}
 
 	writeAPIJSON(w, http.StatusOK, map[string]any{
@@ -1807,6 +1816,9 @@ func (s *Server) handleDeleteLLMProvider(w http.ResponseWriter, r *http.Request)
 
 	if s.oauthMgr != nil {
 		s.oauthMgr.CleanupProvider(id)
+	}
+	if s.orchestrator != nil {
+		s.orchestrator.ClearAutoReviewCaches()
 	}
 
 	writeAPIJSON(w, http.StatusOK, map[string]any{
