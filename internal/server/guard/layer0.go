@@ -444,11 +444,11 @@ func assignsTaintLayer0CWD(assigns []*syntax.Assign) bool {
 }
 
 func argsTaintLayer0CWDViaEnv(args []l3.ResolvedWord) bool {
-	const maxEnvTaintDepth = 6
+	const maxEnvTaintDepth = 8
 	cur := args
 	for depth := 0; depth < maxEnvTaintDepth && len(cur) > 0; depth++ {
 		if cur[0].HasParamExp || cur[0].HasDynamic {
-			return false
+			return depth > 0
 		}
 		base := path.Base(cur[0].Literal)
 		switch base {
@@ -609,7 +609,16 @@ func argsTaintLayer0CWDViaEnv(args []l3.ResolvedWord) bool {
 			}
 			cur = cur[i:]
 		case "command", "builtin", "exec":
-			cur = unwrapSimpleShellWrapper(base, cur)
+			next := unwrapSimpleShellWrapper(base, cur)
+			if next == nil {
+				for i := 1; i < len(cur); i++ {
+					if cur[i].HasParamExp || cur[i].HasDynamic {
+						return true
+					}
+				}
+				return false
+			}
+			cur = next
 		case "sudo":
 			idx, taints := skipSudoWrapperPrefixForCWD(cur)
 			if taints {
@@ -623,6 +632,16 @@ func argsTaintLayer0CWDViaEnv(args []l3.ResolvedWord) bool {
 			cur = cur[1:]
 		default:
 			return false
+		}
+	}
+	// Fail closed when wrapper traversal reaches the depth bound without
+	// converging onto a non-wrapper command.
+	if len(cur) > 0 {
+		if cur[0].HasParamExp || cur[0].HasDynamic {
+			return true
+		}
+		if isLayer0WrapperCommand(path.Base(cur[0].Literal)) || isEnvAssignmentWord(cur[0]) {
+			return true
 		}
 	}
 	return false
@@ -741,16 +760,51 @@ func computeLayer0CDOutcome(args []l3.ResolvedWord, inCWD layer0CWDSet, hasCWDEn
 
 	// Unwrap shell/process wrappers (`command`, `builtin`, `exec`, `env`, `sudo`, etc.)
 	// so `command cd /etc`, `builtin cd /etc`, `exec cd /etc` accurately propagate CWD.
-	unwrapped, _, trunc, envSInvalid := l3.UnwrapCommandArgs(args, "")
-	if trunc || envSInvalid {
-		return unknownLayer0CWDSet(), inCWD
+	// Fail closed to unknownLayer0CWDSet() on truncation, invalid env -S,
+	// non-convergence, or residual wrapper/assignment heads.
+	cur := args
+	const maxCDUnwrapPasses = 8
+	converged := false
+	for pass := 0; pass < maxCDUnwrapPasses && len(cur) > 0; pass++ {
+		unwrapped, _, trunc, envSInvalid := l3.UnwrapCommandArgs(cur, "")
+		if trunc || envSInvalid {
+			unk := unknownLayer0CWDSet()
+			return unk, unk
+		}
+		unwrapChanged := !resolvedWordsEqual(cur, unwrapped)
+		cur = unwrapped
+		if len(cur) == 0 {
+			converged = true
+			break
+		}
+		peeled := 0
+		for peeled < len(cur) && isEnvAssignmentWord(cur[peeled]) {
+			peeled++
+		}
+		if peeled > 0 {
+			cur = cur[peeled:]
+		}
+		if !unwrapChanged && peeled == 0 {
+			converged = true
+			break
+		}
 	}
-	if len(unwrapped) == 0 {
+	if !converged {
+		unk := unknownLayer0CWDSet()
+		return unk, unk
+	}
+	if len(cur) == 0 {
 		return inCWD, inCWD
 	}
-	if unwrapped[0].HasParamExp || unwrapped[0].HasDynamic {
-		return unknownLayer0CWDSet(), inCWD
+	if cur[0].HasParamExp || cur[0].HasDynamic {
+		unk := unknownLayer0CWDSet()
+		return unk, unk
 	}
+	if isLayer0WrapperCommand(path.Base(cur[0].Literal)) || isEnvAssignmentWord(cur[0]) {
+		unk := unknownLayer0CWDSet()
+		return unk, unk
+	}
+	unwrapped := cur
 
 	base := path.Base(unwrapped[0].Literal)
 	if base == "popd" || base == "eval" {
@@ -922,35 +976,46 @@ func checkLayer0CallExpr(call *syntax.CallExpr, inCWD layer0CWDSet) (layer0Block
 }
 
 func checkLayer0ResolvedCallArgs(args []l3.ResolvedWord, cwd string) (layer0Block, bool) {
-	// Pre-unwrap checks: catch wrappers that are themselves Layer 0 blocked
-	// (`env -S`, `nohup`, `env -- WGETRC=...`) before UnwrapCommandArgs peels them.
-	if blk, hit := checkLayer0PreUnwrap(args); hit {
-		return blk, true
-	}
-
-	// Unwrap known command wrappers (sudo, env, timeout, nice, command, etc.)
-	// and PRESERVE the effective working directory (`effCWD`) produced by
-	// `sudo -D <dir>`, `env -C <dir>`, `env --chdir=<dir>`, `chroot`, etc.
-	// Also peel any residual post-`--` NAME=VALUE tokens left by `env --` so
-	// downstream commands (e.g. `env -- FOO=1 wget -O /etc/sudoers ...`) are
-	// never masked from Layer 0 checks.
+	// Bounded unwrap convergence loop: each pass runs pre-unwrap checks
+	// (`env -S`, `nohup`, `env -- WGETRC=...`), peels wrappers via
+	// l3.UnwrapCommandArgs (preserving effective CWD produced by `sudo -D`,
+	// `env -C/--chdir`, `chroot`, etc.), and strips any residual NAME=VALUE
+	// tokens as defense in depth. Converges ONLY when a pass performs neither
+	// unwrapping nor assignment peeling; non-convergence or any residual
+	// wrapper/assignment head fails closed at Layer 0.
 	cur := args
 	effCWD := cwd
-	const maxUnwrapPasses = 4
+	const maxUnwrapPasses = 8
+	converged := false
 	for pass := 0; pass < maxUnwrapPasses && len(cur) > 0; pass++ {
+		if blk, hit := checkLayer0PreUnwrap(cur); hit {
+			return blk, true
+		}
+
 		unwrapped, nextCWD, trunc, envSInvalid := l3.UnwrapCommandArgs(cur, effCWD)
-		if trunc || envSInvalid {
+		if trunc {
 			return layer0Block{
-				code:    BlockCodeGTFOBinsFlagBlock,
-				reason:  "命令包装器展开超限或 env -S 语法不可静态判定，禁止自动放行",
+				code:    BlockCodeAnalysisTruncated,
+				reason:  "命令包装器展开超出安全上限，按 fail-closed 禁止自动放行",
 				matched: l3.FormatCommandSummary(args),
 			}, true
 		}
+		if envSInvalid {
+			return layer0Block{
+				code:    BlockCodeGTFOBinsFlagBlock,
+				reason:  "env -S 语法不可静态判定，禁止自动放行",
+				matched: l3.FormatCommandSummary(args),
+			}, true
+		}
+
+		unwrapChanged := !resolvedWordsEqual(cur, unwrapped)
 		effCWD = nextCWD
 		cur = unwrapped
 		if len(cur) == 0 {
-			return layer0Block{}, false
+			converged = true
+			break
 		}
+
 		peeled := 0
 		for peeled < len(cur) {
 			tok := cur[peeled].Literal
@@ -969,16 +1034,45 @@ func checkLayer0ResolvedCallArgs(args []l3.ResolvedWord, cwd string) (layer0Bloc
 			}
 			peeled++
 		}
-		if peeled == 0 {
+		if peeled > 0 {
+			cur = cur[peeled:]
+			if len(cur) == 0 {
+				return layer0Block{
+					code:    BlockCodeAnalysisTruncated,
+					reason:  "命令包装器剥离后无有效目标命令，按 fail-closed 禁止自动放行",
+					matched: l3.FormatCommandSummary(args),
+				}, true
+			}
+		}
+		if !unwrapChanged && peeled == 0 {
+			converged = true
 			break
 		}
-		cur = cur[peeled:]
-		if len(cur) == 0 {
-			return layer0Block{}, false
-		}
-		if blk, hit := checkLayer0PreUnwrap(cur); hit {
-			return blk, true
-		}
+	}
+
+	if !converged {
+		return layer0Block{
+			code:    BlockCodeAnalysisTruncated,
+			reason:  "命令包装器剥离达到安全轮次上限未收敛，按 fail-closed 禁止自动放行",
+			matched: l3.FormatCommandSummary(args),
+		}, true
+	}
+	if len(cur) == 0 {
+		return layer0Block{}, false
+	}
+	if !cur[0].HasParamExp && !cur[0].HasDynamic && isLayer0WrapperCommand(path.Base(cur[0].Literal)) {
+		return layer0Block{
+			code:    BlockCodeAnalysisTruncated,
+			reason:  fmt.Sprintf("命令包装器 %q 剥离后仍残留包装器前缀，按 fail-closed 禁止自动放行", path.Base(cur[0].Literal)),
+			matched: l3.FormatCommandSummary(args),
+		}, true
+	}
+	if isEnvAssignmentWord(cur[0]) {
+		return layer0Block{
+			code:    BlockCodeAnalysisTruncated,
+			reason:  "命令包装器剥离后仍残留环境变量赋值前缀，按 fail-closed 禁止自动放行",
+			matched: l3.FormatCommandSummary(args),
+		}, true
 	}
 
 	if blk, hit := checkLayer0CommandArgs(cur, effCWD); hit {
@@ -988,7 +1082,7 @@ func checkLayer0ResolvedCallArgs(args []l3.ResolvedWord, cwd string) (layer0Bloc
 }
 
 func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
-	const maxPreUnwrapDepth = 6
+	const maxPreUnwrapDepth = 8
 	cur := args
 	for depth := 0; depth < maxPreUnwrapDepth && len(cur) > 0; depth++ {
 		if cur[0].HasParamExp || cur[0].HasDynamic {
@@ -1250,7 +1344,51 @@ func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
 			return layer0Block{}, false
 		}
 	}
+	if len(cur) > 0 {
+		if !cur[0].HasParamExp && !cur[0].HasDynamic && isLayer0WrapperCommand(path.Base(cur[0].Literal)) {
+			return layer0Block{
+				code:    BlockCodeAnalysisTruncated,
+				reason:  "命令包装器预检嵌套层级超过安全上限，按 fail-closed 禁止自动放行",
+				matched: l3.FormatCommandSummary(args),
+			}, true
+		}
+		if isEnvAssignmentWord(cur[0]) {
+			return layer0Block{
+				code:    BlockCodeAnalysisTruncated,
+				reason:  "命令包装器预检后仍残留环境变量赋值前缀，按 fail-closed 禁止自动放行",
+				matched: l3.FormatCommandSummary(args),
+			}, true
+		}
+	}
 	return layer0Block{}, false
+}
+
+func isLayer0WrapperCommand(base string) bool {
+	switch base {
+	case "env", "sudo", "command", "builtin", "exec", "busybox", "nohup":
+		return true
+	default:
+		return false
+	}
+}
+
+func isEnvAssignmentWord(w l3.ResolvedWord) bool {
+	if w.HasParamExp || w.HasDynamic {
+		return isEnvAssignment(w.StaticPrefix)
+	}
+	return isEnvAssignment(w.Literal)
+}
+
+func resolvedWordsEqual(a, b []l3.ResolvedWord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func isEnvAssignment(s string) bool {

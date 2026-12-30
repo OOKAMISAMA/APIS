@@ -639,6 +639,17 @@ func isEnvAssignmentLiteral(s string) bool {
 	return isShellIdentifier(s[:eq])
 }
 
+// isEnvAssignmentWord checks whether w represents a static or dynamic-value
+// NAME=VALUE environment assignment where NAME is a valid static POSIX shell
+// identifier before '='. Dynamic-name words such as "$K=1" or "FOO$K=1"
+// return false so callers fail closed.
+func isEnvAssignmentWord(w ResolvedWord) bool {
+	if w.HasParamExp || w.HasDynamic {
+		return isEnvAssignmentLiteral(w.StaticPrefix)
+	}
+	return isEnvAssignmentLiteral(w.Literal)
+}
+
 func isShellIdentifier(s string) bool {
 	if s == "" {
 		return false
@@ -1049,7 +1060,7 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 					idx++
 				}
 			}
-			for idx < len(cur) && isEnvAssignmentLiteral(cur[idx].Literal) {
+			for idx < len(cur) && isEnvAssignmentWord(cur[idx]) {
 				idx++
 			}
 			if idx >= len(cur) {
@@ -1061,13 +1072,15 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 			// Copy cur before in-place -S splicing so caller slices are never mutated.
 			envCur := append([]ResolvedWord(nil), cur...)
 			idx := 1
+			afterDoubleDash := false
 			for idx < len(envCur) {
 				tok := envCur[idx].Literal
-				if tok == "--" {
+				if !envCur[idx].HasParamExp && !envCur[idx].HasDynamic && tok == "--" {
 					idx++
+					afterDoubleDash = true
 					break
 				}
-				if tok == "-" {
+				if !envCur[idx].HasParamExp && !envCur[idx].HasDynamic && tok == "-" {
 					idx++
 					continue
 				}
@@ -1213,11 +1226,18 @@ func unwrapCommandArgs(args []ResolvedWord, cwd string) (unwrapped []ResolvedWor
 					}
 					continue
 				}
-				if isEnvAssignmentLiteral(tok) {
+				if isEnvAssignmentWord(envCur[idx]) {
 					idx++
 					continue
 				}
 				break
+			}
+			// GNU env continues consuming NAME=VALUE environment assignments
+			// after `--` until the first non-assignment command word.
+			if afterDoubleDash {
+				for idx < len(envCur) && isEnvAssignmentWord(envCur[idx]) {
+					idx++
+				}
 			}
 			if idx >= len(envCur) {
 				return envCur, cwdOut, false, false

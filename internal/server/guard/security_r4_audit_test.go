@@ -60,7 +60,7 @@ func TestR4_01_EnvDoubleDashAndSplitStringHardBlock(t *testing.T) {
 		{
 			name:     "env_dd_dynamic_wgetrc_val",
 			cmd:      `env -- WGETRC="$RC" wget --max-redirect=0 -qO- http://127.0.0.1:18082/echo`,
-			wantCode: BlockCodeNoAutoDynamicCommand,
+			wantCode: BlockCodeExfilFlagBlock,
 		},
 		{
 			name:     "env_dd_benign_then_dynamic_wgetrc_val",
