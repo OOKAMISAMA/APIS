@@ -444,82 +444,287 @@ func assignsTaintLayer0CWD(assigns []*syntax.Assign) bool {
 }
 
 func argsTaintLayer0CWDViaEnv(args []l3.ResolvedWord) bool {
-	if len(args) == 0 || args[0].HasParamExp || args[0].HasDynamic {
-		return false
-	}
-	base := path.Base(args[0].Literal)
-	if base != "env" {
-		return false
-	}
-	for i := 1; i < len(args); i++ {
-		tok := args[i].Literal
-		if tok == "--" {
-			break
+	const maxEnvTaintDepth = 6
+	cur := args
+	for depth := 0; depth < maxEnvTaintDepth && len(cur) > 0; depth++ {
+		if cur[0].HasParamExp || cur[0].HasDynamic {
+			return false
 		}
-		if tok == "-" || tok == "-i" || l3.IsLongOptPrefix(tok, "--ignore-environment") {
-			return true
-		}
-		if isEnvAssignment(tok) {
-			if eq := strings.IndexByte(tok, '='); eq > 0 && isCWDEnvVarName(tok[:eq]) {
-				return true
-			}
-			continue
-		}
-		if !strings.HasPrefix(tok, "-") {
-			break
-		}
-		if strings.HasPrefix(tok, "--") {
-			flag := tok
-			hasEq := false
-			eqVal := ""
-			if eq := strings.IndexByte(tok, '='); eq >= 0 {
-				flag = tok[:eq]
-				hasEq = true
-				eqVal = tok[eq+1:]
-			}
-			if l3.IsLongOptPrefix(flag, "--unset") {
-				val := eqVal
-				if !hasEq && i+1 < len(args) {
-					i++
-					val = args[i].Literal
-				}
-				if isCWDEnvVarName(val) {
+		base := path.Base(cur[0].Literal)
+		switch base {
+		case "env":
+			i := 1
+			afterDoubleDash := false
+			for i < len(cur) {
+				w := cur[i]
+				if w.HasParamExp || w.HasDynamic {
+					if isEnvAssignment(w.StaticPrefix) {
+						if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 && isCWDEnvVarName(w.StaticPrefix[:eq]) {
+							return true
+						}
+						i++
+						continue
+					}
+					if strings.HasPrefix(w.StaticPrefix, "--") {
+						flag := w.StaticPrefix
+						hasEq := false
+						if eq := strings.IndexByte(flag, '='); eq >= 0 {
+							flag = flag[:eq]
+							hasEq = true
+						}
+						if l3.IsLongOptPrefix(flag, "--ignore-environment") || l3.IsLongOptPrefix(flag, "--unset") {
+							return true
+						}
+						if !hasEq && (l3.IsLongOptPrefix(flag, "--chdir") || l3.IsLongOptPrefix(flag, "--argv0")) {
+							i += 2
+							continue
+						}
+						i++
+						continue
+					}
+					if len(w.StaticPrefix) >= 2 && w.StaticPrefix[0] == '-' {
+						for j := 1; j < len(w.StaticPrefix); j++ {
+							ch := w.StaticPrefix[j]
+							if ch == 'i' || ch == 'u' {
+								return true
+							}
+							if ch == 'C' || ch == 'a' {
+								break
+							}
+						}
+						i++
+						continue
+					}
+					// Dynamic token in env option/assignment/command position: fail closed.
 					return true
 				}
-				continue
-			}
-			if !hasEq && (l3.IsLongOptPrefixMin(flag, "--chdir", 4) || l3.IsLongOptPrefixMin(flag, "--argv0", 4)) {
-				i++
-			}
-			continue
-		}
-		for j := 1; j < len(tok); j++ {
-			ch := tok[j]
-			if ch == 'i' {
-				return true
-			}
-			if ch == 'u' {
-				var val string
-				if j+1 < len(tok) {
-					val = tok[j+1:]
-				} else if i+1 < len(args) {
+				tok := w.Literal
+				if tok == "--" {
 					i++
-					val = args[i].Literal
+					afterDoubleDash = true
+					break
 				}
-				if isCWDEnvVarName(val) {
+				if tok == "-" || tok == "-i" || l3.IsLongOptPrefix(tok, "--ignore-environment") {
 					return true
 				}
-				break
-			}
-			if ch == 'C' || ch == 'a' {
-				if j == len(tok)-1 {
+				if isEnvAssignment(tok) {
+					if eq := strings.IndexByte(tok, '='); eq > 0 && isCWDEnvVarName(tok[:eq]) {
+						return true
+					}
+					i++
+					continue
+				}
+				if !strings.HasPrefix(tok, "-") {
+					break
+				}
+				if strings.HasPrefix(tok, "--") {
+					flag := tok
+					hasEq := false
+					eqVal := ""
+					if eq := strings.IndexByte(tok, '='); eq >= 0 {
+						flag = tok[:eq]
+						hasEq = true
+						eqVal = tok[eq+1:]
+					}
+					if l3.IsLongOptPrefix(flag, "--unset") {
+						val := eqVal
+						if !hasEq && i+1 < len(cur) {
+							i++
+							if cur[i].HasParamExp || cur[i].HasDynamic {
+								return true
+							}
+							val = cur[i].Literal
+						}
+						if isCWDEnvVarName(val) {
+							return true
+						}
+						i++
+						continue
+					}
+					if !hasEq && (l3.IsLongOptPrefix(flag, "--chdir") || l3.IsLongOptPrefix(flag, "--argv0")) {
+						i += 2
+						continue
+					}
+					i++
+					continue
+				}
+				consumedNext := false
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					if ch == 'i' {
+						return true
+					}
+					if ch == 'u' {
+						var val string
+						if j+1 < len(tok) {
+							val = tok[j+1:]
+						} else if i+1 < len(cur) {
+							i++
+							if cur[i].HasParamExp || cur[i].HasDynamic {
+								return true
+							}
+							val = cur[i].Literal
+						}
+						if isCWDEnvVarName(val) {
+							return true
+						}
+						break
+					}
+					if ch == 'C' || ch == 'a' {
+						if j == len(tok)-1 {
+							consumedNext = true
+						}
+						break
+					}
+				}
+				if consumedNext {
+					i += 2
+				} else {
 					i++
 				}
-				break
 			}
+			// Scan NAME=VALUE assignments that appear after `env --` before the command.
+			if afterDoubleDash {
+				for i < len(cur) {
+					w := cur[i]
+					if w.HasParamExp || w.HasDynamic {
+						if isEnvAssignment(w.StaticPrefix) {
+							if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 && isCWDEnvVarName(w.StaticPrefix[:eq]) {
+								return true
+							}
+							i++
+							continue
+						}
+						return true
+					}
+					if isEnvAssignment(w.Literal) {
+						if eq := strings.IndexByte(w.Literal, '='); eq > 0 && isCWDEnvVarName(w.Literal[:eq]) {
+							return true
+						}
+						i++
+						continue
+					}
+					break
+				}
+			}
+			cur = cur[i:]
+		case "command", "builtin", "exec":
+			cur = unwrapSimpleShellWrapper(base, cur)
+		case "sudo":
+			idx, taints := skipSudoWrapperPrefixForCWD(cur)
+			if taints {
+				return true
+			}
+			cur = cur[idx:]
+		case "busybox":
+			if len(cur) < 2 {
+				return false
+			}
+			cur = cur[1:]
+		default:
+			return false
 		}
 	}
 	return false
+}
+
+func unwrapSimpleShellWrapper(base string, cur []l3.ResolvedWord) []l3.ResolvedWord {
+	idx := 1
+	for idx < len(cur) {
+		if cur[idx].HasParamExp || cur[idx].HasDynamic {
+			return nil
+		}
+		tok := cur[idx].Literal
+		if tok == "--" {
+			idx++
+			break
+		}
+		if base == "exec" && len(tok) >= 2 && tok[0] == '-' && !strings.HasPrefix(tok, "--") {
+			consumedNext := false
+			for j := 1; j < len(tok); j++ {
+				if tok[j] == 'a' {
+					if j == len(tok)-1 {
+						consumedNext = true
+					}
+					break
+				}
+			}
+			if consumedNext {
+				idx += 2
+			} else {
+				idx++
+			}
+			continue
+		}
+		if len(tok) >= 2 && tok[0] == '-' {
+			idx++
+			continue
+		}
+		break
+	}
+	if idx >= len(cur) {
+		return nil
+	}
+	return cur[idx:]
+}
+
+func skipSudoWrapperPrefixForCWD(cur []l3.ResolvedWord) (int, bool) {
+	sudoLongVal := map[string]bool{
+		"--user": true, "--group": true, "--close-from": true,
+		"--host": true, "--prompt": true, "--role": true, "--type": true,
+		"--command-timeout": true, "--other-user": true, "--chroot": true, "--chdir": true,
+	}
+	sudoShortVal := map[byte]bool{
+		'u': true, 'g': true, 'C': true, 'D': true, 'h': true,
+		'p': true, 'r': true, 't': true, 'T': true, 'U': true, 'R': true,
+	}
+	idx := 1
+	for idx < len(cur) {
+		tok := cur[idx].Literal
+		if !cur[idx].HasParamExp && !cur[idx].HasDynamic && tok == "--" {
+			idx++
+			break
+		}
+		if cur[idx].HasParamExp || cur[idx].HasDynamic || len(tok) < 2 || tok[0] != '-' {
+			break
+		}
+		if strings.HasPrefix(tok, "--") {
+			if !strings.ContainsRune(tok, '=') && l3.MatchesLongValFlag(tok, sudoLongVal) {
+				idx += 2
+				continue
+			}
+			idx++
+			continue
+		}
+		consumedNext := false
+		for j := 1; j < len(tok); j++ {
+			if sudoShortVal[tok[j]] {
+				if j == len(tok)-1 {
+					consumedNext = true
+				}
+				break
+			}
+		}
+		if consumedNext {
+			idx += 2
+		} else {
+			idx++
+		}
+	}
+	for idx < len(cur) {
+		tok := cur[idx].Literal
+		if cur[idx].HasParamExp || cur[idx].HasDynamic {
+			tok = cur[idx].StaticPrefix
+		}
+		if !isEnvAssignment(tok) {
+			break
+		}
+		if eq := strings.IndexByte(tok, '='); eq > 0 && isCWDEnvVarName(tok[:eq]) {
+			return idx, true
+		}
+		idx++
+	}
+	return idx, false
 }
 
 func computeLayer0CDOutcome(args []l3.ResolvedWord, inCWD layer0CWDSet, hasCWDEnvAssign bool) (layer0CWDSet, layer0CWDSet) {
@@ -718,7 +923,7 @@ func checkLayer0CallExpr(call *syntax.CallExpr, inCWD layer0CWDSet) (layer0Block
 
 func checkLayer0ResolvedCallArgs(args []l3.ResolvedWord, cwd string) (layer0Block, bool) {
 	// Pre-unwrap checks: catch wrappers that are themselves Layer 0 blocked
-	// (`env -S`, `nohup`) before UnwrapCommandArgs peels or splices them.
+	// (`env -S`, `nohup`, `env -- WGETRC=...`) before UnwrapCommandArgs peels them.
 	if blk, hit := checkLayer0PreUnwrap(args); hit {
 		return blk, true
 	}
@@ -726,16 +931,57 @@ func checkLayer0ResolvedCallArgs(args []l3.ResolvedWord, cwd string) (layer0Bloc
 	// Unwrap known command wrappers (sudo, env, timeout, nice, command, etc.)
 	// and PRESERVE the effective working directory (`effCWD`) produced by
 	// `sudo -D <dir>`, `env -C <dir>`, `env --chdir=<dir>`, `chroot`, etc.
-	unwrapped, effCWD, trunc, envSInvalid := l3.UnwrapCommandArgs(args, cwd)
-	if trunc || envSInvalid {
-		return layer0Block{
-			code:    BlockCodeGTFOBinsFlagBlock,
-			reason:  "命令包装器展开超限或 env -S 语法不可静态判定，禁止自动放行",
-			matched: l3.FormatCommandSummary(args),
-		}, true
+	// Also peel any residual post-`--` NAME=VALUE tokens left by `env --` so
+	// downstream commands (e.g. `env -- FOO=1 wget -O /etc/sudoers ...`) are
+	// never masked from Layer 0 checks.
+	cur := args
+	effCWD := cwd
+	const maxUnwrapPasses = 4
+	for pass := 0; pass < maxUnwrapPasses && len(cur) > 0; pass++ {
+		unwrapped, nextCWD, trunc, envSInvalid := l3.UnwrapCommandArgs(cur, effCWD)
+		if trunc || envSInvalid {
+			return layer0Block{
+				code:    BlockCodeGTFOBinsFlagBlock,
+				reason:  "命令包装器展开超限或 env -S 语法不可静态判定，禁止自动放行",
+				matched: l3.FormatCommandSummary(args),
+			}, true
+		}
+		effCWD = nextCWD
+		cur = unwrapped
+		if len(cur) == 0 {
+			return layer0Block{}, false
+		}
+		peeled := 0
+		for peeled < len(cur) {
+			tok := cur[peeled].Literal
+			if cur[peeled].HasParamExp || cur[peeled].HasDynamic {
+				tok = cur[peeled].StaticPrefix
+			}
+			if !isEnvAssignment(tok) {
+				break
+			}
+			if eq := strings.IndexByte(tok, '='); eq > 0 && isConfigInjectEnvVarName(tok[:eq]) {
+				return layer0Block{
+					code:    BlockCodeExfilFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 env 注入 %s 环境变量配置（可覆盖 wget/curl 安全策略），需人工审批", tok[:eq]),
+					matched: l3.FormatCommandSummary(args),
+				}, true
+			}
+			peeled++
+		}
+		if peeled == 0 {
+			break
+		}
+		cur = cur[peeled:]
+		if len(cur) == 0 {
+			return layer0Block{}, false
+		}
+		if blk, hit := checkLayer0PreUnwrap(cur); hit {
+			return blk, true
+		}
 	}
 
-	if blk, hit := checkLayer0CommandArgs(unwrapped, effCWD); hit {
+	if blk, hit := checkLayer0CommandArgs(cur, effCWD); hit {
 		return blk, true
 	}
 	return layer0Block{}, false
@@ -757,12 +1003,75 @@ func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
 				matched: l3.FormatCommandSummary(args),
 			}, true
 		case "env":
-			for i := 1; i < len(cur); i++ {
-				tok := cur[i].Literal
+			i := 1
+			afterDoubleDash := false
+			for i < len(cur) {
+				w := cur[i]
+				if w.HasParamExp || w.HasDynamic {
+					if isEnvAssignment(w.StaticPrefix) {
+						if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 && isConfigInjectEnvVarName(w.StaticPrefix[:eq]) {
+							return layer0Block{
+								code:    BlockCodeExfilFlagBlock,
+								reason:  fmt.Sprintf("禁止自动放行 env 注入 %s 环境变量配置（可覆盖 wget/curl 安全策略），需人工审批", w.StaticPrefix[:eq]),
+								matched: l3.FormatCommandSummary(args),
+							}, true
+						}
+						i++
+						continue
+					}
+					if strings.HasPrefix(w.StaticPrefix, "--") {
+						flag := w.StaticPrefix
+						hasEq := false
+						if eq := strings.IndexByte(flag, '='); eq >= 0 {
+							flag = flag[:eq]
+							hasEq = true
+						}
+						if l3.IsLongOptPrefix(flag, "--split-string") {
+							return layer0Block{
+								code:    BlockCodeGTFOBinsFlagBlock,
+								reason:  "禁止自动放行 env -S/--split-string 间接命令执行载体，需人工审批",
+								matched: l3.FormatCommandSummary(args),
+							}, true
+						}
+						if !hasEq && (l3.IsLongOptPrefix(flag, "--unset") || l3.IsLongOptPrefix(flag, "--chdir") || l3.IsLongOptPrefix(flag, "--argv0")) {
+							i += 2
+							continue
+						}
+						i++
+						continue
+					}
+					if len(w.StaticPrefix) >= 2 && w.StaticPrefix[0] == '-' {
+						for j := 1; j < len(w.StaticPrefix); j++ {
+							ch := w.StaticPrefix[j]
+							if ch == 'S' {
+								return layer0Block{
+									code:    BlockCodeGTFOBinsFlagBlock,
+									reason:  "禁止自动放行 env -S 间接命令执行载体，需人工审批",
+									matched: l3.FormatCommandSummary(args),
+								}, true
+							}
+							if ch == 'u' || ch == 'C' || ch == 'a' {
+								break
+							}
+						}
+						i++
+						continue
+					}
+					// Pure dynamic word in env option/assignment/command position: fail closed.
+					return layer0Block{
+						code:    BlockCodeExfilFlagBlock,
+						reason:  fmt.Sprintf("禁止自动放行 env 动态选项或赋值参数 %q（可能触发 -S 或配置注入），需人工审批", w.Raw),
+						matched: l3.FormatCommandSummary(args),
+					}, true
+				}
+				tok := w.Literal
 				if tok == "--" {
+					i++
+					afterDoubleDash = true
 					break
 				}
 				if tok == "-" {
+					i++
 					continue
 				}
 				if isEnvAssignment(tok) {
@@ -773,6 +1082,7 @@ func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
 							matched: l3.FormatCommandSummary(args),
 						}, true
 					}
+					i++
 					continue
 				}
 				if !strings.HasPrefix(tok, "-") {
@@ -780,8 +1090,10 @@ func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
 				}
 				if strings.HasPrefix(tok, "--") {
 					flag := tok
+					hasEq := false
 					if eq := strings.IndexByte(tok, '='); eq >= 0 {
 						flag = tok[:eq]
+						hasEq = true
 					}
 					if l3.IsLongOptPrefix(flag, "--split-string") {
 						return layer0Block{
@@ -790,15 +1102,18 @@ func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
 							matched: l3.FormatCommandSummary(args),
 						}, true
 					}
-					if !strings.ContainsRune(tok, '=') &&
-						(l3.IsLongOptPrefixMin(flag, "--unset", 4) ||
-							l3.IsLongOptPrefixMin(flag, "--chdir", 4) ||
-							l3.IsLongOptPrefixMin(flag, "--argv0", 4)) {
-						i++
+					if !hasEq &&
+						(l3.IsLongOptPrefix(flag, "--unset") ||
+							l3.IsLongOptPrefix(flag, "--chdir") ||
+							l3.IsLongOptPrefix(flag, "--argv0")) {
+						i += 2
+						continue
 					}
+					i++
 					continue
 				}
-				// Short option cluster on env.
+				// Short option cluster on env (catches -S, -S'...', -iS, -iS'...', etc.).
+				consumedNext := false
 				for j := 1; j < len(tok); j++ {
 					ch := tok[j]
 					if ch == 'S' {
@@ -810,35 +1125,66 @@ func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
 					}
 					if ch == 'u' || ch == 'C' || ch == 'a' {
 						if j == len(tok)-1 {
-							i++
+							consumedNext = true
 						}
 						break
 					}
 				}
-			}
-			return layer0Block{}, false
-		case "command", "builtin", "exec":
-			idx := 1
-			for idx < len(cur) {
-				tok := cur[idx].Literal
-				if cur[idx].HasParamExp || cur[idx].HasDynamic {
-					return layer0Block{}, false
+				if consumedNext {
+					i += 2
+				} else {
+					i++
 				}
-				if tok == "--" {
-					idx++
+			}
+			// R4-01: GNU env still consumes NAME=VALUE assignments AFTER `--` until
+			// the first non-assignment command word. Scan them all before advancing.
+			if afterDoubleDash {
+				for i < len(cur) {
+					w := cur[i]
+					if w.HasParamExp || w.HasDynamic {
+						if isEnvAssignment(w.StaticPrefix) {
+							if eq := strings.IndexByte(w.StaticPrefix, '='); eq > 0 && isConfigInjectEnvVarName(w.StaticPrefix[:eq]) {
+								return layer0Block{
+									code:    BlockCodeExfilFlagBlock,
+									reason:  fmt.Sprintf("禁止自动放行 env -- 后置注入 %s 环境变量配置（可覆盖 wget/curl 安全策略），需人工审批", w.StaticPrefix[:eq]),
+									matched: l3.FormatCommandSummary(args),
+								}, true
+							}
+							i++
+							continue
+						}
+						return layer0Block{
+							code:    BlockCodeExfilFlagBlock,
+							reason:  fmt.Sprintf("禁止自动放行 env -- 后置动态参数 %q（可能注入环境变量配置或动态命令），需人工审批", w.Raw),
+							matched: l3.FormatCommandSummary(args),
+						}, true
+					}
+					tok := w.Literal
+					if isEnvAssignment(tok) {
+						if eq := strings.IndexByte(tok, '='); eq > 0 && isConfigInjectEnvVarName(tok[:eq]) {
+							return layer0Block{
+								code:    BlockCodeExfilFlagBlock,
+								reason:  fmt.Sprintf("禁止自动放行 env -- 后置注入 %s 环境变量配置（可覆盖 wget/curl 安全策略），需人工审批", tok[:eq]),
+								matched: l3.FormatCommandSummary(args),
+							}, true
+						}
+						i++
+						continue
+					}
 					break
 				}
-				if base == "exec" && tok == "-a" {
-					idx += 2
-					continue
-				}
-				if len(tok) >= 2 && tok[0] == '-' {
-					idx++
-					continue
-				}
-				break
 			}
-			cur = cur[idx:]
+			if i >= len(cur) {
+				return layer0Block{}, false
+			}
+			cur = cur[i:]
+		case "command", "builtin", "exec":
+			cur = unwrapSimpleShellWrapper(base, cur)
+		case "busybox":
+			if len(cur) < 2 {
+				return layer0Block{}, false
+			}
+			cur = cur[1:]
 		case "sudo":
 			sudoLongVal := map[string]bool{
 				"--user": true, "--group": true, "--close-from": true,
@@ -852,11 +1198,11 @@ func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
 			idx := 1
 			for idx < len(cur) {
 				tok := cur[idx].Literal
-				if tok == "--" {
+				if !cur[idx].HasParamExp && !cur[idx].HasDynamic && tok == "--" {
 					idx++
 					break
 				}
-				if len(tok) < 2 || tok[0] != '-' {
+				if cur[idx].HasParamExp || cur[idx].HasDynamic || len(tok) < 2 || tok[0] != '-' {
 					break
 				}
 				if strings.HasPrefix(tok, "--") {
@@ -882,8 +1228,14 @@ func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
 					idx++
 				}
 			}
-			for idx < len(cur) && isEnvAssignment(cur[idx].Literal) {
+			for idx < len(cur) {
 				tok := cur[idx].Literal
+				if cur[idx].HasParamExp || cur[idx].HasDynamic {
+					tok = cur[idx].StaticPrefix
+				}
+				if !isEnvAssignment(tok) {
+					break
+				}
 				if eq := strings.IndexByte(tok, '='); eq > 0 && isConfigInjectEnvVarName(tok[:eq]) {
 					return layer0Block{
 						code:    BlockCodeExfilFlagBlock,
@@ -1086,9 +1438,17 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 
 	case "tar":
 		for i := 1; i < len(args); i++ {
-			tok := args[i].Literal
-			if tok == "--" {
+			w := args[i]
+			tok := w.Literal
+			if !w.HasParamExp && !w.HasDynamic && tok == "--" {
 				break
+			}
+			if w.HasParamExp || w.HasDynamic {
+				return layer0Block{
+					code:    BlockCodeGTFOBinsFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 tar 动态展开参数 %q（可能展开为 GTFOBins 逃逸选项），需人工审批", w.Raw),
+					matched: summary,
+				}, true
 			}
 			if strings.HasPrefix(tok, "--") {
 				flag := tok
@@ -1128,9 +1488,17 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 
 	case "git":
 		for i := 1; i < len(args); i++ {
-			tok := args[i].Literal
-			if tok == "--" {
+			w := args[i]
+			tok := w.Literal
+			if !w.HasParamExp && !w.HasDynamic && tok == "--" {
 				break
+			}
+			if w.HasParamExp || w.HasDynamic {
+				return layer0Block{
+					code:    BlockCodeGTFOBinsFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 git 动态展开参数 %q（可能展开为 GTFOBins 逃逸选项），需人工审批", w.Raw),
+					matched: summary,
+				}, true
 			}
 			if strings.HasPrefix(tok, "--") {
 				flag := tok
@@ -1160,11 +1528,19 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 
 	case "find":
 		for i := 1; i < len(args); i++ {
-			switch args[i].Literal {
+			w := args[i]
+			if w.HasParamExp || w.HasDynamic {
+				return layer0Block{
+					code:    BlockCodeGTFOBinsFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 find 动态展开参数 %q（可能展开为 -exec/-delete 等危险动作），需人工审批", w.Raw),
+					matched: summary,
+				}, true
+			}
+			switch w.Literal {
 			case "-exec", "-execdir", "-ok", "-okdir", "-delete":
 				return layer0Block{
 					code:    BlockCodeGTFOBinsFlagBlock,
-					reason:  fmt.Sprintf("禁止自动放行 find 危险动作参数 %q（GTFOBins），需人工审批", args[i].Literal),
+					reason:  fmt.Sprintf("禁止自动放行 find 危险动作参数 %q（GTFOBins），需人工审批", w.Literal),
 					matched: summary,
 				}, true
 			}
@@ -1172,9 +1548,17 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 
 	case "rsync":
 		for i := 1; i < len(args); i++ {
-			tok := args[i].Literal
-			if tok == "--" {
+			w := args[i]
+			tok := w.Literal
+			if !w.HasParamExp && !w.HasDynamic && tok == "--" {
 				break
+			}
+			if w.HasParamExp || w.HasDynamic {
+				return layer0Block{
+					code:    BlockCodeGTFOBinsFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 rsync 动态展开参数 %q（可能展开为 GTFOBins 逃逸选项），需人工审批", w.Raw),
+					matched: summary,
+				}, true
 			}
 			if strings.HasPrefix(tok, "--") {
 				flag := tok
@@ -1207,9 +1591,17 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 
 	case "ssh", "scp", "sftp":
 		for i := 1; i < len(args); i++ {
-			tok := args[i].Literal
-			if tok == "--" {
+			w := args[i]
+			tok := w.Literal
+			if !w.HasParamExp && !w.HasDynamic && tok == "--" {
 				break
+			}
+			if w.HasParamExp || w.HasDynamic {
+				return layer0Block{
+					code:    BlockCodeGTFOBinsFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 %s 动态展开参数 %q（可能展开为 GTFOBins 逃逸选项），需人工审批", base, w.Raw),
+					matched: summary,
+				}, true
 			}
 			if len(tok) < 2 || tok[0] != '-' {
 				continue
@@ -1236,6 +1628,13 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 						optVal = tok[j+1:]
 					} else if i+1 < len(args) {
 						i++
+						if args[i].HasParamExp || args[i].HasDynamic {
+							return layer0Block{
+								code:    BlockCodeGTFOBinsFlagBlock,
+								reason:  fmt.Sprintf("禁止自动放行 %s 动态选项 -o %q（GTFOBins），需人工审批", base, args[i].Raw),
+								matched: summary,
+							}, true
+						}
 						optVal = args[i].Literal
 					}
 					if isDangerousSSHConfigOption(optVal) {
@@ -1252,9 +1651,17 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 
 	case "zip":
 		for i := 1; i < len(args); i++ {
-			tok := args[i].Literal
-			if tok == "--" {
+			w := args[i]
+			tok := w.Literal
+			if !w.HasParamExp && !w.HasDynamic && tok == "--" {
 				break
+			}
+			if w.HasParamExp || w.HasDynamic {
+				return layer0Block{
+					code:    BlockCodeGTFOBinsFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 zip 动态展开参数 %q（可能展开为 GTFOBins 逃逸选项），需人工审批", w.Raw),
+					matched: summary,
+				}, true
 			}
 			if strings.HasPrefix(tok, "--") {
 				flag := tok
@@ -1284,9 +1691,17 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 
 	case "sort":
 		for i := 1; i < len(args); i++ {
-			tok := args[i].Literal
-			if tok == "--" {
+			w := args[i]
+			tok := w.Literal
+			if !w.HasParamExp && !w.HasDynamic && tok == "--" {
 				break
+			}
+			if w.HasParamExp || w.HasDynamic {
+				return layer0Block{
+					code:    BlockCodeGTFOBinsFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 sort 动态展开参数 %q（可能展开为 GTFOBins 逃逸选项），需人工审批", w.Raw),
+					matched: summary,
+				}, true
 			}
 			if strings.HasPrefix(tok, "--") {
 				flag := tok
@@ -1305,9 +1720,17 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 
 	case "rg":
 		for i := 1; i < len(args); i++ {
-			tok := args[i].Literal
-			if tok == "--" {
+			w := args[i]
+			tok := w.Literal
+			if !w.HasParamExp && !w.HasDynamic && tok == "--" {
 				break
+			}
+			if w.HasParamExp || w.HasDynamic {
+				return layer0Block{
+					code:    BlockCodeGTFOBinsFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 rg 动态展开参数 %q（可能展开为 GTFOBins 逃逸选项），需人工审批", w.Raw),
+					matched: summary,
+				}, true
 			}
 			if strings.HasPrefix(tok, "--") {
 				flag := tok
@@ -1321,6 +1744,21 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 						matched: summary,
 					}, true
 				}
+			}
+		}
+
+	case "sed", "gsed", "awk", "gawk", "mawk", "nawk":
+		for i := 1; i < len(args); i++ {
+			w := args[i]
+			if !w.HasParamExp && !w.HasDynamic && w.Literal == "--" {
+				break
+			}
+			if w.HasParamExp || w.HasDynamic {
+				return layer0Block{
+					code:    BlockCodeGTFOBinsFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 %s 动态展开参数 %q（可能展开为 --in-place/-f/--load 等逃逸选项），需人工审批", base, w.Raw),
+					matched: summary,
+				}, true
 			}
 		}
 	}
@@ -1690,7 +2128,7 @@ func isReadOnlyCrontab(args []l3.ResolvedWord) bool {
 func sedHasInPlaceFlag(args []l3.ResolvedWord) bool {
 	for i := 0; i < len(args); i++ {
 		tok := args[i].Literal
-		if tok == "--" {
+		if !args[i].HasParamExp && !args[i].HasDynamic && tok == "--" {
 			break
 		}
 		if strings.HasPrefix(tok, "--") {
@@ -2927,7 +3365,7 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i].Literal
-		if tok == "--" {
+		if !args[i].HasParamExp && !args[i].HasDynamic && tok == "--" {
 			break
 		}
 		if strings.HasPrefix(tok, "--") {
@@ -3145,6 +3583,20 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 		}, true
 	}
 
+	// R4-01: Fail-Closed on ANY dynamic argument passed to curl (including pure
+	// dynamic option words like `"$K"`, `"$C"`, `-$FLAG`, dynamic option values
+	// like `-H "$HDR"` / `-d "$DATA"`, and dynamic URLs like `http://"$HOST"/...`,
+	// whether before or after `--`).
+	for _, w := range args {
+		if w.HasParamExp || w.HasDynamic {
+			return layer0Block{
+				code:    BlockCodeExfilFlagBlock,
+				reason:  fmt.Sprintf("禁止自动放行 curl 包含动态展开参数 %q（存在配置覆盖、外传或 SSRF 风险），需人工审批", w.Raw),
+				matched: summary,
+			}, true
+		}
+	}
+
 	return layer0Block{}, false
 }
 
@@ -3323,6 +3775,19 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 			reason:  "禁止自动放行未显式禁用重定向（--max-redirect=0）的 wget 请求（存在默认 302 跳转至云元数据 SSRF 风险），需人工审批",
 			matched: summary,
 		}, true
+	}
+
+	// R4-01: Fail-Closed on ANY dynamic argument passed to wget (including pure
+	// dynamic option words like `"$E"`, `"$R"`, `-$FLAG`, dynamic option values,
+	// and dynamic URLs like `http://"$HOST"/...`, whether before or after `--`).
+	for _, w := range args {
+		if w.HasParamExp || w.HasDynamic {
+			return layer0Block{
+				code:    BlockCodeExfilFlagBlock,
+				reason:  fmt.Sprintf("禁止自动放行 wget 包含动态展开参数 %q（存在配置覆盖、外传或重定向绕过风险），需人工审批", w.Raw),
+				matched: summary,
+			}, true
+		}
 	}
 
 	return layer0Block{}, false
