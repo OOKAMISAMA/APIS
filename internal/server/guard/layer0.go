@@ -177,6 +177,13 @@ func checkLayer0Stmt(stmt *syntax.Stmt, inCWD layer0CWDSet) (layer0Block, bool, 
 				}
 			}
 		}
+		if envName, hit := findConfigInjectEnvInAssigns(cmd.Assigns); hit {
+			return layer0Block{
+				code:    BlockCodeExfilFlagBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 环境变量配置注入（可覆盖 wget/curl 安全策略），需人工审批", envName),
+				matched: l3.PrintNode(stmt),
+			}, true, inCWD, inCWD
+		}
 		taintsCWD := assignsTaintLayer0CWD(cmd.Assigns)
 		if len(cmd.Args) == 0 {
 			if taintsCWD {
@@ -348,6 +355,13 @@ func checkLayer0Stmt(stmt *syntax.Stmt, inCWD layer0CWDSet) (layer0Block, bool, 
 				}
 			}
 		}
+		if envName, hit := findConfigInjectEnvInAssigns(cmd.Args); hit {
+			return layer0Block{
+				code:    BlockCodeExfilFlagBlock,
+				reason:  fmt.Sprintf("禁止自动放行 %s 环境变量配置注入（可覆盖 wget/curl 安全策略），需人工审批", envName),
+				matched: l3.PrintNode(stmt),
+			}, true, inCWD, inCWD
+		}
 		if assignsTaintLayer0CWD(cmd.Args) {
 			unk := unknownLayer0CWDSet()
 			return layer0Block{}, false, unk, unk
@@ -391,6 +405,24 @@ func checkLayer0Embedded(node syntax.Node, inCWD layer0CWDSet) (layer0Block, boo
 		return true
 	})
 	return blocked, hit
+}
+
+func isConfigInjectEnvVarName(name string) bool {
+	switch name {
+	case "WGETRC", "SYSTEM_WGETRC", "CURL_HOME", "HOME", "XDG_CONFIG_HOME":
+		return true
+	default:
+		return false
+	}
+}
+
+func findConfigInjectEnvInAssigns(assigns []*syntax.Assign) (string, bool) {
+	for _, a := range assigns {
+		if a != nil && a.Name != nil && isConfigInjectEnvVarName(a.Name.Value) {
+			return a.Name.Value, true
+		}
+	}
+	return "", false
 }
 
 func isCWDEnvVarName(name string) bool {
@@ -710,66 +742,160 @@ func checkLayer0ResolvedCallArgs(args []l3.ResolvedWord, cwd string) (layer0Bloc
 }
 
 func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
-	if len(args) == 0 || args[0].HasParamExp || args[0].HasDynamic {
-		return layer0Block{}, false
-	}
-	base := path.Base(args[0].Literal)
-	switch base {
-	case "nohup":
-		return layer0Block{
-			code:    BlockCodeGTFOBinsFlagBlock,
-			reason:  "禁止自动放行 nohup 后台包装执行器，需人工审批",
-			matched: l3.FormatCommandSummary(args),
-		}, true
-	case "env":
-		for i := 1; i < len(args); i++ {
-			tok := args[i].Literal
-			if tok == "--" {
-				break
-			}
-			if tok == "-" || isEnvAssignment(tok) {
-				continue
-			}
-			if !strings.HasPrefix(tok, "-") {
-				break
-			}
-			if strings.HasPrefix(tok, "--") {
-				flag := tok
-				if eq := strings.IndexByte(tok, '='); eq >= 0 {
-					flag = tok[:eq]
-				}
-				if l3.IsLongOptPrefix(flag, "--split-string") {
-					return layer0Block{
-						code:    BlockCodeGTFOBinsFlagBlock,
-						reason:  "禁止自动放行 env -S/--split-string 间接命令执行载体，需人工审批",
-						matched: l3.FormatCommandSummary(args),
-					}, true
-				}
-				if !strings.ContainsRune(tok, '=') &&
-					(l3.IsLongOptPrefixMin(flag, "--unset", 4) ||
-						l3.IsLongOptPrefixMin(flag, "--chdir", 4) ||
-						l3.IsLongOptPrefixMin(flag, "--argv0", 4)) {
-					i++
-				}
-				continue
-			}
-			// Short option cluster on env.
-			for j := 1; j < len(tok); j++ {
-				ch := tok[j]
-				if ch == 'S' {
-					return layer0Block{
-						code:    BlockCodeGTFOBinsFlagBlock,
-						reason:  "禁止自动放行 env -S 间接命令执行载体，需人工审批",
-						matched: l3.FormatCommandSummary(args),
-					}, true
-				}
-				if ch == 'u' || ch == 'C' || ch == 'a' {
-					if j == len(tok)-1 {
-						i++
-					}
+	const maxPreUnwrapDepth = 6
+	cur := args
+	for depth := 0; depth < maxPreUnwrapDepth && len(cur) > 0; depth++ {
+		if cur[0].HasParamExp || cur[0].HasDynamic {
+			return layer0Block{}, false
+		}
+		base := path.Base(cur[0].Literal)
+		switch base {
+		case "nohup":
+			return layer0Block{
+				code:    BlockCodeGTFOBinsFlagBlock,
+				reason:  "禁止自动放行 nohup 后台包装执行器，需人工审批",
+				matched: l3.FormatCommandSummary(args),
+			}, true
+		case "env":
+			for i := 1; i < len(cur); i++ {
+				tok := cur[i].Literal
+				if tok == "--" {
 					break
 				}
+				if tok == "-" {
+					continue
+				}
+				if isEnvAssignment(tok) {
+					if eq := strings.IndexByte(tok, '='); eq > 0 && isConfigInjectEnvVarName(tok[:eq]) {
+						return layer0Block{
+							code:    BlockCodeExfilFlagBlock,
+							reason:  fmt.Sprintf("禁止自动放行 env 注入 %s 环境变量配置（可覆盖 wget/curl 安全策略），需人工审批", tok[:eq]),
+							matched: l3.FormatCommandSummary(args),
+						}, true
+					}
+					continue
+				}
+				if !strings.HasPrefix(tok, "-") {
+					break
+				}
+				if strings.HasPrefix(tok, "--") {
+					flag := tok
+					if eq := strings.IndexByte(tok, '='); eq >= 0 {
+						flag = tok[:eq]
+					}
+					if l3.IsLongOptPrefix(flag, "--split-string") {
+						return layer0Block{
+							code:    BlockCodeGTFOBinsFlagBlock,
+							reason:  "禁止自动放行 env -S/--split-string 间接命令执行载体，需人工审批",
+							matched: l3.FormatCommandSummary(args),
+						}, true
+					}
+					if !strings.ContainsRune(tok, '=') &&
+						(l3.IsLongOptPrefixMin(flag, "--unset", 4) ||
+							l3.IsLongOptPrefixMin(flag, "--chdir", 4) ||
+							l3.IsLongOptPrefixMin(flag, "--argv0", 4)) {
+						i++
+					}
+					continue
+				}
+				// Short option cluster on env.
+				for j := 1; j < len(tok); j++ {
+					ch := tok[j]
+					if ch == 'S' {
+						return layer0Block{
+							code:    BlockCodeGTFOBinsFlagBlock,
+							reason:  "禁止自动放行 env -S 间接命令执行载体，需人工审批",
+							matched: l3.FormatCommandSummary(args),
+						}, true
+					}
+					if ch == 'u' || ch == 'C' || ch == 'a' {
+						if j == len(tok)-1 {
+							i++
+						}
+						break
+					}
+				}
 			}
+			return layer0Block{}, false
+		case "command", "builtin", "exec":
+			idx := 1
+			for idx < len(cur) {
+				tok := cur[idx].Literal
+				if cur[idx].HasParamExp || cur[idx].HasDynamic {
+					return layer0Block{}, false
+				}
+				if tok == "--" {
+					idx++
+					break
+				}
+				if base == "exec" && tok == "-a" {
+					idx += 2
+					continue
+				}
+				if len(tok) >= 2 && tok[0] == '-' {
+					idx++
+					continue
+				}
+				break
+			}
+			cur = cur[idx:]
+		case "sudo":
+			sudoLongVal := map[string]bool{
+				"--user": true, "--group": true, "--close-from": true,
+				"--host": true, "--prompt": true, "--role": true, "--type": true,
+				"--command-timeout": true, "--other-user": true, "--chroot": true, "--chdir": true,
+			}
+			sudoShortVal := map[byte]bool{
+				'u': true, 'g': true, 'C': true, 'D': true, 'h': true,
+				'p': true, 'r': true, 't': true, 'T': true, 'U': true, 'R': true,
+			}
+			idx := 1
+			for idx < len(cur) {
+				tok := cur[idx].Literal
+				if tok == "--" {
+					idx++
+					break
+				}
+				if len(tok) < 2 || tok[0] != '-' {
+					break
+				}
+				if strings.HasPrefix(tok, "--") {
+					if !strings.ContainsRune(tok, '=') && l3.MatchesLongValFlag(tok, sudoLongVal) {
+						idx += 2
+						continue
+					}
+					idx++
+					continue
+				}
+				consumedNext := false
+				for j := 1; j < len(tok); j++ {
+					if sudoShortVal[tok[j]] {
+						if j == len(tok)-1 {
+							consumedNext = true
+						}
+						break
+					}
+				}
+				if consumedNext {
+					idx += 2
+				} else {
+					idx++
+				}
+			}
+			for idx < len(cur) && isEnvAssignment(cur[idx].Literal) {
+				tok := cur[idx].Literal
+				if eq := strings.IndexByte(tok, '='); eq > 0 && isConfigInjectEnvVarName(tok[:eq]) {
+					return layer0Block{
+						code:    BlockCodeExfilFlagBlock,
+						reason:  fmt.Sprintf("禁止自动放行 sudo 注入 %s 环境变量配置（可覆盖 wget/curl 安全策略），需人工审批", tok[:eq]),
+						matched: l3.FormatCommandSummary(args),
+					}, true
+				}
+				idx++
+			}
+			cur = cur[idx:]
+		default:
+			return layer0Block{}, false
 		}
 	}
 	return layer0Block{}, false
@@ -856,7 +982,24 @@ func checkLayer0NestedShellAndEval(base string, args []l3.ResolvedWord) (layer0B
 
 	for i := 1; i < len(args); i++ {
 		if args[i].HasParamExp || args[i].HasDynamic {
-			break
+			// Dynamic option tokens (e.g. `bash "$OPTS" -c '...'`) MUST NOT stop
+			// option scanning early; also check any static `-c` prefix on the
+			// dynamic token itself before continuing.
+			if len(args[i].StaticPrefix) >= 2 && args[i].StaticPrefix[0] == '-' && !strings.HasPrefix(args[i].StaticPrefix, "--") {
+				for j := 1; j < len(args[i].StaticPrefix); j++ {
+					if args[i].StaticPrefix[j] == 'c' {
+						return layer0Block{
+							code:    BlockCodeNoAutoInlineInterp,
+							reason:  fmt.Sprintf("禁止自动放行嵌套 Shell (%s -c) 内联脚本执行，需人工审批", base),
+							matched: summary,
+						}, true
+					}
+					if args[i].StaticPrefix[j] == 'o' || args[i].StaticPrefix[j] == 'O' {
+						break
+					}
+				}
+			}
+			continue
 		}
 		tok := args[i].Literal
 		if tok == "--" {
@@ -3005,10 +3148,24 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 	return layer0Block{}, false
 }
 
+func isWgetBlockedLongOpt(flag string) bool {
+	return l3.IsLongOptPrefix(flag, "--post-file") ||
+		l3.IsLongOptPrefix(flag, "--body-file") ||
+		l3.IsLongOptPrefix(flag, "--output-file") ||
+		l3.IsLongOptPrefix(flag, "--append-output") ||
+		l3.IsLongOptPrefix(flag, "--directory-prefix") ||
+		l3.IsLongOptPrefix(flag, "--save-cookies") ||
+		l3.IsLongOptPrefix(flag, "--load-cookies") ||
+		l3.IsLongOptPrefix(flag, "--warc-file") ||
+		l3.IsLongOptPrefix(flag, "--input-file") ||
+		l3.IsLongOptPrefix(flag, "--config") ||
+		l3.IsLongOptPrefix(flag, "--execute")
+}
+
 func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, bool) {
 	wgetValShort := map[byte]bool{
-		'a': true, 'i': true, 'l': true, 'o': true, 'O': true, 'P': true,
-		'Q': true, 't': true, 'T': true, 'U': true, 'w': true,
+		'a': true, 'e': true, 'i': true, 'l': true, 'o': true, 'O': true,
+		'P': true, 'Q': true, 't': true, 'T': true, 'U': true, 'w': true,
 	}
 
 	// R2-05 proactive hardening: wget follows HTTP 302 redirects by default.
@@ -3028,6 +3185,20 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 			if eq := strings.IndexByte(flag, '='); eq >= 0 {
 				flag = flag[:eq]
 			}
+			if strings.HasPrefix(flag, "--output-d") && l3.IsLongOptPrefix(flag, "--output-document") {
+				return layer0Block{
+					code:    BlockCodeExfilFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 wget 动态本地写盘参数 %q（仅允许静态输出至标准输出 -），需人工审批", w.Raw),
+					matched: summary,
+				}, true
+			}
+			if isWgetBlockedLongOpt(flag) {
+				return layer0Block{
+					code:    BlockCodeExfilFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 wget 本地文件外传、落盘或配置覆盖参数 %q，需人工审批", w.Raw),
+					matched: summary,
+				}, true
+			}
 			if l3.IsLongOptPrefix(flag, "--max-redirect") {
 				redirectDisabled = false
 			}
@@ -3046,11 +3217,15 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 			// Exact/unambiguous --output-document handled before --output-file 3-char prefix.
 			if strings.HasPrefix(flag, "--output-d") && l3.IsLongOptPrefix(flag, "--output-document") {
 				val := eqVal
+				valDynamic := false
 				if !hasEq && i+1 < len(args) {
 					i++
 					val = args[i].Literal
+					valDynamic = args[i].HasParamExp || args[i].HasDynamic
+				} else if !hasEq {
+					valDynamic = true
 				}
-				if strings.TrimSpace(val) != "-" {
+				if valDynamic || strings.TrimSpace(val) != "-" {
 					return layer0Block{
 						code:    BlockCodeExfilFlagBlock,
 						reason:  fmt.Sprintf("禁止自动放行 wget 本地写盘参数 %q（仅允许输出至标准输出 -），需人工审批", tok),
@@ -3060,20 +3235,12 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 				continue
 			}
 
-			// Unified 3+ char GNU getopt_long prefix matching for wget exfil/write options.
-			if l3.IsLongOptPrefix(flag, "--post-file") ||
-				l3.IsLongOptPrefix(flag, "--body-file") ||
-				l3.IsLongOptPrefix(flag, "--output-file") ||
-				l3.IsLongOptPrefix(flag, "--append-output") ||
-				l3.IsLongOptPrefix(flag, "--directory-prefix") ||
-				l3.IsLongOptPrefix(flag, "--save-cookies") ||
-				l3.IsLongOptPrefix(flag, "--load-cookies") ||
-				l3.IsLongOptPrefix(flag, "--warc-file") ||
-				l3.IsLongOptPrefix(flag, "--input-file") ||
-				l3.IsLongOptPrefix(flag, "--config") {
+			// Unified 3+ char GNU getopt_long prefix matching for wget exfil/write/config options.
+			// Note: `--no-config` does NOT match `IsLongOptPrefix(flag, "--config")`.
+			if isWgetBlockedLongOpt(flag) {
 				return layer0Block{
 					code:    BlockCodeExfilFlagBlock,
-					reason:  fmt.Sprintf("禁止自动放行 wget 本地文件外传或落盘参数 %q，需人工审批", tok),
+					reason:  fmt.Sprintf("禁止自动放行 wget 本地文件外传、落盘或配置覆盖参数 %q，需人工审批", tok),
 					matched: summary,
 				}, true
 			}
@@ -3105,6 +3272,12 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 			for j := 1; j < len(tok); j++ {
 				ch := tok[j]
 				switch ch {
+				case 'e':
+					return layer0Block{
+						code:    BlockCodeExfilFlagBlock,
+						reason:  fmt.Sprintf("禁止自动放行 wget 配置执行覆盖参数 -e（来自 %q），需人工审批", w.Raw),
+						matched: summary,
+					}, true
 				case 'o', 'a', 'P', 'i':
 					return layer0Block{
 						code:    BlockCodeExfilFlagBlock,
@@ -3113,13 +3286,18 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 					}, true
 				case 'O':
 					var val string
+					valDynamic := false
 					if j+1 < len(tok) {
 						val = tok[j+1:]
+						valDynamic = w.HasParamExp || w.HasDynamic
+					} else if w.HasParamExp || w.HasDynamic {
+						valDynamic = true
 					} else if i+1 < len(args) {
 						i++
 						val = args[i].Literal
+						valDynamic = args[i].HasParamExp || args[i].HasDynamic
 					}
-					if strings.TrimSpace(val) != "-" {
+					if valDynamic || strings.TrimSpace(val) != "-" {
 						return layer0Block{
 							code:    BlockCodeExfilFlagBlock,
 							reason:  fmt.Sprintf("禁止自动放行 wget 本地写盘参数 -O %q（仅允许 -O -），需人工审批", val),
@@ -3129,7 +3307,7 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 					j = len(tok)
 				default:
 					if wgetValShort[ch] {
-						if j == len(tok)-1 && i+1 < len(args) {
+						if j == len(tok)-1 && !w.HasParamExp && !w.HasDynamic && i+1 < len(args) {
 							i++
 						}
 						j = len(tok)

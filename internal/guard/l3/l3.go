@@ -2347,13 +2347,45 @@ func isSysrqTriggerTarget(w ResolvedWord, cwd string) bool {
 }
 
 func checkL3NestedShell(args []ResolvedWord, depth int, cwd string, state *scanState) (Match, bool) {
+	base := cmdBaseName(args[0].Literal)
 	sawC := false
+	sawDynamic := false
 	i := 1
 	for i < len(args) {
-		tok := args[i].Literal
-		if args[i].HasParamExp || args[i].HasDynamic {
-			break
+		w := args[i]
+		if w.HasParamExp || w.HasDynamic {
+			sawDynamic = true
+			state.markNoAuto(
+				RuleNoAutoInlineInterpreter,
+				fmt.Sprintf("禁止全自动通过 %s 执行包含动态参数的嵌套 Shell: %s", base, w.Raw),
+				FormatCommandSummary(args),
+			)
+			// If a dynamic token has a static short-option prefix containing `-c`
+			// (e.g. `bash "-c$OPT" 'rm -rf /'`), record sawC before continuing.
+			if len(w.StaticPrefix) >= 2 && w.StaticPrefix[0] == '-' && !strings.HasPrefix(w.StaticPrefix, "--") {
+				for j := 1; j < len(w.StaticPrefix); j++ {
+					if w.StaticPrefix[j] == 'c' {
+						sawC = true
+						break
+					}
+					if w.StaticPrefix[j] == 'o' || w.StaticPrefix[j] == 'O' {
+						break
+					}
+				}
+			}
+			// If `-c` was already seen before this dynamic argument (e.g.
+			// `bash -c "$VAR; rm -rf /"` or `bash -c "$OPTS" 'rm -rf /'`),
+			// inspect its ScriptText immediately AND keep scanning in case it
+			// expands to an option preceding the actual script argument.
+			if sawC && w.ScriptText != "" {
+				if res, hit := checkL3Script(w.ScriptText, depth, cwd, state); hit {
+					return res, true
+				}
+			}
+			i++
+			continue
 		}
+		tok := w.Literal
 		if tok == "--" {
 			i++
 			break
@@ -2383,6 +2415,8 @@ func checkL3NestedShell(args []ResolvedWord, depth int, cwd string, state *scanS
 			i++
 			continue
 		}
+		// Determined static non-option positional argument (e.g. `deploy.sh` or
+		// the `-c` script string): stop option scanning here.
 		break
 	}
 
@@ -2390,14 +2424,13 @@ func checkL3NestedShell(args []ResolvedWord, depth int, cwd string, state *scanS
 		if args[i].HasParamExp || args[i].HasDynamic {
 			state.markNoAuto(
 				RuleNoAutoInlineInterpreter,
-				fmt.Sprintf("禁止全自动通过 %s -c 执行动态脚本", cmdBaseName(args[0].Literal)),
+				fmt.Sprintf("禁止全自动通过 %s -c 执行动态脚本", base),
 				FormatCommandSummary(args),
 			)
 		}
 		return checkL3Script(args[i].ScriptText, depth, cwd, state)
 	}
-	if !sawC {
-		base := cmdBaseName(args[0].Literal)
+	if !sawC && !sawDynamic {
 		if i < len(args) {
 			state.markNoAuto(
 				RuleNoAutoInlineInterpreter,
@@ -2534,7 +2567,7 @@ func checkL3Su(args []ResolvedWord, depth int, cwd string, state *scanState) (Ma
 
 func checkL3Eval(args []ResolvedWord, depth int, cwd string, state *scanState) (Match, bool) {
 	start := 1
-	if start < len(args) && args[start].Literal == "--" {
+	if start < len(args) && !args[start].HasParamExp && !args[start].HasDynamic && args[start].Literal == "--" {
 		start++
 	}
 	if start >= len(args) {
@@ -2545,7 +2578,30 @@ func checkL3Eval(args []ResolvedWord, depth int, cwd string, state *scanState) (
 		parts = append(parts, a.ScriptText)
 	}
 	joined := strings.Join(parts, " ")
-	return checkL3Script(joined, depth, cwd, state)
+	if res, hit := checkL3Script(joined, depth, cwd, state); hit {
+		return res, true
+	}
+	// If leading arguments are dynamic (e.g. `eval "$PREFIX" 'rm -rf /'`),
+	// they may expand to empty string or a statement separator at runtime,
+	// exposing the subsequent static fragment as a top-level command.
+	if args[start].HasParamExp || args[start].HasDynamic {
+		state.markNoAuto(
+			RuleNoAutoInlineInterpreter,
+			fmt.Sprintf("禁止全自动执行包含动态前缀参数的 eval: %s", FormatCommandSummary(args)),
+			FormatCommandSummary(args),
+		)
+		k := start
+		for k < len(args) && (args[k].HasParamExp || args[k].HasDynamic) {
+			k++
+		}
+		if k < len(args) {
+			tail := strings.Join(parts[k-start:], " ")
+			if res, hit := checkL3Script(tail, depth, cwd, state); hit {
+				return res, true
+			}
+		}
+	}
+	return Match{}, false
 }
 
 func checkL3Xargs(args []ResolvedWord, depth int, cwd string, state *scanState) (Match, bool) {
