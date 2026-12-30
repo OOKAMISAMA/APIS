@@ -227,7 +227,7 @@ func TestEvaluateL1ReadOnlyAllowlist(t *testing.T) {
 		{name: "ping_c_4", command: `ping -c 4 1.1.1.1`},
 		{name: "ping_c4_interval", command: `ping -c4 -i 0.5 8.8.8.8`},
 		{name: "curl_I_https", command: `curl -I https://example.com`},
-		{name: "curl_sSLI_https", command: `curl -sSLI --max-time 5 https://example.com`},
+		{name: "curl_sSI_https", command: `curl -sSI --max-time 5 https://example.com`},
 		{name: "pipeline_ps_grep_wc", command: `ps aux | grep nginx | wc -l`},
 		{name: "and_chain_df_free", command: `df -h && free -m`},
 		{name: "pipeline_sort_uniq_c", command: `sort /etc/hosts | uniq -c`},
@@ -294,6 +294,7 @@ func TestEvaluateL2InterceptAndBypassAttempts(t *testing.T) {
 		{name: "curl_head_next_chain", command: `curl -I https://a --next https://b`},
 		{name: "curl_head_unix_socket", command: `curl -I --unix-socket /var/run/docker.sock http://localhost/`},
 		{name: "curl_head_file_scheme", command: `curl -I file:///etc/passwd`},
+		{name: "curl_head_redirect_L", command: `curl -sSLI --max-time 5 https://example.com`},
 
 		// --- Illegal / obfuscated syntax & empty inputs ---
 		{name: "syntax_unclosed_quote", command: `ls "unclosed`},

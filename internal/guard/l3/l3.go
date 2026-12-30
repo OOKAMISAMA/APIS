@@ -2955,6 +2955,19 @@ func checkNoAutoInlineInterpreter(base string, args []ResolvedWord, state *scanS
 	}
 }
 
+// IsSedInPlaceLongOpt reports whether flag (already stripped of "=value")
+// matches GNU sed's --in-place option via 3+ char prefix matching or attached
+// backup suffix syntax such as --i.bak / --in.bak / --in-place.bak.
+func IsSedInPlaceLongOpt(flag string) bool {
+	if IsLongOptPrefix(flag, "--in-place") {
+		return true
+	}
+	if dot := strings.IndexByte(flag, '.'); dot >= 3 && IsLongOptPrefix(flag[:dot], "--in-place") {
+		return true
+	}
+	return false
+}
+
 // checkNoAutoAwk flags awk/gawk/mawk/nawk invocations that execute shell
 // commands (system(...), command pipes | / |&, getline, output redirection > / >>,
 // external -f/--file script, module --load/--include, or dynamic program text)
@@ -2968,6 +2981,26 @@ func checkNoAutoAwk(base string, args []ResolvedWord, state *scanState) {
 	for i := 1; i < len(args); i++ {
 		w := args[i]
 		tok := w.Literal
+		if !endOfOpts && (w.HasParamExp || w.HasDynamic) && strings.HasPrefix(w.StaticPrefix, "--") {
+			if eq := strings.IndexByte(w.StaticPrefix, '='); eq >= 3 {
+				flag := w.StaticPrefix[:eq]
+				if IsLongOptPrefix(flag, "--file") ||
+					IsLongOptPrefix(flag, "--include") ||
+					IsLongOptPrefix(flag, "--load") {
+					state.markNoAuto(
+						RuleNoAutoInlineInterpreter,
+						fmt.Sprintf("禁止全自动执行带外部脚本/模块选项 %s 的 %s", w.Raw, base),
+						FormatCommandSummary(args),
+					)
+					return
+				}
+				if IsLongOptPrefix(flag, "--source") {
+					hasExplicitProgram = true
+					programs = append(programs, w)
+					continue
+				}
+			}
+		}
 		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
 			if tok == "--" {
 				endOfOpts = true
@@ -2982,9 +3015,9 @@ func checkNoAutoAwk(base string, args []ResolvedWord, state *scanState) {
 					hasEq = true
 					eqVal = tok[eq+1:]
 				}
-				if IsLongOptPrefixMin(flag, "--file", 4) ||
-					IsLongOptPrefixMin(flag, "--include", 4) ||
-					IsLongOptPrefixMin(flag, "--load", 4) {
+				if IsLongOptPrefix(flag, "--file") ||
+					IsLongOptPrefix(flag, "--include") ||
+					IsLongOptPrefix(flag, "--load") {
 					state.markNoAuto(
 						RuleNoAutoInlineInterpreter,
 						fmt.Sprintf("禁止全自动执行带外部脚本/模块选项 %s 的 %s", tok, base),
@@ -2992,7 +3025,7 @@ func checkNoAutoAwk(base string, args []ResolvedWord, state *scanState) {
 					)
 					return
 				}
-				if IsLongOptPrefixMin(flag, "--source", 4) {
+				if IsLongOptPrefix(flag, "--source") {
 					hasExplicitProgram = true
 					if hasEq {
 						programs = append(programs, ResolvedWord{Literal: eqVal, Raw: tok})
@@ -3205,6 +3238,24 @@ func checkNoAutoSed(base string, args []ResolvedWord, state *scanState) {
 	for i := 1; i < len(args); i++ {
 		w := args[i]
 		tok := w.Literal
+		if !endOfOpts && (w.HasParamExp || w.HasDynamic) && strings.HasPrefix(w.StaticPrefix, "--") {
+			if eq := strings.IndexByte(w.StaticPrefix, '='); eq >= 3 {
+				flag := w.StaticPrefix[:eq]
+				if IsLongOptPrefix(flag, "--file") {
+					state.markNoAuto(
+						RuleNoAutoInlineInterpreter,
+						fmt.Sprintf("禁止全自动执行带外部脚本选项 %s 的 %s", w.Raw, base),
+						FormatCommandSummary(args),
+					)
+					return
+				}
+				if IsLongOptPrefix(flag, "--expression") {
+					hasExplicitScript = true
+					scripts = append(scripts, w)
+					continue
+				}
+			}
+		}
 		if !endOfOpts && !w.HasParamExp && !w.HasDynamic {
 			if tok == "--" {
 				endOfOpts = true
@@ -3219,7 +3270,7 @@ func checkNoAutoSed(base string, args []ResolvedWord, state *scanState) {
 					hasEq = true
 					eqVal = tok[eq+1:]
 				}
-				if IsLongOptPrefixMin(flag, "--file", 4) {
+				if IsLongOptPrefix(flag, "--file") {
 					state.markNoAuto(
 						RuleNoAutoInlineInterpreter,
 						fmt.Sprintf("禁止全自动执行带外部脚本选项 %s 的 %s", tok, base),
@@ -3227,13 +3278,13 @@ func checkNoAutoSed(base string, args []ResolvedWord, state *scanState) {
 					)
 					return
 				}
-				if IsLongOptPrefixMin(flag, "--in-place", 4) {
+				if IsSedInPlaceLongOpt(flag) {
 					// Sensitive/dynamic target writes are hard-blocked by Guard Layer 0
 					// (SENSITIVE_TARGET_BLOCK / NO_AUTO_DYNAMIC_TARGET); routine literal
 					// config edits enter Layer 2. Script expressions are still checked below.
 					continue
 				}
-				if IsLongOptPrefixMin(flag, "--expression", 4) {
+				if IsLongOptPrefix(flag, "--expression") {
 					hasExplicitScript = true
 					if hasEq {
 						scripts = append(scripts, ResolvedWord{Literal: eqVal, Raw: tok})

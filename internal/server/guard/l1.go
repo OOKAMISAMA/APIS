@@ -1055,14 +1055,14 @@ func validateDockerSubresourceL1(resource string, subArgs []l3.ResolvedWord) (bo
 
 func validateCurlL1(args []l3.ResolvedWord) (bool, string, bool) {
 	allowedNoValShort := map[byte]bool{
-		'I': true, 's': true, 'S': true, 'L': true, 'k': true,
+		'I': true, 's': true, 'S': true, 'k': true,
 		'v': true, 'i': true, '4': true, '6': true, 'f': true, 'g': true,
 	}
 	allowedValShort := map[byte]bool{
 		'm': true, 'H': true, 'A': true,
 	}
 	allowedNoValLong := map[string]bool{
-		"--head": true, "--silent": true, "--show-error": true, "--location": true,
+		"--head": true, "--silent": true, "--show-error": true,
 		"--insecure": true, "--verbose": true, "--include": true, "--ipv4": true,
 		"--ipv6": true, "--http1.1": true, "--http2": true, "--fail": true,
 		"--globoff": true, "--compressed": true,

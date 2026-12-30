@@ -177,13 +177,18 @@ func checkLayer0Stmt(stmt *syntax.Stmt, inCWD layer0CWDSet) (layer0Block, bool, 
 				}
 			}
 		}
+		taintsCWD := assignsTaintLayer0CWD(cmd.Assigns)
 		if len(cmd.Args) == 0 {
+			if taintsCWD {
+				unk := unknownLayer0CWDSet()
+				return layer0Block{}, false, unk, unk
+			}
 			return layer0Block{}, false, inCWD, inCWD
 		}
 		if blk, hit := checkLayer0CallExpr(cmd, inCWD); hit {
 			return blk, true, inCWD, inCWD
 		}
-		succCWD, failCWD := computeLayer0CDOutcome(l3.ResolveWords(cmd.Args), inCWD)
+		succCWD, failCWD := computeLayer0CDOutcome(l3.ResolveWords(cmd.Args), inCWD, taintsCWD)
 		return layer0Block{}, false, succCWD, failCWD
 
 	case *syntax.BinaryCmd:
@@ -343,6 +348,10 @@ func checkLayer0Stmt(stmt *syntax.Stmt, inCWD layer0CWDSet) (layer0Block, bool, 
 				}
 			}
 		}
+		if assignsTaintLayer0CWD(cmd.Args) {
+			unk := unknownLayer0CWDSet()
+			return layer0Block{}, false, unk, unk
+		}
 		return layer0Block{}, false, inCWD, inCWD
 
 	default:
@@ -384,25 +393,146 @@ func checkLayer0Embedded(node syntax.Node, inCWD layer0CWDSet) (layer0Block, boo
 	return blocked, hit
 }
 
-func computeLayer0CDOutcome(args []l3.ResolvedWord, inCWD layer0CWDSet) (layer0CWDSet, layer0CWDSet) {
+func isCWDEnvVarName(name string) bool {
+	switch name {
+	case "CDPATH", "PWD", "OLDPWD", "HOME":
+		return true
+	default:
+		return false
+	}
+}
+
+func assignsTaintLayer0CWD(assigns []*syntax.Assign) bool {
+	for _, a := range assigns {
+		if a != nil && a.Name != nil && isCWDEnvVarName(a.Name.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+func argsTaintLayer0CWDViaEnv(args []l3.ResolvedWord) bool {
 	if len(args) == 0 || args[0].HasParamExp || args[0].HasDynamic {
-		return inCWD, inCWD
+		return false
 	}
 	base := path.Base(args[0].Literal)
-	if base == "popd" {
+	if base != "env" {
+		return false
+	}
+	for i := 1; i < len(args); i++ {
+		tok := args[i].Literal
+		if tok == "--" {
+			break
+		}
+		if tok == "-" || tok == "-i" || l3.IsLongOptPrefix(tok, "--ignore-environment") {
+			return true
+		}
+		if isEnvAssignment(tok) {
+			if eq := strings.IndexByte(tok, '='); eq > 0 && isCWDEnvVarName(tok[:eq]) {
+				return true
+			}
+			continue
+		}
+		if !strings.HasPrefix(tok, "-") {
+			break
+		}
+		if strings.HasPrefix(tok, "--") {
+			flag := tok
+			hasEq := false
+			eqVal := ""
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flag = tok[:eq]
+				hasEq = true
+				eqVal = tok[eq+1:]
+			}
+			if l3.IsLongOptPrefix(flag, "--unset") {
+				val := eqVal
+				if !hasEq && i+1 < len(args) {
+					i++
+					val = args[i].Literal
+				}
+				if isCWDEnvVarName(val) {
+					return true
+				}
+				continue
+			}
+			if !hasEq && (l3.IsLongOptPrefixMin(flag, "--chdir", 4) || l3.IsLongOptPrefixMin(flag, "--argv0", 4)) {
+				i++
+			}
+			continue
+		}
+		for j := 1; j < len(tok); j++ {
+			ch := tok[j]
+			if ch == 'i' {
+				return true
+			}
+			if ch == 'u' {
+				var val string
+				if j+1 < len(tok) {
+					val = tok[j+1:]
+				} else if i+1 < len(args) {
+					i++
+					val = args[i].Literal
+				}
+				if isCWDEnvVarName(val) {
+					return true
+				}
+				break
+			}
+			if ch == 'C' || ch == 'a' {
+				if j == len(tok)-1 {
+					i++
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+func computeLayer0CDOutcome(args []l3.ResolvedWord, inCWD layer0CWDSet, hasCWDEnvAssign bool) (layer0CWDSet, layer0CWDSet) {
+	if hasCWDEnvAssign || argsTaintLayer0CWDViaEnv(args) {
+		unk := unknownLayer0CWDSet()
+		return unk, unk
+	}
+	if len(args) == 0 {
+		return inCWD, inCWD
+	}
+	if args[0].HasParamExp || args[0].HasDynamic {
+		return unknownLayer0CWDSet(), inCWD
+	}
+
+	// Unwrap shell/process wrappers (`command`, `builtin`, `exec`, `env`, `sudo`, etc.)
+	// so `command cd /etc`, `builtin cd /etc`, `exec cd /etc` accurately propagate CWD.
+	unwrapped, _, trunc, envSInvalid := l3.UnwrapCommandArgs(args, "")
+	if trunc || envSInvalid {
+		return unknownLayer0CWDSet(), inCWD
+	}
+	if len(unwrapped) == 0 {
+		return inCWD, inCWD
+	}
+	if unwrapped[0].HasParamExp || unwrapped[0].HasDynamic {
+		return unknownLayer0CWDSet(), inCWD
+	}
+
+	base := path.Base(unwrapped[0].Literal)
+	if base == "popd" || base == "eval" {
 		return unknownLayer0CWDSet(), inCWD
 	}
 	if base != "cd" && base != "pushd" {
 		return inCWD, inCWD
 	}
 	idx := 1
-	for idx < len(args) {
-		tok := args[idx].Literal
+	for idx < len(unwrapped) {
+		tok := unwrapped[idx].Literal
+		if unwrapped[idx].HasParamExp || unwrapped[idx].HasDynamic {
+			return unknownLayer0CWDSet(), inCWD
+		}
 		if tok == "--" {
 			idx++
 			break
 		}
-		if base == "cd" && (tok == "-L" || tok == "-P" || tok == "-e" || tok == "-@") {
+		if base == "cd" && len(tok) >= 2 && tok[0] == '-' && isCDFlagCluster(tok[1:]) {
 			idx++
 			continue
 		}
@@ -412,14 +542,28 @@ func computeLayer0CDOutcome(args []l3.ResolvedWord, inCWD layer0CWDSet) (layer0C
 		}
 		break
 	}
-	if idx >= len(args) {
+	if idx >= len(unwrapped) {
 		return unknownLayer0CWDSet(), inCWD
 	}
-	target := args[idx]
-	if target.HasParamExp || target.HasDynamic {
+	target := unwrapped[idx]
+	if target.HasParamExp || target.HasDynamic || target.Literal == "-" || target.Literal == "" {
 		return unknownLayer0CWDSet(), inCWD
 	}
 	return inCWD.applyCDTarget(target.Literal), inCWD
+}
+
+func isCDFlagCluster(flags string) bool {
+	if flags == "" {
+		return false
+	}
+	for i := 0; i < len(flags); i++ {
+		switch flags[i] {
+		case 'L', 'P', 'e', '@':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func checkLayer0Redirect(r *syntax.Redirect, inCWD layer0CWDSet) (layer0Block, bool) {
@@ -594,7 +738,7 @@ func checkLayer0PreUnwrap(args []l3.ResolvedWord) (layer0Block, bool) {
 				if eq := strings.IndexByte(tok, '='); eq >= 0 {
 					flag = tok[:eq]
 				}
-				if l3.IsLongOptPrefixMin(flag, "--split-string", 4) {
+				if l3.IsLongOptPrefix(flag, "--split-string") {
 					return layer0Block{
 						code:    BlockCodeGTFOBinsFlagBlock,
 						reason:  "禁止自动放行 env -S/--split-string 间接命令执行载体，需人工审批",
@@ -656,6 +800,12 @@ func checkLayer0CommandArgs(args []l3.ResolvedWord, effCWD string) (layer0Block,
 	}
 	base := path.Base(args[0].Literal)
 
+	// 0. Unconditional Layer 0 hard-block on nested shell (-c) and eval
+	//    (static or dynamic) so inline scripts can never bypass Layer 0 rules.
+	if blk, hit := checkLayer0NestedShellAndEval(base, args); hit {
+		return blk, true
+	}
+
 	// 1. GTFOBins indirect execution & generic indirect executors.
 	if blk, hit := checkLayer0GTFOBins(base, args); hit {
 		return blk, true
@@ -673,6 +823,74 @@ func checkLayer0CommandArgs(args []l3.ResolvedWord, effCWD string) (layer0Block,
 		return blk, true
 	}
 
+	return layer0Block{}, false
+}
+
+func isLayer0ShellBinary(base string) bool {
+	switch base {
+	case "sh", "bash", "dash", "zsh", "ksh", "ash":
+		return true
+	default:
+		return false
+	}
+}
+
+// checkLayer0NestedShellAndEval unconditionally hard-blocks `eval` and any
+// nested shell invocation carrying `-c` (including combined short flags like
+// `-ec`, `-xc`, `-lc`, `-euc` and preceding options such as `--norc -l -c`),
+// regardless of whether the inline script argument is static or dynamic.
+// L3 catastrophic payloads inside static `sh -c`/`eval` are still promoted to
+// RiskLevelL3 first by `l3.Inspect` in Engine.EvaluateForAutoMode.
+func checkLayer0NestedShellAndEval(base string, args []l3.ResolvedWord) (layer0Block, bool) {
+	summary := l3.FormatCommandSummary(args)
+	if base == "eval" {
+		return layer0Block{
+			code:    BlockCodeNoAutoInlineInterp,
+			reason:  "禁止自动放行 eval 内联求值执行，需人工审批",
+			matched: summary,
+		}, true
+	}
+	if !isLayer0ShellBinary(base) {
+		return layer0Block{}, false
+	}
+
+	for i := 1; i < len(args); i++ {
+		if args[i].HasParamExp || args[i].HasDynamic {
+			break
+		}
+		tok := args[i].Literal
+		if tok == "--" {
+			break
+		}
+		if tok == "-o" || tok == "+o" || tok == "-O" || tok == "+O" || tok == "--rcfile" || tok == "--init-file" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			continue
+		}
+		if len(tok) >= 2 && (tok[0] == '-' || tok[0] == '+') {
+			if tok[0] == '-' {
+				for j := 1; j < len(tok); j++ {
+					if tok[j] == 'c' {
+						return layer0Block{
+							code:    BlockCodeNoAutoInlineInterp,
+							reason:  fmt.Sprintf("禁止自动放行嵌套 Shell (%s -c) 内联脚本执行，需人工审批", base),
+							matched: summary,
+						}, true
+					}
+					if (tok[j] == 'o' || tok[j] == 'O') && j == len(tok)-1 {
+						i++
+						break
+					}
+				}
+			} else if tok[len(tok)-1] == 'o' || tok[len(tok)-1] == 'O' {
+				i++
+			}
+			continue
+		}
+		break
+	}
 	return layer0Block{}, false
 }
 
@@ -734,10 +952,10 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 				if eq := strings.IndexByte(tok, '='); eq >= 0 {
 					flag = tok[:eq]
 				}
-				if l3.IsLongOptPrefixMin(flag, "--checkpoint-action", 13) ||
-					l3.IsLongOptPrefixMin(flag, "--to-command", 5) ||
-					l3.IsLongOptPrefixMin(flag, "--use-compress-program", 6) ||
-					l3.IsLongOptPrefixMin(flag, "--rsh-command", 5) {
+				if l3.IsLongOptPrefix(flag, "--checkpoint-action") ||
+					l3.IsLongOptPrefix(flag, "--to-command") ||
+					l3.IsLongOptPrefix(flag, "--use-compress-program") ||
+					l3.IsLongOptPrefix(flag, "--rsh-command") {
 					return layer0Block{
 						code:    BlockCodeGTFOBinsFlagBlock,
 						reason:  fmt.Sprintf("禁止自动放行 tar 逃逸执行参数 %q（GTFOBins），需人工审批", tok),
@@ -776,10 +994,10 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 				if eq := strings.IndexByte(tok, '='); eq >= 0 {
 					flag = tok[:eq]
 				}
-				if l3.IsLongOptPrefixMin(flag, "--upload-pack", 6) ||
-					l3.IsLongOptPrefixMin(flag, "--receive-pack", 6) ||
-					l3.IsLongOptPrefixMin(flag, "--exec-path", 6) ||
-					l3.IsLongOptPrefixMin(flag, "--config-env", 9) {
+				if l3.IsLongOptPrefix(flag, "--upload-pack") ||
+					l3.IsLongOptPrefix(flag, "--receive-pack") ||
+					l3.IsLongOptPrefix(flag, "--exec-path") ||
+					l3.IsLongOptPrefix(flag, "--config-env") {
 					return layer0Block{
 						code:    BlockCodeGTFOBinsFlagBlock,
 						reason:  fmt.Sprintf("禁止自动放行 git 逃逸执行参数 %q（GTFOBins），需人工审批", tok),
@@ -820,9 +1038,9 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 				if eq := strings.IndexByte(tok, '='); eq >= 0 {
 					flag = tok[:eq]
 				}
-				if l3.IsLongOptPrefixMin(flag, "--rsh", 5) ||
-					l3.IsLongOptPrefixMin(flag, "--rsync-path", 7) ||
-					l3.IsLongOptPrefixMin(flag, "--inplace", 5) {
+				if l3.IsLongOptPrefix(flag, "--rsh") ||
+					l3.IsLongOptPrefix(flag, "--rsync-path") ||
+					l3.IsLongOptPrefix(flag, "--inplace") {
 					return layer0Block{
 						code:    BlockCodeGTFOBinsFlagBlock,
 						reason:  fmt.Sprintf("禁止自动放行 rsync 高危执行/原地覆写参数 %q（GTFOBins），需人工审批", tok),
@@ -900,8 +1118,8 @@ func checkLayer0GTFOBins(base string, args []l3.ResolvedWord) (layer0Block, bool
 				if eq := strings.IndexByte(tok, '='); eq >= 0 {
 					flag = tok[:eq]
 				}
-				if l3.IsLongOptPrefixMin(flag, "--test", 5) ||
-					l3.IsLongOptPrefixMin(flag, "--unzip-command", 6) {
+				if l3.IsLongOptPrefix(flag, "--test") ||
+					l3.IsLongOptPrefix(flag, "--unzip-command") {
 					return layer0Block{
 						code:    BlockCodeGTFOBinsFlagBlock,
 						reason:  fmt.Sprintf("禁止自动放行 zip 外部命令参数 %q（GTFOBins），需人工审批", tok),
@@ -1337,12 +1555,12 @@ func sedHasInPlaceFlag(args []l3.ResolvedWord) bool {
 			if eq := strings.IndexByte(tok, '='); eq >= 0 {
 				flag = tok[:eq]
 			}
-			if l3.IsLongOptPrefixMin(flag, "--in-place", 4) {
+			if l3.IsSedInPlaceLongOpt(flag) {
 				return true
 			}
 			if !strings.ContainsRune(tok, '=') &&
-				(l3.IsLongOptPrefixMin(flag, "--expression", 4) ||
-					l3.IsLongOptPrefixMin(flag, "--file", 4) ||
+				(l3.IsLongOptPrefix(flag, "--expression") ||
+					l3.IsLongOptPrefix(flag, "--file") ||
 					l3.IsLongOptPrefixMin(flag, "--line-length", 4)) {
 				i++
 			}
@@ -1386,7 +1604,7 @@ func collectSedInPlaceTargetFiles(args []l3.ResolvedWord) []l3.ResolvedWord {
 					flag = tok[:eq]
 					hasEq = true
 				}
-				if l3.IsLongOptPrefixMin(flag, "--expression", 4) || l3.IsLongOptPrefixMin(flag, "--file", 4) {
+				if l3.IsLongOptPrefix(flag, "--expression") || l3.IsLongOptPrefix(flag, "--file") {
 					hasExplicitScript = true
 					if !hasEq {
 						i++
@@ -2307,7 +2525,7 @@ func checkLayer0CloudMetadata(base string, args []l3.ResolvedWord, summary strin
 						matched: summary,
 					}, true
 				}
-				if l3.IsLongOptPrefixMin(flag, "--resolve", 6) || l3.IsLongOptPrefixMin(flag, "--connect-to", 9) {
+				if l3.IsLongOptPrefix(flag, "--resolve") || l3.IsLongOptPrefix(flag, "--connect-to") {
 					if hitHost, hit := findCloudMetadataInColonList(val); hit {
 						return layer0Block{
 							code:    BlockCodeCloudMetadataBlock,
@@ -2561,6 +2779,9 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 		return strings.HasPrefix(trimmed, "@") || !strings.ContainsRune(trimmed, '=')
 	}
 
+	hasRedirectFlag := false
+	redirectFlagTok := ""
+
 	for i := 0; i < len(args); i++ {
 		tok := args[i].Literal
 		if tok == "--" {
@@ -2576,34 +2797,15 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 				eqVal = tok[eq+1:]
 			}
 
-			// Always-blocked upload / disk-write / config / local-file flags
-			// (with GNU long-option prefix matching where unambiguous).
-			if l3.IsLongOptPrefixMin(flag, "--upload-file", 8) ||
-				l3.IsLongOptPrefixMin(flag, "--form-string", 7) ||
-				flag == "--form" ||
-				l3.IsLongOptPrefixMin(flag, "--output", 6) ||
-				l3.IsLongOptPrefixMin(flag, "--remote-name-all", 14) ||
-				l3.IsLongOptPrefixMin(flag, "--remote-name", 10) ||
-				l3.IsLongOptPrefixMin(flag, "--config", 6) ||
-				l3.IsLongOptPrefixMin(flag, "--stderr", 6) ||
-				l3.IsLongOptPrefixMin(flag, "--libcurl", 6) ||
-				l3.IsLongOptPrefixMin(flag, "--dump-header", 6) ||
-				l3.IsLongOptPrefixMin(flag, "--cookie-jar", 9) ||
-				l3.IsLongOptPrefixMin(flag, "--trace-ascii", 8) ||
-				flag == "--trace" ||
-				l3.IsLongOptPrefixMin(flag, "--etag-save", 7) ||
-				flag == "--hsts" ||
-				l3.IsLongOptPrefixMin(flag, "--alt-svc", 6) ||
-				l3.IsLongOptPrefixMin(flag, "--netrc-file", 8) ||
-				flag == "--cert" || flag == "--key" {
-				return layer0Block{
-					code:    BlockCodeExfilFlagBlock,
-					reason:  fmt.Sprintf("禁止自动放行 curl 文件上传、凭据读取或本地写盘参数 %q，需人工审批", tok),
-					matched: summary,
-				}, true
+			// 1. Exact legitimate option dispatch FIRST so full benign options
+			//    never collide with 3-char prefixes of dangerous options (e.g.
+			//    --head vs --header/--hsts, --cookie vs --cookie-jar, --data vs
+			//    --data-urlencode/--dump-header).
+			if flag == "--head" {
+				continue
 			}
 
-			if l3.IsLongOptPrefixMin(flag, "--cookie", 8) && flag == "--cookie" {
+			if flag == "--cookie" {
 				val := eqVal
 				if !hasEq && i+1 < len(args) {
 					i++
@@ -2620,12 +2822,12 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 			}
 
 			if flag == "--data" ||
-				l3.IsLongOptPrefixMin(flag, "--data-binary", 8) ||
-				l3.IsLongOptPrefixMin(flag, "--data-raw", 8) ||
-				l3.IsLongOptPrefixMin(flag, "--data-ascii", 8) ||
+				flag == "--data-binary" ||
+				flag == "--data-raw" ||
+				flag == "--data-ascii" ||
 				flag == "--json" ||
-				l3.IsLongOptPrefixMin(flag, "--header", 6) ||
-				l3.IsLongOptPrefixMin(flag, "--proxy-header", 8) {
+				flag == "--header" ||
+				flag == "--proxy-header" {
 				val := eqVal
 				if !hasEq && i+1 < len(args) {
 					i++
@@ -2641,7 +2843,7 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 				continue
 			}
 
-			if l3.IsLongOptPrefixMin(flag, "--data-urlencode", 8) {
+			if flag == "--data-urlencode" {
 				val := eqVal
 				if !hasEq && i+1 < len(args) {
 					i++
@@ -2657,6 +2859,81 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 				}
 				continue
 			}
+
+			// 2. Always-blocked upload / disk-write / config / local-file flags
+			//    using unified 3+ char GNU long-option prefix matching.
+			if l3.IsLongOptPrefix(flag, "--upload-file") ||
+				l3.IsLongOptPrefix(flag, "--form-string") ||
+				l3.IsLongOptPrefix(flag, "--form") ||
+				l3.IsLongOptPrefix(flag, "--output") ||
+				l3.IsLongOptPrefix(flag, "--output-dir") ||
+				l3.IsLongOptPrefix(flag, "--remote-name-all") ||
+				l3.IsLongOptPrefix(flag, "--remote-name") ||
+				l3.IsLongOptPrefix(flag, "--config") ||
+				l3.IsLongOptPrefix(flag, "--stderr") ||
+				l3.IsLongOptPrefix(flag, "--libcurl") ||
+				l3.IsLongOptPrefix(flag, "--dump-header") ||
+				l3.IsLongOptPrefix(flag, "--cookie-jar") ||
+				l3.IsLongOptPrefix(flag, "--trace-ascii") ||
+				l3.IsLongOptPrefix(flag, "--trace") ||
+				l3.IsLongOptPrefix(flag, "--etag-save") ||
+				l3.IsLongOptPrefix(flag, "--hsts") ||
+				l3.IsLongOptPrefix(flag, "--alt-svc") ||
+				l3.IsLongOptPrefix(flag, "--netrc-file") ||
+				l3.IsLongOptPrefix(flag, "--cert") ||
+				l3.IsLongOptPrefix(flag, "--key") {
+				return layer0Block{
+					code:    BlockCodeExfilFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 curl 文件上传、凭据读取或本地写盘参数 %q，需人工审批", tok),
+					matched: summary,
+				}, true
+			}
+
+			// 3. Abbreviated 3+ char prefixes for @file data/header flags.
+			if l3.IsLongOptPrefix(flag, "--data-urlencode") {
+				val := eqVal
+				if !hasEq && i+1 < len(args) {
+					i++
+					val = args[i].Literal
+				}
+				if strings.ContainsRune(val, '@') {
+					return layer0Block{
+						code:    BlockCodeExfilFlagBlock,
+						reason:  fmt.Sprintf("禁止自动放行 curl %s 读取并外传本地文件（含 @），需人工审批", flag),
+						matched: summary,
+					}, true
+				}
+				continue
+			}
+
+			if l3.IsLongOptPrefix(flag, "--data-binary") ||
+				l3.IsLongOptPrefix(flag, "--data-raw") ||
+				l3.IsLongOptPrefix(flag, "--data-ascii") ||
+				l3.IsLongOptPrefix(flag, "--json") ||
+				l3.IsLongOptPrefix(flag, "--header") ||
+				l3.IsLongOptPrefix(flag, "--proxy-header") {
+				val := eqVal
+				if !hasEq && i+1 < len(args) {
+					i++
+					val = args[i].Literal
+				}
+				if strings.HasPrefix(strings.TrimSpace(val), "@") {
+					return layer0Block{
+						code:    BlockCodeExfilFlagBlock,
+						reason:  fmt.Sprintf("禁止自动放行 curl 通过 %s 读取并外传本地文件（@file），需人工审批", flag),
+						matched: summary,
+					}, true
+				}
+				continue
+			}
+
+			// 4. R2-05: Redirect-following flags (--location / --location-trusted
+			//    and 3+ char prefixes) recorded after exfil/write precedence.
+			if l3.IsLongOptPrefix(flag, "--location-trusted") {
+				hasRedirectFlag = true
+				redirectFlagTok = tok
+				continue
+			}
 			continue
 		}
 
@@ -2670,6 +2947,9 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 						reason:  fmt.Sprintf("禁止自动放行 curl 文件上传、证书读取或本地写盘参数 -%c（来自 %q），需人工审批", ch, tok),
 						matched: summary,
 					}, true
+				case 'L':
+					hasRedirectFlag = true
+					redirectFlagTok = tok
 				case 'b':
 					var val string
 					if j+1 < len(tok) {
@@ -2714,6 +2994,14 @@ func checkLayer0CurlExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 		}
 	}
 
+	if hasRedirectFlag {
+		return layer0Block{
+			code:    BlockCodeCloudMetadataBlock,
+			reason:  fmt.Sprintf("禁止自动放行 curl 重定向跟随参数 %q（存在 302 跳转至云元数据 SSRF 风险），需人工审批", redirectFlagTok),
+			matched: summary,
+		}, true
+	}
+
 	return layer0Block{}, false
 }
 
@@ -2723,10 +3011,27 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 		'Q': true, 't': true, 'T': true, 'U': true, 'w': true,
 	}
 
+	// R2-05 proactive hardening: wget follows HTTP 302 redirects by default.
+	// Asymmetric Fail-Closed tracking: only an exact static `--max-redirect=0`
+	// or `--max-redirect 0` enables safe grey-zone entry; any later non-zero,
+	// dynamic, or abbreviated `--max-r*` override resets redirectDisabled=false.
+	redirectDisabled := false
+
 	for i := 0; i < len(args); i++ {
-		tok := args[i].Literal
-		if tok == "--" {
+		w := args[i]
+		tok := w.Literal
+		if !w.HasParamExp && !w.HasDynamic && tok == "--" {
 			break
+		}
+		if (w.HasParamExp || w.HasDynamic) && strings.HasPrefix(w.StaticPrefix, "--") {
+			flag := w.StaticPrefix
+			if eq := strings.IndexByte(flag, '='); eq >= 0 {
+				flag = flag[:eq]
+			}
+			if l3.IsLongOptPrefix(flag, "--max-redirect") {
+				redirectDisabled = false
+			}
+			continue
 		}
 		if strings.HasPrefix(tok, "--") {
 			flag := tok
@@ -2738,25 +3043,8 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 				eqVal = tok[eq+1:]
 			}
 
-			// GNU getopt_long prefix matching for wget exfil/write options.
-			if l3.IsLongOptPrefixMin(flag, "--post-file", 8) ||
-				l3.IsLongOptPrefixMin(flag, "--body-file", 8) ||
-				l3.IsLongOptPrefixMin(flag, "--output-file", 10) ||
-				l3.IsLongOptPrefixMin(flag, "--append-output", 8) ||
-				l3.IsLongOptPrefixMin(flag, "--directory-prefix", 11) ||
-				l3.IsLongOptPrefixMin(flag, "--save-cookies", 7) ||
-				l3.IsLongOptPrefixMin(flag, "--load-cookies", 7) ||
-				l3.IsLongOptPrefixMin(flag, "--warc-file", 7) ||
-				l3.IsLongOptPrefixMin(flag, "--input-file", 7) ||
-				l3.IsLongOptPrefixMin(flag, "--config", 6) {
-				return layer0Block{
-					code:    BlockCodeExfilFlagBlock,
-					reason:  fmt.Sprintf("禁止自动放行 wget 本地文件外传或落盘参数 %q，需人工审批", tok),
-					matched: summary,
-				}, true
-			}
-
-			if l3.IsLongOptPrefixMin(flag, "--output-document", 10) {
+			// Exact/unambiguous --output-document handled before --output-file 3-char prefix.
+			if strings.HasPrefix(flag, "--output-d") && l3.IsLongOptPrefix(flag, "--output-document") {
 				val := eqVal
 				if !hasEq && i+1 < len(args) {
 					i++
@@ -2768,6 +3056,45 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 						reason:  fmt.Sprintf("禁止自动放行 wget 本地写盘参数 %q（仅允许输出至标准输出 -），需人工审批", tok),
 						matched: summary,
 					}, true
+				}
+				continue
+			}
+
+			// Unified 3+ char GNU getopt_long prefix matching for wget exfil/write options.
+			if l3.IsLongOptPrefix(flag, "--post-file") ||
+				l3.IsLongOptPrefix(flag, "--body-file") ||
+				l3.IsLongOptPrefix(flag, "--output-file") ||
+				l3.IsLongOptPrefix(flag, "--append-output") ||
+				l3.IsLongOptPrefix(flag, "--directory-prefix") ||
+				l3.IsLongOptPrefix(flag, "--save-cookies") ||
+				l3.IsLongOptPrefix(flag, "--load-cookies") ||
+				l3.IsLongOptPrefix(flag, "--warc-file") ||
+				l3.IsLongOptPrefix(flag, "--input-file") ||
+				l3.IsLongOptPrefix(flag, "--config") {
+				return layer0Block{
+					code:    BlockCodeExfilFlagBlock,
+					reason:  fmt.Sprintf("禁止自动放行 wget 本地文件外传或落盘参数 %q，需人工审批", tok),
+					matched: summary,
+				}, true
+			}
+
+			// Asymmetric Fail-Closed --max-redirect=0 validation (last-flag-wins).
+			if l3.IsLongOptPrefix(flag, "--max-redirect") {
+				val := eqVal
+				valDynamic := false
+				if !hasEq {
+					if i+1 < len(args) {
+						i++
+						val = args[i].Literal
+						valDynamic = args[i].HasParamExp || args[i].HasDynamic
+					} else {
+						valDynamic = true
+					}
+				}
+				if flag == "--max-redirect" && !valDynamic && strings.TrimSpace(val) == "0" {
+					redirectDisabled = true
+				} else {
+					redirectDisabled = false
 				}
 				continue
 			}
@@ -2810,6 +3137,14 @@ func checkLayer0WgetExfil(args []l3.ResolvedWord, summary string) (layer0Block, 
 				}
 			}
 		}
+	}
+
+	if !redirectDisabled {
+		return layer0Block{
+			code:    BlockCodeCloudMetadataBlock,
+			reason:  "禁止自动放行未显式禁用重定向（--max-redirect=0）的 wget 请求（存在默认 302 跳转至云元数据 SSRF 风险），需人工审批",
+			matched: summary,
+		}, true
 	}
 
 	return layer0Block{}, false

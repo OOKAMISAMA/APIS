@@ -1428,9 +1428,12 @@ func (o *Orchestrator) EnableAutoModeWithLevel(
 
 	autoMu := o.getAutoModeLock(sessionID)
 	autoMu.Lock()
+	scopeMu := o.getSessionScopeLock(sessionID)
+	scopeMu.Lock()
 	now := o.now()
 	until := now.Add(duration)
 	if err := o.store.Sessions().SetAutoMode(ctx, sessionID, &until, level, now); err != nil {
+		scopeMu.Unlock()
 		autoMu.Unlock()
 		if errors.Is(err, store.ErrNotFound) {
 			return time.Time{}, "", 0, fmt.Errorf("enable auto mode %q: %w", sessionID, ErrSessionNotFound)
@@ -1442,6 +1445,7 @@ func (o *Orchestrator) EnableAutoModeWithLevel(
 		o.autoReviewer.ClearSessionCache(sessionID)
 	}
 	o.scheduleAutoModeTimer(sessionID, until, duration)
+	scopeMu.Unlock()
 	autoMu.Unlock()
 
 	enabled := true
@@ -1568,8 +1572,11 @@ func (o *Orchestrator) DisableAutoMode(ctx context.Context, sessionID string) er
 
 	autoMu := o.getAutoModeLock(sessionID)
 	autoMu.Lock()
+	scopeMu := o.getSessionScopeLock(sessionID)
+	scopeMu.Lock()
 	now := o.now()
 	if err := o.store.Sessions().SetAutoMode(ctx, sessionID, nil, store.AutoModeLevelSmartReadonly, now); err != nil {
+		scopeMu.Unlock()
 		autoMu.Unlock()
 		if errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("disable auto mode %q: %w", sessionID, ErrSessionNotFound)
@@ -1581,6 +1588,7 @@ func (o *Orchestrator) DisableAutoMode(ctx context.Context, sessionID string) er
 	if o.autoReviewer != nil {
 		o.autoReviewer.ClearSessionCache(sessionID)
 	}
+	scopeMu.Unlock()
 	autoMu.Unlock()
 
 	enabled := false
@@ -4173,7 +4181,11 @@ func (o *Orchestrator) getActiveAutoMode(ctx context.Context, sessionID string, 
 		return true, level, epoch
 	}
 
-	// Expired: atomically clear AutoModeUntil & reset level in SQLite only if still expired.
+	// Expired: atomically clear AutoModeUntil & reset level in SQLite under
+	// per-session scope write lock so concurrent dispatch barriers linearize
+	// cleanly with lazy expiry (strict lock order: autoModeLocks -> scopeLocks -> o.mu).
+	scopeMu := o.getSessionScopeLock(sessionID)
+	scopeMu.Lock()
 	cleared, clearErr := o.store.Sessions().ClearAutoModeIfExpired(ctx, sessionID, now)
 	if clearErr == nil && cleared {
 		o.setAutoModeMirror(sessionID, nil, store.AutoModeLevelSmartReadonly)
@@ -4184,6 +4196,7 @@ func (o *Orchestrator) getActiveAutoMode(ctx context.Context, sessionID string, 
 	} else {
 		o.syncAutoModeMirrorFromDB(sessionID, nil, store.AutoModeLevelSmartReadonly)
 	}
+	scopeMu.Unlock()
 	autoMu.Unlock()
 
 	if clearErr == nil && cleared {
@@ -4262,6 +4275,11 @@ func (o *Orchestrator) onAutoModeTimerFired(sessionID string, gen uint64, until 
 	ctx, cancel := context.WithTimeout(o.baseCtx, 5*time.Second)
 	defer cancel()
 
+	// R2-04: Acquire per-session scope write lock inside autoMu so expiry
+	// linearizes cleanly with executeCommandToolCall's scopeMu.RLock dispatch
+	// critical section (strict lock order: autoModeLocks -> scopeLocks -> o.mu).
+	scopeMu := o.getSessionScopeLock(sessionID)
+	scopeMu.Lock()
 	cleared, err := o.store.Sessions().ClearAutoModeIfExpired(ctx, sessionID, now)
 	if err == nil && cleared {
 		o.setAutoModeMirror(sessionID, nil, store.AutoModeLevelSmartReadonly)
@@ -4269,6 +4287,7 @@ func (o *Orchestrator) onAutoModeTimerFired(sessionID string, gen uint64, until 
 			o.autoReviewer.ClearSessionCache(sessionID)
 		}
 	}
+	scopeMu.Unlock()
 	autoMu.Unlock()
 	if err != nil || !cleared {
 		return
