@@ -1998,7 +1998,7 @@ export function LLMProviderModal({
                         htmlFor="llm-max-steps"
                         className="block text-xs font-medium text-foreground"
                       >
-                        单轮最大工具调用步数（1–100）
+                        模型步数回退值（1–100，仅未设全局步数时生效）
                       </label>
                       <input
                         id="llm-max-steps"
@@ -2023,9 +2023,13 @@ export function LLMProviderModal({
                             : "border-input"
                         )}
                       />
-                      {errors.max_tool_steps && (
+                      {errors.max_tool_steps ? (
                         <p className="text-xs text-rose-400">
                           {errors.max_tool_steps}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-muted-foreground">
+                          主交互会话优先使用「LLM 模型配置」底部的全局「最大执行步数（5 ~ 200）」；此项仅作历史模型兼容回退。
                         </p>
                       )}
                     </div>

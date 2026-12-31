@@ -399,3 +399,72 @@ func TestSettingsBatch1_ConsoleURLDecoupledFromAgentServerURL(t *testing.T) {
 		t.Fatalf("recovery webhook contains double slash or agent_server_url: %s", recoveryBody)
 	}
 }
+
+func TestSettingsBatch1_AIMaxStepsOverridesLegacyProviderLimitOnSessionMessage(t *testing.T) {
+	env := newTestEnv(t)
+	token, _ := env.setupAndLogin("Batch1Pass!2026")
+	ctx := context.Background()
+
+	// Seed a legacy provider with max_tool_steps = 15.
+	prov := &store.LLMProvider{
+		ID:              "llm_legacy_15",
+		Name:            "Legacy 15 Provider",
+		ProviderType:    store.ProviderTypeOpenAI,
+		WireAPI:         store.WireAPIOpenAIChat,
+		AuthType:        store.AuthTypeNone,
+		BaseURL:         "https://api.example.com/v1",
+		ModelID:         "gpt-4o",
+		Temperature:     0.1,
+		MaxToolSteps:    15,
+		ExtraConfigJSON: "{}",
+		IsDefault:       true,
+	}
+	if err := env.store.LLMProviders().Create(ctx, prov); err != nil {
+		t.Fatalf("create legacy provider: %v", err)
+	}
+
+	// Set global ai_max_steps = 120 via API.
+	putResp, putRaw := env.doJSON(http.MethodPut, "/api/v1/settings", token, map[string]any{
+		"ai_max_steps": 120,
+	})
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT ai_max_steps=120 status=%d body=%s", putResp.StatusCode, string(putRaw))
+	}
+
+	// Create an empty-node session bound to the legacy provider.
+	createResp, createRaw := env.doJSON(http.MethodPost, "/api/v1/sessions", token, map[string]any{
+		"title":           "Max Steps Priority Check",
+		"llm_provider_id": prov.ID,
+		"node_ids":        []string{},
+	})
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions status=%d body=%s", createResp.StatusCode, string(createRaw))
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(createRaw, &created); err != nil || created.ID == "" {
+		t.Fatalf("decode created session: %v body=%s", err, string(createRaw))
+	}
+
+	// 1. max_steps=121 MUST be rejected by the global 120 ceiling (not 15).
+	overResp, overRaw := env.doJSON(http.MethodPost, "/api/v1/sessions/"+created.ID+"/messages", token, map[string]any{
+		"content":   "check limit over",
+		"max_steps": 121,
+	})
+	if overResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST messages max_steps=121 status=%d, want 400 (body=%s)", overResp.StatusCode, string(overRaw))
+	}
+	if !strings.Contains(string(overRaw), "(120)") {
+		t.Fatalf("expected error referencing global limit (120), got: %s", string(overRaw))
+	}
+
+	// 2. max_steps=120 MUST NOT be rejected by legacy provider's 15 cap.
+	okResp, okRaw := env.doJSON(http.MethodPost, "/api/v1/sessions/"+created.ID+"/messages", token, map[string]any{
+		"content":   "check limit 120",
+		"max_steps": 120,
+	})
+	if okResp.StatusCode == http.StatusBadRequest && strings.Contains(string(okRaw), "max_steps") {
+		t.Fatalf("POST messages max_steps=120 was wrongly blocked by legacy provider limit: %s", string(okRaw))
+	}
+}

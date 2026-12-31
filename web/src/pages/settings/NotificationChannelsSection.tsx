@@ -651,7 +651,7 @@ export function NotificationChannelsSection() {
             </div>
             <p className="text-xs leading-relaxed text-muted-foreground">
               用于过滤网络闪断与 Agent 升级重启导致的误报。节点离线超过该宽限期仍未恢复时才派发离线告警；宽限期内恢复上线将静默取消，不触发离线或恢复通知（设为{" "}
-              <code className="font-mono">0</code> 表示离线后立即告警）。
+              <code className="font-mono">0</code> 表示离线后立即告警；单渠道重复推送间隔请通过各渠道的「告警冷却」配置）。
             </p>
           </div>
 
@@ -885,8 +885,11 @@ export function NotificationChannelsSection() {
                           分组: {ch.extra_config.group}
                         </span>
                       )}
-                      <span className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                        防抖: {ch.debounce_sec > 0 ? `${ch.debounce_sec}s` : "关闭"}
+                      <span
+                        title="告警冷却（debounce_sec）：同一节点告警触发后的最小重复推送间隔，区别于上方全局「节点离线告警延迟」宽限期"
+                        className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                      >
+                        告警冷却: {ch.debounce_sec > 0 ? `${ch.debounce_sec}s` : "关闭"}
                       </span>
                     </div>
 
@@ -1656,10 +1659,10 @@ export function NotificationChannelsSection() {
                   </div>
                 </fieldset>
 
-                {/* Node Alert Debounce Window */}
+                {/* Node Alert Cooldown Window (debounce_sec) */}
                 <label className="flex flex-col gap-1.5">
                   <span className="text-xs font-medium text-foreground">
-                    节点状态告警防抖窗口（秒）
+                    单渠道告警冷却（秒，debounce_sec）
                   </span>
                   <input
                     type="number"
@@ -1677,7 +1680,7 @@ export function NotificationChannelsSection() {
                     className="h-11 w-full rounded-lg border border-input bg-background px-3 font-mono text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring sm:w-48 md:h-9"
                   />
                   <span className="text-[11px] text-muted-foreground">
-                    默认 300 秒（强制范围 60–3600 秒，不可关闭）；外部待审批与巡检告警不受此窗口抑制。
+                    同一节点触发离线/恢复告警后，在该冷却时间内抑制本渠道重复推送（默认 300 秒，强制范围 60–3600 秒，不可关闭）；区别于上方全局「节点离线告警延迟」（首次离线宽限期）。外部待审批与巡检告警不受此冷却限制。
                   </span>
                 </label>
 

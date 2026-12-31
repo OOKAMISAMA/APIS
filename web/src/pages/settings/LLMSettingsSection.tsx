@@ -530,8 +530,12 @@ export function LLMSettingsSection() {
                         Temp: {Number(provider.temperature ?? 0.1).toFixed(1)}
                       </span>
 
-                      <span className="font-mono">
-                        Max Steps: {provider.max_tool_steps || 15}
+                      <span
+                        data-testid={`llm-effective-max-steps-${provider.id}`}
+                        title={`主会话统一使用下方全局「最大执行步数」（当前 ${savedMaxSteps} 步）；此模型历史单步回退值为 ${provider.max_tool_steps || 15} 步`}
+                        className="font-mono"
+                      >
+                        主会话步数: {savedMaxSteps}（全局）
                       </span>
 
                       {provider.extra_config?.thinking_level && (
