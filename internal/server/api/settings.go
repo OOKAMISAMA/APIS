@@ -21,6 +21,7 @@ import (
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/usage"
 	"github.com/OOKAMISAMA/APIS/internal/server/ai/wire"
 	"github.com/OOKAMISAMA/APIS/internal/server/guard"
+	"github.com/OOKAMISAMA/APIS/internal/server/notify"
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
 )
 
@@ -38,17 +39,20 @@ const (
 
 // SettingsOverviewResponse is returned by GET /api/v1/settings.
 type SettingsOverviewResponse struct {
-	GlobalContext               string              `json:"global_context"`
-	L1CustomWhitelist           []string            `json:"l1_custom_whitelist"`
-	DisabledBuiltins            []string            `json:"disabled_builtins"`
-	BuiltinL1Rules              []guard.RuleMeta    `json:"builtin_l1_rules"`
-	BuiltinL3Rules              []guard.RuleMeta    `json:"builtin_l3_rules"`
-	LLMProvidersCount           int                 `json:"llm_providers_count"`
-	HasLLMProvider              bool                `json:"has_llm_provider"`
-	ApprovalCacheWarmingEnabled bool                `json:"approval_cache_warming_enabled"`
-	AgentServerURL              string              `json:"agent_server_url"`
-	EnvDefaultAgentServerURL    string              `json:"env_default_agent_server_url"`
-	AutoReview                  ai.AutoReviewConfig `json:"auto_review"`
+	GlobalContext                   string              `json:"global_context"`
+	L1CustomWhitelist               []string            `json:"l1_custom_whitelist"`
+	DisabledBuiltins                []string            `json:"disabled_builtins"`
+	BuiltinL1Rules                  []guard.RuleMeta    `json:"builtin_l1_rules"`
+	BuiltinL3Rules                  []guard.RuleMeta    `json:"builtin_l3_rules"`
+	LLMProvidersCount               int                 `json:"llm_providers_count"`
+	HasLLMProvider                  bool                `json:"has_llm_provider"`
+	ApprovalCacheWarmingEnabled     bool                `json:"approval_cache_warming_enabled"`
+	AgentServerURL                  string              `json:"agent_server_url"`
+	EnvDefaultAgentServerURL        string              `json:"env_default_agent_server_url"`
+	ConsoleURL                      string              `json:"console_url"`
+	AIMaxSteps                      int                 `json:"ai_max_steps"`
+	NodeOfflineNotifyGraceSeconds   int                 `json:"node_offline_notify_grace_seconds"`
+	AutoReview                      ai.AutoReviewConfig `json:"auto_review"`
 }
 
 // LLMProviderResponse is the strictly redacted HTTP representation of an LLMProvider.
@@ -122,9 +126,12 @@ type putAutoReviewConfigRequest struct {
 }
 
 type putSettingsRequest struct {
-	ApprovalCacheWarmingEnabled *bool                       `json:"approval_cache_warming_enabled,omitempty"`
-	AgentServerURL              *string                     `json:"agent_server_url,omitempty"`
-	AutoReview                  *putAutoReviewConfigRequest `json:"auto_review,omitempty"`
+	ApprovalCacheWarmingEnabled   *bool                       `json:"approval_cache_warming_enabled,omitempty"`
+	AgentServerURL                *string                     `json:"agent_server_url,omitempty"`
+	ConsoleURL                    *string                     `json:"console_url,omitempty"`
+	AIMaxSteps                    *int                        `json:"ai_max_steps,omitempty"`
+	NodeOfflineNotifyGraceSeconds *int                        `json:"node_offline_notify_grace_seconds,omitempty"`
+	AutoReview                    *putAutoReviewConfigRequest `json:"auto_review,omitempty"`
 }
 
 type putSecurityPolicyRequest struct {
@@ -265,18 +272,29 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		s.cfg.RegisterConfig.DefaultServerAddr,
 	)
 
+	consoleURL, err := loadPersistedConsoleURL(r.Context(), s.store)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load console url")
+		return
+	}
+	aiMaxSteps := ai.LoadAIMaxSteps(r.Context(), s.store)
+	offlineGraceSec := notify.LoadNodeOfflineNotifyGraceSeconds(r.Context(), s.store)
+
 	writeAPIJSON(w, http.StatusOK, SettingsOverviewResponse{
-		GlobalContext:               globalCtx,
-		L1CustomWhitelist:           guardCfg.CustomWhitelist,
-		DisabledBuiltins:            guardCfg.DisabledBuiltin,
-		BuiltinL1Rules:              l1Rules,
-		BuiltinL3Rules:              l3Rules,
-		LLMProvidersCount:           len(providerList),
-		HasLLMProvider:              len(providerList) > 0,
-		ApprovalCacheWarmingEnabled: warmingEnabled,
-		AgentServerURL:              agentServerURL,
-		EnvDefaultAgentServerURL:    envDefaultAgentURL,
-		AutoReview:                  autoReviewCfg,
+		GlobalContext:                 globalCtx,
+		L1CustomWhitelist:             guardCfg.CustomWhitelist,
+		DisabledBuiltins:              guardCfg.DisabledBuiltin,
+		BuiltinL1Rules:                l1Rules,
+		BuiltinL3Rules:                l3Rules,
+		LLMProvidersCount:             len(providerList),
+		HasLLMProvider:                len(providerList) > 0,
+		ApprovalCacheWarmingEnabled:   warmingEnabled,
+		AgentServerURL:                agentServerURL,
+		EnvDefaultAgentServerURL:      envDefaultAgentURL,
+		ConsoleURL:                    consoleURL,
+		AIMaxSteps:                    aiMaxSteps,
+		NodeOfflineNotifyGraceSeconds: offlineGraceSec,
+		AutoReview:                    autoReviewCfg,
 	})
 }
 
@@ -362,7 +380,12 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid settings payload (only whitelisted fields are permitted)")
 		return
 	}
-	if req.ApprovalCacheWarmingEnabled == nil && req.AgentServerURL == nil && req.AutoReview == nil {
+	if req.ApprovalCacheWarmingEnabled == nil &&
+		req.AgentServerURL == nil &&
+		req.ConsoleURL == nil &&
+		req.AIMaxSteps == nil &&
+		req.NodeOfflineNotifyGraceSeconds == nil &&
+		req.AutoReview == nil {
 		writeAPIError(w, http.StatusBadRequest, "at least one whitelisted setting field is required")
 		return
 	}
@@ -372,6 +395,30 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		var err error
 		normalizedAgentURL, err = normalizeAgentServerURL(*req.AgentServerURL)
 		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	var normalizedConsoleURL string
+	if req.ConsoleURL != nil {
+		var err error
+		normalizedConsoleURL, err = normalizeConsoleURL(*req.ConsoleURL)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	if req.AIMaxSteps != nil {
+		if err := ai.ValidateAIMaxSteps(*req.AIMaxSteps); err != nil {
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	if req.NodeOfflineNotifyGraceSeconds != nil {
+		if err := notify.ValidateNodeOfflineNotifyGraceSeconds(*req.NodeOfflineNotifyGraceSeconds); err != nil {
 			writeAPIError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -426,6 +473,57 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp["agent_server_url"] = normalizedAgentURL
+	}
+
+	if req.ConsoleURL != nil {
+		encoded, err := json.Marshal(normalizedConsoleURL)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to encode console_url")
+			return
+		}
+		if err := s.store.Settings().Set(r.Context(), &store.Setting{
+			Key:       store.SettingKeyConsoleURL,
+			ValueJSON: string(encoded),
+			UpdatedAt: now,
+		}); err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to persist console_url")
+			return
+		}
+		resp["console_url"] = normalizedConsoleURL
+	}
+
+	if req.AIMaxSteps != nil {
+		encoded, err := json.Marshal(*req.AIMaxSteps)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to encode ai_max_steps")
+			return
+		}
+		if err := s.store.Settings().Set(r.Context(), &store.Setting{
+			Key:       store.SettingKeyAIMaxSteps,
+			ValueJSON: string(encoded),
+			UpdatedAt: now,
+		}); err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to persist ai_max_steps")
+			return
+		}
+		resp["ai_max_steps"] = *req.AIMaxSteps
+	}
+
+	if req.NodeOfflineNotifyGraceSeconds != nil {
+		encoded, err := json.Marshal(*req.NodeOfflineNotifyGraceSeconds)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to encode node_offline_notify_grace_seconds")
+			return
+		}
+		if err := s.store.Settings().Set(r.Context(), &store.Setting{
+			Key:       store.SettingKeyNodeOfflineNotifyGraceSeconds,
+			ValueJSON: string(encoded),
+			UpdatedAt: now,
+		}); err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to persist node_offline_notify_grace_seconds")
+			return
+		}
+		resp["node_offline_notify_grace_seconds"] = *req.NodeOfflineNotifyGraceSeconds
 	}
 
 	if req.AutoReview != nil {
@@ -611,6 +709,111 @@ func loadPersistedAgentServerURL(ctx context.Context, st store.Store) (string, e
 		return "", nil
 	}
 	normalized, err := normalizeAgentServerURL(raw)
+	if err != nil {
+		return "", nil
+	}
+	return normalized, nil
+}
+
+// normalizeConsoleURL validates and canonicalizes an optional Web Console base
+// URL used exclusively for notification deep links. Empty input returns "".
+// Non-empty values must use http:// or https://, contain a valid host, reject
+// any whitespace, newlines, control characters, credentials, query, or fragment,
+// and strip trailing slashes to avoid double-slash joins.
+func normalizeConsoleURL(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("console_url must be valid UTF-8")
+	}
+	for _, r := range raw {
+		if r <= 0x1f || r == 0x7f || unicode.IsControl(r) {
+			return "", fmt.Errorf("console_url must not contain newlines or control characters")
+		}
+		if unicode.IsSpace(r) {
+			return "", fmt.Errorf("console_url must not contain whitespace characters")
+		}
+	}
+
+	if strings.Contains(raw, "\\") {
+		return "", fmt.Errorf("console_url must not contain backslashes")
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("console_url is not a valid URL")
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("console_url must start with https:// or http://")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("console_url must not contain user credentials")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("console_url must not contain query parameters or fragments")
+	}
+
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("console_url must include a valid host")
+	}
+	if strings.Contains(host, ":") {
+		if ip := net.ParseIP(host); ip == nil {
+			return "", fmt.Errorf("console_url contains an invalid IPv6 host")
+		}
+		host = "[" + host + "]"
+	} else if !isValidAgentHost(host) {
+		return "", fmt.Errorf("console_url contains an invalid hostname or IPv4 address")
+	}
+
+	portStr := u.Port()
+	if strings.HasSuffix(u.Host, ":") {
+		return "", fmt.Errorf("console_url port must not be empty")
+	}
+	if portStr != "" {
+		if !isAllASCII(portStr, func(c byte) bool { return c >= '0' && c <= '9' }) {
+			return "", fmt.Errorf("console_url port must be a number between 1 and 65535")
+		}
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("console_url port must be between 1 and 65535")
+		}
+		portStr = strconv.Itoa(p)
+		if (scheme == "https" && portStr == "443") || (scheme == "http" && portStr == "80") {
+			portStr = ""
+		}
+	}
+
+	cleanPath := strings.TrimRight(u.EscapedPath(), "/")
+	base := scheme + "://" + host
+	if portStr != "" {
+		base += ":" + portStr
+	}
+	if cleanPath != "" {
+		base += cleanPath
+	}
+	return strings.TrimRight(base, "/"), nil
+}
+
+func loadPersistedConsoleURL(ctx context.Context, st store.Store) (string, error) {
+	if st == nil || st.Settings() == nil {
+		return "", nil
+	}
+	setting, err := st.Settings().Get(ctx, store.SettingKeyConsoleURL)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	var raw string
+	if err := json.Unmarshal([]byte(setting.ValueJSON), &raw); err != nil {
+		return "", nil
+	}
+	normalized, err := normalizeConsoleURL(raw)
 	if err != nil {
 		return "", nil
 	}

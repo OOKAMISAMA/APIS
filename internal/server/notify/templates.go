@@ -131,6 +131,7 @@ func normalizeEvent(ev Event, now time.Time) Event {
 		if ev.ExternalApproval != nil {
 			cp := *ev.ExternalApproval
 			cp.CommandPreview = truncateRunes(RedactText(cp.CommandPreview), MaxCommandPreviewRunes)
+			cp.ApprovalURL = SanitizeDeepLink(cp.ApprovalURL)
 			ev.ExternalApproval = &cp
 			if ev.EntityID == "" {
 				ev.EntityID = cp.ExecID
@@ -156,6 +157,8 @@ func normalizeEvent(ev Event, now time.Time) Event {
 		if ev.CronTriageAlert != nil {
 			cp := *ev.CronTriageAlert
 			cp.SummaryPreview = truncateRunes(cp.SummaryPreview, MaxSummaryPreviewRunes)
+			cp.HandoffURL = SanitizeDeepLink(cp.HandoffURL)
+			cp.TriageURL = SanitizeDeepLink(cp.TriageURL)
 			ev.CronTriageAlert = &cp
 			if ev.EntityID == "" {
 				if cp.TriageID != "" {
@@ -198,6 +201,7 @@ func normalizeEvent(ev Event, now time.Time) Event {
 	case EventNodeStatusAlert:
 		if ev.NodeStatusAlert != nil {
 			cp := *ev.NodeStatusAlert
+			cp.NodesURL = SanitizeDeepLink(cp.NodesURL)
 			ev.NodeStatusAlert = &cp
 			if ev.EntityID == "" {
 				ev.EntityID = cp.NodeID
@@ -239,6 +243,7 @@ func normalizeEvent(ev Event, now time.Time) Event {
 			ev.Severity = "info"
 		}
 	}
+	ev.DeepLink = SanitizeDeepLink(ev.DeepLink)
 	if ev.Title == "" {
 		ev.Title = "[APIS] " + ev.EventType
 	}
@@ -279,8 +284,10 @@ func renderGenericWebhook(
 		"severity":    ev.Severity,
 		"title":       ev.Title,
 		"summary":     ev.Summary,
-		"url":         ev.DeepLink,
 		"payload":     payload,
+	}
+	if ev.DeepLink != "" {
+		envelope["url"] = ev.DeepLink
 	}
 	body, err := json.Marshal(envelope)
 	if err != nil {

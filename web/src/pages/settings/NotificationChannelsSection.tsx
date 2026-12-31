@@ -14,13 +14,16 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  Save,
   Send,
   ShieldAlert,
+  Timer,
   Trash2,
   X,
   XCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { api, APIError } from "@/lib/api";
 import { SEMANTIC_STYLES } from "@/lib/semantics";
 import { cn } from "@/lib/utils";
 import {
@@ -31,11 +34,15 @@ import {
 import { createLatestRequestGuard } from "@/pages/audit/triageHelpers";
 import {
   createNotificationChannel,
+  DEFAULT_NODE_OFFLINE_GRACE_SECONDS,
   deleteNotificationChannel,
   listNotificationChannels,
   listNotificationDeliveries,
+  MAX_NODE_OFFLINE_GRACE_SECONDS,
+  MIN_NODE_OFFLINE_GRACE_SECONDS,
   setNotificationChannelEnabled,
   testNotificationChannel,
+  updateNodeOfflineNotifyGraceSeconds,
   updateNotificationChannel,
   type CreateNotificationChannelRequest,
   type NotificationChannelDTO,
@@ -77,6 +84,22 @@ export function NotificationChannelsSection() {
   >({});
   const [togglingIds, setTogglingIds] = useState<Record<string, boolean>>({});
   const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
+
+  // Node offline notification grace period state (#23)
+  const [savedOfflineGraceSec, setSavedOfflineGraceSec] = useState<number>(
+    DEFAULT_NODE_OFFLINE_GRACE_SECONDS
+  );
+  const [offlineGraceInput, setOfflineGraceInput] = useState<string>(
+    String(DEFAULT_NODE_OFFLINE_GRACE_SECONDS)
+  );
+  const [offlineGraceLoading, setOfflineGraceLoading] = useState(true);
+  const [offlineGraceSaving, setOfflineGraceSaving] = useState(false);
+  const [offlineGraceMessage, setOfflineGraceMessage] = useState<string | null>(
+    null
+  );
+  const [offlineGraceError, setOfflineGraceError] = useState<string | null>(
+    null
+  );
 
   // Create / Edit Modal state
   const [modalMode, setModalMode] = useState<"create" | "edit" | null>(null);
@@ -154,6 +177,77 @@ export function NotificationChannelsSection() {
   useEffect(() => {
     void loadChannels();
   }, [loadChannels]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setOfflineGraceLoading(true);
+    api.settings
+      .get(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          const val =
+            typeof res.node_offline_notify_grace_seconds === "number"
+              ? res.node_offline_notify_grace_seconds
+              : DEFAULT_NODE_OFFLINE_GRACE_SECONDS;
+          setSavedOfflineGraceSec(val);
+          setOfflineGraceInput(String(val));
+        }
+      })
+      .catch(() => {
+        // Keep default 120s on transient failure.
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setOfflineGraceLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, []);
+
+  const parsedOfflineGraceSec = Number(offlineGraceInput.trim());
+  const offlineGraceValidationError =
+    offlineGraceInput.trim() === "" ||
+    !Number.isInteger(parsedOfflineGraceSec) ||
+    parsedOfflineGraceSec < MIN_NODE_OFFLINE_GRACE_SECONDS ||
+    parsedOfflineGraceSec > MAX_NODE_OFFLINE_GRACE_SECONDS
+      ? `节点离线告警延迟须为 ${MIN_NODE_OFFLINE_GRACE_SECONDS} ~ ${MAX_NODE_OFFLINE_GRACE_SECONDS} 之间的整数秒`
+      : null;
+  const offlineGraceDirty =
+    !offlineGraceValidationError &&
+    parsedOfflineGraceSec !== savedOfflineGraceSec;
+
+  const handleSaveOfflineGrace = async () => {
+    if (offlineGraceSaving) return;
+    setOfflineGraceError(null);
+    setOfflineGraceMessage(null);
+    if (offlineGraceValidationError) {
+      setOfflineGraceError(offlineGraceValidationError);
+      return;
+    }
+    setOfflineGraceSaving(true);
+    try {
+      const res = await updateNodeOfflineNotifyGraceSeconds(
+        parsedOfflineGraceSec
+      );
+      const persisted =
+        res.node_offline_notify_grace_seconds ?? parsedOfflineGraceSec;
+      setSavedOfflineGraceSec(persisted);
+      setOfflineGraceInput(String(persisted));
+      setOfflineGraceMessage(
+        persisted === 0
+          ? "已设为 0 秒：节点离线将立即触发告警。"
+          : `节点离线告警延迟已更新为 ${persisted} 秒。`
+      );
+    } catch (err) {
+      setOfflineGraceError(
+        err instanceof APIError
+          ? err.message
+          : "保存节点离线告警延迟配置失败"
+      );
+    } finally {
+      setOfflineGraceSaving(false);
+    }
+  };
 
   useEffect(() => {
     const guard = deliveriesGuardRef.current;
@@ -533,6 +627,107 @@ export function NotificationChannelsSection() {
           </button>
         </div>
       )}
+
+      {/* Node Offline Notification Grace Period Card (#23) */}
+      <section
+        data-testid="node-offline-grace-card"
+        className="rounded-xl border border-border bg-background/60 p-4"
+      >
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Timer className="h-4 w-4 text-primary" />
+              <label
+                htmlFor="settings-node-offline-grace-seconds"
+                className="text-sm font-semibold text-foreground"
+              >
+                节点离线告警延迟（秒）
+              </label>
+              <span className="rounded-md border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-blue-700 dark:text-blue-300">
+                默认 {DEFAULT_NODE_OFFLINE_GRACE_SECONDS}s · 范围{" "}
+                {MIN_NODE_OFFLINE_GRACE_SECONDS} ~{" "}
+                {MAX_NODE_OFFLINE_GRACE_SECONDS}s
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              用于过滤网络闪断与 Agent 升级重启导致的误报。节点离线超过该宽限期仍未恢复时才派发离线告警；宽限期内恢复上线将静默取消，不触发离线或恢复通知（设为{" "}
+              <code className="font-mono">0</code> 表示离线后立即告警）。
+            </p>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <input
+              id="settings-node-offline-grace-seconds"
+              type="number"
+              inputMode="numeric"
+              min={MIN_NODE_OFFLINE_GRACE_SECONDS}
+              max={MAX_NODE_OFFLINE_GRACE_SECONDS}
+              step={1}
+              disabled={offlineGraceLoading || offlineGraceSaving}
+              value={offlineGraceInput}
+              onChange={(e) => {
+                setOfflineGraceInput(e.target.value);
+                setOfflineGraceError(null);
+                setOfflineGraceMessage(null);
+              }}
+              data-testid="settings-node-offline-grace-input"
+              className={cn(
+                "h-11 w-28 rounded-lg border bg-background px-3 font-mono text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9",
+                offlineGraceValidationError ? "border-rose-500" : "border-input"
+              )}
+            />
+            <Button
+              type="button"
+              size="sm"
+              disabled={
+                offlineGraceLoading ||
+                offlineGraceSaving ||
+                Boolean(offlineGraceValidationError) ||
+                !offlineGraceDirty
+              }
+              onClick={() => void handleSaveOfflineGrace()}
+              data-testid="settings-node-offline-grace-save-btn"
+              className="min-h-[44px] gap-1.5 md:min-h-[36px]"
+            >
+              {offlineGraceSaving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              <span>保存</span>
+            </Button>
+          </div>
+        </div>
+
+        {offlineGraceValidationError && (
+          <p
+            data-testid="settings-node-offline-grace-validation-error"
+            className="mt-2 text-xs text-rose-600 dark:text-rose-400"
+          >
+            {offlineGraceValidationError}
+          </p>
+        )}
+        {offlineGraceMessage && (
+          <div
+            role="status"
+            data-testid="settings-node-offline-grace-success"
+            className="mt-2.5 flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>{offlineGraceMessage}</span>
+          </div>
+        )}
+        {offlineGraceError && (
+          <div
+            role="alert"
+            data-testid="settings-node-offline-grace-error"
+            className="mt-2.5 flex items-center gap-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <XCircle className="h-3.5 w-3.5 shrink-0" />
+            <span>{offlineGraceError}</span>
+          </div>
+        )}
+      </section>
 
       {/* Channel List Error */}
       {channelsError && (

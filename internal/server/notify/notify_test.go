@@ -451,13 +451,14 @@ func TestP3A02_TemplatesHMACQueueOverflowDebounceAndRetry(t *testing.T) {
 		srv.URL+"/tg/bot"+tgToken, "", `{"chat_id":"-10012345"}`, `["external_approval.pending"]`, "127.0.0.0/8", 300)
 
 	disp, err := NewDispatcher(DispatcherConfig{
-		Store:              st,
-		Encryptor:          enc,
-		Sender:             sender,
-		RetryDelays:        []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond},
-		DeliveryGCInterval: time.Hour,
-		Now:                getNow,
-		BaseURLResolver:    func(context.Context) string { return "https://apis.example.com" },
+		Store:                st,
+		Encryptor:            enc,
+		Sender:               sender,
+		RetryDelays:          []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond},
+		DeliveryGCInterval:   time.Hour,
+		Now:                  getNow,
+		BaseURLResolver:      func(context.Context) string { return "https://apis.example.com" },
+		OfflineGraceResolver: func(context.Context) time.Duration { return 0 },
 	})
 	if err != nil {
 		t.Fatalf("NewDispatcher: %v", err)

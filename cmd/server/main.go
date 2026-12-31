@@ -269,7 +269,7 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 		DefaultServerURL:  strings.TrimSpace(os.Getenv("APIS_DEFAULT_SERVER_URL")),
 		ServerPublicKeys:  serverPubKeys,
 	}
-	baseURLResolver := api.NewTrustedBaseURLResolver(st, registerCfg)
+	consoleURLResolver := api.NewConsoleBaseURLResolver(st)
 
 	var onNodeStatusNotify atomic.Pointer[func(hub.NodeStatusEvent)]
 
@@ -298,8 +298,12 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 	notifyDispatcher, err := notify.NewDispatcher(notify.DispatcherConfig{
 		Store:           st,
 		Encryptor:       encryptor,
-		BaseURLResolver: baseURLResolver,
-		Logger:          logger.With("component", "notify"),
+		BaseURLResolver: consoleURLResolver,
+		IsNodeOnline: func(nodeID string) bool {
+			st, ok := h.GetNodeState(nodeID)
+			return ok && st.Status == store.NodeStatusOnline
+		},
+		Logger: logger.With("component", "notify"),
 	})
 	if err != nil {
 		return fmt.Errorf("init notification dispatcher: %w", err)
@@ -315,7 +319,7 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 
 	// L-06: Emit circuit-breaker pause alerts for any cron jobs tripped during
 	// startup orphan cleanup now that notifyDispatcher is live.
-	emitOrphanedCronCircuitBreakerAlerts(ctx, st, notifyDispatcher, baseURLResolver, orphanedCronEvents, logger)
+	emitOrphanedCronCircuitBreakerAlerts(ctx, st, notifyDispatcher, consoleURLResolver, orphanedCronEvents, logger)
 
 	nodeNotifyFn := api.NewNodeStatusNotifyHandler(st, notifyDispatcher)
 	onNodeStatusNotify.Store(&nodeNotifyFn)
@@ -525,7 +529,7 @@ func run(logger *slog.Logger, opts serverRunOptions) (retErr error) {
 		Engine:          triageEngine,
 		NodeStates:      h,
 		Notifier:        notifyDispatcher,
-		BaseURLResolver: baseURLResolver,
+		BaseURLResolver: consoleURLResolver,
 		Logger:          logger.With("component", "cron"),
 	})
 	if err != nil {
@@ -873,16 +877,14 @@ func resolveOrphanedNodeNames(ctx context.Context, st store.Store, nodeIDs []str
 
 func buildTrustedTriageURL(ctx context.Context, baseURLResolver func(context.Context) string, triageID string) string {
 	triageID = strings.TrimSpace(triageID)
-	if triageID == "" {
+	if triageID == "" || baseURLResolver == nil {
 		return ""
 	}
-	rel := "/audit?tab=triage&run=" + url.QueryEscape(triageID)
-	if baseURLResolver != nil {
-		if base := strings.TrimRight(strings.TrimSpace(baseURLResolver(ctx)), "/"); base != "" {
-			return base + rel
-		}
+	base := notify.SanitizeDeepLink(strings.TrimRight(strings.TrimSpace(baseURLResolver(ctx)), "/"))
+	if base == "" {
+		return ""
 	}
-	return rel
+	return base + "/audit?tab=triage&run=" + url.QueryEscape(triageID)
 }
 
 func resolveWebFS(webDir string) (fs.FS, string, error) {

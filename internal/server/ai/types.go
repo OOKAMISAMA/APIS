@@ -31,17 +31,23 @@ const (
 	// attachment inspection tool exposed to sessions when AttachmentStore is configured.
 	InspectLogAttachmentToolName = "inspect_log_attachment"
 
+	// DefaultAIMaxSteps, MinAIMaxSteps, and MaxAIMaxSteps define the configurable
+	// main interactive session step limit (settings key: ai_max_steps).
+	DefaultAIMaxSteps = 50
+	MinAIMaxSteps     = 5
+	MaxAIMaxSteps     = 200
+
 	// DefaultMaxToolSteps bounds consecutive automatic ReAct tool-calling turns
-	// before pausing for user confirmation (PRD Section 3.4 / Section 5).
-	DefaultMaxToolSteps = 15
+	// before pausing for user confirmation when no provider/setting override exists.
+	DefaultMaxToolSteps = DefaultAIMaxSteps
 
 	// DefaultContinueSteps is the default number of additional steps granted when
 	// resuming a step-limit-paused session.
 	DefaultContinueSteps = 10
 
 	// MaxAllowedToolSteps is the global hard ceiling for per-turn tool steps and
-	// client-supplied max_steps/extra_steps overrides (matches Provider 1..100).
-	MaxAllowedToolSteps = 100
+	// client-supplied max_steps/extra_steps overrides.
+	MaxAllowedToolSteps = MaxAIMaxSteps
 
 	// DefaultMaxContinueRuns bounds how many times ContinueTurn may resume a single
 	// troubleshooting turn chain before requiring a new user prompt.
@@ -49,7 +55,7 @@ const (
 
 	// DefaultMaxCumulativeSteps bounds total tool-calling steps accumulated across
 	// a single user turn and all of its ContinueTurn continuations.
-	DefaultMaxCumulativeSteps = 100
+	DefaultMaxCumulativeSteps = MaxAIMaxSteps * 2
 
 	// DefaultMaxToolCallsPerTurn caps the maximum number of tool_calls accepted
 	// from a single assistant response to prevent unbounded fan-out per step.

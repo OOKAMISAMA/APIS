@@ -169,15 +169,23 @@ func newP3AHarness(t *testing.T, opts p3aHarnessOpts) *p3aHarness {
 	}
 
 	if err := st.Settings().Set(ctx, &store.Setting{
-		Key:       store.SettingKeyAgentServerURL,
+		Key:       store.SettingKeyConsoleURL,
 		ValueJSON: `"https://apis.trusted.example"`,
 		UpdatedAt: h.now,
 	}); err != nil {
 		_ = st.Close()
-		t.Fatalf("seed agent_server_url: %v", err)
+		t.Fatalf("seed console_url: %v", err)
+	}
+	if err := st.Settings().Set(ctx, &store.Setting{
+		Key:       store.SettingKeyNodeOfflineNotifyGraceSeconds,
+		ValueJSON: `0`,
+		UpdatedAt: h.now,
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("seed node_offline_notify_grace_seconds: %v", err)
 	}
 
-	baseURLResolver := NewTrustedBaseURLResolver(st, RegisterConfig{})
+	baseURLResolver := NewConsoleBaseURLResolver(st)
 	retryDelays := opts.retryDelays
 	if retryDelays == nil {
 		retryDelays = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond}
@@ -1539,7 +1547,7 @@ func TestP3A08_PanicRecoveryGracefulShutdownNoGoroutineLeak(t *testing.T) {
 	nd, err := notify.NewDispatcher(notify.DispatcherConfig{
 		Store:           st,
 		Encryptor:       enc,
-		BaseURLResolver: NewTrustedBaseURLResolver(st, RegisterConfig{}),
+		BaseURLResolver: NewConsoleBaseURLResolver(st),
 	})
 	if err != nil {
 		_ = hb.Close()

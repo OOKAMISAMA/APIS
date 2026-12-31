@@ -118,6 +118,26 @@ type setNotificationChannelEnabledRequest struct {
 	Enabled *bool `json:"enabled"`
 }
 
+// NewConsoleBaseURLResolver returns an origin resolver dedicated to outbound
+// notification deep links. It reads ONLY the persisted `console_url` setting
+// and NEVER falls back to `agent_server_url`, environment variables, or HTTP
+// request Host headers. When `console_url` is empty or unset, it returns "" so
+// notification templates omit jump links cleanly.
+func NewConsoleBaseURLResolver(st store.Store) func(ctx context.Context) string {
+	return func(ctx context.Context) string {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if st == nil {
+			return ""
+		}
+		if saved, err := loadPersistedConsoleURL(ctx, st); err == nil && saved != "" {
+			return saved
+		}
+		return ""
+	}
+}
+
 // NewTrustedBaseURLResolver returns a reusable origin resolver that derives
 // deep-link URLs exclusively from trusted server configuration (persisted
 // agent_server_url setting -> env APIS_DEFAULT_SERVER_URL / APIS_DEFAULT_SERVER_ADDR)
@@ -199,8 +219,8 @@ func NewExternalApprovalPendingNotifyHandler(
 
 // NewNodeStatusNotifyHandler returns a lock-free, non-blocking callback suitable
 // for hub.Config.OnNodeStatus. Metadata-only refreshes (OldStatus == NewStatus)
-// are filtered immediately; only online -> offline / relay_lost transitions emit
-// node.status_alert events into dispatcher's bounded queue.
+// are filtered immediately; online -> offline/relay_lost and offline/relay_lost
+// -> online transitions are forwarded to dispatcher's offline grace debouncer.
 func NewNodeStatusNotifyHandler(
 	st store.Store,
 	dispatcher *notify.Dispatcher,
@@ -212,10 +232,11 @@ func NewNodeStatusNotifyHandler(
 		if ev.OldStatus == ev.NewStatus {
 			return
 		}
-		if ev.OldStatus != store.NodeStatusOnline {
-			return
-		}
-		if ev.NewStatus != store.NodeStatusOffline && ev.NewStatus != store.NodeStatusRelayLost {
+		isOfflineTransition := ev.OldStatus == store.NodeStatusOnline &&
+			(ev.NewStatus == store.NodeStatusOffline || ev.NewStatus == store.NodeStatusRelayLost)
+		isRecoveryTransition := (ev.OldStatus == store.NodeStatusOffline || ev.OldStatus == store.NodeStatusRelayLost) &&
+			ev.NewStatus == store.NodeStatusOnline
+		if !isOfflineTransition && !isRecoveryTransition {
 			return
 		}
 		defer func() {

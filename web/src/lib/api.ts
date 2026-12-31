@@ -2368,6 +2368,9 @@ export interface SettingsResponse {
   approval_cache_warming_enabled?: boolean;
   agent_server_url?: string;
   env_default_agent_server_url?: string;
+  console_url?: string;
+  ai_max_steps?: number;
+  node_offline_notify_grace_seconds?: number;
   auto_review?: AutoReviewConfig;
 }
 
@@ -2888,6 +2891,38 @@ export const api = {
       }>("/api/v1/settings", {
         method: "PUT",
         body: { agent_server_url },
+      }),
+
+    updateConsoleUrl: (console_url: string) =>
+      request<{
+        ok?: boolean;
+        console_url: string;
+        updated_at?: string;
+      }>("/api/v1/settings", {
+        method: "PUT",
+        body: { console_url },
+      }),
+
+    updateAIMaxSteps: (ai_max_steps: number) =>
+      request<{
+        ok?: boolean;
+        ai_max_steps: number;
+        updated_at?: string;
+      }>("/api/v1/settings", {
+        method: "PUT",
+        body: { ai_max_steps },
+      }),
+
+    updateNodeOfflineNotifyGraceSeconds: (
+      node_offline_notify_grace_seconds: number
+    ) =>
+      request<{
+        ok?: boolean;
+        node_offline_notify_grace_seconds: number;
+        updated_at?: string;
+      }>("/api/v1/settings", {
+        method: "PUT",
+        body: { node_offline_notify_grace_seconds },
       }),
 
     updateAutoReview: (auto_review: AutoReviewConfig) =>

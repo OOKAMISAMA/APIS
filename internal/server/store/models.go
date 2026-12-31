@@ -195,12 +195,15 @@ func (l AutoModeLevel) IsValid() bool {
 
 // Well-known setting keys stored in the settings table.
 const (
-	SettingKeyAdminPasswordHash           = "admin_password_hash"
-	SettingKeyL1CustomWhitelist           = "l1_custom_whitelist"
-	SettingKeyGlobalContext               = "global_context"
-	SettingKeyApprovalCacheWarmingEnabled = "approval_cache_warming_enabled"
-	SettingKeyAgentServerURL              = "agent_server_url"
-	SettingKeyAutoReview                  = "auto_review"
+	SettingKeyAdminPasswordHash              = "admin_password_hash"
+	SettingKeyL1CustomWhitelist              = "l1_custom_whitelist"
+	SettingKeyGlobalContext                  = "global_context"
+	SettingKeyApprovalCacheWarmingEnabled    = "approval_cache_warming_enabled"
+	SettingKeyAgentServerURL                 = "agent_server_url"
+	SettingKeyConsoleURL                     = "console_url"
+	SettingKeyAIMaxSteps                     = "ai_max_steps"
+	SettingKeyNodeOfflineNotifyGraceSeconds  = "node_offline_notify_grace_seconds"
+	SettingKeyAutoReview                     = "auto_review"
 )
 
 // Node maps to the `nodes` table (assets, relay topology, version metadata, and node context).

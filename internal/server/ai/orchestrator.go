@@ -4601,31 +4601,78 @@ func (o *Orchestrator) resolveLLMClient(
 	return resolvedLLM{}, ErrNoLLMClient
 }
 
+// ValidateAIMaxSteps validates the main interactive session step limit (5..200).
+func ValidateAIMaxSteps(steps int) error {
+	if steps < MinAIMaxSteps || steps > MaxAIMaxSteps {
+		return fmt.Errorf("ai_max_steps must be between %d and %d", MinAIMaxSteps, MaxAIMaxSteps)
+	}
+	return nil
+}
+
+// LoadAIMaxStepsConfigured reads the persisted `ai_max_steps` setting from st.
+// It returns (value, true) when a setting row exists (with 0 or invalid legacy
+// values falling back to DefaultAIMaxSteps=50), or (DefaultAIMaxSteps, false)
+// when no `ai_max_steps` setting is persisted.
+func LoadAIMaxStepsConfigured(ctx context.Context, st store.Store) (int, bool) {
+	if st == nil || st.Settings() == nil {
+		return DefaultAIMaxSteps, false
+	}
+	setting, err := st.Settings().Get(ctx, store.SettingKeyAIMaxSteps)
+	if err != nil {
+		return DefaultAIMaxSteps, false
+	}
+	raw := strings.TrimSpace(setting.ValueJSON)
+	if raw == "" || raw == "null" {
+		return DefaultAIMaxSteps, true
+	}
+	var parsed int
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return DefaultAIMaxSteps, true
+	}
+	if parsed == 0 {
+		return DefaultAIMaxSteps, true
+	}
+	if err := ValidateAIMaxSteps(parsed); err != nil {
+		return DefaultAIMaxSteps, true
+	}
+	return parsed, true
+}
+
+// LoadAIMaxSteps returns the effective `ai_max_steps` setting, falling back to
+// DefaultAIMaxSteps (50) when unset, 0, or malformed.
+func LoadAIMaxSteps(ctx context.Context, st store.Store) int {
+	val, _ := LoadAIMaxStepsConfigured(ctx, st)
+	return val
+}
+
 func (o *Orchestrator) resolveMaxSteps(override int, sess *store.Session, ctx context.Context) int {
-	providerLimit := 0
-	if sess != nil && sess.LLMProviderID != nil && *sess.LLMProviderID != "" {
+	effectiveLimit := 0
+	if configuredSteps, ok := LoadAIMaxStepsConfigured(ctx, o.store); ok {
+		effectiveLimit = configuredSteps
+	}
+	if effectiveLimit <= 0 && sess != nil && sess.LLMProviderID != nil && *sess.LLMProviderID != "" {
 		if p, err := o.store.LLMProviders().GetByID(ctx, *sess.LLMProviderID); err == nil && p.MaxToolSteps > 0 {
-			providerLimit = p.MaxToolSteps
+			effectiveLimit = p.MaxToolSteps
 		}
 	}
-	if providerLimit <= 0 {
+	if effectiveLimit <= 0 {
 		if p, err := o.store.LLMProviders().GetDefault(ctx); err == nil && p.MaxToolSteps > 0 {
-			providerLimit = p.MaxToolSteps
+			effectiveLimit = p.MaxToolSteps
 		}
 	}
-	if providerLimit <= 0 {
-		providerLimit = o.defaultMaxSteps
+	if effectiveLimit <= 0 {
+		effectiveLimit = o.defaultMaxSteps
 	}
-	if providerLimit <= 0 {
-		providerLimit = DefaultMaxToolSteps
+	if effectiveLimit <= 0 {
+		effectiveLimit = DefaultAIMaxSteps
 	}
-	if providerLimit > MaxAllowedToolSteps {
-		providerLimit = MaxAllowedToolSteps
+	if effectiveLimit > MaxAllowedToolSteps {
+		effectiveLimit = MaxAllowedToolSteps
 	}
-	if override > 0 && override < providerLimit {
+	if override > 0 && override < effectiveLimit {
 		return override
 	}
-	return providerLimit
+	return effectiveLimit
 }
 
 // preparePromptState runs strictly BEFORE LLM inference (outside retryable buildPromptMessages)

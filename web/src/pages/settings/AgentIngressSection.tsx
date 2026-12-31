@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
+  ExternalLink,
   Globe,
   Loader2,
   RotateCcw,
@@ -17,12 +18,18 @@ import {
   resolveDefaultAgentServerUrl,
   validateAgentServerUrl,
 } from "@/pages/nodes/installCommand";
-import { updateDefaultAgentServerUrl } from "./settingsApi";
+import {
+  updateConsoleUrl,
+  updateDefaultAgentServerUrl,
+  validateConsoleUrl,
+} from "./settingsApi";
 
 interface AgentIngressSectionProps {
   initialAgentServerUrl: string;
   envDefaultAgentServerUrl: string;
+  initialConsoleUrl?: string;
   onSaved: (nextUrl: string) => void;
+  onConsoleUrlSaved?: (nextUrl: string) => void;
 }
 
 const SOURCE_LABELS = {
@@ -43,16 +50,29 @@ const SOURCE_LABELS = {
 export function AgentIngressSection({
   initialAgentServerUrl,
   envDefaultAgentServerUrl,
+  initialConsoleUrl = "",
   onSaved,
+  onConsoleUrlSaved,
 }: AgentIngressSectionProps) {
   const [inputValue, setInputValue] = useState(initialAgentServerUrl);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
+  const [consoleInputValue, setConsoleInputValue] = useState(initialConsoleUrl);
+  const [consoleSaving, setConsoleSaving] = useState(false);
+  const [consoleError, setConsoleError] = useState<string | null>(null);
+  const [consoleSavedNotice, setConsoleSavedNotice] = useState<string | null>(
+    null
+  );
+
   useEffect(() => {
     setInputValue(initialAgentServerUrl);
   }, [initialAgentServerUrl]);
+
+  useEffect(() => {
+    setConsoleInputValue(initialConsoleUrl);
+  }, [initialConsoleUrl]);
 
   const browserOrigin =
     typeof window !== "undefined" ? window.location.origin : "";
@@ -84,6 +104,63 @@ export function AgentIngressSection({
   const isDirty = normalizedInput !== initialAgentServerUrl;
   const isHttpScheme =
     validation.ok && validation.value?.scheme === "http";
+
+  const consoleValidation = useMemo(
+    () => validateConsoleUrl(consoleInputValue),
+    [consoleInputValue]
+  );
+  const normalizedConsoleInput = consoleValidation.ok
+    ? consoleValidation.normalized
+    : "";
+  const isConsoleDirty =
+    consoleValidation.ok && normalizedConsoleInput !== initialConsoleUrl;
+
+  const handleSaveConsoleUrl = async () => {
+    setConsoleError(null);
+    setConsoleSavedNotice(null);
+    if (!consoleValidation.ok) {
+      setConsoleError(consoleValidation.error);
+      return;
+    }
+
+    setConsoleSaving(true);
+    try {
+      const res = await updateConsoleUrl(normalizedConsoleInput);
+      const persisted = res.console_url ?? normalizedConsoleInput;
+      setConsoleInputValue(persisted);
+      onConsoleUrlSaved?.(persisted);
+      setConsoleSavedNotice(
+        persisted
+          ? `管理后台访问地址已更新为 ${persisted}，后续通知深链接将统一使用该地址。`
+          : "已清空管理后台访问地址，通知消息将省略跳转链接。"
+      );
+    } catch (err) {
+      setConsoleError(
+        err instanceof APIError ? err.message : "保存管理后台访问地址失败"
+      );
+    } finally {
+      setConsoleSaving(false);
+    }
+  };
+
+  const handleClearConsoleUrl = async () => {
+    setConsoleError(null);
+    setConsoleSavedNotice(null);
+    setConsoleSaving(true);
+    try {
+      const res = await updateConsoleUrl("");
+      const persisted = res.console_url ?? "";
+      setConsoleInputValue(persisted);
+      onConsoleUrlSaved?.(persisted);
+      setConsoleSavedNotice("已清空管理后台访问地址，通知消息将省略跳转链接。");
+    } catch (err) {
+      setConsoleError(
+        err instanceof APIError ? err.message : "清空管理后台访问地址失败"
+      );
+    } finally {
+      setConsoleSaving(false);
+    }
+  };
 
   const handleSave = async () => {
     setError(null);
@@ -314,6 +391,127 @@ export function AgentIngressSection({
             >
               <RotateCcw className="h-3.5 w-3.5" />
               <span>清除并恢复自动回退</span>
+            </Button>
+          )}
+        </div>
+      </section>
+
+      {/* Console URL Configuration Form (#22-B) */}
+      <section
+        data-testid="settings-console-url-section"
+        className="space-y-4 rounded-xl border border-border bg-background/60 p-4 sm:p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <ExternalLink className="h-4 w-4 text-primary" />
+            <span>管理后台访问地址（Console URL）</span>
+          </div>
+          <span
+            className={cn(
+              "inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium",
+              initialConsoleUrl
+                ? SEMANTIC_STYLES.emerald.badge
+                : SEMANTIC_STYLES.slate.badge
+            )}
+          >
+            {initialConsoleUrl ? "已配置通知跳转域名" : "未配置（通知省略链接）"}
+          </span>
+        </div>
+
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          专用于生成消息通知（节点离线/恢复、外部待审批、定时巡检告警）中的 Web
+          控制台深链接，与上方 Agent 接入地址（
+          <code className="font-mono">agent_server_url</code>
+          ）彻底解耦。留空时通知内容将降级为纯文本并省略跳转链接，绝不会自动回退到
+          Agent 接入地址。
+        </p>
+
+        {consoleError && (
+          <div
+            role="alert"
+            data-testid="console-url-error"
+            className="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{consoleError}</span>
+          </div>
+        )}
+
+        {consoleSavedNotice && (
+          <div
+            role="status"
+            data-testid="console-url-success"
+            className="flex items-start gap-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{consoleSavedNotice}</span>
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          <label
+            htmlFor="settings-console-url"
+            className="block text-xs font-medium text-foreground"
+          >
+            管理后台访问地址（<code className="font-mono">console_url</code>）
+          </label>
+          <input
+            id="settings-console-url"
+            type="text"
+            value={consoleInputValue}
+            onChange={(e) => {
+              setConsoleInputValue(e.target.value);
+              setConsoleError(null);
+              setConsoleSavedNotice(null);
+            }}
+            placeholder="例如：https://ops.example.com（留空则通知消息不附带跳转链接）"
+            data-testid="settings-console-url-input"
+            className={cn(
+              "h-11 w-full rounded-lg border bg-background px-3 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9",
+              !consoleValidation.ok ? "border-rose-500" : "border-input"
+            )}
+          />
+          {!consoleValidation.ok ? (
+            <p className="text-xs text-rose-600 dark:text-rose-400">
+              {consoleValidation.error}
+            </p>
+          ) : (
+            <p className="text-[11px] text-muted-foreground">
+              仅允许 <code className="font-mono">https://</code> 或{" "}
+              <code className="font-mono">http://</code> 协议与合法主机名，禁止包含空白或换行符，保存时自动去除末尾{" "}
+              <code className="font-mono">/</code>。
+            </p>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => void handleSaveConsoleUrl()}
+            disabled={consoleSaving || !consoleValidation.ok || !isConsoleDirty}
+            data-testid="console-url-save-btn"
+            className="min-h-[44px] gap-1.5 md:min-h-[36px]"
+          >
+            {consoleSaving ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            <span>保存管理后台地址</span>
+          </Button>
+          {initialConsoleUrl && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={consoleSaving}
+              onClick={() => void handleClearConsoleUrl()}
+              data-testid="console-url-clear-btn"
+              className="min-h-[44px] gap-1.5 md:min-h-[36px]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>清空地址</span>
             </Button>
           )}
         </div>

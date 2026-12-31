@@ -1430,12 +1430,15 @@ func (s *Server) releaseAsyncSessionSlot(sessionID string, reservation *ai.Sessi
 }
 
 func (s *Server) resolveSessionMaxStepsLimit(ctx context.Context, sess *store.Session) int {
-	limit := ai.DefaultMaxToolSteps
+	if configuredSteps, ok := ai.LoadAIMaxStepsConfigured(ctx, s.store); ok {
+		return configuredSteps
+	}
+	limit := ai.DefaultAIMaxSteps
 	if prov := s.resolveSessionProvider(ctx, sess); prov != nil && prov.MaxToolSteps > 0 {
 		limit = prov.MaxToolSteps
 	}
 	if limit <= 0 {
-		limit = ai.DefaultMaxToolSteps
+		limit = ai.DefaultAIMaxSteps
 	}
 	if limit > ai.MaxAllowedToolSteps {
 		limit = ai.MaxAllowedToolSteps

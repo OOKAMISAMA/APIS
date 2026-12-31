@@ -329,10 +329,106 @@ export function validateCustomWhitelistCommand(
   return { ok: true, normalized: trimmed };
 }
 
+export const DEFAULT_AI_MAX_STEPS = 50;
+export const MIN_AI_MAX_STEPS = 5;
+export const MAX_AI_MAX_STEPS = 200;
+
+export const DEFAULT_NODE_OFFLINE_GRACE_SECONDS = 120;
+export const MIN_NODE_OFFLINE_GRACE_SECONDS = 0;
+export const MAX_NODE_OFFLINE_GRACE_SECONDS = 1800;
+
 export function updateDefaultAgentServerUrl(
   agentServerUrl: string
 ): Promise<{ ok?: boolean; agent_server_url: string; updated_at?: string }> {
   return api.settings.updateAgentServerUrl(agentServerUrl);
+}
+
+export function updateConsoleUrl(
+  consoleUrl: string
+): Promise<{ ok?: boolean; console_url: string; updated_at?: string }> {
+  return api.settings.updateConsoleUrl(consoleUrl);
+}
+
+export function updateAIMaxSteps(
+  aiMaxSteps: number
+): Promise<{ ok?: boolean; ai_max_steps: number; updated_at?: string }> {
+  return api.settings.updateAIMaxSteps(aiMaxSteps);
+}
+
+export function updateNodeOfflineNotifyGraceSeconds(
+  graceSeconds: number
+): Promise<{
+  ok?: boolean;
+  node_offline_notify_grace_seconds: number;
+  updated_at?: string;
+}> {
+  return api.settings.updateNodeOfflineNotifyGraceSeconds(graceSeconds);
+}
+
+export function validateConsoleUrl(
+  raw: string
+): { ok: true; normalized: string } | { ok: false; error: string } {
+  if (raw === "") {
+    return { ok: true, normalized: "" };
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return {
+        ok: false,
+        error: "管理后台访问地址不能包含换行符或控制字符",
+      };
+    }
+  }
+  if (/\s/.test(raw)) {
+    return {
+      ok: false,
+      error: "管理后台访问地址不能包含空白字符",
+    };
+  }
+  if (raw.includes("\\")) {
+    return {
+      ok: false,
+      error: "管理后台访问地址不能包含反斜杠",
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return {
+      ok: false,
+      error: "请输入合法的 http:// 或 https:// 管理后台访问地址",
+    };
+  }
+  const scheme = parsed.protocol.toLowerCase();
+  if (scheme !== "http:" && scheme !== "https:") {
+    return {
+      ok: false,
+      error: "管理后台访问地址仅允许使用 https:// 或 http:// 协议",
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      error: "管理后台访问地址不能包含用户名或密码",
+    };
+  }
+  if (parsed.search || parsed.hash) {
+    return {
+      ok: false,
+      error: "管理后台访问地址不能包含查询参数或锚点",
+    };
+  }
+  if (!parsed.hostname) {
+    return {
+      ok: false,
+      error: "管理后台访问地址必须包含合法主机名",
+    };
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  const normalized = `${parsed.origin}${cleanPath}`.replace(/\/+$/, "");
+  return { ok: true, normalized };
 }
 
 export function isValidHttpUrl(raw: string): boolean {

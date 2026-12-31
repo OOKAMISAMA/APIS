@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/OOKAMISAMA/APIS/internal/server/store"
@@ -23,19 +25,22 @@ const (
 
 // Operational limits and defaults for the notification bus.
 const (
-	DefaultQueueCapacity      = 256
-	DefaultHTTPTimeout        = 10 * time.Second
-	MaxResponseBodyBytes      = int64(4 * 1024) // 4 KiB
-	DefaultDebounceSec        = 300
-	MinDebounceSec            = 60
-	MaxDebounceSec            = 3600
-	MinSigningSecretBytes     = 8
-	DefaultDeliveryRetention  = 14 * 24 * time.Hour
-	DefaultDeliveryMaxRows    = 2000
-	DefaultDeliveryGCInterval = 1 * time.Hour
-	MaxCommandPreviewRunes    = 240
-	MaxSummaryPreviewRunes    = 500
-	MaxErrorMessageBytes      = 512
+	DefaultQueueCapacity                 = 256
+	DefaultHTTPTimeout                   = 10 * time.Second
+	MaxResponseBodyBytes                 = int64(4 * 1024) // 4 KiB
+	DefaultDebounceSec                   = 300
+	MinDebounceSec                       = 60
+	MaxDebounceSec                       = 3600
+	DefaultNodeOfflineNotifyGraceSeconds = 120
+	MinNodeOfflineNotifyGraceSeconds     = 0
+	MaxNodeOfflineNotifyGraceSeconds     = 1800
+	MinSigningSecretBytes                = 8
+	DefaultDeliveryRetention             = 14 * 24 * time.Hour
+	DefaultDeliveryMaxRows               = 2000
+	DefaultDeliveryGCInterval            = 1 * time.Hour
+	MaxCommandPreviewRunes               = 240
+	MaxSummaryPreviewRunes               = 500
+	MaxErrorMessageBytes                 = 512
 )
 
 // DefaultRetryDelays defines the exponential backoff delays for up to 3 retries
@@ -291,6 +296,68 @@ type DeliveryResult struct {
 	HTTPStatus   int                              `json:"http_status"`
 	ErrorMessage string                           `json:"error_message,omitempty"`
 	DurationMS   int64                            `json:"duration_ms"`
+}
+
+// ValidateNodeOfflineNotifyGraceSeconds validates the global node offline
+// notification grace period in seconds (0..1800).
+func ValidateNodeOfflineNotifyGraceSeconds(sec int) error {
+	if sec < MinNodeOfflineNotifyGraceSeconds || sec > MaxNodeOfflineNotifyGraceSeconds {
+		return fmt.Errorf("node_offline_notify_grace_seconds must be between %d and %d",
+			MinNodeOfflineNotifyGraceSeconds, MaxNodeOfflineNotifyGraceSeconds)
+	}
+	return nil
+}
+
+// LoadNodeOfflineNotifyGraceSeconds reads `node_offline_notify_grace_seconds`
+// from st, defaulting to DefaultNodeOfflineNotifyGraceSeconds (120) when unset
+// or malformed. Note that 0 is a valid explicit configuration (immediate alert).
+func LoadNodeOfflineNotifyGraceSeconds(ctx context.Context, st store.Store) int {
+	if st == nil || st.Settings() == nil {
+		return DefaultNodeOfflineNotifyGraceSeconds
+	}
+	setting, err := st.Settings().Get(ctx, store.SettingKeyNodeOfflineNotifyGraceSeconds)
+	if err != nil {
+		return DefaultNodeOfflineNotifyGraceSeconds
+	}
+	raw := strings.TrimSpace(setting.ValueJSON)
+	if raw == "" || raw == "null" {
+		return DefaultNodeOfflineNotifyGraceSeconds
+	}
+	var parsed int
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return DefaultNodeOfflineNotifyGraceSeconds
+	}
+	if err := ValidateNodeOfflineNotifyGraceSeconds(parsed); err != nil {
+		return DefaultNodeOfflineNotifyGraceSeconds
+	}
+	return parsed
+}
+
+// SanitizeDeepLink validates that a notification deep link is an absolute
+// http:// or https:// URL containing a valid host and no control characters or
+// whitespace. Relative paths or disallowed schemes (e.g. javascript:, data:)
+// return "" so templates degrade cleanly to plain text.
+func SanitizeDeepLink(raw string) string {
+	if raw == "" || !utf8.ValidString(raw) {
+		return ""
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return ""
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return ""
+	}
+	return raw
 }
 
 func truncateRunes(s string, maxRunes int) string {

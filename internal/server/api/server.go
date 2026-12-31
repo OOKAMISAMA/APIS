@@ -392,7 +392,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	approvalChangedFn := newExternalApprovalChangeHandlerWithClock(cfg.Store, broker, nowFn)
-	baseURLResolver := NewTrustedBaseURLResolver(cfg.Store, cfg.RegisterConfig)
+	consoleURLResolver := NewConsoleBaseURLResolver(cfg.Store)
+
+	var isNodeOnlineFn func(nodeID string) bool
+	if cfg.Hub != nil {
+		h := cfg.Hub
+		isNodeOnlineFn = func(nodeID string) bool {
+			st, ok := h.GetNodeState(nodeID)
+			return ok && st.Status == store.NodeStatusOnline
+		}
+	}
 
 	notifyDispatcher := cfg.NotifyDispatcher
 	ownsNotifyDispatcher := false
@@ -400,7 +409,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		notifyDispatcher, err = notify.NewDispatcher(notify.DispatcherConfig{
 			Store:           cfg.Store,
 			Encryptor:       enc,
-			BaseURLResolver: baseURLResolver,
+			BaseURLResolver: consoleURLResolver,
+			IsNodeOnline:    isNodeOnlineFn,
 			Now:             nowFn,
 		})
 		if err != nil {
@@ -490,7 +500,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			Engine:          triageEngine,
 			NodeStates:      nodeStates,
 			Notifier:        notifyDispatcher,
-			BaseURLResolver: baseURLResolver,
+			BaseURLResolver: consoleURLResolver,
 			Now:             nowFn,
 		})
 		if err != nil {

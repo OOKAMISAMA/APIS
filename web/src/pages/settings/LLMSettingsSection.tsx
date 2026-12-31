@@ -11,8 +11,10 @@ import {
   PlugZap,
   Plus,
   RefreshCw,
+  Save,
   ShieldCheck,
   ShieldOff,
+  SlidersHorizontal,
   Star,
   Trash2,
   XCircle,
@@ -34,7 +36,13 @@ import {
   getOAuthStatusMeta,
   getProviderBadgeMeta,
 } from "./providerMeta";
-import { refreshProviderOAuth } from "./settingsApi";
+import {
+  DEFAULT_AI_MAX_STEPS,
+  MAX_AI_MAX_STEPS,
+  MIN_AI_MAX_STEPS,
+  refreshProviderOAuth,
+  updateAIMaxSteps,
+} from "./settingsApi";
 
 interface CardTestState {
   loading: boolean;
@@ -72,6 +80,16 @@ export function LLMSettingsSection() {
   const [warmingSaving, setWarmingSaving] = useState(false);
   const [warmingMessage, setWarmingMessage] = useState<string | null>(null);
   const [warmingError, setWarmingError] = useState<string | null>(null);
+
+  const [savedMaxSteps, setSavedMaxSteps] = useState<number>(
+    DEFAULT_AI_MAX_STEPS
+  );
+  const [maxStepsInput, setMaxStepsInput] = useState<string>(
+    String(DEFAULT_AI_MAX_STEPS)
+  );
+  const [maxStepsSaving, setMaxStepsSaving] = useState(false);
+  const [maxStepsMessage, setMaxStepsMessage] = useState<string | null>(null);
+  const [maxStepsError, setMaxStepsError] = useState<string | null>(null);
 
   const syncBadge = useCallback((list: LLMProviderDTO[]) => {
     useSSEStore.getState().setNavigationBadges({
@@ -113,6 +131,12 @@ export function LLMSettingsSection() {
       .then((res) => {
         if (!controller.signal.aborted) {
           setWarmingEnabled(Boolean(res.approval_cache_warming_enabled));
+          const loadedSteps =
+            typeof res.ai_max_steps === "number" && res.ai_max_steps > 0
+              ? res.ai_max_steps
+              : DEFAULT_AI_MAX_STEPS;
+          setSavedMaxSteps(loadedSteps);
+          setMaxStepsInput(String(loadedSteps));
         }
       })
       .catch(() => {
@@ -125,6 +149,43 @@ export function LLMSettingsSection() {
       });
     return () => controller.abort();
   }, [loadProviders]);
+
+  const parsedMaxSteps = Number(maxStepsInput.trim());
+  const maxStepsValidationError =
+    maxStepsInput.trim() === "" ||
+    !Number.isInteger(parsedMaxSteps) ||
+    parsedMaxSteps < MIN_AI_MAX_STEPS ||
+    parsedMaxSteps > MAX_AI_MAX_STEPS
+      ? `最大执行步数须为 ${MIN_AI_MAX_STEPS} ~ ${MAX_AI_MAX_STEPS} 之间的整数`
+      : null;
+  const maxStepsDirty =
+    !maxStepsValidationError && parsedMaxSteps !== savedMaxSteps;
+
+  const handleSaveMaxSteps = async () => {
+    if (maxStepsSaving) return;
+    setMaxStepsError(null);
+    setMaxStepsMessage(null);
+    if (maxStepsValidationError) {
+      setMaxStepsError(maxStepsValidationError);
+      return;
+    }
+    setMaxStepsSaving(true);
+    try {
+      const res = await updateAIMaxSteps(parsedMaxSteps);
+      const persisted = res.ai_max_steps ?? parsedMaxSteps;
+      setSavedMaxSteps(persisted);
+      setMaxStepsInput(String(persisted));
+      setMaxStepsMessage(
+        `主会话最大执行步数已更新为 ${persisted} 步，下一轮交互起立即生效。`
+      );
+    } catch (err) {
+      setMaxStepsError(
+        err instanceof APIError ? err.message : "保存主会话最大执行步数失败"
+      );
+    } finally {
+      setMaxStepsSaving(false);
+    }
+  };
 
   const handleToggleWarming = async () => {
     if (warmingSaving) return;
@@ -685,6 +746,109 @@ export function LLMSettingsSection() {
           })}
         </div>
       )}
+
+      {/* Main Session Max Execution Steps Card (#22-A) */}
+      <div
+        data-testid="ai-max-steps-card"
+        className="rounded-xl border border-border bg-card/60 p-4"
+      >
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <SlidersHorizontal className="h-4 w-4 text-primary" />
+              <label
+                htmlFor="settings-ai-max-steps"
+                className="text-sm font-semibold text-foreground"
+              >
+                最大执行步数
+              </label>
+              <span className="rounded-md border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-blue-700 dark:text-blue-300">
+                默认 {DEFAULT_AI_MAX_STEPS} · 范围 {MIN_AI_MAX_STEPS} ~{" "}
+                {MAX_AI_MAX_STEPS}
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              控制主交互排障会话单轮自动推理与工具调用的最大步数。调高步数可减少复杂排障中途暂停，但会增加上下文长度与大模型{" "}
+              <span className="font-medium text-amber-700 dark:text-amber-300">
+                Token 消耗风险
+              </span>
+              ；只读子代理与定时巡检任务使用各自独立步数上限，不受此项影响。
+            </p>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <input
+              id="settings-ai-max-steps"
+              type="number"
+              inputMode="numeric"
+              min={MIN_AI_MAX_STEPS}
+              max={MAX_AI_MAX_STEPS}
+              step={1}
+              disabled={warmingLoading || maxStepsSaving}
+              value={maxStepsInput}
+              onChange={(e) => {
+                setMaxStepsInput(e.target.value);
+                setMaxStepsError(null);
+                setMaxStepsMessage(null);
+              }}
+              data-testid="settings-ai-max-steps-input"
+              className={cn(
+                "h-11 w-28 rounded-lg border bg-background px-3 font-mono text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:h-9",
+                maxStepsValidationError ? "border-rose-500" : "border-input"
+              )}
+            />
+            <Button
+              type="button"
+              size="sm"
+              disabled={
+                warmingLoading ||
+                maxStepsSaving ||
+                Boolean(maxStepsValidationError) ||
+                !maxStepsDirty
+              }
+              onClick={() => void handleSaveMaxSteps()}
+              data-testid="settings-ai-max-steps-save-btn"
+              className="min-h-[44px] gap-1.5 md:min-h-[36px]"
+            >
+              {maxStepsSaving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              <span>保存</span>
+            </Button>
+          </div>
+        </div>
+
+        {maxStepsValidationError && (
+          <p
+            data-testid="settings-ai-max-steps-validation-error"
+            className="mt-2 text-xs text-rose-600 dark:text-rose-400"
+          >
+            {maxStepsValidationError}
+          </p>
+        )}
+        {maxStepsMessage && (
+          <div
+            role="status"
+            data-testid="settings-ai-max-steps-success"
+            className="mt-2.5 flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>{maxStepsMessage}</span>
+          </div>
+        )}
+        {maxStepsError && (
+          <div
+            role="alert"
+            data-testid="settings-ai-max-steps-error"
+            className="mt-2.5 flex items-center gap-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <XCircle className="h-3.5 w-3.5 shrink-0" />
+            <span>{maxStepsError}</span>
+          </div>
+        )}
+      </div>
 
       {/* Approval-Scoped Cache Warming Toggle Card (Experimental, Default OFF) */}
       <div

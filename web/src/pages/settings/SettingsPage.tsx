@@ -80,8 +80,8 @@ const SETTINGS_TABS: SettingsNavItem[] = [
   },
   {
     key: "agent",
-    label: "节点接入配置",
-    description: "默认 Agent 接入域名与安装脚本基址",
+    label: "节点接入与访问地址",
+    description: "Agent 接入域名与管理后台访问地址",
     icon: Globe,
   },
   {
@@ -369,9 +369,15 @@ export function SettingsPage() {
                 envDefaultAgentServerUrl={
                   overview?.env_default_agent_server_url ?? ""
                 }
+                initialConsoleUrl={overview?.console_url ?? ""}
                 onSaved={(nextUrl) =>
                   setOverview((prev) =>
                     prev ? { ...prev, agent_server_url: nextUrl } : prev
+                  )
+                }
+                onConsoleUrlSaved={(nextUrl) =>
+                  setOverview((prev) =>
+                    prev ? { ...prev, console_url: nextUrl } : prev
                   )
                 }
               />

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -32,17 +33,19 @@ var ErrShutdownIncomplete = errors.New("notify: shutdown incomplete; background 
 
 // DispatcherConfig configures an asynchronous notification Dispatcher.
 type DispatcherConfig struct {
-	Store              store.Store
-	Encryptor          *store.Encryptor
-	Sender             *Sender
-	QueueCapacity      int
-	RetryDelays        []time.Duration
-	DeliveryRetention  time.Duration
-	DeliveryMaxRows    int
-	DeliveryGCInterval time.Duration
-	BaseURLResolver    func(ctx context.Context) string
-	Now                func() time.Time
-	Logger             *slog.Logger
+	Store                store.Store
+	Encryptor            *store.Encryptor
+	Sender               *Sender
+	QueueCapacity        int
+	RetryDelays          []time.Duration
+	DeliveryRetention    time.Duration
+	DeliveryMaxRows      int
+	DeliveryGCInterval   time.Duration
+	BaseURLResolver      func(ctx context.Context) string
+	OfflineGraceResolver func(ctx context.Context) time.Duration
+	IsNodeOnline         func(nodeID string) bool
+	Now                  func() time.Time
+	Logger               *slog.Logger
 }
 
 type debounceKey struct {
@@ -62,23 +65,29 @@ type Dispatcher struct {
 	retryDelays        []time.Duration
 	deliveryRetention  time.Duration
 	deliveryMaxRows    int
-	deliveryGCInterval time.Duration
-	baseURLResolver    func(ctx context.Context) string
-	nowFn              func() time.Time
-	logger             *slog.Logger
+	deliveryGCInterval   time.Duration
+	baseURLResolver      func(ctx context.Context) string
+	offlineGraceResolver func(ctx context.Context) time.Duration
+	isNodeOnline         func(nodeID string) bool
+	nowFn                func() time.Time
+	logger               *slog.Logger
 
-	stateMu       sync.Mutex
-	started       bool
-	stopped       bool
-	queueClosed   bool
-	cancelFn      context.CancelFunc
-	workerDone    chan struct{}
-	persistCtx    context.Context
-	persistCancel context.CancelFunc
-	wg            sync.WaitGroup
+	stateMu        sync.Mutex
+	started        bool
+	stopped        bool
+	queueClosed    bool
+	workerCtx      context.Context
+	cancelFn       context.CancelFunc
+	graceStopAfter func() bool
+	workerDone     chan struct{}
+	persistCtx     context.Context
+	persistCancel  context.CancelFunc
+	wg             sync.WaitGroup
 
 	shutdownAbortGrace time.Duration
 	shutdownForceWait  time.Duration
+
+	offlineGrace *offlineGraceDebouncer
 
 	debounceMu  sync.Mutex
 	debounceMap map[debounceKey]time.Time
@@ -129,22 +138,25 @@ func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
 	persistCtx, persistCancel := context.WithCancel(context.Background())
 
 	return &Dispatcher{
-		store:              cfg.Store,
-		encryptor:          cfg.Encryptor,
-		sender:             sender,
-		queue:              make(chan Event, queueCap),
-		retryDelays:        retryDelays,
-		deliveryRetention:  retention,
-		deliveryMaxRows:    maxRows,
-		deliveryGCInterval: gcInterval,
-		baseURLResolver:    cfg.BaseURLResolver,
-		nowFn:              nowFn,
-		logger:             logger,
-		persistCtx:         persistCtx,
-		persistCancel:      persistCancel,
-		shutdownAbortGrace: defaultShutdownAbortGrace,
-		shutdownForceWait:  defaultShutdownForceWait,
-		debounceMap:        make(map[debounceKey]time.Time),
+		store:                cfg.Store,
+		encryptor:            cfg.Encryptor,
+		sender:               sender,
+		queue:                make(chan Event, queueCap),
+		retryDelays:          retryDelays,
+		deliveryRetention:    retention,
+		deliveryMaxRows:      maxRows,
+		deliveryGCInterval:   gcInterval,
+		baseURLResolver:      cfg.BaseURLResolver,
+		offlineGraceResolver: cfg.OfflineGraceResolver,
+		isNodeOnline:         cfg.IsNodeOnline,
+		nowFn:                nowFn,
+		logger:               logger,
+		persistCtx:           persistCtx,
+		persistCancel:        persistCancel,
+		shutdownAbortGrace:   defaultShutdownAbortGrace,
+		shutdownForceWait:    defaultShutdownForceWait,
+		offlineGrace:         newOfflineGraceDebouncer(),
+		debounceMap:          make(map[debounceKey]time.Time),
 	}, nil
 }
 
@@ -161,7 +173,9 @@ func (d *Dispatcher) Start(ctx context.Context) {
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	d.workerCtx = workerCtx
 	d.cancelFn = cancel
+	d.graceStopAfter = context.AfterFunc(workerCtx, d.offlineGrace.closeAll)
 	d.workerDone = done
 	d.started = true
 	d.wg.Add(1)
@@ -188,6 +202,10 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
+	// Immediately cancel all pending offline grace timers so graceful shutdown
+	// never triggers a mass offline alert storm.
+	d.offlineGrace.closeAll()
+
 	d.stateMu.Lock()
 	d.stopped = true
 	if !d.queueClosed {
@@ -195,9 +213,15 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 		d.queueClosed = true
 	}
 	workerCancel := d.cancelFn
+	graceStopAfter := d.graceStopAfter
+	d.graceStopAfter = nil
 	persistCancel := d.persistCancel
 	workerDone := d.workerDone
 	d.stateMu.Unlock()
+
+	if graceStopAfter != nil {
+		graceStopAfter()
+	}
 
 	if workerDone == nil {
 		if persistCancel != nil {
@@ -290,7 +314,7 @@ func (d *Dispatcher) Emit(ev Event) bool {
 
 	var dropped bool
 	d.stateMu.Lock()
-	if d.stopped || d.queueClosed {
+	if d.stopped || d.queueClosed || (d.workerCtx != nil && d.workerCtx.Err() != nil) {
 		d.stateMu.Unlock()
 		return false
 	}
@@ -312,11 +336,20 @@ func (d *Dispatcher) Emit(ev Event) bool {
 	return true
 }
 
+func (d *Dispatcher) resolveConsoleBaseURL(ctx context.Context) string {
+	if d == nil || d.baseURLResolver == nil {
+		return ""
+	}
+	base := strings.TrimRight(strings.TrimSpace(d.baseURLResolver(ctx)), "/")
+	return SanitizeDeepLink(base)
+}
+
 // EmitExternalApprovalPending enqueues an external_approval.pending event non-blockingly.
 func (d *Dispatcher) EmitExternalApprovalPending(ctx context.Context, payload ExternalApprovalPayload) bool {
-	if payload.ApprovalURL == "" && payload.ExecID != "" && d.baseURLResolver != nil {
-		if base := strings.TrimRight(strings.TrimSpace(d.baseURLResolver(ctx)), "/"); base != "" {
-			payload.ApprovalURL = base + "/audit?tab=external-approvals&approval=" + payload.ExecID
+	payload.ApprovalURL = SanitizeDeepLink(payload.ApprovalURL)
+	if payload.ApprovalURL == "" && payload.ExecID != "" {
+		if base := d.resolveConsoleBaseURL(ctx); base != "" {
+			payload.ApprovalURL = base + "/audit?tab=external-approvals&approval=" + url.QueryEscape(payload.ExecID)
 		}
 	}
 	return d.Emit(Event{
@@ -331,11 +364,11 @@ func (d *Dispatcher) EmitExternalApprovalPending(ctx context.Context, payload Ex
 
 // EmitCronTriageAlert enqueues a cron_triage.alert event non-blockingly.
 func (d *Dispatcher) EmitCronTriageAlert(ctx context.Context, payload CronTriageAlertPayload) bool {
-	if d.baseURLResolver != nil {
-		if base := strings.TrimRight(strings.TrimSpace(d.baseURLResolver(ctx)), "/"); base != "" {
-			if payload.TriageURL == "" && payload.TriageID != "" {
-				payload.TriageURL = base + "/audit?tab=triage&run=" + payload.TriageID
-			}
+	payload.HandoffURL = SanitizeDeepLink(payload.HandoffURL)
+	payload.TriageURL = SanitizeDeepLink(payload.TriageURL)
+	if base := d.resolveConsoleBaseURL(ctx); base != "" {
+		if payload.TriageURL == "" && payload.TriageID != "" {
+			payload.TriageURL = base + "/audit?tab=triage&run=" + url.QueryEscape(payload.TriageID)
 		}
 	}
 	entityID := payload.TriageID
@@ -356,14 +389,51 @@ func (d *Dispatcher) EmitCronTriageAlert(ctx context.Context, payload CronTriage
 	})
 }
 
-// EmitNodeStatusAlert enqueues a node.status_alert event non-blockingly.
-// Metadata-only refreshes where OldStatus == NewStatus are ignored to avoid false alerts.
+// EmitNodeStatusAlert handles node.status_alert transitions with per-node
+// offline grace debouncing:
+//   - OldStatus == NewStatus refreshes are ignored.
+//   - Offline/relay_lost transitions either dispatch immediately (grace == 0)
+//     or start/reset a per-node grace timer (grace > 0).
+//   - Online recovery transitions cancel any pending grace timer silently (0
+//     offline alerts, 0 recovery alerts) or emit a recovery alert if the node
+//     was previously alerted offline.
 func (d *Dispatcher) EmitNodeStatusAlert(ctx context.Context, payload NodeStatusAlertPayload) bool {
-	if strings.TrimSpace(payload.OldStatus) == strings.TrimSpace(payload.NewStatus) {
+	if d == nil {
 		return false
 	}
-	if payload.NodesURL == "" && d.baseURLResolver != nil {
-		if base := strings.TrimRight(strings.TrimSpace(d.baseURLResolver(ctx)), "/"); base != "" {
+	payload.NodeID = strings.TrimSpace(payload.NodeID)
+	payload.OldStatus = strings.TrimSpace(payload.OldStatus)
+	payload.NewStatus = strings.TrimSpace(payload.NewStatus)
+	if payload.NodeID == "" || payload.OldStatus == payload.NewStatus {
+		return false
+	}
+
+	switch payload.NewStatus {
+	case string(store.NodeStatusOffline), string(store.NodeStatusRelayLost):
+		grace := d.resolveOfflineGrace(ctx)
+		if grace <= 0 {
+			if !d.offlineGrace.recordImmediateOffline(payload.NodeID, payload) {
+				return false
+			}
+			return d.enqueueNodeStatusAlert(ctx, payload)
+		}
+		return d.offlineGrace.scheduleOffline(payload.NodeID, payload, grace, d.onOfflineGraceExpired)
+
+	case string(store.NodeStatusOnline):
+		if !d.offlineGrace.recordOnline(payload.NodeID) {
+			return false
+		}
+		return d.enqueueNodeStatusAlert(ctx, payload)
+
+	default:
+		return false
+	}
+}
+
+func (d *Dispatcher) enqueueNodeStatusAlert(ctx context.Context, payload NodeStatusAlertPayload) bool {
+	payload.NodesURL = SanitizeDeepLink(payload.NodesURL)
+	if payload.NodesURL == "" {
+		if base := d.resolveConsoleBaseURL(ctx); base != "" {
 			payload.NodesURL = base + "/nodes"
 		}
 	}
@@ -395,10 +465,8 @@ func (d *Dispatcher) TestChannel(ctx context.Context, channelID string) (*Delive
 		Title:      "[APIS] 通知渠道测试",
 		Summary:    fmt.Sprintf("渠道「%s」连通性验证消息（发送时间 %s）", ch.Name, now.Format(time.RFC3339)),
 	}
-	if d.baseURLResolver != nil {
-		if base := strings.TrimRight(strings.TrimSpace(d.baseURLResolver(ctx)), "/"); base != "" {
-			ev.DeepLink = base + "/settings?tab=notifications"
-		}
+	if base := d.resolveConsoleBaseURL(ctx); base != "" {
+		ev.DeepLink = base + "/settings?tab=notifications"
 	}
 
 	target, secret, err := d.decryptChannelSecrets(ch)
@@ -481,6 +549,7 @@ func (d *Dispatcher) RunDeliveryGC(ctx context.Context) (int64, error) {
 func (d *Dispatcher) runWorker(ctx context.Context, done chan struct{}) {
 	defer close(done)
 	defer d.wg.Done()
+	defer d.offlineGrace.closeAll()
 	defer func() {
 		if r := recover(); r != nil {
 			d.logger.Error("notify worker top-level panic recovered",
@@ -494,6 +563,11 @@ func (d *Dispatcher) runWorker(ctx context.Context, done chan struct{}) {
 	defer gcTicker.Stop()
 
 	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
 		select {
 		case <-ctx.Done():
 			return

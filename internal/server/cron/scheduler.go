@@ -1280,11 +1280,11 @@ func (s *Scheduler) buildTriageURL(ctx context.Context, triageID string) string 
 	if triageID == "" {
 		return ""
 	}
-	path := "/audit?tab=triage&run=" + url.QueryEscape(triageID)
-	if base := s.resolveBaseURL(ctx); base != "" {
-		return base + path
+	base := s.resolveBaseURL(ctx)
+	if base == "" {
+		return ""
 	}
-	return path
+	return base + "/audit?tab=triage&run=" + url.QueryEscape(triageID)
 }
 
 func (s *Scheduler) buildHandoffURL(ctx context.Context, sessionID string) string {
@@ -1292,18 +1292,19 @@ func (s *Scheduler) buildHandoffURL(ctx context.Context, sessionID string) strin
 	if sessionID == "" {
 		return ""
 	}
-	path := "/workbench?session=" + url.QueryEscape(sessionID)
-	if base := s.resolveBaseURL(ctx); base != "" {
-		return base + path
+	base := s.resolveBaseURL(ctx)
+	if base == "" {
+		return ""
 	}
-	return path
+	return base + "/workbench?session=" + url.QueryEscape(sessionID)
 }
 
 func (s *Scheduler) resolveBaseURL(ctx context.Context) string {
 	if s.baseURLResolver == nil {
 		return ""
 	}
-	return strings.TrimRight(strings.TrimSpace(s.baseURLResolver(ctx)), "/")
+	base := strings.TrimRight(strings.TrimSpace(s.baseURLResolver(ctx)), "/")
+	return notify.SanitizeDeepLink(base)
 }
 
 func shouldNotify(minSev store.CronNotifyMinSeverity, actual store.TriageSeverity) bool {
