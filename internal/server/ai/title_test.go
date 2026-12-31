@@ -1855,3 +1855,162 @@ func TestGenerateSessionTitleManualOverwriteConcurrencyAndEmptyGuard(t *testing.
 		t.Fatalf("expected EventSessionTitleUpdated with Force=true")
 	}
 }
+
+func TestGenerateSessionTitleOptimisticLockConflictAndUpdatedAtTolerance(t *testing.T) {
+	t.Run("concurrent_manual_rename_returns_conflict_without_overwriting_or_emitting_sse", func(t *testing.T) {
+		ctx := context.Background()
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		client := &titleTestUnifiedClient{
+			fn: func(reqCtx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				close(started)
+				select {
+				case <-release:
+				case <-reqCtx.Done():
+					return nil, reqCtx.Err()
+				}
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "迟到的 AI 标题不应覆盖"}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			},
+		}
+
+		var titleEvents atomic.Int32
+		st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+			if ev.Type == EventSessionTitleUpdated {
+				titleEvents.Add(1)
+			}
+		})
+
+		sessID := "sess_f02_conflict"
+		seedTitleSession(t, st, sessID, "旧标题", store.SessionTitleSourceAuto)
+		if err := st.Messages().Create(ctx, &store.Message{
+			ID:            "msg_f02_c1",
+			SessionID:     sessID,
+			Role:          store.RoleUser,
+			Content:       "排查容器 OOMKilled",
+			ToolCallsJSON: "[]",
+			CreatedAt:     time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("create message: %v", err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := orch.GenerateSessionTitle(ctx, sessID, RunOptions{})
+			errCh <- err
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for LLM call to start")
+		}
+
+		// Concurrent manual rename while LLM is blocked.
+		sess, err := st.Sessions().GetByID(ctx, sessID)
+		if err != nil {
+			t.Fatalf("GetByID: %v", err)
+		}
+		sess.Title = "人工最新命名"
+		sess.TitleSource = store.SessionTitleSourceManual
+		sess.UpdatedAt = time.Now().UTC().Add(time.Second)
+		if err := st.Sessions().Update(ctx, sess); err != nil {
+			t.Fatalf("Update manual rename: %v", err)
+		}
+
+		close(release)
+		gotErr := <-errCh
+		if !errors.Is(gotErr, ErrAutoTitleConflict) {
+			t.Fatalf("GenerateSessionTitle err = %v, want ErrAutoTitleConflict", gotErr)
+		}
+
+		after, err := st.Sessions().GetByID(ctx, sessID)
+		if err != nil {
+			t.Fatalf("GetByID after conflict: %v", err)
+		}
+		if after.Title != "人工最新命名" || after.TitleSource != store.SessionTitleSourceManual {
+			t.Fatalf("manual title overwritten: got (%q, %q)", after.Title, after.TitleSource)
+		}
+		if titleEvents.Load() != 0 {
+			t.Fatalf("expected 0 SSE title events on conflict, got %d", titleEvents.Load())
+		}
+	})
+
+	t.Run("updated_at_refresh_without_title_change_still_succeeds", func(t *testing.T) {
+		ctx := context.Background()
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		client := &titleTestUnifiedClient{
+			fn: func(reqCtx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+				close(started)
+				select {
+				case <-release:
+				case <-reqCtx.Done():
+					return nil, reqCtx.Err()
+				}
+				return &wire.ChatResponse{
+					Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "容器 OOM 与内存限制排查"}},
+					StopReason: wire.StopReasonStop,
+				}, nil
+			},
+		}
+
+		var titleEvents atomic.Int32
+		st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+			if ev.Type == EventSessionTitleUpdated && ev.Force {
+				titleEvents.Add(1)
+			}
+		})
+
+		sessID := "sess_f02_touch_ok"
+		seedTitleSession(t, st, sessID, "旧自动标题", store.SessionTitleSourceAuto)
+		now := time.Now().UTC()
+		if err := st.Messages().Create(ctx, &store.Message{
+			ID:            "msg_f02_t1",
+			SessionID:     sessID,
+			Role:          store.RoleUser,
+			Content:       "排查容器 OOMKilled",
+			ToolCallsJSON: "[]",
+			CreatedAt:     now,
+		}); err != nil {
+			t.Fatalf("create message: %v", err)
+		}
+
+		type outcome struct {
+			res *AutoTitleResult
+			err error
+		}
+		doneCh := make(chan outcome, 1)
+		go func() {
+			res, err := orch.GenerateSessionTitle(ctx, sessID, RunOptions{})
+			doneCh <- outcome{res: res, err: err}
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for LLM call to start")
+		}
+
+		// Simulate message/node activity bumping updated_at without changing title/title_source.
+		if err := st.Sessions().TouchUpdatedAt(ctx, sessID, now.Add(5*time.Second)); err != nil {
+			t.Fatalf("TouchUpdatedAt: %v", err)
+		}
+
+		close(release)
+		out := <-doneCh
+		if out.err != nil {
+			t.Fatalf("GenerateSessionTitle failed despite unchanged title: %v", out.err)
+		}
+		if out.res == nil || out.res.Title != "容器 OOM 与内存限制排查" {
+			t.Fatalf("unexpected AutoTitleResult: %+v", out.res)
+		}
+		if titleEvents.Load() != 1 {
+			t.Fatalf("expected 1 forced SSE title event, got %d", titleEvents.Load())
+		}
+	})
+}

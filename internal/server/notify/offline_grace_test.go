@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -280,5 +282,345 @@ func TestBatch1_OfflineGrace_ConcurrentFlappingAndGracefulShutdownRaceFree(t *te
 	time.Sleep(150 * time.Millisecond)
 	if got := getAlerts(); len(got) != 0 {
 		t.Fatalf("expected 0 alerts after context cancellation (no offline storm), got %d: %+v", len(got), got)
+	}
+}
+
+// TestF01_RecoveryNotificationBypassesChannelDebounce verifies F-01:
+// with channel DebounceSec > 0 (300s), when the same node goes through:
+//   offline alert #1 -> recovery alert #1 -> (offline cooldown expires) ->
+//   offline alert #2 -> recovery #2 (still inside 300s from recovery #1),
+// the second recovery notification MUST NOT be suppressed and MUST be delivered.
+func TestF01_RecoveryNotificationBypassesChannelDebounce(t *testing.T) {
+	ctx := context.Background()
+	st, enc := newTestStoreAndEncryptor(t)
+
+	var (
+		mu     sync.Mutex
+		alerts []capturedNodeAlert
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			Payload NodeStatusAlertPayload `json:"payload"`
+		}
+		if err := json.Unmarshal(raw, &env); err == nil {
+			mu.Lock()
+			alerts = append(alerts, capturedNodeAlert{
+				NodeID:    env.Payload.NodeID,
+				OldStatus: env.Payload.OldStatus,
+				NewStatus: env.Payload.NewStatus,
+			})
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	createEncryptedChannel(t, st, enc, "nch_debounce_recovery", "Recovery Debounce Hook", store.NotificationChannelGenericWebhook,
+		srv.URL+"/hook", "", `{}`, `["node.status_alert"]`, "127.0.0.0/8", 300)
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advanceNow := func(delta time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(delta)
+		clockMu.Unlock()
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	disp, err := NewDispatcher(DispatcherConfig{
+		Store:                st,
+		Encryptor:            enc,
+		RetryDelays:          []time.Duration{5 * time.Millisecond},
+		DeliveryGCInterval:   time.Hour,
+		BaseURLResolver:      func(context.Context) string { return "https://console.example.com" },
+		OfflineGraceResolver: func(context.Context) time.Duration { return 0 },
+		Now:                  nowFn,
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	disp.Start(runCtx)
+	t.Cleanup(func() {
+		cancel()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shutCancel()
+		_ = disp.Shutdown(shutCtx)
+	})
+
+	waitSuccessRows := func(want int) {
+		t.Helper()
+		waitForCondition(t, 2*time.Second, func() bool {
+			rows, _, err := st.Notifications().ListDeliveries(ctx, store.NotificationDeliveryFilter{
+				ChannelID: "nch_debounce_recovery",
+				EventType: EventNodeStatusAlert,
+				Status:    store.NotificationDeliverySuccess,
+			})
+			return err == nil && len(rows) == want
+		})
+	}
+
+	// Round 1: t=0s offline -> delivered & offline debounce recorded.
+	if !disp.EmitNodeStatusAlert(ctx, NodeStatusAlertPayload{
+		NodeID:    "node_f01",
+		NodeName:  "f01-01",
+		OldStatus: "online",
+		NewStatus: "offline",
+		Reason:    "disconnect_1",
+	}) {
+		t.Fatalf("round 1 offline enqueue failed")
+	}
+	waitSuccessRows(1)
+
+	// Round 1: t=60s recovery -> delivered (bypasses cooldown).
+	advanceNow(60 * time.Second)
+	if !disp.EmitNodeStatusAlert(ctx, NodeStatusAlertPayload{
+		NodeID:    "node_f01",
+		NodeName:  "f01-01",
+		OldStatus: "offline",
+		NewStatus: "online",
+		Reason:    "recover_1",
+	}) {
+		t.Fatalf("round 1 recovery enqueue failed")
+	}
+	waitSuccessRows(2)
+
+	// Round 2: t=305s (305s since offline #1 > 300s debounce, but only 245s since recovery #1 < 300s!).
+	advanceNow(245 * time.Second)
+	if !disp.EmitNodeStatusAlert(ctx, NodeStatusAlertPayload{
+		NodeID:    "node_f01",
+		NodeName:  "f01-01",
+		OldStatus: "online",
+		NewStatus: "offline",
+		Reason:    "disconnect_2",
+	}) {
+		t.Fatalf("round 2 offline enqueue failed")
+	}
+	waitSuccessRows(3)
+
+	// Round 2: t=315s (only 255s since recovery #1 -> STILL within 300s recovery window).
+	// MUST NOT be suppressed; MUST be delivered cleanly.
+	advanceNow(10 * time.Second)
+	if !disp.EmitNodeStatusAlert(ctx, NodeStatusAlertPayload{
+		NodeID:    "node_f01",
+		NodeName:  "f01-01",
+		OldStatus: "offline",
+		NewStatus: "online",
+		Reason:    "recover_2",
+	}) {
+		t.Fatalf("round 2 recovery enqueue failed")
+	}
+	waitSuccessRows(4)
+
+	suppressed, _, err := st.Notifications().ListDeliveries(ctx, store.NotificationDeliveryFilter{
+		ChannelID: "nch_debounce_recovery",
+		EventType: EventNodeStatusAlert,
+		Status:    store.NotificationDeliverySuppressed,
+	})
+	if err != nil {
+		t.Fatalf("ListDeliveries suppressed: %v", err)
+	}
+	if len(suppressed) != 0 {
+		t.Fatalf("expected 0 suppressed deliveries, got %d", len(suppressed))
+	}
+
+	mu.Lock()
+	got := append([]capturedNodeAlert(nil), alerts...)
+	mu.Unlock()
+	if len(got) != 4 {
+		t.Fatalf("expected 4 delivered alerts, got %d: %+v", len(got), got)
+	}
+	wantStatuses := []string{"offline", "online", "offline", "online"}
+	for i, want := range wantStatuses {
+		if got[i].NodeID != "node_f01" || got[i].NewStatus != want {
+			t.Fatalf("alert[%d] = %+v, want node_f01/%s", i, got[i], want)
+		}
+	}
+}
+
+type queueDropCounterHandler struct {
+	drops *atomic.Int32
+}
+
+func (h *queueDropCounterHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *queueDropCounterHandler) Handle(_ context.Context, r slog.Record) error {
+	if strings.Contains(r.Message, "notify queue full") {
+		h.drops.Add(1)
+	}
+	return nil
+}
+func (h *queueDropCounterHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *queueDropCounterHandler) WithGroup(string) slog.Handler      { return h }
+
+// TestF04_FullQueueOfflineDropRollsBackAlertedOfflinePreventsOrphanRecovery verifies F-04:
+// when the notification queue is full and drops an offline alert (both immediate grace==0
+// and delayed grace>0 paths), alertedOffline MUST be rolled back for the matching generation
+// so a subsequent recovery transition does NOT send an orphaned recovery notification.
+func TestF04_FullQueueOfflineDropRollsBackAlertedOfflinePreventsOrphanRecovery(t *testing.T) {
+	cases := []struct {
+		name  string
+		grace time.Duration
+	}{
+		{name: "immediate_grace_zero", grace: 0},
+		{name: "expired_grace_timer", grace: 35 * time.Millisecond},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, enc := newTestStoreAndEncryptor(t)
+
+			var (
+				mu             sync.Mutex
+				nodeAlerts     []capturedNodeAlert
+				firstHit       = make(chan struct{})
+				firstHitOnce   sync.Once
+				releaseWebhook = make(chan struct{})
+				releaseOnce    sync.Once
+				drops          atomic.Int32
+			)
+			unblock := func() {
+				releaseOnce.Do(func() { close(releaseWebhook) })
+			}
+			t.Cleanup(unblock)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				var env struct {
+					EventType string                 `json:"event_type"`
+					Payload   NodeStatusAlertPayload `json:"payload"`
+				}
+				if err := json.Unmarshal(raw, &env); err == nil {
+					if env.EventType == EventCronTriageAlert {
+						firstHitOnce.Do(func() { close(firstHit) })
+						<-releaseWebhook
+					} else if env.EventType == EventNodeStatusAlert {
+						mu.Lock()
+						nodeAlerts = append(nodeAlerts, capturedNodeAlert{
+							NodeID:    env.Payload.NodeID,
+							OldStatus: env.Payload.OldStatus,
+							NewStatus: env.Payload.NewStatus,
+						})
+						mu.Unlock()
+					}
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(srv.Close)
+
+			createEncryptedChannel(t, st, enc, "nch_f04", "F04 Hook", store.NotificationChannelGenericWebhook,
+				srv.URL+"/hook", "", `{}`, `["node.status_alert","cron_triage.alert"]`, "127.0.0.0/8", 0)
+
+			runCtx, cancel := context.WithCancel(context.Background())
+			disp, err := NewDispatcher(DispatcherConfig{
+				Store:                st,
+				Encryptor:            enc,
+				QueueCapacity:        1,
+				RetryDelays:          []time.Duration{5 * time.Millisecond},
+				DeliveryGCInterval:   time.Hour,
+				OfflineGraceResolver: func(context.Context) time.Duration { return tc.grace },
+				Logger:               slog.New(&queueDropCounterHandler{drops: &drops}),
+			})
+			if err != nil {
+				cancel()
+				t.Fatalf("NewDispatcher: %v", err)
+			}
+			disp.Start(runCtx)
+			t.Cleanup(func() {
+				unblock()
+				cancel()
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer shutCancel()
+				_ = disp.Shutdown(shutCtx)
+			})
+
+			// 1. Block the single worker on filler #1, then occupy the 1-slot queue with filler #2.
+			if !disp.EmitCronTriageAlert(ctx, CronTriageAlertPayload{
+				TriageID:    "trg_block_1",
+				CronJobID:   "crn_f04",
+				CronJobName: "Blocker",
+				Severity:    "warning",
+			}) {
+				t.Fatalf("failed to emit blocker #1")
+			}
+			select {
+			case <-firstHit:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for worker to block on filler #1")
+			}
+			if !disp.EmitCronTriageAlert(ctx, CronTriageAlertPayload{
+				TriageID:    "trg_block_2",
+				CronJobID:   "crn_f04",
+				CronJobName: "Queue Filler",
+				Severity:    "warning",
+			}) {
+				t.Fatalf("failed to fill 1-slot queue with filler #2")
+			}
+
+			// 2. Trigger node offline while the queue is completely full.
+			enqueued := disp.EmitNodeStatusAlert(ctx, NodeStatusAlertPayload{
+				NodeID:    "node_f04_drop",
+				NodeName:  "f04-node",
+				OldStatus: "online",
+				NewStatus: "offline",
+				Reason:    "heartbeat_timeout",
+			})
+			if tc.grace == 0 {
+				if enqueued {
+					t.Fatalf("expected immediate offline emit to return false when queue is full")
+				}
+			} else {
+				if !enqueued {
+					t.Fatalf("expected grace offline scheduling to return true")
+				}
+				// Wait for the grace timer to fire, hit full queue drop, and finish rollback.
+				waitForCondition(t, 2*time.Second, func() bool {
+					return drops.Load() >= 1
+				})
+				// Give rollbackFailedOfflineEnqueue a moment to remove the empty state entry.
+				waitForCondition(t, 2*time.Second, func() bool {
+					disp.offlineGrace.mu.Lock()
+					_, exists := disp.offlineGrace.states["node_f04_drop"]
+					disp.offlineGrace.mu.Unlock()
+					return !exists
+				})
+			}
+
+			// 3. Unblock the worker so the queue drains completely.
+			unblock()
+			waitForCondition(t, 2*time.Second, func() bool {
+				rows, _, err := st.Notifications().ListDeliveries(ctx, store.NotificationDeliveryFilter{
+					ChannelID: "nch_f04",
+					EventType: EventCronTriageAlert,
+					Status:    store.NotificationDeliverySuccess,
+				})
+				return err == nil && len(rows) == 2
+			})
+
+			// 4. Node comes back online -> MUST NOT emit an orphaned recovery notification.
+			if disp.EmitNodeStatusAlert(ctx, NodeStatusAlertPayload{
+				NodeID:    "node_f04_drop",
+				NodeName:  "f04-node",
+				OldStatus: "offline",
+				NewStatus: "online",
+				Reason:    "reconnected",
+			}) {
+				t.Fatalf("expected recovery after dropped offline alert to be suppressed (no orphan recovery)")
+			}
+
+			time.Sleep(80 * time.Millisecond)
+			mu.Lock()
+			got := append([]capturedNodeAlert(nil), nodeAlerts...)
+			mu.Unlock()
+			if len(got) != 0 {
+				t.Fatalf("expected 0 node status alerts (no orphan recovery), got %+v", got)
+			}
+		})
 	}
 }

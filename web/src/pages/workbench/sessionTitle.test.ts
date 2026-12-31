@@ -321,6 +321,42 @@ describe("workbench sessionTitle helpers", () => {
     assert.equal(merged.titleSource, "auto");
   });
 
+  it("ignores stale force=true title updates whose updated_at is older than local state (F-02)", () => {
+    const newerManualList: SessionTitlePatchTarget[] = [
+      {
+        id: "sess_race",
+        title: "人工刚保存的新标题",
+        titleSource: "manual",
+        updatedAt: "2026-12-31T10:05:00Z",
+      },
+    ];
+
+    // Stale force=true SSE frame with an older updated_at MUST be ignored.
+    const ignored = applySessionTitleUpdate(newerManualList, {
+      session_id: "sess_race",
+      title: "晚到的旧 AI 标题",
+      title_source: "auto",
+      force: true,
+      updated_at: "2026-12-31T10:04:59Z",
+    });
+    assert.equal(ignored, newerManualList);
+    assert.equal(ignored[0].title, "人工刚保存的新标题");
+    assert.equal(ignored[0].titleSource, "manual");
+    assert.equal(ignored[0].updatedAt, "2026-12-31T10:05:00Z");
+
+    // Equal or newer updated_at with force=true still applies normally.
+    const applied = applySessionTitleUpdate(newerManualList, {
+      session_id: "sess_race",
+      title: "更新的 AI 标题",
+      title_source: "auto",
+      force: true,
+      updated_at: "2026-12-31T10:05:00Z",
+    });
+    assert.notEqual(applied, newerManualList);
+    assert.equal(applied[0].title, "更新的 AI 标题");
+    assert.equal(applied[0].titleSource, "auto");
+  });
+
   it("executeAutoTitleAction handles loading state, duplicate click guard, success update, and failure preservation", async () => {
     const inFlight = new Set<string>();
     const loadingEvents: Array<{ id: string; loading: boolean }> = [];

@@ -109,6 +109,7 @@ var (
 	ErrAttachmentFileMissing     = errors.New("ai: attachment file is missing on storage")
 	ErrSessionEmptyForTitle      = errors.New("ai: session has no conversation messages for title generation")
 	ErrAutoTitleInProgress       = errors.New("ai: session auto-title generation is already in progress")
+	ErrAutoTitleConflict         = errors.New("ai: session title was modified concurrently during auto-title generation")
 	ErrAutoTitleGenerationFailed = errors.New("ai: failed to generate valid session title")
 )
 

@@ -852,6 +852,8 @@ func (s *Server) handleAutoTitleSession(w http.ResponseWriter, r *http.Request) 
 			writeAPIError(w, http.StatusBadRequest, "当前会话暂无对话内容，无法生成标题")
 		case errors.Is(err, ai.ErrAutoTitleInProgress):
 			writeAPIError(w, http.StatusConflict, "当前会话正在生成标题，请稍候")
+		case errors.Is(err, ai.ErrAutoTitleConflict):
+			writeAPIError(w, http.StatusConflict, "标题在生成期间已被修改，已保留最新标题")
 		case errors.Is(err, ai.ErrNoLLMClient):
 			writeAPIError(w, http.StatusServiceUnavailable, "尚未配置可用的 LLM 模型，无法生成标题")
 		case errors.Is(err, oauth.ErrOAuthNotConnected):

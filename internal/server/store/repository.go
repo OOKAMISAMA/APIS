@@ -56,7 +56,7 @@ type SessionRepository interface {
 	ClearAllExpiredAutoModes(ctx context.Context, now time.Time) (int64, error)
 	TouchUpdatedAt(ctx context.Context, id string, updatedAt time.Time) error
 	UpdateAutoTitle(ctx context.Context, id, title string, updatedAt time.Time) (bool, error)
-	ForceUpdateAutoTitle(ctx context.Context, id, title string, updatedAt time.Time) error
+	ForceUpdateAutoTitle(ctx context.Context, id, expectedTitle string, expectedTitleSource SessionTitleSource, title string, updatedAt time.Time) error
 	FreezePromptSnapshot(ctx context.Context, id, snapshot, metaJSON string, updatedAt time.Time) error
 	UpdatePromptSnapshotMeta(ctx context.Context, id, metaJSON string, updatedAt time.Time) error
 	BumpAffinityEpoch(ctx context.Context, id, cacheStatsJSON string, updatedAt time.Time) (int, error)

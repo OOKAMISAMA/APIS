@@ -62,15 +62,16 @@ func (g *offlineGraceDebouncer) isClosed() bool {
 }
 
 // recordImmediateOffline marks nodeID as alerted-offline immediately (grace == 0)
-// and stops any previous pending timer. Returns false if the debouncer is closed.
-func (g *offlineGraceDebouncer) recordImmediateOffline(nodeID string, payload NodeStatusAlertPayload) bool {
+// and stops any previous pending timer. Returns the generation token and true,
+// or (0, false) if the debouncer is closed.
+func (g *offlineGraceDebouncer) recordImmediateOffline(nodeID string, payload NodeStatusAlertPayload) (uint64, bool) {
 	if g == nil {
-		return false
+		return 0, false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed {
-		return false
+		return 0, false
 	}
 	st := g.states[nodeID]
 	if st == nil {
@@ -85,7 +86,7 @@ func (g *offlineGraceDebouncer) recordImmediateOffline(nodeID string, payload No
 	st.pending = false
 	st.alertedOffline = true
 	st.payload = payload
-	return true
+	return st.gen, true
 }
 
 // scheduleOffline starts or resets nodeID's delayed offline timer and invokes
@@ -181,23 +182,42 @@ func (g *offlineGraceDebouncer) cancelIfMatchingGen(nodeID string, gen uint64) {
 	}
 }
 
-func (g *offlineGraceDebouncer) commitExpiredOffline(nodeID string, gen uint64) (NodeStatusAlertPayload, bool) {
+func (g *offlineGraceDebouncer) commitExpiredOffline(nodeID string, gen uint64) (NodeStatusAlertPayload, uint64, bool) {
 	if g == nil {
-		return NodeStatusAlertPayload{}, false
+		return NodeStatusAlertPayload{}, 0, false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed {
-		return NodeStatusAlertPayload{}, false
+		return NodeStatusAlertPayload{}, 0, false
 	}
 	st := g.states[nodeID]
 	if st == nil || !st.pending || st.gen != gen {
-		return NodeStatusAlertPayload{}, false
+		return NodeStatusAlertPayload{}, 0, false
 	}
 	st.pending = false
 	st.timer = nil
 	st.alertedOffline = true
-	return st.payload, true
+	return st.payload, st.gen, true
+}
+
+// rollbackFailedOfflineEnqueue reverts alertedOffline when a lock-free queue
+// enqueue fails (e.g. queue full) for the exact same generation token, ensuring
+// a dropped offline alert does not later emit an orphaned recovery notification.
+func (g *offlineGraceDebouncer) rollbackFailedOfflineEnqueue(nodeID string, gen uint64) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.states[nodeID]
+	if st == nil || st.gen != gen {
+		return
+	}
+	st.alertedOffline = false
+	if !st.pending {
+		delete(g.states, nodeID)
+	}
 }
 
 func (d *Dispatcher) resolveOfflineGrace(ctx context.Context) time.Duration {
@@ -229,7 +249,7 @@ func (d *Dispatcher) onOfflineGraceExpired(nodeID string, gen uint64) {
 		return
 	}
 
-	payload, ok := d.offlineGrace.commitExpiredOffline(nodeID, gen)
+	payload, committedGen, ok := d.offlineGrace.commitExpiredOffline(nodeID, gen)
 	if !ok {
 		return
 	}
@@ -240,5 +260,7 @@ func (d *Dispatcher) onOfflineGraceExpired(nodeID string, gen uint64) {
 	}
 	lookupCtx, cancel := context.WithTimeout(lookupBase, 500*time.Millisecond)
 	defer cancel()
-	d.enqueueNodeStatusAlert(lookupCtx, payload)
+	if enqueued := d.enqueueNodeStatusAlert(lookupCtx, payload); !enqueued {
+		d.offlineGrace.rollbackFailedOfflineEnqueue(nodeID, committedGen)
+	}
 }

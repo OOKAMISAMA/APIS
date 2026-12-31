@@ -1588,6 +1588,59 @@ func TestSessionTitleSourceAndAtomicUpdateAutoTitle(t *testing.T) {
 	if final.Title != "人工最终标题" || final.TitleSource != SessionTitleSourceManual {
 		t.Fatalf("manual rename did not persist: %+v", final)
 	}
+
+	// 6. ForceUpdateAutoTitle optimistic lock on (title, title_source) tolerates updated_at changes
+	//    but rejects stale title/source with ErrConflict and missing ID with ErrNotFound (F-02).
+	if err := s.Sessions().TouchUpdatedAt(ctx, sessDefault.ID, now.Add(6*time.Second)); err != nil {
+		t.Fatalf("TouchUpdatedAt: %v", err)
+	}
+	if err := s.Sessions().ForceUpdateAutoTitle(
+		ctx,
+		sessDefault.ID,
+		"旧标题不匹配",
+		SessionTitleSourceManual,
+		"不应覆盖",
+		now.Add(7*time.Second),
+	); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ForceUpdateAutoTitle mismatched title err = %v, want ErrConflict", err)
+	}
+	if err := s.Sessions().ForceUpdateAutoTitle(
+		ctx,
+		sessDefault.ID,
+		"人工最终标题",
+		SessionTitleSourceAuto,
+		"不应覆盖",
+		now.Add(7*time.Second),
+	); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ForceUpdateAutoTitle mismatched source err = %v, want ErrConflict", err)
+	}
+	if err := s.Sessions().ForceUpdateAutoTitle(
+		ctx,
+		sessDefault.ID,
+		"人工最终标题",
+		SessionTitleSourceManual,
+		"显式 AI 重命名成功",
+		now.Add(8*time.Second),
+	); err != nil {
+		t.Fatalf("ForceUpdateAutoTitle matching snapshot err = %v", err)
+	}
+	afterForce, err := s.Sessions().GetByID(ctx, sessDefault.ID)
+	if err != nil {
+		t.Fatalf("GetByID afterForce: %v", err)
+	}
+	if afterForce.Title != "显式 AI 重命名成功" || afterForce.TitleSource != SessionTitleSourceAuto {
+		t.Fatalf("afterForce = (%q, %q), want (显式 AI 重命名成功, auto)", afterForce.Title, afterForce.TitleSource)
+	}
+	if err := s.Sessions().ForceUpdateAutoTitle(
+		ctx,
+		"sess_missing_id",
+		"any",
+		SessionTitleSourceDefault,
+		"新标题",
+		now.Add(9*time.Second),
+	); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ForceUpdateAutoTitle missing session err = %v, want ErrNotFound", err)
+	}
 }
 
 func TestMigration007_NodeVersionMetadataRoundtrip(t *testing.T) {

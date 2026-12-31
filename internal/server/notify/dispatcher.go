@@ -412,10 +412,15 @@ func (d *Dispatcher) EmitNodeStatusAlert(ctx context.Context, payload NodeStatus
 	case string(store.NodeStatusOffline), string(store.NodeStatusRelayLost):
 		grace := d.resolveOfflineGrace(ctx)
 		if grace <= 0 {
-			if !d.offlineGrace.recordImmediateOffline(payload.NodeID, payload) {
+			gen, ok := d.offlineGrace.recordImmediateOffline(payload.NodeID, payload)
+			if !ok {
 				return false
 			}
-			return d.enqueueNodeStatusAlert(ctx, payload)
+			enqueued := d.enqueueNodeStatusAlert(ctx, payload)
+			if !enqueued {
+				d.offlineGrace.rollbackFailedOfflineEnqueue(payload.NodeID, gen)
+			}
+			return enqueued
 		}
 		return d.offlineGrace.scheduleOffline(payload.NodeID, payload, grace, d.onOfflineGraceExpired)
 
@@ -637,8 +642,16 @@ func (d *Dispatcher) deliverToChannel(ctx context.Context, ch *store.Notificatio
 	now := d.nowFn()
 	deliveryID := newDeliveryID()
 
+	isNodeStatusDebounceCandidate := ev.EventType == EventNodeStatusAlert &&
+		ev.NodeStatusAlert != nil &&
+		ch.DebounceSec > 0 &&
+		strings.TrimSpace(ev.NodeStatusAlert.NewStatus) != string(store.NodeStatusOnline)
+
 	// Node status alert debounce check (memory lock held ONLY for map lookup).
-	if ev.EventType == EventNodeStatusAlert && ev.NodeStatusAlert != nil && ch.DebounceSec > 0 {
+	// Recovery notifications (NewStatus == online) intentionally bypass channel
+	// cooldown: upstream offline_grace guarantees only previously alerted-offline
+	// nodes emit a single paired recovery event.
+	if isNodeStatusDebounceCandidate {
 		key := debounceKey{
 			channelID: ch.ID,
 			nodeID:    ev.NodeStatusAlert.NodeID,
@@ -726,7 +739,7 @@ func (d *Dispatcher) deliverToChannel(ctx context.Context, ch *store.Notificatio
 	status := store.NotificationDeliveryFailed
 	if lastOutcome.Success {
 		status = store.NotificationDeliverySuccess
-		if ev.EventType == EventNodeStatusAlert && ev.NodeStatusAlert != nil && ch.DebounceSec > 0 {
+		if isNodeStatusDebounceCandidate {
 			d.markDebounced(debounceKey{
 				channelID: ch.ID,
 				nodeID:    ev.NodeStatusAlert.NodeID,

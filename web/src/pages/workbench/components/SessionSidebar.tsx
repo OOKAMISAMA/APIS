@@ -176,16 +176,21 @@ function SidebarContent({
     }, 220);
   };
 
-  // If the session currently being inline-renamed is deleted, exit edit mode cleanly.
+  // If the session currently being inline-renamed is deleted or starts AI auto-titling,
+  // exit edit mode cleanly.
   useEffect(() => {
-    if (editingSessionId && !sessions.some((s) => s.id === editingSessionId)) {
+    if (
+      editingSessionId &&
+      (!sessions.some((s) => s.id === editingSessionId) ||
+        autoTitlingSessionIds?.has(editingSessionId))
+    ) {
       setEditingSessionId(null);
       setEditingDraft("");
     }
-  }, [editingSessionId, sessions]);
+  }, [editingSessionId, sessions, autoTitlingSessionIds]);
 
   const startInlineRename = (session: WorkbenchSessionItem) => {
-    if (!onRename) return;
+    if (!onRename || autoTitlingSessionIds?.has(session.id)) return;
     cancellingEditRef.current = false;
     setEditingSessionId(session.id);
     setEditingDraft(session.title);
@@ -562,7 +567,7 @@ function SidebarContent({
                                 onAfterSelect?.();
                               }}
                               onDoubleClick={(e) => {
-                                if (!onRename) return;
+                                if (!onRename || isAutoTitling) return;
                                 e.stopPropagation();
                                 startInlineRename(session);
                               }}
@@ -668,14 +673,25 @@ function SidebarContent({
                               {onRename && (
                                 <button
                                   type="button"
+                                  disabled={isAutoTitling}
                                   onClick={(e) => {
+                                    if (isAutoTitling) return;
                                     e.stopPropagation();
                                     startInlineRename(session);
                                   }}
-                                  title="重命名会话"
+                                  title={
+                                    isAutoTitling
+                                      ? "AI 正在生成标题，暂不可手动重命名"
+                                      : "重命名会话"
+                                  }
                                   aria-label={`重命名会话 ${session.title}`}
                                   data-testid={`session-rename-btn-${session.id}`}
-                                  className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground/70 hover:bg-accent hover:text-foreground"
+                                  className={cn(
+                                    "inline-flex h-6 w-6 items-center justify-center rounded transition-colors",
+                                    isAutoTitling
+                                      ? "cursor-not-allowed text-muted-foreground/40"
+                                      : "text-muted-foreground/70 hover:bg-accent hover:text-foreground"
+                                  )}
                                 >
                                   <Pencil className="h-3 w-3" />
                                 </button>

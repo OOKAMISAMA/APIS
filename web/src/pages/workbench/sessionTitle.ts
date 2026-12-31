@@ -47,8 +47,21 @@ export function applySessionTitleUpdate<T extends SessionTitlePatchTarget>(
       return session;
     }
     const nextSource = event.title_source ?? session.titleSource;
-    if (
-      !event.force &&
+    if (event.force) {
+      const incomingUpdatedAtRaw =
+        event.updated_at?.trim() || event.timestamp?.trim();
+      if (incomingUpdatedAtRaw && session.updatedAt) {
+        const incomingMs = Date.parse(incomingUpdatedAtRaw);
+        const currentMs = Date.parse(session.updatedAt);
+        if (
+          Number.isFinite(incomingMs) &&
+          Number.isFinite(currentMs) &&
+          incomingMs < currentMs
+        ) {
+          return session;
+        }
+      }
+    } else if (
       event.title_source &&
       session.titleSource &&
       titleSourceRank(session.titleSource) > titleSourceRank(event.title_source)

@@ -1081,6 +1081,11 @@ func (o *Orchestrator) GenerateSessionTitle(
 		return nil, fmt.Errorf("generate session title load session %q: %w", sessionID, err)
 	}
 
+	// Snapshot title + source before invoking the LLM so a concurrent manual
+	// rename during generation is never silently overwritten (F-02).
+	expectedTitle := sess.Title
+	expectedTitleSource := sess.TitleSource
+
 	history, err := o.store.Messages().ListBySession(ctx, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("generate session title load messages %q: %w", sessionID, err)
@@ -1146,9 +1151,12 @@ func (o *Orchestrator) GenerateSessionTitle(
 	defer persistCancel()
 
 	now := o.now()
-	if err := o.store.Sessions().ForceUpdateAutoTitle(persistCtx, sessionID, title, now); err != nil {
+	if err := o.store.Sessions().ForceUpdateAutoTitle(persistCtx, sessionID, expectedTitle, expectedTitleSource, title, now); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("persist explicit auto title %q: %w", sessionID, ErrSessionNotFound)
+		}
+		if errors.Is(err, store.ErrConflict) {
+			return nil, fmt.Errorf("persist explicit auto title %q: %w", sessionID, ErrAutoTitleConflict)
 		}
 		return nil, fmt.Errorf("persist explicit auto title %q: %w", sessionID, err)
 	}

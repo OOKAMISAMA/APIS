@@ -957,27 +957,57 @@ func (r *sqliteSessionRepo) UpdateAutoTitle(ctx context.Context, id, title strin
 }
 
 // ForceUpdateAutoTitle atomically overwrites a session's title and sets
-// title_source = 'auto' for an explicit user-triggered AI rename, regardless of
-// whether the previous title_source was 'default', 'auto', or 'manual'.
-func (r *sqliteSessionRepo) ForceUpdateAutoTitle(ctx context.Context, id, title string, updatedAt time.Time) error {
+// title_source = 'auto' for an explicit user-triggered AI rename ONLY when the
+// session's current (title, title_source) still match the snapshot captured
+// before the LLM call. Returns ErrNotFound if the session was deleted, or
+// ErrConflict if the title or title_source changed concurrently.
+func (r *sqliteSessionRepo) ForceUpdateAutoTitle(
+	ctx context.Context,
+	id, expectedTitle string,
+	expectedTitleSource SessionTitleSource,
+	title string,
+	updatedAt time.Time,
+) error {
 	id = strings.TrimSpace(id)
 	title = strings.TrimSpace(title)
 	if id == "" || title == "" {
 		return fmt.Errorf("force update auto title: %w", ErrInvalidInput)
 	}
+	if expectedTitleSource == "" {
+		expectedTitleSource = SessionTitleSourceDefault
+	}
+	if !expectedTitleSource.IsValid() {
+		return fmt.Errorf("force update auto title: invalid expected title_source %q: %w", expectedTitleSource, ErrInvalidInput)
+	}
 	res, err := r.store.db.ExecContext(
 		ctx,
 		`UPDATE sessions
 		SET title = ?, title_source = 'auto', updated_at = ?
-		WHERE id = ?`,
+		WHERE id = ? AND title = ? AND title_source = ?`,
 		title,
 		timeOrNowMillis(updatedAt),
 		id,
+		expectedTitle,
+		string(expectedTitleSource),
 	)
 	if err != nil {
 		return mapSQLiteErr("force update auto title", err)
 	}
-	return ensureRowsAffected(res, "force update auto title")
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("force update auto title rows affected: %w", err)
+	}
+	if affected == 0 {
+		var exists int
+		if qErr := r.store.db.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, id).Scan(&exists); qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return fmt.Errorf("force update auto title: %w", ErrNotFound)
+			}
+			return mapSQLiteErr("force update auto title check exists", qErr)
+		}
+		return fmt.Errorf("force update auto title: %w", ErrConflict)
+	}
+	return nil
 }
 
 func (r *sqliteSessionRepo) FreezePromptSnapshot(ctx context.Context, id, snapshot, metaJSON string, updatedAt time.Time) error {

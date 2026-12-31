@@ -664,3 +664,424 @@ zeroRunDone:
 		t.Fatalf("expected explicit node_web_01 bound, got %+v", boundSess.Nodes)
 	}
 }
+
+func TestSessionAutoTitleOptimisticLockConcurrentManualRenameAndUpdatedAtRefresh(t *testing.T) {
+	ctx := context.Background()
+	st := openAPITestStore(t)
+	broker := NewSSEBroker()
+	t.Cleanup(broker.Close)
+
+	mockLLM := &apiTitleMockLLM{
+		autoTitle: "AI 延迟返回的旧标题",
+	}
+
+	orch, err := ai.NewOrchestrator(ai.OrchestratorConfig{
+		Store:            st,
+		Dispatcher:       &fakeAPIDispatcher{},
+		Guard:            guard.NewDefault(),
+		UnifiedLLMClient: mockLLM,
+		AutoTitleTimeout: 5 * time.Second,
+		EventSink:        broker.PublishAIEvent,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Close() })
+
+	srv, err := NewServer(ServerConfig{
+		Store:                st,
+		Orchestrator:         orch,
+		SSEBroker:            broker,
+		InitialAdminPassword: "AdminPassword123!",
+		JWTSecret:            []byte("test-secret-key-at-least-32-bytes-long"),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	token := loginTestAdmin(t, ts.URL, "AdminPassword123!")
+
+	// Subtest 1 (F-02 conflict): PATCH manual rename while auto-title LLM is blocked ->
+	// auto-title returns 409 Conflict, preserves manual title, and broadcasts NO stale SSE event.
+	t.Run("concurrent_manual_rename_returns_409_and_preserves_manual_title", func(t *testing.T) {
+		createResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions", token, map[string]any{
+			"title": "初始手动标题",
+		})
+		if createResp.StatusCode != http.StatusCreated {
+			t.Fatalf("create session status = %d", createResp.StatusCode)
+		}
+		var sess SessionResponse
+		if err := json.NewDecoder(createResp.Body).Decode(&sess); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		_ = createResp.Body.Close()
+
+		if err := st.Messages().Create(ctx, &store.Message{
+			ID:            "msg_f02_api_c1",
+			SessionID:     sess.ID,
+			Role:          store.RoleUser,
+			Content:       "生产 Redis 节点内存告警，请协助排查大 key",
+			ToolCallsJSON: "[]",
+			CreatedAt:     time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("seed message: %v", err)
+		}
+
+		sub, ok := broker.subscribe("")
+		if !ok {
+			t.Fatalf("broker.subscribe failed")
+		}
+		t.Cleanup(func() { broker.unsubscribe(sub) })
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		mockLLM.mu.Lock()
+		mockLLM.autoTitle = "AI 不应覆盖的标题"
+		mockLLM.autoStarted = started
+		mockLLM.autoRelease = release
+		mockLLM.mu.Unlock()
+
+		statusCh := make(chan int, 1)
+		go func() {
+			resp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/auto-title", token, nil)
+			_ = resp.Body.Close()
+			statusCh <- resp.StatusCode
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for auto-title LLM call")
+		}
+
+		// User manually renames via PATCH while LLM is blocked.
+		patchResp := doAuthedJSON(t, http.MethodPatch, ts.URL+"/api/v1/sessions/"+sess.ID, token, map[string]any{
+			"title": "并发人工最终标题",
+		})
+		_ = patchResp.Body.Close()
+		if patchResp.StatusCode != http.StatusOK {
+			t.Fatalf("concurrent PATCH status = %d, want 200", patchResp.StatusCode)
+		}
+
+		// Drain the manual rename SSE event before unblocking LLM.
+		select {
+		case msg := <-sub.ch:
+			if msg.event != string(ai.EventSessionTitleUpdated) {
+				t.Fatalf("unexpected SSE event from PATCH: %q", msg.event)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for PATCH SSE event")
+		}
+
+		close(release)
+		gotStatus := <-statusCh
+		if gotStatus != http.StatusConflict {
+			t.Fatalf("auto-title status after concurrent manual rename = %d, want 409", gotStatus)
+		}
+
+		mockLLM.mu.Lock()
+		mockLLM.autoStarted = nil
+		mockLLM.autoRelease = nil
+		mockLLM.mu.Unlock()
+
+		// Verify DB and GET API preserve the manual title.
+		persisted, err := st.Sessions().GetByID(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("GetByID: %v", err)
+		}
+		if persisted.Title != "并发人工最终标题" || persisted.TitleSource != store.SessionTitleSourceManual {
+			t.Fatalf("persisted title = (%q, %q), want (并发人工最终标题, manual)", persisted.Title, persisted.TitleSource)
+		}
+
+		getResp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/sessions/"+sess.ID, token, nil)
+		var detail SessionDetailResponse
+		if err := json.NewDecoder(getResp.Body).Decode(&detail); err != nil {
+			t.Fatalf("decode detail: %v", err)
+		}
+		_ = getResp.Body.Close()
+		if detail.Session.Title != "并发人工最终标题" || detail.Session.TitleSource != store.SessionTitleSourceManual {
+			t.Fatalf("GET detail title = (%q, %q), want (并发人工最终标题, manual)", detail.Session.Title, detail.Session.TitleSource)
+		}
+
+		// Ensure no stale SSE title event was emitted by the conflicted auto-title call.
+		select {
+		case msg := <-sub.ch:
+			if msg.event == string(ai.EventSessionTitleUpdated) {
+				t.Fatalf("unexpected stale session_title_updated SSE event after 409 conflict: %s", string(msg.data))
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+
+	// Subtest 2 (F-02 positive): refreshing updated_at via message activity during LLM call
+	// (without changing title/title_source) MUST still allow auto-title to succeed with 200.
+	t.Run("updated_at_refresh_without_title_change_succeeds_200", func(t *testing.T) {
+		createResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions", token, map[string]any{
+			"title": "待 AI 重命名会话",
+		})
+		if createResp.StatusCode != http.StatusCreated {
+			t.Fatalf("create session status = %d", createResp.StatusCode)
+		}
+		var sess SessionResponse
+		if err := json.NewDecoder(createResp.Body).Decode(&sess); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		_ = createResp.Body.Close()
+
+		now := time.Now().UTC()
+		if err := st.Messages().Create(ctx, &store.Message{
+			ID:            "msg_f02_api_p1",
+			SessionID:     sess.ID,
+			Role:          store.RoleUser,
+			Content:       "Nginx 上游连接超时 504 排查",
+			ToolCallsJSON: "[]",
+			CreatedAt:     now,
+		}); err != nil {
+			t.Fatalf("seed message: %v", err)
+		}
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		mockLLM.mu.Lock()
+		mockLLM.autoTitle = "Nginx 504 上游超时排查"
+		mockLLM.autoStarted = started
+		mockLLM.autoRelease = release
+		mockLLM.mu.Unlock()
+
+		type resPair struct {
+			status int
+			body   SessionResponse
+		}
+		resCh := make(chan resPair, 1)
+		go func() {
+			resp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/auto-title", token, nil)
+			defer resp.Body.Close()
+			var out SessionResponse
+			_ = json.NewDecoder(resp.Body).Decode(&out)
+			resCh <- resPair{status: resp.StatusCode, body: out}
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for auto-title LLM call")
+		}
+
+		// Append another message and bump sessions.updated_at while LLM is blocked (title unchanged).
+		if err := st.Messages().Create(ctx, &store.Message{
+			ID:            "msg_f02_api_p2",
+			SessionID:     sess.ID,
+			Role:          store.RoleUser,
+			Content:       "补充：upstream keepalive 配置为 32",
+			ToolCallsJSON: "[]",
+			CreatedAt:     now.Add(2 * time.Second),
+		}); err != nil {
+			t.Fatalf("append second message: %v", err)
+		}
+		if err := st.Sessions().TouchUpdatedAt(ctx, sess.ID, now.Add(3*time.Second)); err != nil {
+			t.Fatalf("TouchUpdatedAt: %v", err)
+		}
+
+		close(release)
+		got := <-resCh
+
+		mockLLM.mu.Lock()
+		mockLLM.autoStarted = nil
+		mockLLM.autoRelease = nil
+		mockLLM.mu.Unlock()
+
+		if got.status != http.StatusOK {
+			t.Fatalf("auto-title status after updated_at refresh = %d, want 200", got.status)
+		}
+		if got.body.Title != "Nginx 504 上游超时排查" || got.body.TitleSource != store.SessionTitleSourceAuto {
+			t.Fatalf("unexpected response body: title=%q source=%q", got.body.Title, got.body.TitleSource)
+		}
+	})
+}
+
+func TestSessionAutoTitleAuthServiceToken403AndCookieCSRF(t *testing.T) {
+	ctx := context.Background()
+	st := openAPITestStore(t)
+	broker := NewSSEBroker()
+	t.Cleanup(broker.Close)
+
+	mockLLM := &apiTitleMockLLM{
+		autoTitle: "不应被未授权请求触发",
+	}
+
+	orch, err := ai.NewOrchestrator(ai.OrchestratorConfig{
+		Store:            st,
+		Dispatcher:       &fakeAPIDispatcher{},
+		Guard:            guard.NewDefault(),
+		UnifiedLLMClient: mockLLM,
+		AutoTitleTimeout: 5 * time.Second,
+		EventSink:        broker.PublishAIEvent,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Close() })
+
+	srv, err := NewServer(ServerConfig{
+		Store:                st,
+		Orchestrator:         orch,
+		SSEBroker:            broker,
+		InitialAdminPassword: "AdminPassword123!",
+		JWTSecret:            []byte("test-secret-key-at-least-32-bytes-long"),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	handler := srv.Handler()
+
+	// Login to obtain both Bearer JWT and apis_token Cookie.
+	loginReq := httptest.NewRequest(http.MethodPost, "http://apis.example.com/api/v1/auth/login", strings.NewReader(`{"password":"AdminPassword123!"}`))
+	loginReq.Host = "apis.example.com"
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login failed: status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginOut struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginOut); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+	var authCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == authCookieName {
+			authCookie = c
+			break
+		}
+	}
+	if authCookie == nil {
+		t.Fatalf("expected %s cookie from login", authCookieName)
+	}
+
+	// Seed a node for ServiceToken scope and a session with a real user message
+	// so any auth/CSRF bypass would reach the LLM.
+	now := time.Now().UTC()
+	if err := st.Nodes().Create(ctx, &store.Node{
+		ID:          "node_f06_scope",
+		Name:        "f06-node",
+		SecretHash:  "hash_f06_node",
+		Status:      store.NodeStatusOnline,
+		ConnectMode: protocol.ConnectModeDirect,
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	sessID := "sess_f06_auth"
+	if err := st.Sessions().Create(ctx, &store.Session{
+		ID:          sessID,
+		Title:       "F06 鉴权测试会话",
+		TitleSource: store.SessionTitleSourceManual,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := st.Messages().Create(ctx, &store.Message{
+		ID:            "msg_f06_1",
+		SessionID:     sessID,
+		Role:          store.RoleUser,
+		Content:       "检查集群 CPU 负载异常",
+		ToolCallsJSON: "[]",
+		CreatedAt:     now,
+	}); err != nil {
+		t.Fatalf("create message: %v", err)
+	}
+
+	// Create a valid active apis_st_ Service Token via Admin API.
+	stReq := httptest.NewRequest(http.MethodPost, "http://apis.example.com/api/v1/settings/service-tokens",
+		strings.NewReader(`{"name":"f06-token","actor_label":"f06-agent","node_scope_ids":["node_f06_scope"]}`))
+	stReq.Host = "apis.example.com"
+	stReq.Header.Set("Authorization", "Bearer "+loginOut.Token)
+	stReq.Header.Set("Content-Type", "application/json")
+	stRec := httptest.NewRecorder()
+	handler.ServeHTTP(stRec, stReq)
+	if stRec.Code != http.StatusCreated {
+		t.Fatalf("create service token failed: status=%d body=%s", stRec.Code, stRec.Body.String())
+	}
+	var stResp CreateServiceTokenResponse
+	if err := json.Unmarshal(stRec.Body.Bytes(), &stResp); err != nil || !strings.HasPrefix(stResp.RawToken, "apis_st_") {
+		t.Fatalf("unexpected service token response: %s", stRec.Body.String())
+	}
+
+	// 1. Valid apis_st_ ServiceToken calling POST /api/v1/sessions/{id}/auto-title MUST return 403 and 0 LLM calls.
+	t.Run("service_token_forbidden_403_zero_llm_calls", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://apis.example.com/api/v1/sessions/"+sessID+"/auto-title", nil)
+		req.Host = "apis.example.com"
+		req.Header.Set("Authorization", "Bearer "+stResp.RawToken)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("service token auto-title status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+		}
+		var errBody map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err == nil {
+			if code, _ := errBody["code"].(string); code != "" && code != errCodeServiceTokenForbiddenOnAdminRoute {
+				t.Fatalf("unexpected error code %q, want %q", code, errCodeServiceTokenForbiddenOnAdminRoute)
+			}
+		}
+
+		mockLLM.mu.Lock()
+		calls := mockLLM.sidecarCalls
+		mockLLM.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("service token call triggered %d LLM calls, want 0", calls)
+		}
+	})
+
+	// 2. Web Admin Cookie POST with cross-origin Origin MUST be rejected by CSRF guard with 403 and 0 LLM calls.
+	t.Run("cookie_cross_origin_csrf_rejected_403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://apis.example.com/api/v1/sessions/"+sessID+"/auto-title", nil)
+		req.Host = "apis.example.com"
+		req.RemoteAddr = "127.0.0.1:45678"
+		req.Header.Set("Origin", "https://evil.example")
+		req.AddCookie(authCookie)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("cross-origin cookie auto-title status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+		}
+
+		mockLLM.mu.Lock()
+		calls := mockLLM.sidecarCalls
+		mockLLM.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("cross-origin cookie CSRF call triggered %d LLM calls, want 0", calls)
+		}
+	})
+
+	// 3. Web Admin Cookie POST missing Origin/Referer/Sec-Fetch-Site MUST also be rejected with 403 and 0 LLM calls.
+	t.Run("cookie_missing_origin_csrf_rejected_403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://apis.example.com/api/v1/sessions/"+sessID+"/auto-title", nil)
+		req.Host = "apis.example.com"
+		req.RemoteAddr = "127.0.0.1:45678"
+		req.AddCookie(authCookie)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("missing-origin cookie auto-title status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+		}
+
+		mockLLM.mu.Lock()
+		calls := mockLLM.sidecarCalls
+		mockLLM.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("missing-origin cookie CSRF call triggered %d LLM calls, want 0", calls)
+		}
+	})
+}

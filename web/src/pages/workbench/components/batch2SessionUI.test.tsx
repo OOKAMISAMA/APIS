@@ -67,6 +67,11 @@ describe("Batch 2 #19: SessionSidebar AI auto-rename button", () => {
       html,
       /data-testid="session-auto-title-btn-sess_idle"[^>]*disabled/
     );
+    assert.match(html, /data-testid="session-rename-btn-sess_idle"/);
+    assert.doesNotMatch(
+      html,
+      /<button[^>]*disabled=""[^>]*data-testid="session-rename-btn-sess_idle"/
+    );
   });
 
   it("renders loading spinner and disables duplicate clicks while auto-title is in flight", () => {
@@ -103,6 +108,11 @@ describe("Batch 2 #19: SessionSidebar AI auto-rename button", () => {
     assert.match(html, /aria-busy="true"/);
     assert.match(html, /disabled=""/);
     assert.match(html, /animate-spin/);
+    // F-02: inline manual rename button MUST also be disabled while AI auto-title is loading.
+    assert.match(
+      html,
+      /<button[^>]*disabled=""[^>]*title="AI 正在生成标题，暂不可手动重命名"[^>]*data-testid="session-rename-btn-sess_busy"/
+    );
   });
 });
 
