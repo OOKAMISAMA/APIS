@@ -51,6 +51,7 @@
 | [design-token-usage-ledger.md](./designs/design-token-usage-ledger.md) | v1.13.0 统一 LLM Token 消耗统计与账本系统（SQLite Migration `020`、正交归一化、诊断拆解与审计用量看板）设计 |
 | [design-usage-analytics.md](./designs/design-usage-analytics.md) | v1.14.0 独立「用量分析（Usage Analytics）」一级平台（Migration `021`/`022`、L3 AST 命令指纹、三大防双计埋点、11 项 `/api/v1/usage/*` 接口与双 Tab 看板）设计 |
 | [design-smart-auto-mode.md](./designs/design-smart-auto-mode.md) | v1.15.0 智能自动模式（Smart Auto Mode）三层纵深防御漏斗、双档位策略、有界零信任 LLM 语义审查、Migration `023` 与全链路审批透明化设计 |
+| [design-v1.16.0-workbench-ops-polish.md](./designs/design-v1.16.0-workbench-ops-polish.md) | v1.16.0 工作台体验打磨与运维配置治理（主会话步数可配 `#22-A`、管理后台地址解耦 `#22-B`、离线告警防抖宽限期 `#23`、显式 AI 重命名 `#19`、零节点默认会话 `#21`、PC 侧栏锁高 `#17` 与拖拽调宽 `#20`）设计 |
 
 ---
 
@@ -70,9 +71,10 @@
 | [release-v1.13.0/security-audit-v1.11.1-to-v1.13.0-r5.md](./audits/release-v1.13.0/security-audit-v1.11.1-to-v1.13.0-r5.md) | `v1.11.1` → `v1.13.0` 发版前五轮独立零信任红队审计终审签发报告（[R1](./audits/release-v1.13.0/security-audit-v1.11.1-to-v1.13.0.md) / [R2](./audits/release-v1.13.0/security-audit-v1.11.1-to-v1.13.0-r2.md) / [R3](./audits/release-v1.13.0/security-audit-v1.11.1-to-v1.13.0-r3.md) / [R4](./audits/release-v1.13.0/security-audit-v1.11.1-to-v1.13.0-r4.md) / R5；全量发现项已于 `b1dd4a1`、`fecf08d`、`9b5f617`、`aa0a3ed` 闭环修复，R5 终审裁决 **GO** 放行） |
 | [release-v1.14.0/security-audit-v1.14.0-r2.md](./audits/release-v1.14.0/security-audit-v1.14.0-r2.md) | `v1.14.0` 用量分析（Usage Analytics）发版前两轮独立零信任红队审计终审签发报告（[R1](./audits/release-v1.14.0/security-audit-v1.14.0.md) / R2；阻塞项 `H-01` 及 `M-01..M-03`、`L-01..L-02`、`I-01`、`I-03` 已于 `e790c59` 全量闭环修复，R2 终审裁决 **GO** 放行） |
 | [release-v1.15.0/security-audit-v1.15.0-r6.md](./audits/release-v1.15.0/security-audit-v1.15.0-r6.md) | `v1.15.0` 智能自动模式（Smart Auto Mode）发版前六轮独立零信任红队审计终审签发报告（[R1](./audits/release-v1.15.0/security-audit-v1.15.0.md) / [R2](./audits/release-v1.15.0/security-audit-v1.15.0-r2.md) / [R3](./audits/release-v1.15.0/security-audit-v1.15.0-r3.md) / [R4](./audits/release-v1.15.0/security-audit-v1.15.0-r4.md) / [R5](./audits/release-v1.15.0/security-audit-v1.15.0-r5.md) / R6；全量发现项已于 `ca87788`、`d2aa9ac`、`367d32e`、`bd8f2bb`、`81d0337` 闭环修复，R6 终审裁决 **PASS** 放行） |
+| [release-v1.16.0/security-audit-v1.16.0-r2.md](./audits/release-v1.16.0/security-audit-v1.16.0-r2.md) | `v1.16.0` 工作台体验打磨与运维配置治理发版前两轮独立零信任安全与架构审计终审签发报告（[R1](./audits/release-v1.16.0/security-audit-v1.16.0.md) / R2；发现项 `F-01`、`F-02`、`F-04`、`F-06` 已于 `b37f52c` 全量闭环修复，R2 终审裁决 **PASS** 放行） |
 
 ---
 
 ## 4. 版本发布记录（`releases/`）
 
-- [v1.15.0](./releases/v1.15.0.md) · [v1.14.0](./releases/v1.14.0.md) · [v1.13.0](./releases/v1.13.0.md) · [v1.12.0](./releases/v1.12.0.md) · [v1.11.1](./releases/v1.11.1.md) · [v1.11.0](./releases/v1.11.0.md) · [v1.10.0](./releases/v1.10.0.md) · [v1.9.0](./releases/v1.9.0.md) · [v1.8.5](./releases/v1.8.5.md) · [v1.8.0](./releases/v1.8.0.md) · [v1.7.0](./releases/v1.7.0.md) · [v1.6.0](./releases/v1.6.0.md) · [v1.5.0](./releases/v1.5.0.md) · [v1.4.0](./releases/v1.4.0.md) · [v1.3.4](./releases/v1.3.4.md) · [v1.3.3](./releases/v1.3.3.md) · [v1.3.2](./releases/v1.3.2.md) · [v1.3.1](./releases/v1.3.1.md) · [v1.3.0](./releases/v1.3.0.md) · [v1.2.1](./releases/v1.2.1.md) · [v1.2.0](./releases/v1.2.0.md)
+- [v1.16.0](./releases/v1.16.0.md) · [v1.15.0](./releases/v1.15.0.md) · [v1.14.0](./releases/v1.14.0.md) · [v1.13.0](./releases/v1.13.0.md) · [v1.12.0](./releases/v1.12.0.md) · [v1.11.1](./releases/v1.11.1.md) · [v1.11.0](./releases/v1.11.0.md) · [v1.10.0](./releases/v1.10.0.md) · [v1.9.0](./releases/v1.9.0.md) · [v1.8.5](./releases/v1.8.5.md) · [v1.8.0](./releases/v1.8.0.md) · [v1.7.0](./releases/v1.7.0.md) · [v1.6.0](./releases/v1.6.0.md) · [v1.5.0](./releases/v1.5.0.md) · [v1.4.0](./releases/v1.4.0.md) · [v1.3.4](./releases/v1.3.4.md) · [v1.3.3](./releases/v1.3.3.md) · [v1.3.2](./releases/v1.3.2.md) · [v1.3.1](./releases/v1.3.1.md) · [v1.3.0](./releases/v1.3.0.md) · [v1.2.1](./releases/v1.2.1.md) · [v1.2.0](./releases/v1.2.0.md)
