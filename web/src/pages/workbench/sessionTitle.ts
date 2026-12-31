@@ -11,6 +11,7 @@ export interface SessionTitleUpdatedInput {
   session_id?: string;
   title?: string;
   title_source?: SessionTitleSourceValue;
+  force?: boolean;
   updated_at?: string;
   timestamp?: string;
 }
@@ -47,6 +48,7 @@ export function applySessionTitleUpdate<T extends SessionTitlePatchTarget>(
     }
     const nextSource = event.title_source ?? session.titleSource;
     if (
+      !event.force &&
       event.title_source &&
       session.titleSource &&
       titleSourceRank(session.titleSource) > titleSourceRank(event.title_source)
@@ -122,6 +124,15 @@ export function mergeLoadedSessionTitle<T extends SessionTitlePatchTarget>(
   const prevRank = titleSourceRank(prev.titleSource);
   const loadedRank = titleSourceRank(loaded.titleSource);
   if (prevRank > loadedRank) {
+    // Allow an explicit server-side AI rename (manual -> auto with a strictly newer
+    // updated_at timestamp) to take precedence over an older client manual snapshot.
+    if (prev.titleSource === "manual" && loaded.titleSource === "auto") {
+      const prevMs = Date.parse(prev.updatedAt || "");
+      const loadedMs = Date.parse(loaded.updatedAt || "");
+      if (Number.isFinite(prevMs) && Number.isFinite(loadedMs) && loadedMs > prevMs) {
+        return loaded;
+      }
+    }
     return {
       ...loaded,
       title: prev.title,
@@ -146,7 +157,13 @@ export function applyKnownSessionTitle<T extends SessionTitlePatchTarget>(
   if (!cached || !cachedTitle) return session;
   const cachedRank = titleSourceRank(cached.title_source);
   const currentRank = titleSourceRank(session.titleSource);
-  if (cachedRank > currentRank) {
+  const cachedTs = Date.parse(cached.updated_at || cached.timestamp || "");
+  const currentTs = Date.parse(session.updatedAt || "");
+  const isForcedNewer =
+    Boolean(cached.force) &&
+    (!Number.isFinite(currentTs) ||
+      (Number.isFinite(cachedTs) && cachedTs >= currentTs));
+  if (cachedRank > currentRank || isForcedNewer) {
     return {
       ...session,
       title: cachedTitle,
@@ -218,5 +235,63 @@ export function hasDefaultTitledSession(
   sessions: ReadonlyArray<Pick<SessionTitlePatchTarget, "title" | "titleSource">>
 ): boolean {
   return sessions.some((s) => isDefaultTitledSession(s));
+}
+
+export interface AutoTitleActionDeps {
+  sessionId: string;
+  inFlightIds: Set<string>;
+  onLoadingChange: (sessionId: string, loading: boolean) => void;
+  requestAutoTitle: (sessionId: string) => Promise<{
+    id: string;
+    title: string;
+    title_source?: SessionTitleSourceValue;
+    updated_at?: string;
+  }>;
+  onSuccess: (patch: SessionTitleUpdatedInput) => void;
+  onError: (message: string) => void;
+}
+
+/**
+ * Runs a per-session guarded explicit AI auto-rename request.
+ * Prevents duplicate concurrent triggers for the same session, updates title on
+ * success with force=true (allowing manual -> auto overwrite), and leaves the
+ * original title completely untouched on failure while surfacing the error.
+ */
+export async function executeAutoTitleAction(
+  deps: AutoTitleActionDeps
+): Promise<boolean> {
+  const sessionId = deps.sessionId.trim();
+  if (!sessionId || deps.inFlightIds.has(sessionId)) {
+    return false;
+  }
+
+  deps.inFlightIds.add(sessionId);
+  deps.onLoadingChange(sessionId, true);
+  try {
+    const updated = await deps.requestAutoTitle(sessionId);
+    const title = updated?.title?.trim();
+    if (!updated?.id || !title) {
+      deps.onError("AI 生成标题失败，请稍后重试");
+      return false;
+    }
+    deps.onSuccess({
+      session_id: updated.id,
+      title,
+      title_source: updated.title_source ?? "auto",
+      force: true,
+      updated_at: updated.updated_at,
+    });
+    return true;
+  } catch (err) {
+    const message =
+      err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : "AI 自动重命名失败，请稍后重试";
+    deps.onError(message);
+    return false;
+  } finally {
+    deps.inFlightIds.delete(sessionId);
+    deps.onLoadingChange(sessionId, false);
+  }
 }
 

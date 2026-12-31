@@ -2563,6 +2563,14 @@ export const api = {
         body: payload,
       }),
 
+    autoTitle: (id: string) =>
+      request<SessionDTO>(
+        `/api/v1/sessions/${encodeURIComponent(id)}/auto-title`,
+        {
+          method: "POST",
+        }
+      ),
+
     delete: (id: string) =>
       request<{ ok?: boolean }>(`/api/v1/sessions/${encodeURIComponent(id)}`, {
         method: "DELETE",

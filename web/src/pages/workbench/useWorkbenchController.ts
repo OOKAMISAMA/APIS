@@ -61,6 +61,7 @@ import {
 import {
   applyKnownSessionTitle,
   applySessionTitleUpdate,
+  executeAutoTitleAction,
   hasDefaultTitledSession,
   isDefaultTitledSession,
   mergeLoadedSessionListTitles,
@@ -303,6 +304,10 @@ export function useWorkbenchController() {
   );
   const deepLinkNonceRef = useRef(0);
   const creatingSessionPromiseRef = useRef<Promise<string | null> | null>(null);
+  const autoTitlingSessionIdsRef = useRef<Set<string>>(new Set());
+  const [autoTitlingSessionIds, setAutoTitlingSessionIds] = useState<
+    Set<string>
+  >(() => new Set());
   const [isSendingMessage, setIsSendingMessage] = useState(false);
 
   useEffect(() => {
@@ -2554,10 +2559,7 @@ export function useWorkbenchController() {
     const task = (async (): Promise<string | null> => {
       const defaultProvider =
         providers.find((p) => p.is_default)?.id ?? providers[0]?.id;
-      const defaultNodeIds = mergedAllNodes
-        .filter((n) => n.status === "online")
-        .slice(0, 1)
-        .map((n) => n.id);
+      const defaultNodeIds: string[] = [];
 
       if (isDemoMode) {
         const id = `sess_demo_${Date.now()}`;
@@ -2595,17 +2597,7 @@ export function useWorkbenchController() {
         setLoadedSessionId(id);
         setPendingDeepLink(null);
         syncUrlParams({ sessionId: id }, { replace: true });
-        const bindings: BackendSessionNodeBinding[] = defaultNodeIds.map(
-          (nid, i) => ({
-            session_id: id,
-            node_id: nid,
-            name: mergedNodesMap[nid]?.name || nid,
-            status: mergedNodesMap[nid]?.status || "online",
-            connect_mode: mergedNodesMap[nid]?.connect_mode || "direct",
-            color_token: NODE_COLOR_TOKENS[i % NODE_COLOR_TOKENS.length],
-            added_at: now,
-          })
-        );
+        const bindings: BackendSessionNodeBinding[] = [];
         setSessionBindings(bindings);
         setMessages([]);
         setReasoningExpandedById({});
@@ -2660,8 +2652,6 @@ export function useWorkbenchController() {
     fetchSessionsPage,
     isDemoMode,
     loadSessionDetail,
-    mergedAllNodes,
-    mergedNodesMap,
     providers,
     syncUrlParams,
   ]);
@@ -2780,6 +2770,97 @@ export function useWorkbenchController() {
       }
     },
     [activeSessionId, cancelTitleReconcile, isDemoMode, patchSessionMetadata]
+  );
+
+  const autoTitleSession = useCallback(
+    async (targetSessionId?: string) => {
+      const sessionId = (targetSessionId ?? activeSessionId ?? "").trim();
+      if (!sessionId) return;
+
+      await executeAutoTitleAction({
+        sessionId,
+        inFlightIds: autoTitlingSessionIdsRef.current,
+        onLoadingChange: (id, loading) => {
+          setAutoTitlingSessionIds((prev) => {
+            const has = prev.has(id);
+            if (loading === has) return prev;
+            const next = new Set(prev);
+            if (loading) {
+              next.add(id);
+            } else {
+              next.delete(id);
+            }
+            return next;
+          });
+        },
+        requestAutoTitle: async (id) => {
+          if (isDemoMode) {
+            const demoMsgs =
+              id === activeSessionIdRef.current
+                ? messagesRef.current
+                : (demoRef.current?.messagesBySession[id] ?? []).map(
+                    normalizeWorkbenchMessage
+                  );
+            const hasConversation = demoMsgs.some(
+              (m) =>
+                (m.role === "user" || m.role === "assistant") &&
+                (m.content.trim().length > 0 || (m.attachments?.length ?? 0) > 0)
+            );
+            if (!hasConversation) {
+              throw new Error("当前会话暂无对话内容，无法生成标题");
+            }
+            const firstUser = demoMsgs.find(
+              (m) => m.role === "user" && m.content.trim().length > 0
+            );
+            const summary = firstUser
+              ? firstUser.content.trim().slice(0, 18)
+              : "排障会话分析";
+            const now = new Date().toISOString();
+            if (demoRef.current) {
+              const target = demoRef.current.sessions.find((s) => s.id === id);
+              if (target) {
+                target.title = `AI: ${summary}`;
+                target.title_source = "auto";
+                target.updated_at = now;
+              }
+            }
+            return {
+              id,
+              title: `AI: ${summary}`,
+              title_source: "auto",
+              updated_at: now,
+            };
+          }
+          const updated = await api.sessions.autoTitle(id);
+          return {
+            id: updated.id,
+            title: updated.title,
+            title_source: updated.title_source ?? "auto",
+            updated_at: updated.updated_at,
+          };
+        },
+        onSuccess: (patchEvt) => {
+          cancelTitleReconcile(sessionId);
+          useSSEStore.getState().recordSessionTitle({
+            session_id: patchEvt.session_id || sessionId,
+            title: patchEvt.title || "",
+            title_source: patchEvt.title_source ?? "auto",
+            force: true,
+            updated_at: patchEvt.updated_at,
+          });
+          setSessions((prev) => applySessionTitleUpdate(prev, patchEvt));
+          setDetachedActiveSession((prev) =>
+            prev && prev.id === sessionId
+              ? applySessionTitleUpdate([prev], patchEvt)[0]
+              : prev
+          );
+        },
+        onError: (message) => {
+          showToast(message, "error");
+        },
+      });
+    },
+    [activeSessionId, cancelTitleReconcile, isDemoMode, showToast]
   );
 
   const setSessionModel = useCallback(
@@ -5315,6 +5396,8 @@ export function useWorkbenchController() {
     createSession,
     deleteSession,
     renameSession,
+    autoTitleSession,
+    autoTitlingSessionIds,
     setSessionModel,
     rotateSessionAffinity,
     compactSession,

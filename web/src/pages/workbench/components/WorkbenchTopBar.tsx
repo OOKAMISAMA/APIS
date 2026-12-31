@@ -67,6 +67,7 @@ interface WorkbenchTopBarProps {
   onRenameSession: (title: string) => void;
   allNodes: NodeDTO[];
   boundNodes: WorkbenchNode[];
+  openScopeSignal?: number;
   onSetSessionNodeIds: (nodeIds: string[]) => void;
   onRemoveNode: (nodeId: string) => void;
   providers: LLMProviderDTO[];
@@ -109,6 +110,7 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   onRenameSession,
   allNodes,
   boundNodes,
+  openScopeSignal = 0,
   onSetSessionNodeIds,
   onRemoveNode,
   providers,
@@ -166,6 +168,19 @@ export const WorkbenchTopBar: React.FC<WorkbenchTopBarProps> = ({
   const scopeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const autoTriggerRef = useRef<HTMLButtonElement | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const boundNodesRef = useRef(boundNodes);
+  boundNodesRef.current = boundNodes;
+
+  useEffect(() => {
+    if (openScopeSignal <= 0) return;
+    setDraftNodeIds(boundNodesRef.current.map((n) => n.nodeId));
+    setNodeSearch("");
+    setActiveTagFilter(null);
+    setScopeOpen(true);
+    setAutoPopoverOpen(false);
+    setModelOpen(false);
+    setCacheCloseSignal((n) => n + 1);
+  }, [openScopeSignal]);
 
   useEffect(() => {
     const sessionChanged = prevSessionIdRef.current !== sessionId;

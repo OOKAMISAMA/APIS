@@ -104,9 +104,12 @@ var (
 	ErrTooManyAttachments     = errors.New("ai: too many attachments for a single message")
 	ErrDuplicateAttachmentID  = errors.New("ai: empty or duplicate attachment id")
 	ErrVisionNotSupported     = errors.New("ai: active model does not support vision or image input")
-	ErrAttachmentNotFound     = errors.New("ai: attachment not found")
-	ErrAttachmentAlreadyBound = errors.New("ai: attachment already bound to a message")
-	ErrAttachmentFileMissing  = errors.New("ai: attachment file is missing on storage")
+	ErrAttachmentNotFound        = errors.New("ai: attachment not found")
+	ErrAttachmentAlreadyBound    = errors.New("ai: attachment already bound to a message")
+	ErrAttachmentFileMissing     = errors.New("ai: attachment file is missing on storage")
+	ErrSessionEmptyForTitle      = errors.New("ai: session has no conversation messages for title generation")
+	ErrAutoTitleInProgress       = errors.New("ai: session auto-title generation is already in progress")
+	ErrAutoTitleGenerationFailed = errors.New("ai: failed to generate valid session title")
 )
 
 // ChatMessage represents a message in the OpenAI Chat Completions protocol.
@@ -401,6 +404,7 @@ type Event struct {
 	SavedTokens             int                      `json:"saved_tokens,omitempty"`
 	Title                   string                   `json:"title,omitempty"`
 	TitleSource             store.SessionTitleSource `json:"title_source,omitempty"`
+	Force                   bool                     `json:"force,omitempty"`
 	UpdatedAt               *time.Time               `json:"updated_at,omitempty"`
 	ToolCallID              string                   `json:"tool_call_id,omitempty"`
 	ToolName                string                   `json:"tool_name,omitempty"`

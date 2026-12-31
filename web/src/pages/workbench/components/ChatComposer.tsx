@@ -10,8 +10,10 @@ import {
   FileText,
   Loader2,
   Paperclip,
+  Plus,
   RotateCcw,
   Send,
+  Server,
   ShieldAlert,
   Square,
   Undo2,
@@ -47,6 +49,7 @@ interface ChatComposerProps {
   onRemoveDraft: (localId: string) => void;
   onRetryDraft: (localId: string) => void;
   onPreviewDraft?: (draft: DraftAttachment) => void;
+  onOpenAddNode?: () => void;
   onSend: (content: string) => void;
   onAbort: () => void;
 }
@@ -75,6 +78,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   onRemoveDraft,
   onRetryDraft,
   onPreviewDraft,
+  onOpenAddNode,
   onSend,
   onAbort,
 }) => {
@@ -305,6 +309,37 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       )}
 
       <div className="mx-auto flex w-full max-w-4xl flex-col gap-2">
+        {/* Lightweight Pure-Chat / Empty-Node Guidance Banner */}
+        {boundNodeCount === 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="composer-empty-node-hint"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1.5 text-[11px] text-blue-800 dark:text-blue-200"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Server
+                className="h-3.5 w-3.5 shrink-0 text-blue-600 dark:text-blue-400"
+                aria-hidden="true"
+              />
+              <span className="min-w-0">
+                当前未关联节点（纯对话模式），如需执行主机命令请先添加节点
+              </span>
+            </div>
+            {onOpenAddNode && (
+              <button
+                type="button"
+                onClick={onOpenAddNode}
+                data-testid="composer-add-node-btn"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-blue-500/40 bg-background/90 px-2 py-0.5 text-[11px] font-semibold text-blue-700 transition-colors hover:bg-blue-500/15 dark:text-blue-200"
+              >
+                <Plus className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>添加节点</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Soft pending-approval lock notice (draft & pre-upload preserved while awaiting decision) */}
         {hasPendingApprovals && (
           <div
@@ -575,8 +610,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                     ? "可补充故障说明，或直接按 Enter 发送附件..."
                     : boundNodeCount === 0
                       ? supportsVision
-                        ? "请先在顶栏绑定节点，或直接上传日志 / 粘贴截图与长报错进行分析..."
-                        : "请先在顶栏绑定节点，或直接上传 / 粘贴报错日志进行离线分析..."
+                        ? "直接输入问题开始对话、上传日志或粘贴截图，如需执行主机命令请先添加节点..."
+                        : "直接输入问题开始对话或上传 / 粘贴报错日志，如需执行主机命令请先添加节点..."
                       : supportsVision
                         ? "描述故障现象、拖拽日志或 Ctrl+V 粘贴截图/长日志...（Enter 发送，Shift+Enter 换行）"
                         : "描述故障现象、拖拽日志或粘贴长报错...（Enter 发送，Shift+Enter 换行）"

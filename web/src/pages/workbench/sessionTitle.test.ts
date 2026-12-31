@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   applyKnownSessionTitle,
   applySessionTitleUpdate,
+  executeAutoTitleAction,
   hasDefaultTitledSession,
   isDefaultTitledSession,
   mergeLoadedSessionListTitles,
@@ -286,5 +287,134 @@ describe("workbench sessionTitle helpers", () => {
     const single = applyKnownSessionTitle(loaded[0], knownTitles);
     assert.equal(single.title, "SSE 缓存中的标题");
     assert.equal(single.titleSource, "auto");
+  });
+
+  it("allows explicit force=true AI rename to overwrite manual title and syncs newer server auto title on reload", () => {
+    const manualList: SessionTitlePatchTarget[] = [
+      {
+        id: "sess_manual",
+        title: "人工锁定标题",
+        titleSource: "manual",
+        updatedAt: "2026-12-31T10:00:00Z",
+      },
+    ];
+
+    const forced = applySessionTitleUpdate(manualList, {
+      session_id: "sess_manual",
+      title: "AI 重新提炼的标题",
+      title_source: "auto",
+      force: true,
+      updated_at: "2026-12-31T10:05:00Z",
+    });
+    assert.notEqual(forced, manualList);
+    assert.equal(forced[0].title, "AI 重新提炼的标题");
+    assert.equal(forced[0].titleSource, "auto");
+
+    const reloadedNewerAuto: SessionTitlePatchTarget = {
+      id: "sess_manual",
+      title: "AI 重新提炼的标题",
+      titleSource: "auto",
+      updatedAt: "2026-12-31T10:05:00Z",
+    };
+    const merged = mergeLoadedSessionTitle(manualList[0], reloadedNewerAuto);
+    assert.equal(merged.title, "AI 重新提炼的标题");
+    assert.equal(merged.titleSource, "auto");
+  });
+
+  it("executeAutoTitleAction handles loading state, duplicate click guard, success update, and failure preservation", async () => {
+    const inFlight = new Set<string>();
+    const loadingEvents: Array<{ id: string; loading: boolean }> = [];
+    let sessions: SessionTitlePatchTarget[] = [
+      {
+        id: "sess_1",
+        title: "人工原标题",
+        titleSource: "manual",
+        updatedAt: "2026-12-31T09:00:00Z",
+      },
+    ];
+    const errors: string[] = [];
+
+    let resolveReq!: (val: {
+      id: string;
+      title: string;
+      title_source: "auto";
+      updated_at: string;
+    }) => void;
+    let apiCalls = 0;
+
+    const firstPromise = executeAutoTitleAction({
+      sessionId: "sess_1",
+      inFlightIds: inFlight,
+      onLoadingChange: (id, loading) => loadingEvents.push({ id, loading }),
+      requestAutoTitle: () => {
+        apiCalls += 1;
+        return new Promise((resolve) => {
+          resolveReq = resolve;
+        });
+      },
+      onSuccess: (patch) => {
+        sessions = applySessionTitleUpdate(sessions, patch);
+      },
+      onError: (msg) => errors.push(msg),
+    });
+
+    // Duplicate click while in flight must be ignored without firing a second API call.
+    const dupResult = await executeAutoTitleAction({
+      sessionId: "sess_1",
+      inFlightIds: inFlight,
+      onLoadingChange: (id, loading) => loadingEvents.push({ id, loading }),
+      requestAutoTitle: async () => {
+        apiCalls += 1;
+        return {
+          id: "sess_1",
+          title: "不应触发",
+          title_source: "auto",
+          updated_at: "2026-12-31T09:02:00Z",
+        };
+      },
+      onSuccess: (patch) => {
+        sessions = applySessionTitleUpdate(sessions, patch);
+      },
+      onError: (msg) => errors.push(msg),
+    });
+    assert.equal(dupResult, false);
+    assert.equal(apiCalls, 1);
+    assert.equal(inFlight.has("sess_1"), true);
+
+    resolveReq({
+      id: "sess_1",
+      title: "Redis 慢查询与内存碎片排查",
+      title_source: "auto",
+      updated_at: "2026-12-31T09:01:00Z",
+    });
+
+    const firstResult = await firstPromise;
+    assert.equal(firstResult, true);
+    assert.equal(inFlight.has("sess_1"), false);
+    assert.deepEqual(loadingEvents, [
+      { id: "sess_1", loading: true },
+      { id: "sess_1", loading: false },
+    ]);
+    assert.equal(sessions[0].title, "Redis 慢查询与内存碎片排查");
+    assert.equal(sessions[0].titleSource, "auto");
+    assert.equal(errors.length, 0);
+
+    // Failure branch (e.g. 400 empty session or 502 LLM error) preserves original title and reports error.
+    const failResult = await executeAutoTitleAction({
+      sessionId: "sess_1",
+      inFlightIds: inFlight,
+      onLoadingChange: (id, loading) => loadingEvents.push({ id, loading }),
+      requestAutoTitle: async () => {
+        throw new Error("当前会话暂无对话内容，无法生成标题");
+      },
+      onSuccess: (patch) => {
+        sessions = applySessionTitleUpdate(sessions, patch);
+      },
+      onError: (msg) => errors.push(msg),
+    });
+    assert.equal(failResult, false);
+    assert.equal(inFlight.has("sess_1"), false);
+    assert.equal(sessions[0].title, "Redis 慢查询与内存碎片排查");
+    assert.deepEqual(errors, ["当前会话暂无对话内容，无法生成标题"]);
   });
 });

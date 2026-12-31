@@ -956,6 +956,30 @@ func (r *sqliteSessionRepo) UpdateAutoTitle(ctx context.Context, id, title strin
 	return affected > 0, nil
 }
 
+// ForceUpdateAutoTitle atomically overwrites a session's title and sets
+// title_source = 'auto' for an explicit user-triggered AI rename, regardless of
+// whether the previous title_source was 'default', 'auto', or 'manual'.
+func (r *sqliteSessionRepo) ForceUpdateAutoTitle(ctx context.Context, id, title string, updatedAt time.Time) error {
+	id = strings.TrimSpace(id)
+	title = strings.TrimSpace(title)
+	if id == "" || title == "" {
+		return fmt.Errorf("force update auto title: %w", ErrInvalidInput)
+	}
+	res, err := r.store.db.ExecContext(
+		ctx,
+		`UPDATE sessions
+		SET title = ?, title_source = 'auto', updated_at = ?
+		WHERE id = ?`,
+		title,
+		timeOrNowMillis(updatedAt),
+		id,
+	)
+	if err != nil {
+		return mapSQLiteErr("force update auto title", err)
+	}
+	return ensureRowsAffected(res, "force update auto title")
+}
+
 func (r *sqliteSessionRepo) FreezePromptSnapshot(ctx context.Context, id, snapshot, metaJSON string, updatedAt time.Time) error {
 	if id == "" {
 		return fmt.Errorf("freeze prompt snapshot: %w", ErrInvalidInput)

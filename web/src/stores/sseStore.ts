@@ -292,6 +292,7 @@ export interface CachedSessionTitleEntry {
   session_id: string;
   title: string;
   title_source?: "default" | "auto" | "manual";
+  force?: boolean;
   updated_at?: string;
   timestamp?: string;
 }
@@ -321,7 +322,7 @@ function mergeCachedSessionTitle(
     const incomingRank = incoming.title_source
       ? (CACHED_TITLE_SOURCE_RANK[incoming.title_source] ?? 0)
       : 0;
-    if (existingRank > incomingRank) {
+    if (!incoming.force && existingRank > incomingRank) {
       return prev;
     }
     if (
@@ -338,6 +339,7 @@ function mergeCachedSessionTitle(
     session_id: sessionId,
     title,
     title_source: incoming.title_source,
+    force: incoming.force,
     updated_at: incoming.updated_at,
     timestamp: incoming.timestamp,
   };
@@ -913,6 +915,7 @@ export const useSSEStore = create<SSEState>((set, get) => ({
               session_id: sid,
               title,
               title_source: aiPayload.title_source,
+              force: aiPayload.force,
               updated_at: aiPayload.updated_at,
               timestamp: aiPayload.timestamp,
             });

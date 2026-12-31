@@ -1695,3 +1695,163 @@ func TestAutoTitle_RetriggersPendingBoundaryAfterInFlightFailure(t *testing.T) {
 		t.Fatalf("expected 2 sidecar calls (1 failed approval-wait + 1 retriggered completion), got %d", titleCalls.Load())
 	}
 }
+
+func TestBuildManualAutoTitlePromptInputBoundsLongHistoryAndSkipsToolLogs(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	history := []*store.Message{
+		{ID: "m0", Role: store.RoleSystem, Content: "— 已将节点 web-01 加入本次排障 —", CreatedAt: now},
+		{ID: "m1", Role: store.RoleUser, Content: "排查 API 502 错误 " + strings.Repeat("甲", 600), CreatedAt: now.Add(time.Second)},
+		{ID: "m2", Role: store.RoleAssistant, Content: "我先检查 nginx 日志", CreatedAt: now.Add(2 * time.Second)},
+		{ID: "m3", Role: store.RoleTool, Content: "SUPER_HUGE_RAW_COMMAND_OUTPUT_MUST_NOT_APPEAR " + strings.Repeat("Z", 5000), CreatedAt: now.Add(3 * time.Second)},
+		{ID: "m4", Role: store.RoleUser, Content: "发现上游 8080 端口连接拒绝", CreatedAt: now.Add(4 * time.Second)},
+		{ID: "m5", Role: store.RoleAssistant, Content: "正在检查 systemd 服务状态", CreatedAt: now.Add(5 * time.Second)},
+		{ID: "m6", Role: store.RoleUser, Content: "带密钥 Bearer sk-secret-token-999999999999 请继续定位 OOM 原因", CreatedAt: now.Add(6 * time.Second)},
+		{ID: "m7", Role: store.RoleAssistant, Content: "确认 Java 进程触发 OOM Killer 导致 502 " + strings.Repeat("乙", 400), CreatedAt: now.Add(7 * time.Second)},
+	}
+
+	got, ok := buildManualAutoTitlePromptInput(ctx, nil, "sess_long", history, []string{"web-01", "app-01"})
+	if !ok {
+		t.Fatalf("expected hasConversation=true")
+	}
+	if strings.Contains(got, "SUPER_HUGE_RAW_COMMAND_OUTPUT_MUST_NOT_APPEAR") {
+		t.Fatalf("tool output leaked into manual auto-title prompt: %q", got)
+	}
+	if strings.Contains(got, "sk-secret-token-999999999999") {
+		t.Fatalf("secret was not redacted in manual auto-title prompt: %q", got)
+	}
+	if !strings.Contains(got, "排查 API 502 错误") {
+		t.Fatalf("expected initial user request preserved, got %q", got)
+	}
+	if !strings.Contains(got, "OOM Killer") {
+		t.Fatalf("expected recent conversation highlight preserved, got %q", got)
+	}
+	if utf8.RuneCountInString(got) > 1500 {
+		t.Fatalf("expected bounded manual title prompt <= 1500 runes, got %d", utf8.RuneCountInString(got))
+	}
+
+	// System-only and tool-only history must be rejected as empty conversation.
+	emptyPrompt, hasConv := buildManualAutoTitlePromptInput(ctx, nil, "sess_empty", []*store.Message{
+		{ID: "s1", Role: store.RoleSystem, Content: "— 节点变更 —"},
+		{ID: "t1", Role: store.RoleTool, Content: "stdout"},
+	}, nil)
+	if hasConv || emptyPrompt != "" {
+		t.Fatalf("expected empty conversation for system/tool-only history, got (%q, %v)", emptyPrompt, hasConv)
+	}
+}
+
+func TestGenerateSessionTitleManualOverwriteConcurrencyAndEmptyGuard(t *testing.T) {
+	ctx := context.Background()
+
+	var llmCalls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	client := &titleTestUnifiedClient{
+		fn: func(reqCtx context.Context, req wire.ChatRequest, _ func(wire.StreamEvent)) (*wire.ChatResponse, error) {
+			n := llmCalls.Add(1)
+			if n == 1 {
+				close(started)
+				select {
+				case <-release:
+				case <-reqCtx.Done():
+					return nil, reqCtx.Err()
+				}
+			}
+			return &wire.ChatResponse{
+				Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: "Java 服务 OOM 导致 502 排查"}},
+				StopReason: wire.StopReasonStop,
+			}, nil
+		},
+	}
+
+	var (
+		evMu   sync.Mutex
+		events []Event
+	)
+	st, orch := openAutoTitleTestEnv(t, 5*time.Second, client, func(ev Event) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+	})
+
+	// 1. Empty session -> ErrSessionEmptyForTitle, zero LLM calls.
+	emptySessID := "sess_manual_empty"
+	seedTitleSession(t, st, emptySessID, "原标题", store.SessionTitleSourceManual)
+	if _, err := orch.GenerateSessionTitle(ctx, emptySessID, RunOptions{}); !errors.Is(err, ErrSessionEmptyForTitle) {
+		t.Fatalf("empty session GenerateSessionTitle err = %v, want ErrSessionEmptyForTitle", err)
+	}
+	if llmCalls.Load() != 0 {
+		t.Fatalf("empty session triggered %d LLM calls, want 0", llmCalls.Load())
+	}
+
+	// 2. Session with existing manual title -> concurrent calls: one succeeds and overwrites manual title,
+	//    the other receives ErrAutoTitleInProgress with only 1 total LLM call.
+	sessID := "sess_manual_overwrite"
+	seedTitleSession(t, st, sessID, "人工自定义标题", store.SessionTitleSourceManual)
+	now := time.Now().UTC()
+	if err := st.Messages().Create(ctx, &store.Message{
+		ID:            "msg_u1",
+		SessionID:     sessID,
+		Role:          store.RoleUser,
+		Content:       "生产接口 502，怀疑是 Java OOM",
+		ToolCallsJSON: "[]",
+		CreatedAt:     now,
+	}); err != nil {
+		t.Fatalf("create user message: %v", err)
+	}
+
+	type callOutcome struct {
+		res *AutoTitleResult
+		err error
+	}
+	firstDone := make(chan callOutcome, 1)
+	go func() {
+		res, err := orch.GenerateSessionTitle(ctx, sessID, RunOptions{})
+		firstDone <- callOutcome{res: res, err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for first GenerateSessionTitle LLM call")
+	}
+
+	// Second concurrent call on same session must fail fast with ErrAutoTitleInProgress.
+	if _, err := orch.GenerateSessionTitle(ctx, sessID, RunOptions{}); !errors.Is(err, ErrAutoTitleInProgress) {
+		t.Fatalf("concurrent GenerateSessionTitle err = %v, want ErrAutoTitleInProgress", err)
+	}
+
+	close(release)
+	out := <-firstDone
+	if out.err != nil {
+		t.Fatalf("first GenerateSessionTitle failed: %v", out.err)
+	}
+	if out.res == nil || out.res.Title != "Java 服务 OOM 导致 502 排查" || out.res.TitleSource != store.SessionTitleSourceAuto {
+		t.Fatalf("unexpected AutoTitleResult: %+v", out.res)
+	}
+	if llmCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 LLM call across concurrent requests, got %d", llmCalls.Load())
+	}
+
+	persisted, err := st.Sessions().GetByID(ctx, sessID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if persisted.Title != "Java 服务 OOM 导致 502 排查" || persisted.TitleSource != store.SessionTitleSourceAuto {
+		t.Fatalf("persisted session mismatch: title=%q source=%q", persisted.Title, persisted.TitleSource)
+	}
+
+	evMu.Lock()
+	var foundForceEvent bool
+	for _, ev := range events {
+		if ev.Type == EventSessionTitleUpdated && ev.SessionID == sessID && ev.Title == "Java 服务 OOM 导致 502 排查" && ev.Force {
+			foundForceEvent = true
+		}
+	}
+	evMu.Unlock()
+	if !foundForceEvent {
+		t.Fatalf("expected EventSessionTitleUpdated with Force=true")
+	}
+}

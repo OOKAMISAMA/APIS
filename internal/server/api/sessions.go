@@ -817,6 +817,78 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 	writeAPIJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handleAutoTitleSession(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeAPIError(w, http.StatusBadRequest, "session id is required")
+		return
+	}
+	if s.orchestrator == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "ai orchestrator is not configured")
+		return
+	}
+
+	sess, err := s.store.Sessions().GetByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to load session")
+		return
+	}
+	if err := s.validateSessionProviderReady(r.Context(), sess); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if _, err := s.orchestrator.GenerateSessionTitle(r.Context(), id, ai.RunOptions{
+		EventSink: s.sse.PublishAIEvent,
+	}); err != nil {
+		switch {
+		case errors.Is(err, ai.ErrSessionNotFound), errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, http.StatusNotFound, "session not found")
+		case errors.Is(err, ai.ErrSessionEmptyForTitle):
+			writeAPIError(w, http.StatusBadRequest, "当前会话暂无对话内容，无法生成标题")
+		case errors.Is(err, ai.ErrAutoTitleInProgress):
+			writeAPIError(w, http.StatusConflict, "当前会话正在生成标题，请稍候")
+		case errors.Is(err, ai.ErrNoLLMClient):
+			writeAPIError(w, http.StatusServiceUnavailable, "尚未配置可用的 LLM 模型，无法生成标题")
+		case errors.Is(err, oauth.ErrOAuthNotConnected):
+			writeAPIError(w, http.StatusBadRequest, msgCodexOAuthNotConnected)
+		case errors.Is(err, providers.ErrCredentialDecrypt), errors.Is(err, oauth.ErrCredentialCrypto):
+			writeAPIError(w, http.StatusInternalServerError, msgDecryptCredentialsFailed)
+		case errors.Is(err, wire.ErrAuth):
+			writeAPIError(w, http.StatusBadGateway, "LLM 模型鉴权失败，请检查模型配置后重试")
+		case errors.Is(err, wire.ErrRateLimit):
+			writeAPIError(w, http.StatusTooManyRequests, "LLM 模型请求过于频繁，请稍后重试")
+		case errors.Is(err, context.DeadlineExceeded):
+			writeAPIError(w, http.StatusGatewayTimeout, "AI 生成标题超时，请稍后重试")
+		case errors.Is(err, context.Canceled), errors.Is(err, ai.ErrAborted):
+			writeAPIError(w, http.StatusServiceUnavailable, "标题生成已取消")
+		default:
+			writeAPIError(w, http.StatusBadGateway, "AI 生成标题失败，请稍后重试")
+		}
+		return
+	}
+
+	fresh, err := s.store.Sessions().GetByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to load updated session")
+		return
+	}
+	resp, err := s.buildSessionResponse(r.Context(), fresh)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to build updated session response")
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {

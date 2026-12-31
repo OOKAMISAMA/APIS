@@ -22,6 +22,7 @@ import (
 type apiTitleMockLLM struct {
 	mu           sync.Mutex
 	autoTitle    string
+	autoErr      error
 	autoDelay    time.Duration
 	autoStarted  chan struct{}
 	autoRelease  chan struct{}
@@ -37,6 +38,7 @@ func (m *apiTitleMockLLM) StreamChat(ctx context.Context, req wire.ChatRequest, 
 		release := m.autoRelease
 		delay := m.autoDelay
 		title := m.autoTitle
+		autoErr := m.autoErr
 		m.mu.Unlock()
 
 		if started != nil {
@@ -59,6 +61,9 @@ func (m *apiTitleMockLLM) StreamChat(ctx context.Context, req wire.ChatRequest, 
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
+		}
+		if autoErr != nil {
+			return nil, autoErr
 		}
 		return &wire.ChatResponse{
 			Blocks:     []wire.ContentBlock{{Type: wire.BlockTypeText, Text: title}},
@@ -306,4 +311,356 @@ func doAuthedJSON(t *testing.T, method, url, token string, payload any) *http.Re
 		t.Fatalf("Do %s %s: %v", method, url, err)
 	}
 	return resp
+}
+
+func TestSessionAutoTitleEndpointExplicitOverwriteEmptyGuardConcurrencyAndErrors(t *testing.T) {
+	ctx := context.Background()
+	st := openAPITestStore(t)
+	broker := NewSSEBroker()
+	t.Cleanup(broker.Close)
+
+	mockLLM := &apiTitleMockLLM{
+		autoTitle: "数据库连接池耗尽定位分析",
+	}
+
+	orch, err := ai.NewOrchestrator(ai.OrchestratorConfig{
+		Store:            st,
+		Dispatcher:       &fakeAPIDispatcher{},
+		Guard:            guard.NewDefault(),
+		UnifiedLLMClient: mockLLM,
+		AutoTitleTimeout: 5 * time.Second,
+		EventSink:        broker.PublishAIEvent,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Close() })
+
+	srv, err := NewServer(ServerConfig{
+		Store:                st,
+		Orchestrator:         orch,
+		SSEBroker:            broker,
+		InitialAdminPassword: "AdminPassword123!",
+		JWTSecret:            []byte("test-secret-key-at-least-32-bytes-long"),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	token := loginTestAdmin(t, ts.URL, "AdminPassword123!")
+
+	// 1. Unauthenticated call -> 401 Unauthorized.
+	unauthReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/sessions/sess_any/auto-title", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauth request: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// 2. Nonexistent session -> 404 Not Found.
+	missingResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions/sess_does_not_exist/auto-title", token, nil)
+	_ = missingResp.Body.Close()
+	if missingResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing session status = %d, want 404", missingResp.StatusCode)
+	}
+
+	// 3. Empty session -> 400 Bad Request, zero LLM calls.
+	emptyCreate := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions", token, map[string]any{
+		"title": "手动标题保留",
+	})
+	if emptyCreate.StatusCode != http.StatusCreated {
+		t.Fatalf("create empty session status = %d", emptyCreate.StatusCode)
+	}
+	var emptySess SessionResponse
+	if err := json.NewDecoder(emptyCreate.Body).Decode(&emptySess); err != nil {
+		t.Fatalf("decode empty session: %v", err)
+	}
+	_ = emptyCreate.Body.Close()
+
+	emptyAutoResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+emptySess.ID+"/auto-title", token, nil)
+	var emptyErrBody map[string]any
+	_ = json.NewDecoder(emptyAutoResp.Body).Decode(&emptyErrBody)
+	_ = emptyAutoResp.Body.Close()
+	if emptyAutoResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty session auto-title status = %d, want 400 (body=%v)", emptyAutoResp.StatusCode, emptyErrBody)
+	}
+	mockLLM.mu.Lock()
+	callsAfterEmpty := mockLLM.sidecarCalls
+	mockLLM.mu.Unlock()
+	if callsAfterEmpty != 0 {
+		t.Fatalf("empty session triggered %d LLM calls, want 0", callsAfterEmpty)
+	}
+
+	// 4. Session with existing manual title + conversation -> explicit AI rename overwrites manual title.
+	now := time.Now().UTC()
+	if err := st.Messages().Create(ctx, &store.Message{
+		ID:            "msg_api_u1",
+		SessionID:     emptySess.ID,
+		Role:          store.RoleUser,
+		Content:       "生产 Postgres 连接池耗尽，应用大量报错 timeout",
+		ToolCallsJSON: "[]",
+		CreatedAt:     now,
+	}); err != nil {
+		t.Fatalf("seed user message: %v", err)
+	}
+
+	sub, ok := broker.subscribe("")
+	if !ok {
+		t.Fatalf("broker.subscribe failed")
+	}
+	t.Cleanup(func() { broker.unsubscribe(sub) })
+
+	// 5. Concurrent requests on the same session: gate first LLM call so second hits 409 Conflict.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	mockLLM.mu.Lock()
+	mockLLM.autoStarted = started
+	mockLLM.autoRelease = release
+	mockLLM.mu.Unlock()
+
+	type httpRes struct {
+		status int
+		body   SessionResponse
+	}
+	firstCh := make(chan httpRes, 1)
+	go func() {
+		resp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+emptySess.ID+"/auto-title", token, nil)
+		defer resp.Body.Close()
+		var out SessionResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		firstCh <- httpRes{status: resp.StatusCode, body: out}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for first auto-title LLM request")
+	}
+
+	secondResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+emptySess.ID+"/auto-title", token, nil)
+	_ = secondResp.Body.Close()
+	if secondResp.StatusCode != http.StatusConflict {
+		t.Fatalf("concurrent auto-title status = %d, want 409", secondResp.StatusCode)
+	}
+
+	close(release)
+	first := <-firstCh
+	if first.status != http.StatusOK {
+		t.Fatalf("first auto-title status = %d, want 200", first.status)
+	}
+	if first.body.Title != "数据库连接池耗尽定位分析" || first.body.TitleSource != store.SessionTitleSourceAuto {
+		t.Fatalf("unexpected auto-title response: title=%q source=%q", first.body.Title, first.body.TitleSource)
+	}
+
+	mockLLM.mu.Lock()
+	callsAfterConcurrent := mockLLM.sidecarCalls
+	mockLLM.autoStarted = nil
+	mockLLM.autoRelease = nil
+	mockLLM.mu.Unlock()
+	if callsAfterConcurrent != 1 {
+		t.Fatalf("expected exactly 1 LLM call across concurrent requests, got %d", callsAfterConcurrent)
+	}
+
+	// Verify persisted title in store and global SSE broadcast with force=true.
+	persisted, err := st.Sessions().GetByID(ctx, emptySess.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if persisted.Title != "数据库连接池耗尽定位分析" || persisted.TitleSource != store.SessionTitleSourceAuto {
+		t.Fatalf("persisted title mismatch: title=%q source=%q", persisted.Title, persisted.TitleSource)
+	}
+
+	deadline := time.After(3 * time.Second)
+	var sseEv ai.Event
+	for {
+		select {
+		case msg := <-sub.ch:
+			if msg.event == string(ai.EventSessionTitleUpdated) {
+				if err := json.Unmarshal(msg.data, &sseEv); err != nil {
+					t.Fatalf("unmarshal sse event: %v", err)
+				}
+				if sseEv.SessionID == emptySess.ID {
+					goto gotSSE
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for session_title_updated SSE event")
+		}
+	}
+gotSSE:
+	if sseEv.Title != "数据库连接池耗尽定位分析" || !sseEv.Force {
+		t.Fatalf("unexpected SSE title event: %+v", sseEv)
+	}
+
+	// 6. LLM failure must return error status and preserve the existing title untouched.
+	mockLLM.mu.Lock()
+	mockLLM.autoErr = wire.ErrAuth
+	mockLLM.mu.Unlock()
+
+	failResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+emptySess.ID+"/auto-title", token, nil)
+	_ = failResp.Body.Close()
+	if failResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("llm auth error status = %d, want 502", failResp.StatusCode)
+	}
+
+	afterFail, err := st.Sessions().GetByID(ctx, emptySess.ID)
+	if err != nil {
+		t.Fatalf("GetByID after failure: %v", err)
+	}
+	if afterFail.Title != "数据库连接池耗尽定位分析" {
+		t.Fatalf("title mutated after failure: got %q, want %q", afterFail.Title, "数据库连接池耗尽定位分析")
+	}
+}
+
+func TestZeroNodeSessionCreationAndExplicitNodeBindingCompatibility(t *testing.T) {
+	ctx := context.Background()
+	st := openAPITestStore(t)
+	broker := NewSSEBroker()
+	t.Cleanup(broker.Close)
+
+	now := time.Now().UTC()
+	if err := st.Nodes().Create(ctx, &store.Node{
+		ID:          "node_web_01",
+		Name:        "web-01",
+		SecretHash:  "hash_web_01",
+		Status:      store.NodeStatusOnline,
+		ConnectMode: protocol.ConnectModeDirect,
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("create test node: %v", err)
+	}
+
+	mockLLM := &apiTitleMockLLM{autoTitle: "纯对话模式排障咨询"}
+	orch, err := ai.NewOrchestrator(ai.OrchestratorConfig{
+		Store:            st,
+		Dispatcher:       &fakeAPIDispatcher{},
+		Guard:            guard.NewDefault(),
+		UnifiedLLMClient: mockLLM,
+		AutoTitleTimeout: 5 * time.Second,
+		EventSink:        broker.PublishAIEvent,
+	})
+	if err != nil {
+		t.Fatalf("NewOrchestrator: %v", err)
+	}
+	t.Cleanup(func() { _ = orch.Close() })
+
+	srv, err := NewServer(ServerConfig{
+		Store:                st,
+		Orchestrator:         orch,
+		SSEBroker:            broker,
+		InitialAdminPassword: "AdminPassword123!",
+		JWTSecret:            []byte("test-secret-key-at-least-32-bytes-long"),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	token := loginTestAdmin(t, ts.URL, "AdminPassword123!")
+
+	// 1. Explicit empty node_ids: [] succeeds and binds zero nodes.
+	emptyArrResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions", token, map[string]any{
+		"title":    DefaultSessionTitle,
+		"node_ids": []string{},
+	})
+	if emptyArrResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create empty node_ids session status = %d, want 201", emptyArrResp.StatusCode)
+	}
+	var zeroSess SessionResponse
+	if err := json.NewDecoder(emptyArrResp.Body).Decode(&zeroSess); err != nil {
+		t.Fatalf("decode zero-node session: %v", err)
+	}
+	_ = emptyArrResp.Body.Close()
+	if len(zeroSess.Nodes) != 0 {
+		t.Fatalf("expected 0 nodes for empty node_ids, got %d", len(zeroSess.Nodes))
+	}
+
+	// 2. Omitted node_ids also creates zero-node session.
+	omittedResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions", token, map[string]any{})
+	if omittedResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create omitted node_ids session status = %d, want 201", omittedResp.StatusCode)
+	}
+	var omittedSess SessionResponse
+	if err := json.NewDecoder(omittedResp.Body).Decode(&omittedSess); err != nil {
+		t.Fatalf("decode omitted session: %v", err)
+	}
+	_ = omittedResp.Body.Close()
+	if len(omittedSess.Nodes) != 0 {
+		t.Fatalf("expected 0 nodes when node_ids omitted, got %d", len(omittedSess.Nodes))
+	}
+
+	// 3. GET, PATCH, and pure-chat POST /messages work seamlessly on zero-node sessions.
+	getResp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/sessions/"+zeroSess.ID, token, nil)
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET zero-node session status = %d, want 200", getResp.StatusCode)
+	}
+	_ = getResp.Body.Close()
+
+	patchResp := doAuthedJSON(t, http.MethodPatch, ts.URL+"/api/v1/sessions/"+zeroSess.ID, token, map[string]any{
+		"title": "纯对话测试会话",
+	})
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH zero-node session status = %d, want 200", patchResp.StatusCode)
+	}
+	_ = patchResp.Body.Close()
+
+	sub, ok := broker.subscribe(zeroSess.ID)
+	if !ok {
+		t.Fatalf("broker.subscribe failed")
+	}
+	t.Cleanup(func() { broker.unsubscribe(sub) })
+
+	msgResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+zeroSess.ID+"/messages", token, map[string]any{
+		"content": "请解释一下 Linux 中 OOM Killer 的触发机制",
+	})
+	if msgResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST message on zero-node session status = %d, want 202", msgResp.StatusCode)
+	}
+	_ = msgResp.Body.Close()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case msg := <-sub.ch:
+			if msg.event == string(ai.EventRunCompleted) {
+				goto zeroRunDone
+			}
+			if msg.event == string(ai.EventRunError) {
+				t.Fatalf("zero-node pure chat emitted run_error: %s", string(msg.data))
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for zero-node run_completed")
+		}
+	}
+zeroRunDone:
+
+	// 4. Explicit node_ids (e.g. NodesPage shortcut / Cron / Triage / MCP) continues binding the node.
+	boundResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/sessions", token, map[string]any{
+		"title":    "web-01 排障",
+		"node_ids": []string{"node_web_01"},
+	})
+	if boundResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create explicit node_ids session status = %d, want 201", boundResp.StatusCode)
+	}
+	var boundSess SessionResponse
+	if err := json.NewDecoder(boundResp.Body).Decode(&boundSess); err != nil {
+		t.Fatalf("decode bound session: %v", err)
+	}
+	_ = boundResp.Body.Close()
+	if len(boundSess.Nodes) != 1 || boundSess.Nodes[0].NodeID != "node_web_01" {
+		t.Fatalf("expected explicit node_web_01 bound, got %+v", boundSess.Nodes)
+	}
 }

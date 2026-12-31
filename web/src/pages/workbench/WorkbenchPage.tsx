@@ -50,6 +50,7 @@ export const WorkbenchPage: React.FC = () => {
   const [diagnosticsDrawerOpen, setDiagnosticsDrawerOpen] = useState(false);
   const [forkModalAnchor, setForkModalAnchor] =
     useState<ForkAnchorTarget | null>(null);
+  const [openScopeSignal, setOpenScopeSignal] = useState(0);
 
   const forkDisabled =
     ctrl.isRunning || ctrl.pendingApprovalCards.length > 0;
@@ -228,6 +229,7 @@ export const WorkbenchPage: React.FC = () => {
         onRenameSession={(title) => void ctrl.renameSession(title)}
         allNodes={ctrl.allNodes}
         boundNodes={ctrl.boundNodes}
+        openScopeSignal={openScopeSignal}
         onSetSessionNodeIds={(ids) => void ctrl.setSessionNodeIds(ids)}
         onRemoveNode={(nodeId) => void ctrl.removeNodeFromSession(nodeId)}
         providers={ctrl.providers}
@@ -353,6 +355,8 @@ export const WorkbenchPage: React.FC = () => {
           onCreate={() => void ctrl.createSession()}
           onDelete={(id) => void ctrl.deleteSession(id)}
           onRename={(id, title) => void ctrl.renameSession(title, id)}
+          onAutoTitle={(id) => void ctrl.autoTitleSession(id)}
+          autoTitlingSessionIds={ctrl.autoTitlingSessionIds}
           onUpdateFilters={ctrl.updateSessionFilters}
           onResetFilters={ctrl.resetSessionFilters}
           onLoadMore={ctrl.loadMoreSessions}
@@ -484,6 +488,7 @@ export const WorkbenchPage: React.FC = () => {
             onRemoveDraft={(localId) => void ctrl.removeDraftAttachment(localId)}
             onRetryDraft={(localId) => ctrl.retryDraftAttachment(localId)}
             onPreviewDraft={handlePreviewDraft}
+            onOpenAddNode={() => setOpenScopeSignal((n) => n + 1)}
             onSend={(content) => {
               nav.notifyUserSentMessage();
               void ctrl.sendMessage(content);

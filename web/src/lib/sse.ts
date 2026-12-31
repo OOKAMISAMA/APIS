@@ -180,6 +180,7 @@ export interface SSEAIEventPayload {
   saved_tokens?: number;
   title?: string;
   title_source?: SessionTitleSource;
+  force?: boolean;
   updated_at?: string;
   tool_call_id?: string;
   tool_name?: string;

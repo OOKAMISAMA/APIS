@@ -38,9 +38,20 @@ const (
 	autoTitleFallbackMaxRunes          = 28
 	autoTitleMaxUserRunes              = 400
 	autoTitleMaxAssistantRunes         = 280
+	autoTitleManualMaxRecentTurns      = 4
+	autoTitleManualMaxRecentMsgRunes   = 200
+	autoTitleManualMaxRecentTotalRunes = 720
 	autoTitleMaxNodeNames              = 5
 	autoTitleMaxNodeNameRunes          = 48
 )
+
+// AutoTitleResult holds the persisted outcome of an explicit AI title generation.
+type AutoTitleResult struct {
+	SessionID   string
+	Title       string
+	TitleSource store.SessionTitleSource
+	UpdatedAt   time.Time
+}
 
 type pendingAutoTitleTrigger struct {
 	resolved      resolvedLLM
@@ -398,6 +409,169 @@ func buildAutoTitleInput(userText string, nodeNames []string, assistantText stri
 	}
 
 	return b.String()
+}
+
+type autoTitleTurnEntry struct {
+	role store.MessageRole
+	text string
+}
+
+// buildManualAutoTitlePromptInput extracts a bounded, ANSI-stripped, secret-redacted
+// summary of a session's conversation for explicit user-triggered AI renaming.
+// It inspects only user and assistant messages (never raw tool/command logs or
+// system prompt deltas), combining the initial user request with recent key turns
+// so long troubleshooting sessions stay tightly token-bounded.
+func buildManualAutoTitlePromptInput(
+	ctx context.Context,
+	st store.Store,
+	sessionID string,
+	history []*store.Message,
+	nodeNames []string,
+) (string, bool) {
+	if len(history) == 0 {
+		return "", false
+	}
+
+	turns := make([]autoTitleTurnEntry, 0, len(history))
+	firstUserIdx := -1
+	for _, m := range history {
+		if m == nil {
+			continue
+		}
+		switch m.Role {
+		case store.RoleUser:
+			imgCount := countMessageImageBlocks(m)
+			logBlocks := extractMessageLogBlocks(m)
+			var logHint string
+			if len(logBlocks) > 0 {
+				logHint, _, _ = buildAutoTitleLogHint(ctx, st, sessionID, logBlocks)
+			}
+			formatted := formatAutoTitleUserTextWithAttachments(m.Content, imgCount, logHint)
+			if strings.TrimSpace(formatted) != "" {
+				if firstUserIdx < 0 {
+					firstUserIdx = len(turns)
+				}
+				turns = append(turns, autoTitleTurnEntry{
+					role: store.RoleUser,
+					text: formatted,
+				})
+			}
+		case store.RoleAssistant:
+			if strings.TrimSpace(m.Content) != "" {
+				turns = append(turns, autoTitleTurnEntry{
+					role: store.RoleAssistant,
+					text: m.Content,
+				})
+			}
+		}
+	}
+
+	if len(turns) == 0 {
+		return "", false
+	}
+
+	var b strings.Builder
+	writeNodes := func() {
+		if len(nodeNames) == 0 {
+			return
+		}
+		cleanNodes := make([]string, 0, min(len(nodeNames), autoTitleMaxNodeNames))
+		for _, name := range nodeNames {
+			if len(cleanNodes) >= autoTitleMaxNodeNames {
+				break
+			}
+			cn := sanitizeTitlePromptFragment(name, autoTitleMaxNodeNameRunes)
+			if cn != "" {
+				cleanNodes = append(cleanNodes, cn)
+			}
+		}
+		if len(cleanNodes) > 0 {
+			b.WriteString("\n\nTarget nodes: ")
+			b.WriteString(strings.Join(cleanNodes, ", "))
+		}
+	}
+
+	if firstUserIdx >= 0 {
+		cleanFirstUser := sanitizeTitlePromptFragment(turns[firstUserIdx].text, autoTitleMaxUserRunes)
+		if cleanFirstUser != "" {
+			b.WriteString("User request:\n")
+			b.WriteString(cleanFirstUser)
+		}
+		writeNodes()
+
+		var tail []autoTitleTurnEntry
+		for i, t := range turns {
+			if i == firstUserIdx {
+				continue
+			}
+			tail = append(tail, t)
+		}
+		if len(tail) == 1 && tail[0].role == store.RoleAssistant {
+			if cleanAsst := sanitizeTitlePromptFragment(tail[0].text, autoTitleMaxAssistantRunes); cleanAsst != "" {
+				if b.Len() > 0 {
+					b.WriteString("\n\n")
+				}
+				b.WriteString("Initial assistant summary:\n")
+				b.WriteString(cleanAsst)
+			}
+		} else if len(tail) > 0 {
+			start := 0
+			if len(tail) > autoTitleManualMaxRecentTurns {
+				start = len(tail) - autoTitleManualMaxRecentTurns
+			}
+			recent := tail[start:]
+			var lines []string
+			usedRunes := 0
+			for _, entry := range recent {
+				remaining := autoTitleManualMaxRecentTotalRunes - usedRunes
+				if remaining <= 24 {
+					break
+				}
+				capRunes := min(autoTitleManualMaxRecentMsgRunes, remaining)
+				frag := sanitizeTitlePromptFragment(entry.text, capRunes)
+				if frag == "" {
+					continue
+				}
+				prefix := "Assistant: "
+				if entry.role == store.RoleUser {
+					prefix = "User: "
+				}
+				lines = append(lines, prefix+frag)
+				usedRunes += utf8.RuneCountInString(frag)
+			}
+			if len(lines) > 0 {
+				if b.Len() > 0 {
+					b.WriteString("\n\n")
+				}
+				b.WriteString("Recent conversation highlights:\n")
+				b.WriteString(strings.Join(lines, "\n"))
+			}
+		}
+	} else {
+		// Assistant-only session (e.g. handoff summary before any user follow-up).
+		firstAsst := sanitizeTitlePromptFragment(turns[0].text, autoTitleMaxUserRunes)
+		if firstAsst != "" {
+			b.WriteString("Assistant summary:\n")
+			b.WriteString(firstAsst)
+		}
+		writeNodes()
+		if len(turns) > 1 {
+			lastAsst := sanitizeTitlePromptFragment(turns[len(turns)-1].text, autoTitleMaxAssistantRunes)
+			if lastAsst != "" && lastAsst != firstAsst {
+				if b.Len() > 0 {
+					b.WriteString("\n\n")
+				}
+				b.WriteString("Latest assistant summary:\n")
+				b.WriteString(lastAsst)
+			}
+		}
+	}
+
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "", false
+	}
+	return out, true
 }
 
 func sanitizeTitlePromptFragment(raw string, maxRunes int) string {
@@ -860,24 +1034,154 @@ func (o *Orchestrator) markTitleDone(sessionID string) {
 	o.mu.Unlock()
 }
 
-func (o *Orchestrator) runAutoTitleGeneration(
+func (o *Orchestrator) collectAutoTitleNodeNames(ctx context.Context, sessionID string) []string {
+	scoped, err := o.loadScopedNodeSet(ctx, sessionID)
+	if err != nil || len(scoped) == 0 {
+		return nil
+	}
+	nodeNames := make([]string, 0, len(scoped))
+	for _, n := range scoped {
+		if n == nil {
+			continue
+		}
+		label := strings.TrimSpace(n.Name)
+		if label == "" {
+			label = strings.TrimSpace(n.ID)
+		}
+		if label != "" {
+			nodeNames = append(nodeNames, label)
+		}
+	}
+	slices.Sort(nodeNames)
+	return nodeNames
+}
+
+// GenerateSessionTitle synchronously generates a fresh AI title for sessionID
+// upon explicit user request, overwriting any existing title (including manually
+// edited titles). Concurrent invocations for the same session are serialized
+// against in-flight title requests via ErrAutoTitleInProgress.
+func (o *Orchestrator) GenerateSessionTitle(
+	ctx context.Context,
 	sessionID string,
-	resolved resolvedLLM,
-	promptInput string,
-	firstUserText string,
-	firstUserImages int,
-	firstUserLogFilenames []string,
-	firstUserLogTopError string,
-	attempt int,
-	sink func(Event),
-) bool {
+	opts RunOptions,
+) (*AutoTitleResult, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("generate session title: nil context: %w", ErrInvalidConfig)
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if o == nil || sessionID == "" {
+		return nil, fmt.Errorf("generate session title: empty session_id: %w", ErrInvalidConfig)
+	}
+
+	sess, err := o.store.Sessions().GetByID(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("generate session title %q: %w", sessionID, ErrSessionNotFound)
+		}
+		return nil, fmt.Errorf("generate session title load session %q: %w", sessionID, err)
+	}
+
+	history, err := o.store.Messages().ListBySession(ctx, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("generate session title load messages %q: %w", sessionID, err)
+	}
+
+	nodeNames := o.collectAutoTitleNodeNames(ctx, sessionID)
+	promptInput, hasConversation := buildManualAutoTitlePromptInput(ctx, o.store, sessionID, history, nodeNames)
+	if !hasConversation || promptInput == "" {
+		return nil, fmt.Errorf("generate session title %q: %w", sessionID, ErrSessionEmptyForTitle)
+	}
+
+	resolved, err := o.resolveLLMClient(ctx, sess, opts)
+	if err != nil {
+		return nil, err
+	}
+	if resolved.client == nil {
+		return nil, fmt.Errorf("generate session title %q: %w", sessionID, ErrNoLLMClient)
+	}
+
+	// Atomically claim the per-session single-flight slot so rapid double-clicks
+	// or concurrent API calls cannot trigger duplicate LLM billing.
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("generate session title %q: %w", sessionID, ErrAborted)
+	}
+	if _, busy := o.titleInFlight[sessionID]; busy {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("generate session title %q: %w", sessionID, ErrAutoTitleInProgress)
+	}
+	o.titleInFlight[sessionID] = struct{}{}
+	delete(o.titlePending, sessionID)
+	o.mu.Unlock()
+
+	defer func() {
+		o.mu.Lock()
+		delete(o.titleInFlight, sessionID)
+		o.mu.Unlock()
+	}()
+
 	timeout := o.autoTitleTimeout
 	if timeout <= 0 {
 		timeout = DefaultAutoTitleTimeout
 	}
-	titleCtx, cancel := context.WithTimeout(o.baseCtx, timeout)
+	titleCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	stopShutdownWatch := context.AfterFunc(o.baseCtx, cancel)
+	defer stopShutdownWatch()
 
+	title, err := o.invokeAutoTitleLLM(titleCtx, sessionID, resolved, promptInput, store.UsageActorUser, 1)
+	if err != nil {
+		return nil, fmt.Errorf("generate session title %q: %w", sessionID, err)
+	}
+
+	if o.baseCtx.Err() != nil {
+		return nil, fmt.Errorf("generate session title %q: %w", sessionID, ErrAborted)
+	}
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("generate session title %q: %w", sessionID, ctx.Err())
+	}
+
+	persistCtx, persistCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer persistCancel()
+
+	now := o.now()
+	if err := o.store.Sessions().ForceUpdateAutoTitle(persistCtx, sessionID, title, now); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("persist explicit auto title %q: %w", sessionID, ErrSessionNotFound)
+		}
+		return nil, fmt.Errorf("persist explicit auto title %q: %w", sessionID, err)
+	}
+
+	o.markTitleDone(sessionID)
+
+	updatedAt := now
+	o.emit(opts.EventSink, Event{
+		Type:        EventSessionTitleUpdated,
+		SessionID:   sessionID,
+		Timestamp:   now,
+		Title:       title,
+		TitleSource: store.SessionTitleSourceAuto,
+		Force:       true,
+		UpdatedAt:   &updatedAt,
+	})
+
+	return &AutoTitleResult{
+		SessionID:   sessionID,
+		Title:       title,
+		TitleSource: store.SessionTitleSourceAuto,
+		UpdatedAt:   now,
+	}, nil
+}
+
+func (o *Orchestrator) invokeAutoTitleLLM(
+	titleCtx context.Context,
+	sessionID string,
+	resolved resolvedLLM,
+	promptInput string,
+	actorType store.UsageActorType,
+	attempt int,
+) (string, error) {
 	var (
 		providerType store.ProviderType
 		wireAPI      store.WireAPI
@@ -888,7 +1192,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 	}
 
 	maxTokens, thinkingLevel, thinkingBudget, omitThinkingConfig := resolveAutoTitleRequestParams(resolved)
-	title := ""
+	var lastErr error
 
 	for inFlightTry := 0; inFlightTry < autoTitleMaxInFlightTries; inFlightTry++ {
 		titleReq := wire.ChatRequest{
@@ -923,7 +1227,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 		titleCallCtx := usage.WithAttribution(reqCtx, usage.Attribution{
 			Purpose:   store.UsagePurposeTitle,
 			SessionID: sessionID,
-			ActorType: store.UsageActorSystem,
+			ActorType: actorType,
 		})
 		resp, err := resolved.client.StreamChat(titleCallCtx, titleReq, func(wire.StreamEvent) {})
 		perTryTimedOut := reqCancel != nil && errors.Is(err, context.DeadlineExceeded) && titleCtx.Err() == nil
@@ -931,13 +1235,14 @@ func (o *Orchestrator) runAutoTitleGeneration(
 			reqCancel()
 		}
 		if err != nil {
+			lastErr = err
 			if o.baseCtx.Err() != nil {
 				if o.logger != nil {
 					o.logger.Debug("auto session title generation canceled on shutdown",
 						slog.String("session_id", sessionID),
 					)
 				}
-				return false
+				return "", ErrAborted
 			}
 			// Self-heal HTTP 400 caused by providers/gateways rejecting thinking
 			// toggles (e.g. `thinking`, `reasoning_effort`, `enable_thinking`,
@@ -983,12 +1288,13 @@ func (o *Orchestrator) runAutoTitleGeneration(
 				case <-titleCtx.Done():
 					timer.Stop()
 					if o.baseCtx.Err() != nil {
-						return false
+						return "", ErrAborted
 					}
+					return "", titleCtx.Err()
 				}
 			}
 			if o.logger != nil {
-				o.logger.Warn("auto session title generation failed; keeping default title for now",
+				o.logger.Warn("auto session title generation failed; keeping current title",
 					slog.String("session_id", sessionID),
 					slog.String("provider_type", string(providerType)),
 					slog.String("wire_api", string(wireAPI)),
@@ -998,7 +1304,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 					slog.Any("err", err),
 				)
 			}
-			break
+			return "", err
 		}
 
 		rawTitle := ""
@@ -1014,9 +1320,9 @@ func (o *Orchestrator) runAutoTitleGeneration(
 			}
 		}
 
-		title = SanitizeSessionTitle(rawTitle)
+		title := SanitizeSessionTitle(rawTitle)
 		if title != "" {
-			break
+			return title, nil
 		}
 
 		if inFlightTry+1 < autoTitleMaxInFlightTries && titleCtx.Err() == nil {
@@ -1040,7 +1346,7 @@ func (o *Orchestrator) runAutoTitleGeneration(
 		}
 
 		if o.logger != nil {
-			o.logger.Warn("auto session title empty or invalid after sanitization; keeping default title for now",
+			o.logger.Warn("auto session title empty or invalid after sanitization; keeping current title",
 				slog.String("session_id", sessionID),
 				slog.String("provider_type", string(providerType)),
 				slog.String("wire_api", string(wireAPI)),
@@ -1054,7 +1360,36 @@ func (o *Orchestrator) runAutoTitleGeneration(
 				slog.Int("max_attempts", autoTitleMaxAttempts),
 			)
 		}
-		break
+		return "", ErrAutoTitleGenerationFailed
+	}
+
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", ErrAutoTitleGenerationFailed
+}
+
+func (o *Orchestrator) runAutoTitleGeneration(
+	sessionID string,
+	resolved resolvedLLM,
+	promptInput string,
+	firstUserText string,
+	firstUserImages int,
+	firstUserLogFilenames []string,
+	firstUserLogTopError string,
+	attempt int,
+	sink func(Event),
+) bool {
+	timeout := o.autoTitleTimeout
+	if timeout <= 0 {
+		timeout = DefaultAutoTitleTimeout
+	}
+	titleCtx, cancel := context.WithTimeout(o.baseCtx, timeout)
+	defer cancel()
+
+	title, err := o.invokeAutoTitleLLM(titleCtx, sessionID, resolved, promptInput, store.UsageActorSystem, attempt)
+	if err != nil && o.baseCtx.Err() != nil {
+		return false
 	}
 
 	if title == "" {

@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -35,6 +36,8 @@ interface SessionSidebarProps {
   onCreate: () => void;
   onDelete: (id: string) => void;
   onRename?: (id: string, title: string) => void;
+  onAutoTitle?: (id: string) => void;
+  autoTitlingSessionIds?: ReadonlySet<string>;
   onUpdateFilters: (patch: Partial<SessionListFilterState>) => void;
   onResetFilters: () => void;
   onLoadMore: () => void;
@@ -102,6 +105,8 @@ function SidebarContent({
   onCreate,
   onDelete,
   onRename,
+  onAutoTitle,
+  autoTitlingSessionIds,
   onUpdateFilters,
   onResetFilters,
   onLoadMore,
@@ -121,6 +126,8 @@ function SidebarContent({
   onCreate: () => void;
   onDelete: (id: string) => void;
   onRename?: (id: string, title: string) => void;
+  onAutoTitle?: (id: string) => void;
+  autoTitlingSessionIds?: ReadonlySet<string>;
   onUpdateFilters: (patch: Partial<SessionListFilterState>) => void;
   onResetFilters: () => void;
   onLoadMore: () => void;
@@ -510,6 +517,15 @@ function SidebarContent({
                   {group.items.map((session) => {
                     const isActive = session.id === activeSessionId;
                     const isEditing = editingSessionId === session.id;
+                    const isAutoTitling = Boolean(
+                      autoTitlingSessionIds?.has(session.id)
+                    );
+                    const actionSpacerClass =
+                      onAutoTitle && onRename
+                        ? "w-[74px] shrink-0"
+                        : onAutoTitle || onRename
+                          ? "w-11 shrink-0"
+                          : "w-5 shrink-0";
                     return (
                       <li key={session.id} className="group relative">
                         {isEditing ? (
@@ -595,19 +611,53 @@ function SidebarContent({
                                   {session.pendingApprovalsCount}
                                 </span>
                               )}
-                              <span
-                                className={
-                                  onRename ? "w-11 shrink-0" : "w-5 shrink-0"
-                                }
-                              />
+                              <span className={actionSpacerClass} />
                             </button>
 
                             <div
                               className={cn(
                                 "absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100",
-                                isActive && "opacity-75"
+                                isActive && "opacity-75",
+                                isAutoTitling && "opacity-100"
                               )}
                             >
+                              {onAutoTitle && (
+                                <button
+                                  type="button"
+                                  disabled={isAutoTitling}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onAutoTitle(session.id);
+                                  }}
+                                  title={
+                                    isAutoTitling
+                                      ? "AI 正在生成标题…"
+                                      : "AI 自动重命名"
+                                  }
+                                  aria-label={`AI 自动重命名会话 ${session.title}`}
+                                  aria-busy={isAutoTitling}
+                                  data-testid={`session-auto-title-btn-${session.id}`}
+                                  data-loading={isAutoTitling ? "true" : "false"}
+                                  className={cn(
+                                    "inline-flex h-6 w-6 items-center justify-center rounded transition-colors",
+                                    isAutoTitling
+                                      ? "cursor-wait text-primary dark:text-blue-300"
+                                      : "text-muted-foreground/70 hover:bg-primary/15 hover:text-primary dark:hover:text-blue-300"
+                                  )}
+                                >
+                                  {isAutoTitling ? (
+                                    <Loader2
+                                      className="h-3 w-3 animate-spin"
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <Sparkles
+                                      className="h-3 w-3"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                </button>
+                              )}
                               {onRename && (
                                 <button
                                   type="button"

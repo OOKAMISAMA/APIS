@@ -837,6 +837,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sessions/search", s.handleSearchSessions)
 	mux.HandleFunc("GET /api/v1/sessions/{id}", s.handleGetSession)
 	mux.HandleFunc("PATCH /api/v1/sessions/{id}", s.handleUpdateSession)
+	mux.HandleFunc("POST /api/v1/sessions/{id}/auto-title", s.handleAutoTitleSession)
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.handleDeleteSession)
 	mux.HandleFunc("PUT /api/v1/sessions/{id}/nodes", s.handleReplaceSessionNodes)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/nodes", s.handleAddSessionNodes)
