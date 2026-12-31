@@ -173,6 +173,14 @@ export function SettingsPage() {
     if (typeof window !== "undefined" && window.scrollY > 0) {
       window.scrollTo(0, 0);
     }
+    if (typeof document !== "undefined") {
+      const mainScrollContainer = document.querySelector<HTMLElement>(
+        '[data-testid="app-main-content"]'
+      );
+      if (mainScrollContainer && mainScrollContainer.scrollTop > 0) {
+        mainScrollContainer.scrollTop = 0;
+      }
+    }
   };
 
   return (

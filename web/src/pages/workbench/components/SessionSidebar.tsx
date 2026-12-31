@@ -16,6 +16,7 @@ import {
 import { Button } from "@/components/ui/button";
 import type { NodeDTO } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { SESSION_LIST_DEFAULT_WIDTH } from "@/pages/workbench/sessionSidebarWidth";
 import type {
   SessionListFilterState,
   SessionTimePreset,
@@ -44,6 +45,7 @@ interface SessionSidebarProps {
   onOpenSearch: (initialQuery?: string) => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  desktopWidth?: number;
 }
 
 interface SessionGroup {
@@ -209,9 +211,9 @@ function SidebarContent({
   };
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
       {/* Header: New Session + Search Trigger + Filter Toggle */}
-      <div className="space-y-2 border-b border-border p-3">
+      <div className="shrink-0 space-y-2 border-b border-border p-3">
         <Button
           type="button"
           onClick={() => {
@@ -458,7 +460,10 @@ function SidebarContent({
       </div>
 
       {/* Session List */}
-      <div className="flex-1 overflow-y-auto p-2.5">
+      <div
+        data-testid="session-sidebar-list"
+        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-2.5"
+      >
         {loadingList && sessions.length === 0 ? (
           <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin text-primary" />
@@ -520,14 +525,11 @@ function SidebarContent({
                     const isAutoTitling = Boolean(
                       autoTitlingSessionIds?.has(session.id)
                     );
-                    const actionSpacerClass =
-                      onAutoTitle && onRename
-                        ? "w-[74px] shrink-0"
-                        : onAutoTitle || onRename
-                          ? "w-11 shrink-0"
-                          : "w-5 shrink-0";
                     return (
-                      <li key={session.id} className="group relative">
+                      <li
+                        key={session.id}
+                        className="group relative min-w-0 overflow-hidden rounded-lg"
+                      >
                         {isEditing ? (
                           <div className="flex min-h-[44px] items-center rounded-lg border border-primary bg-background px-2 py-1 md:min-h-[36px]">
                             <input
@@ -567,7 +569,7 @@ function SidebarContent({
                               data-testid={`session-item-${session.id}`}
                               data-active={isActive ? "true" : "false"}
                               className={cn(
-                                "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                                "flex w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-lg px-2 py-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                                 "min-h-[44px] md:min-h-[36px]",
                                 isActive
                                   ? "bg-primary/15 font-medium text-primary dark:bg-primary/20 dark:text-blue-200"
@@ -582,7 +584,10 @@ function SidebarContent({
                                     : "bg-muted-foreground/40"
                                 )}
                               />
-                              <span className="min-w-0 flex-1 truncate">
+                              <span
+                                title={session.title}
+                                className="min-w-0 flex-1 truncate"
+                              >
                                 {session.title}
                               </span>
                               {(session.forkedFromSessionId ||
@@ -611,14 +616,16 @@ function SidebarContent({
                                   {session.pendingApprovalsCount}
                                 </span>
                               )}
-                              <span className={actionSpacerClass} />
                             </button>
 
                             <div
+                              data-testid={`session-item-actions-${session.id}`}
                               className={cn(
-                                "absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100",
-                                isActive && "opacity-75",
-                                isAutoTitling && "opacity-100"
+                                "pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md border border-border/70 bg-card/95 p-0.5 opacity-0 shadow-sm backdrop-blur-sm transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100",
+                                isActive &&
+                                  "max-lg:pointer-events-auto max-lg:opacity-95",
+                                isAutoTitling &&
+                                  "pointer-events-auto opacity-100"
                               )}
                             >
                               {onAutoTitle && (
@@ -730,14 +737,21 @@ function SidebarContent({
 }
 
 export const SessionSidebar: React.FC<SessionSidebarProps> = (props) => {
-  const { mobileOpen, onCloseMobile, ...contentProps } = props;
+  const {
+    mobileOpen,
+    onCloseMobile,
+    desktopWidth = SESSION_LIST_DEFAULT_WIDTH,
+    ...contentProps
+  } = props;
   return (
     <>
-      {/* Desktop Left Column (220px on lg..xl, 240px on 2xl+) */}
+      {/* Desktop Left Column (resizable on lg+ desktop, defaults to 240px) */}
       <aside
         aria-label="历史排障会话"
         data-testid="workbench-session-sidebar"
-        className="hidden w-[220px] shrink-0 flex-col border-r border-border bg-card/60 lg:flex 2xl:w-[240px]"
+        data-width={String(desktopWidth)}
+        style={{ width: `${desktopWidth}px` }}
+        className="hidden h-full min-h-0 shrink-0 flex-col overflow-hidden border-r border-border bg-card/60 lg:flex"
       >
         <SidebarContent {...contentProps} />
       </aside>

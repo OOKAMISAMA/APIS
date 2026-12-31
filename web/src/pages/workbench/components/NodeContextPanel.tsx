@@ -333,9 +333,9 @@ export const NodeContextPanel: React.FC<NodeContextPanelProps> = ({
         <aside
           aria-label="节点上下文面板"
           data-testid="workbench-node-context-panel"
-          className="hidden w-[280px] shrink-0 flex-col border-l border-border bg-card/60 xl:flex 2xl:w-[300px]"
+          className="hidden h-full min-h-0 w-[280px] shrink-0 flex-col overflow-hidden border-l border-border bg-card/60 xl:flex 2xl:w-[300px]"
         >
-          <div className="flex h-11 items-center justify-between border-b border-border px-3">
+          <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-3">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
               <Server className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
               <span>当前会话节点</span>
@@ -353,7 +353,7 @@ export const NodeContextPanel: React.FC<NodeContextPanelProps> = ({
               <PanelRightClose className="h-4 w-4" />
             </button>
           </div>
-          <div className="flex-1 overflow-y-auto p-3">
+          <div className="min-h-0 flex-1 overflow-y-auto p-3">
             <PanelBody
               sessionId={sessionId}
               surface="desktop"
@@ -398,7 +398,7 @@ export const NodeContextPanel: React.FC<NodeContextPanelProps> = ({
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto p-4">
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">
               <PanelBody
                 sessionId={sessionId}
                 surface="mobile"

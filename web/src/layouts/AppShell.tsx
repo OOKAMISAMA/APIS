@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   ChevronRight,
@@ -302,6 +302,8 @@ export function AppShell() {
   };
 
   const currentModule = getNavModuleByPath(location.pathname);
+  const isWorkbenchRoute = currentModule.key === "workbench";
+  const mainContentRef = useRef<HTMLElement>(null);
   const sseMeta = SSE_STATUS_META[sseStatus];
   const [serverBuild, setServerBuild] = useState<ServerBuildInfoDTO | null>(null);
 
@@ -333,11 +335,14 @@ export function AppShell() {
     relayLostNodesCount > 0 ||
     !hasLLMProvider;
 
-  // Automatically close mobile drawer and reset document scroll when switching modules.
+  // Automatically close mobile drawer and reset scroll position when switching modules.
   useEffect(() => {
     closeMobileDrawer();
     if (typeof window !== "undefined") {
       window.scrollTo(0, 0);
+    }
+    if (mainContentRef.current) {
+      mainContentRef.current.scrollTop = 0;
     }
   }, [location.pathname, closeMobileDrawer]);
 
@@ -372,14 +377,17 @@ export function AppShell() {
   };
 
   return (
-    <div className="flex min-h-screen w-full max-w-full overflow-x-clip bg-background text-foreground">
+    <div
+      data-testid="app-shell-root"
+      className="flex min-h-screen w-full max-w-full overflow-x-clip bg-background text-foreground md:h-screen md:overflow-hidden"
+    >
       {/* Desktop / Tablet Sidebar (>= 768px) */}
       <aside
         aria-label="主导航栏"
         data-testid="desktop-sidebar"
         data-collapsed={sidebarCollapsed ? "true" : "false"}
         className={cn(
-          "hidden shrink-0 flex-col border-r border-border bg-card/80 backdrop-blur-sm transition-[width] duration-200 md:sticky md:top-0 md:flex md:h-screen md:max-h-screen md:self-start md:overflow-hidden",
+          "hidden shrink-0 flex-col border-r border-border bg-card/80 backdrop-blur-sm transition-[width] duration-200 md:flex md:h-full md:max-h-full md:overflow-hidden",
           sidebarCollapsed ? "w-[68px]" : "w-60"
         )}
       >
@@ -526,7 +534,7 @@ export function AppShell() {
       </aside>
 
       {/* Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-x-clip">
+      <div className="flex min-w-0 flex-1 flex-col overflow-x-clip md:h-full md:min-h-0 md:overflow-hidden">
         {/* Mobile Top Bar (< 768px) */}
         <header
           data-testid="mobile-topbar"
@@ -721,7 +729,15 @@ export function AppShell() {
         )}
 
         {/* Active Module Content */}
-        <main className="min-w-0 flex-1 overflow-x-clip">
+        <main
+          ref={mainContentRef}
+          data-testid="app-main-content"
+          data-layout-mode={isWorkbenchRoute ? "workbench" : "scroll"}
+          className={cn(
+            "min-h-0 min-w-0 flex-1 overflow-x-clip md:h-full",
+            isWorkbenchRoute ? "md:overflow-hidden" : "md:overflow-y-auto"
+          )}
+        >
           <Outlet />
         </main>
       </div>

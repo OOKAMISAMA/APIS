@@ -23,11 +23,13 @@ import { ScrollToBottomButton } from "@/pages/workbench/components/ScrollToBotto
 import { SessionDiagnosticsDrawer } from "@/pages/workbench/components/SessionDiagnosticsDrawer";
 import { SessionSearchModal } from "@/pages/workbench/components/SessionSearchModal";
 import { SessionSidebar } from "@/pages/workbench/components/SessionSidebar";
+import { SessionSidebarResizer } from "@/pages/workbench/components/SessionSidebarResizer";
 import { WorkbenchTopBar } from "@/pages/workbench/components/WorkbenchTopBar";
 import type {
   DraftAttachment,
   ForceExpandTaskSignal,
 } from "@/pages/workbench/types";
+import { useSessionSidebarResize } from "@/pages/workbench/useSessionSidebarResize";
 import { useWorkbenchController } from "@/pages/workbench/useWorkbenchController";
 import { useWorkbenchScrollNavigation } from "@/pages/workbench/useWorkbenchScrollNavigation";
 
@@ -90,9 +92,11 @@ export const WorkbenchPage: React.FC = () => {
     setSnapshotDrawerState({ executionId: null, initialItem: null });
   }, []);
 
+  const workspaceContainerRef = useRef<HTMLDivElement>(null);
   const chatViewportRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatContentRef = useRef<HTMLDivElement>(null);
+  const sessionSidebarResize = useSessionSidebarResize(workspaceContainerRef);
   const dockFocusNonceRef = useRef(0);
   const [selectedDockApprovalId, setSelectedDockApprovalId] = useState<
     string | null
@@ -216,7 +220,7 @@ export const WorkbenchPage: React.FC = () => {
   return (
     <section
       data-testid="workbench-page"
-      className="flex h-[calc(100dvh-3.5rem)] w-full max-w-full flex-col overflow-hidden bg-background text-foreground md:h-screen"
+      className="flex h-[calc(100dvh-3.5rem)] w-full max-w-full flex-col overflow-hidden bg-background text-foreground md:h-full"
     >
       {/* Top Bar: Session Title + Dynamic Multi-Node Capsules + Scope Picker + Model + Auto-Mode */}
       <WorkbenchTopBar
@@ -339,8 +343,12 @@ export const WorkbenchPage: React.FC = () => {
       )}
 
       {/* Three-Column Main Workspace */}
-      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        {/* Left Column: Historical Sessions (240px desktop / slide-out drawer mobile) */}
+      <div
+        ref={workspaceContainerRef}
+        data-testid="workbench-main-columns"
+        className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+      >
+        {/* Left Column: Historical Sessions (resizable desktop / slide-out drawer mobile) */}
         <SessionSidebar
           sessions={ctrl.sessions}
           totalCount={ctrl.sessionsTotal}
@@ -363,6 +371,17 @@ export const WorkbenchPage: React.FC = () => {
           onOpenSearch={handleOpenSearchModal}
           mobileOpen={mobileSessionsOpen}
           onCloseMobile={() => setMobileSessionsOpen(false)}
+          desktopWidth={sessionSidebarResize.width}
+        />
+
+        {/* Desktop-only Draggable Resizer Handle (>= 1024px) */}
+        <SessionSidebarResizer
+          width={sessionSidebarResize.width}
+          maxWidth={sessionSidebarResize.maxWidth}
+          isResizing={sessionSidebarResize.isResizing}
+          onPointerDown={sessionSidebarResize.handlePointerDown}
+          onDoubleClick={sessionSidebarResize.handleDoubleClick}
+          onKeyDown={sessionSidebarResize.handleKeyDown}
         />
 
         {/* Center Column: Main Troubleshooting Stream + Approval Dock + Composer */}
